@@ -16,11 +16,7 @@ use crate::rotation::rotate;
 
 pub(crate) const HOST_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEFrGTZGIBXlo14kHzAQ8/8DxTdT92uxYu+4pHZ7LpVu";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn beside_production(name: &str, machines: impl IntoIterator<Item = Machine>) -> Backend {
-    backend("tools").environments((environment("production").machines(machine("web", ssh("203.0.113.7"))), environment(name).machines(machines)))
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Checkout {
     async fn enroll(&self, machine: &str) -> Outcome {
@@ -36,6 +32,12 @@ impl Checkout {
             Err(failure) => Err(failure.into()),
         }
     }
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn beside_production(name: &str, machines: impl IntoIterator<Item = Machine>) -> Backend {
+    backend("tools").environments((environment("production").machines(machine("web", ssh("203.0.113.7"))), environment(name).machines(machines)))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

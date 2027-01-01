@@ -52,8 +52,6 @@ impl HostSettings {
         let (host, owner, name) = (zirbana_machine::Machine::from(connection.clone()), ownership::owner(&operator.project).simple().to_string(), machine.id.name());
         let (declared, recorded) = (&machine.upkeep, recorded(state, name));
 
-        // --- [READINGS]
-
         let packages = || declared.packages.iter().merge(recorded.into_iter().flat_map(|prior| &prior.packages)).dedup();
         let paths = || declared.files.keys().merge(recorded.into_iter().flat_map(|prior| prior.files.keys())).dedup();
         let keys = || declared.sysctls.keys().merge(recorded.into_iter().flat_map(|prior| prior.sysctls.keys())).dedup();
@@ -70,8 +68,6 @@ impl HostSettings {
         let failures = [installed.as_ref().err(), files.as_ref().err(), kernel.as_ref().err().filter(|_| is_tuned), manager.as_ref().err()];
         let unread = failures.into_iter().flatten().map(|error| Report::new(error).to_string()).collect();
         let (installed, files, kernel) = (installed.as_ref().ok().and_then(Option::as_ref), files.as_ref().ok(), kernel.as_ref().ok());
-
-        // --- [COMPARISON]
 
         let upkeeps = [Some(declared), recorded];
         let missing = files.map_or(Reading::Unknown, |_| Reading::Absent);
@@ -148,41 +144,6 @@ impl HostReview<'_> {
         Some(ResourceObservation { fields, ..state.into() })
     }
 
-    fn rules(&self, machine: &Machine, settings: &HostSettings, desired: Option<&Policy>) -> (Vec<Field>, Option<String>) {
-        let (state, name) = (self.state, machine.id.name());
-        let (runtime, ruled) = (Address::from(StepKind::Runtime(name)), state.ruled(&self.operator.project, name));
-        let is_installed = ruled.values().any(|(_, policy)| **policy != Policy::NONE);
-        let is_expected = machine.upkeep.firewall || desired.is_some_and(|policy| *policy != Policy::NONE);
-        let host = settings.firewall.as_ref().map(Option::as_ref);
-
-        // --- [POLICIES]
-
-        let shown = |policy: &Policy| Reading::from((*policy != Policy::NONE).then(|| json!(policy)));
-        let held = |owner: Uuid| host.ok().flatten().and_then(|installed| installed.owners.policy(owner));
-        let policies = ruled.iter().filter_map(|(address, &(owner, policy))| {
-            let (field, declared) = if *address == runtime { ("policy".to_owned(), desired.map_or(Reading::Unknown, shown)) } else { (address.subject().to_string(), Reading::Unknown) };
-            let observed = host.map_or(Reading::Unknown, |_| held(owner).map_or(Reading::Absent, shown));
-            Field::compared(format!("upkeep.firewall.{field}"), [declared, shown(policy), observed])
-        });
-
-        // --- [RULESET]
-
-        let ruleset = host.ok().flatten().filter(|_| ruled.values().any(|&(owner, policy)| *policy != Policy::NONE || held(owner).is_some())).map(|installed| &installed.ruleset);
-        let admitted = ruleset.filter(|_| !matches!(self.operator.mesh(), Some(Mesh::Netbird(_))));
-        let intact = [
-            ("savedRules", json!(true), ruleset.map(|ruleset| json!(ruleset.is_saved))),
-            ("bootUnit", json!(true), ruleset.map(|ruleset| json!(ruleset.is_enabled))),
-            ("missingRules", json!([]), ruleset.map(|ruleset| json!(ruleset.difference.missing))),
-            ("foreignRules", json!([]), ruleset.map(|ruleset| json!(ruleset.difference.foreign))),
-            ("admittedInterfaces", json!([]), admitted.map(|ruleset| json!(ruleset.difference.admitted))),
-        ];
-        let intact = intact.into_iter().filter_map(|(field, expected, present)| {
-            let [declared, recorded] = [is_expected, is_installed].map(|is_enabled| Reading::known(is_enabled.then_some(&expected)));
-            Field::compared(format!("upkeep.firewall.{field}"), [declared, recorded, Reading::known(present)])
-        });
-        (policies.chain(intact).collect(), host.err().filter(|_| is_expected || is_installed).map(|error| Report::new(error).to_string()))
-    }
-
     pub(crate) fn refusals<'host>(&self, machine: &'host Machine, (facts, settings): (&Facts, &HostSettings), is_whole: bool) -> Vec<FirewallRefusal<'host>> {
         let (state, name, change) = (self.state, machine.id.name(), if is_whole { Change::Set } else { Change::Open });
         let (runtime, changed) = (Address::from(StepKind::Runtime(name)), settings.changed_rules(state, &self.operator.project, name));
@@ -198,6 +159,37 @@ impl HostReview<'_> {
             (!is_admitted).then(|| FirewallRefusal::Excluded { machine: &machine.id, caller: caller.ip() })
         };
         managed.into_iter().chain(excluded()).collect()
+    }
+
+    fn rules(&self, machine: &Machine, settings: &HostSettings, desired: Option<&Policy>) -> (Vec<Field>, Option<String>) {
+        let (state, name) = (self.state, machine.id.name());
+        let (runtime, ruled) = (Address::from(StepKind::Runtime(name)), state.ruled(&self.operator.project, name));
+        let is_installed = ruled.values().any(|(_, policy)| **policy != Policy::NONE);
+        let is_expected = machine.upkeep.firewall || desired.is_some_and(|policy| *policy != Policy::NONE);
+        let host = settings.firewall.as_ref().map(Option::as_ref);
+
+        let shown = |policy: &Policy| Reading::from((*policy != Policy::NONE).then(|| json!(policy)));
+        let held = |owner: Uuid| host.ok().flatten().and_then(|installed| installed.owners.policy(owner));
+        let policies = ruled.iter().filter_map(|(address, &(owner, policy))| {
+            let (field, declared) = if *address == runtime { ("policy".to_owned(), desired.map_or(Reading::Unknown, shown)) } else { (address.subject().to_string(), Reading::Unknown) };
+            let observed = host.map_or(Reading::Unknown, |_| held(owner).map_or(Reading::Absent, shown));
+            Field::compared(format!("upkeep.firewall.{field}"), [declared, shown(policy), observed])
+        });
+
+        let ruleset = host.ok().flatten().filter(|_| ruled.values().any(|&(owner, policy)| *policy != Policy::NONE || held(owner).is_some())).map(|installed| &installed.ruleset);
+        let admitted = ruleset.filter(|_| !matches!(self.operator.mesh(), Some(Mesh::Netbird(_))));
+        let intact = [
+            ("savedRules", json!(true), ruleset.map(|ruleset| json!(ruleset.is_saved))),
+            ("bootUnit", json!(true), ruleset.map(|ruleset| json!(ruleset.is_enabled))),
+            ("missingRules", json!([]), ruleset.map(|ruleset| json!(ruleset.difference.missing))),
+            ("foreignRules", json!([]), ruleset.map(|ruleset| json!(ruleset.difference.foreign))),
+            ("admittedInterfaces", json!([]), admitted.map(|ruleset| json!(ruleset.difference.admitted))),
+        ];
+        let intact = intact.into_iter().filter_map(|(field, expected, present)| {
+            let [declared, recorded] = [is_expected, is_installed].map(|is_enabled| Reading::known(is_enabled.then_some(&expected)));
+            Field::compared(format!("upkeep.firewall.{field}"), [declared, recorded, Reading::known(present)])
+        });
+        (policies.chain(intact).collect(), host.err().filter(|_| is_expected || is_installed).map(|error| Report::new(error).to_string()))
     }
 }
 
@@ -220,7 +212,6 @@ impl Snapshot {
     }
 
     pub(crate) fn policy(&self, address: &Address, machine: &Name) -> &Policy { self.rules(address).find(|(on, _)| on.name() == machine).map_or(const { &Policy::NONE }, |(_, rules)| &rules.policy) }
-
     pub(crate) fn host_rules(&self, machine: &Name) -> &Policy { self.policy(&StepKind::Runtime(machine).into(), machine) }
 
     pub(crate) fn holds(&self, address: &Address, machine: &Name, change: Change, policy: &Policy) -> bool {
@@ -254,7 +245,6 @@ fn unused_owner(namespace: Uuid, ruled: &str, taken: &BTreeSet<Uuid>) -> Uuid {
 }
 
 fn recorded<'state>(state: &'state Snapshot, name: &Name) -> Option<&'state Upkeep> { Some(&state.work_of::<Runtime>(&Address::from(StepKind::Runtime(name)))?.upkeep.as_ref()?.declared) }
-
 fn settings(values: &BTreeMap<KernelSetting, KernelValue>) -> BTreeMap<&str, String> { values.iter().map(|(key, value)| (key.as_ref(), value.to_string())).collect() }
 
 // --- [RECONCILIATION]
@@ -362,10 +352,6 @@ impl Claimed<'_> {
         DeploymentError::settled(opening).await
     }
 
-    async fn rule(&self, address: &Address, machine: &Machine, host: &zirbana_machine::Machine, change: Change, policy: &Policy) -> Result<(), DeploymentError> {
-        if self.state().holds(address, machine.id.name(), change, policy) { Ok(()) } else { self.install(address, machine, host, change, policy).await }
-    }
-
     pub(crate) async fn install(&self, address: &Address, machine: &Machine, host: &zirbana_machine::Machine, change: Change, policy: &Policy) -> Result<(), DeploymentError> {
         let (state, name) = (self.state(), machine.id.name());
         let (policy, owner) = (change.apply(state.policy(address, name), policy), state.rules_owner(&self.project, address, name));
@@ -378,5 +364,9 @@ impl Claimed<'_> {
             firewalls.retain(|_, machines| !machines.is_empty());
         });
         Ok(recording.await?)
+    }
+
+    async fn rule(&self, address: &Address, machine: &Machine, host: &zirbana_machine::Machine, change: Change, policy: &Policy) -> Result<(), DeploymentError> {
+        if self.state().holds(address, machine.id.name(), change, policy) { Ok(()) } else { self.install(address, machine, host, change, policy).await }
     }
 }

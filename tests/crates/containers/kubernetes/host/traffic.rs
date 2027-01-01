@@ -31,10 +31,27 @@ use crate::host::{TASK, begin, finish};
 const CREATED: Origin = Origin::Created { port: NonZero::new(80).unwrap() };
 
 const SERVICE: &str = "api";
-
 const OUTSIDE: &str = "outside";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn wait_leading(namespace: &Namespace, backend: &Backend, services: &[&str]) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let want = services.iter().map(|&name| ObjectName { kind: "Service".to_owned(), name: name.to_owned() }).collect::<BTreeSet<_>>();
+    eventually(async || {
+        let leading = namespace.leading(backend).await?;
+        Ok((leading == want).ok_or_else(|| format!("{leading:?} lead to {backend:?}"))?)
+    })
+    .await
+}
+
+async fn wait_answered(namespace: &Namespace, page: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let selection = Selection { since: Some(Timestamp::now()), follow: true, .. };
+    let mut pages = pin!(namespace.pod_logs(TASK, selection).try_filter(|printed| ready(printed.line.text() == page)));
+    timeout_at(deadline(), pages.try_next()).await??.ok_or_else(|| format!("no visitor ever got {page}"))?;
+    Ok(())
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn serve(shared: &SharedCluster, namespace: &Namespace, id: &str, copies: u16) -> Result<Version, KubernetesError> {
     let version = namespace.version("web", id);
@@ -53,22 +70,6 @@ fn backend(version: &Version) -> Backend { Backend::Service { name: version.name
 fn traffic(services: &[&str], origin: &Origin, backend: &Backend) -> Traffic {
     let service = StableService { origin: origin.clone(), backend: backend.clone() };
     Traffic { services: services.iter().map(|&name| (name.to_owned(), service.clone())).collect(), ..Traffic::default() }
-}
-
-async fn wait_leading(namespace: &Namespace, backend: &Backend, services: &[&str]) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let want = services.iter().map(|&name| ObjectName { kind: "Service".to_owned(), name: name.to_owned() }).collect::<BTreeSet<_>>();
-    eventually(async || {
-        let leading = namespace.leading(backend).await?;
-        Ok((leading == want).ok_or_else(|| format!("{leading:?} lead to {backend:?}"))?)
-    })
-    .await
-}
-
-async fn wait_answered(namespace: &Namespace, page: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let selection = Selection { since: Some(Timestamp::now()), follow: true, .. };
-    let mut pages = pin!(namespace.pod_logs(TASK, selection).try_filter(|printed| ready(printed.line.text() == page)));
-    timeout_at(deadline(), pages.try_next()).await??.ok_or_else(|| format!("no visitor ever got {page}"))?;
-    Ok(())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

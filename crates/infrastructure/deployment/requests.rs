@@ -37,6 +37,8 @@ pub const PROGRESS_PREFIX: &str = "\u{1e}";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+pub type At<'at, Input> = <<Input as Operation>::On as Open>::Opened<'at>;
+
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is no operation of the engine",
     note = "an operation takes one row in the `operations!` of its request module, with its arguments, what it opens, the call it makes and its report"
@@ -58,6 +60,19 @@ pub impl(crate) trait Operation: clap::Args + DeserializeOwned + JsonSchema + 's
     async fn perform(self, at: At<'_, Self>, reply: &mut dyn Reply<Self>) -> Result<Result<ExitStatus, Cancel>, DeploymentError>;
 }
 
+#[expect(async_fn_in_trait, reason = "What is opened borrows the definition, and work on it stays on the thread that opened it")]
+pub impl(crate) trait Open {
+    type Opened<'run>;
+
+    fn project(&self) -> Project { Project::Required }
+
+    async fn open<T>(&self, run: &Run, host: &Host, work: impl AsyncFnOnce(Self::Opened<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError>;
+}
+
+pub trait Visitor {
+    fn operation<O: Operation>(&mut self);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
     Read,
@@ -67,18 +82,39 @@ pub enum Effect {
     Run,
 }
 
-// --- [PLACES]
-
-pub type At<'at, Input> = <<Input as Operation>::On as Open>::Opened<'at>;
-
-#[expect(async_fn_in_trait, reason = "What is opened borrows the definition, and work on it stays on the thread that opened it")]
-pub impl(crate) trait Open {
-    type Opened<'run>;
-
-    fn project(&self) -> Project { Project::Required }
-
-    async fn open<T>(&self, run: &Run, host: &Host, work: impl AsyncFnOnce(Self::Opened<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError>;
+#[derive(Debug, Clone, Copy)]
+pub struct Folder<'run> {
+    pub run: &'run Run,
+    pub host: &'run Host,
 }
+
+#[derive(Debug, Clone, Copy)]
+pub enum Project {
+    Required,
+    Optional,
+    Directory,
+}
+
+impl Project {
+    async fn resolve(self, directory: &Path, definition: &DefinitionSource) -> Result<PathBuf, DeploymentError> {
+        let folder = fs_err::tokio::canonicalize(directory).await.map_err(during("resolve the project directory"))?;
+        match self {
+            Self::Required => definition.root(&folder).await?.ok_or_else(|| EvaluationError::Missing.into()),
+            Self::Optional => definition.root(&folder).await.map(|root| root.unwrap_or(folder)),
+            Self::Directory => Ok(folder),
+        }
+    }
+}
+
+impl Open for Project {
+    type Opened<'run> = Folder<'run>;
+
+    fn project(&self) -> Project { *self }
+
+    async fn open<T>(&self, run: &Run, host: &Host, work: impl AsyncFnOnce(Self::Opened<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> { work(Folder { run, host }).await }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Open for Name {
     type Opened<'run> = &'run Operator<'run>;
@@ -95,46 +131,6 @@ impl Open for Target {
         Definition::load(run, host).await?.open(run, host, self, async |context| work(context).await).await
     }
 }
-
-#[derive(Debug, Clone, Copy)]
-pub struct Folder<'run> {
-    pub run: &'run Run,
-    pub host: &'run Host,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum Project {
-    Required,
-    Optional,
-    Directory,
-}
-
-impl Open for Project {
-    type Opened<'run> = Folder<'run>;
-
-    fn project(&self) -> Project { *self }
-
-    async fn open<T>(&self, run: &Run, host: &Host, work: impl AsyncFnOnce(Self::Opened<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> { work(Folder { run, host }).await }
-}
-
-impl Project {
-    async fn resolve(self, directory: &Path, definition: &DefinitionSource) -> Result<PathBuf, DeploymentError> {
-        let folder = fs_err::tokio::canonicalize(directory).await.map_err(during("resolve the project directory"))?;
-        match self {
-            Self::Required => definition.root(&folder).await?.ok_or_else(|| EvaluationError::Missing.into()),
-            Self::Optional => definition.root(&folder).await.map(|root| root.unwrap_or(folder)),
-            Self::Directory => Ok(folder),
-        }
-    }
-}
-
-// --- [VISITORS]
-
-pub trait Visitor {
-    fn operation<O: Operation>(&mut self);
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Context<'_> {
     pub(crate) fn located(&self, error: DeploymentError) -> DeploymentError {

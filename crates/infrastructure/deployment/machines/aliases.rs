@@ -22,85 +22,6 @@ use crate::state::{ClaimStore, Observation, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-struct Native {
-    capacity: Capacity,
-    object: Either<String, ObjectReference>,
-}
-
-impl Native {
-    fn recorded(record: &Record<Infrastructure>) -> Option<Self> {
-        let (order, supplied) = (record.work_of::<MachineOrder>()?, record.outputs_of::<MachineOrder>()?);
-        Some(Self { capacity: order.capacity.clone(), object: Either::Right(supplied.object.clone()) })
-    }
-
-    fn id(&self) -> &str { self.object.as_ref().either(String::as_str, |object| object.identity.id.as_str()) }
-
-    fn is_same(&self, other: &Self) -> bool {
-        let objects = self.object.as_ref().right().zip(other.object.as_ref().right());
-        let has_native_scopes = objects.is_some_and(|(one, two)| one.scope.is_some() && two.scope.is_some());
-        self.id().eq_ignore_ascii_case(other.id()) && objects.is_none_or(|(one, two)| one.same_resource(two)) && (has_native_scopes || self.capacity.shares_location(&other.capacity))
-    }
-}
-
-enum Identity {
-    Address(Either<IpAddr, Host>, NonZero<u16>),
-    HostKey(PublicKey),
-    Native(Box<Native>),
-}
-
-impl Identity {
-    fn declared(machine: &Machine) -> impl Iterator<Item = Self> {
-        let address = match machine.reach() {
-            Reach::Direct(host, login) => Some(Self::Address(host.as_ref().parse::<IpAddr>().map_or_else(|_| Either::Right(host.clone()), |ip| Either::Left(ip.to_canonical())), login.port)),
-            Reach::Created(_) | Reach::Found(_) | Reach::Priced => None,
-        };
-        let key = match &machine.connection.host {
-            Some(HostIdentity::Key(key)) => PublicKey::from_openssh(key.as_ref()).ok(),
-            Some(HostIdentity::Authority(_)) | None => None,
-        };
-        let native = machine.origin.id().map(|id| Native { capacity: machine.capacity.clone(), object: Either::Left(id.to_owned()) });
-        address.into_iter().chain(key.map(Self::HostKey)).chain(native.map(Box::new).map(Self::Native))
-    }
-
-    fn is_same(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Address(host, port), Self::Address(name, listening)) => (host, port) == (name, listening),
-            (Self::HostKey(key), Self::HostKey(presented)) => key.key_data() == presented.key_data(),
-            (Self::Native(native), Self::Native(object)) => native.is_same(object),
-            (Self::Address(..) | Self::HostKey(_) | Self::Native(_), _) => false,
-        }
-    }
-}
-
-#[derive(derive_more::Display)]
-#[display("machine:{machine} in {environment}{}", if *is_claimed { " (claimed)" } else { "" })]
-struct Server {
-    environment: Name,
-    machine: Name,
-    is_claimed: bool,
-    users: BTreeSet<UserName>,
-    identities: Vec<Identity>,
-}
-
-impl Server {
-    fn known(environment: &Name, is_claimed: bool, state: &Snapshot, declared: Option<&Environment>) -> Vec<Self> {
-        let machines = declared.into_iter().chain(state.declared.as_deref()).flat_map(Environment::hosts);
-        let users = machines.clone().filter_map(|machine| Some((machine.id.name(), state.enrolled_user(machine)?))).into_grouping_map().collect::<BTreeSet<_>>();
-        let stated = machines.flat_map(|machine| Identity::declared(machine).map(move |identity| (machine.id.name(), identity)));
-        let keys = state.hosts.iter().filter_map(|(machine, key)| Some((machine.name(), Identity::HostKey(PublicKey::from_openssh(key).ok()?))));
-        let natives = state.records.iter().filter_map(|(address, record)| match address.segments() {
-            [Segment::Machine(name)] => Some((name, Identity::Native(Box::new(Native::recorded(record)?)))),
-            _ => None,
-        });
-        let servers = stated.chain(keys).chain(natives).into_grouping_map().collect::<Vec<_>>().into_iter().map(|(machine, identities)| {
-            let replacement = || state.ssh_keys.get(machine).map(|key| key.user.clone()).into_iter().collect();
-            let users = users.get(machine).cloned().unwrap_or_else(replacement);
-            Self { environment: environment.clone(), machine: machine.clone(), is_claimed, users, identities }
-        });
-        servers.collect()
-    }
-}
-
 pub(crate) struct Aliases {
     own: Vec<Server>,
     others: Vec<Server>,
@@ -147,5 +68,84 @@ impl Aliases {
         let servers = self.own.iter().filter(|server| server.machine != *machine).chain(&self.others);
         let aliases = servers.filter(is_alias).map(ToString::to_string).collect::<BTreeSet<_>>();
         (!aliases.is_empty()).then(|| format!("the same server is also in use by {}", aliases.iter().format(", ")))
+    }
+}
+
+#[derive(derive_more::Display)]
+#[display("machine:{machine} in {environment}{}", if *is_claimed { " (claimed)" } else { "" })]
+struct Server {
+    environment: Name,
+    machine: Name,
+    is_claimed: bool,
+    users: BTreeSet<UserName>,
+    identities: Vec<Identity>,
+}
+
+impl Server {
+    fn known(environment: &Name, is_claimed: bool, state: &Snapshot, declared: Option<&Environment>) -> Vec<Self> {
+        let machines = declared.into_iter().chain(state.declared.as_deref()).flat_map(Environment::hosts);
+        let users = machines.clone().filter_map(|machine| Some((machine.id.name(), state.enrolled_user(machine)?))).into_grouping_map().collect::<BTreeSet<_>>();
+        let stated = machines.flat_map(|machine| Identity::declared(machine).map(move |identity| (machine.id.name(), identity)));
+        let keys = state.hosts.iter().filter_map(|(machine, key)| Some((machine.name(), Identity::HostKey(PublicKey::from_openssh(key).ok()?))));
+        let natives = state.records.iter().filter_map(|(address, record)| match address.segments() {
+            [Segment::Machine(name)] => Some((name, Identity::Native(Box::new(Native::recorded(record)?)))),
+            _ => None,
+        });
+        let servers = stated.chain(keys).chain(natives).into_grouping_map().collect::<Vec<_>>().into_iter().map(|(machine, identities)| {
+            let replacement = || state.ssh_keys.get(machine).map(|key| key.user.clone()).into_iter().collect();
+            let users = users.get(machine).cloned().unwrap_or_else(replacement);
+            Self { environment: environment.clone(), machine: machine.clone(), is_claimed, users, identities }
+        });
+        servers.collect()
+    }
+}
+
+enum Identity {
+    Address(Either<IpAddr, Host>, NonZero<u16>),
+    HostKey(PublicKey),
+    Native(Box<Native>),
+}
+
+impl Identity {
+    fn declared(machine: &Machine) -> impl Iterator<Item = Self> {
+        let address = match machine.reach() {
+            Reach::Direct(host, login) => Some(Self::Address(host.as_ref().parse::<IpAddr>().map_or_else(|_| Either::Right(host.clone()), |ip| Either::Left(ip.to_canonical())), login.port)),
+            Reach::Created(_) | Reach::Found(_) | Reach::Priced => None,
+        };
+        let key = match &machine.connection.host {
+            Some(HostIdentity::Key(key)) => PublicKey::from_openssh(key.as_ref()).ok(),
+            Some(HostIdentity::Authority(_)) | None => None,
+        };
+        let native = machine.origin.id().map(|id| Native { capacity: machine.capacity.clone(), object: Either::Left(id.to_owned()) });
+        address.into_iter().chain(key.map(Self::HostKey)).chain(native.map(Box::new).map(Self::Native))
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Address(host, port), Self::Address(name, listening)) => (host, port) == (name, listening),
+            (Self::HostKey(key), Self::HostKey(presented)) => key.key_data() == presented.key_data(),
+            (Self::Native(native), Self::Native(object)) => native.is_same(object),
+            (Self::Address(..) | Self::HostKey(_) | Self::Native(_), _) => false,
+        }
+    }
+}
+
+struct Native {
+    capacity: Capacity,
+    object: Either<String, ObjectReference>,
+}
+
+impl Native {
+    fn recorded(record: &Record<Infrastructure>) -> Option<Self> {
+        let (order, supplied) = (record.work_of::<MachineOrder>()?, record.outputs_of::<MachineOrder>()?);
+        Some(Self { capacity: order.capacity.clone(), object: Either::Right(supplied.object.clone()) })
+    }
+
+    fn id(&self) -> &str { self.object.as_ref().either(String::as_str, |object| object.identity.id.as_str()) }
+
+    fn is_same(&self, other: &Self) -> bool {
+        let objects = self.object.as_ref().right().zip(other.object.as_ref().right());
+        let has_native_scopes = objects.is_some_and(|(one, two)| one.scope.is_some() && two.scope.is_some());
+        self.id().eq_ignore_ascii_case(other.id()) && objects.is_none_or(|(one, two)| one.same_resource(two)) && (has_native_scopes || self.capacity.shares_location(&other.capacity))
     }
 }

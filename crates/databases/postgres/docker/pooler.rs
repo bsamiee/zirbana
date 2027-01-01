@@ -25,19 +25,10 @@ use crate::server::{SILENCE, identifier, liveness, poll};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const FOLDER: &str = "/etc/pgbouncer";
-
 const SETTINGS: &str = "/etc/pgbouncer/pgbouncer.ini";
-
 const LIMITS: &str = "/etc/pgbouncer/limits.ini";
-
 const LOGINS: &str = "/etc/pgbouncer/userlist.txt";
-
 const ROUTES: &str = "/etc/pgbouncer/routes.ini";
-
-const AUTHORITY: &str = "/etc/pgbouncer/authority.pem";
-
-const ANSWER: Duration = Duration::from_secs(5);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -81,8 +72,6 @@ impl<'server> Container<'server> {
 }
 
 impl Pooler<'_> {
-    fn site(&self) -> Result<Container<'_>, PostgresError> { self.container.ok_or_else(|| PostgresError::refused("pooler", "names no container that holds its files")) }
-
     pub fn spec(&self, image: PinnedImage) -> Result<ContainerSpec, PostgresError> {
         let (site, descriptors) = (self.site()?, i64::try_from(OPEN_FILES).ok());
         let service = ContainerSpec::service(&site.docker.project, &format!("{}-{POOLER}", site.name), image, &[(POOLER_PORT, Some(self.console.port))], ContainerCreateBody {
@@ -106,8 +95,6 @@ impl Pooler<'_> {
         let (docker, own) = (site.docker, site.pooler_name());
         docker.recover(|unit| *unit == own).await?;
 
-        // --- [CONTAINER]
-
         let held = self.routes().await?;
         let led = Some(&held).filter(|held| configuration.routes.order(held) != Ordering::Greater);
         let kept = |(name, route): (&String, &Route)| (name.clone(), led.and_then(|held| held.names.get(name)).unwrap_or(route).clone());
@@ -115,8 +102,6 @@ impl Pooler<'_> {
         let files = self.settings(configuration, [Ipv4Net::from(Ipv4Addr::LOCALHOST)])?.into_iter().chain([upload(LIMITS, limits.to_string()), upload(ROUTES, routes.render()?)]);
         let declared = ContainerSpec { uploads: files.map(|file| Upload { on_change: UploadChange::Keep, ..file }).collect(), ..container };
         docker.install(&declared).await?;
-
-        // --- [ADMISSION]
 
         let pooler = docker.container(&own).await?.ok_or_else(|| DockerError::missing(format!("container {own}")))?;
         let settings = self.settings(configuration, tls::own_networks(&pooler))?;
@@ -138,7 +123,17 @@ impl Pooler<'_> {
         Ok(pooler.id)
     }
 
+    pub async fn observe(&self) -> Result<PoolerState, PostgresError> {
+        let asking = self.with_console(async |console| Ok((PoolerLimits::observe(console).await?, Live::read(console).await?.routes)));
+        let (answered, written, logins) = join3(asking, self.routes(), self.logins()).await;
+        let (limits, live) = answered?;
+        Ok(PoolerState { limits, routes: Routes { timeline: written?.timeline, ..live }, logins: logins?.into_keys().collect() })
+    }
+
+    fn site(&self) -> Result<Container<'_>, PostgresError> { self.container.ok_or_else(|| PostgresError::refused("pooler", "names no container that holds its files")) }
+
     fn settings(&self, PoolerConfiguration { tls, client_tls, logins, limits, .. }: &PoolerConfiguration, networks: impl IntoIterator<Item: Display>) -> Result<Vec<Upload>, PostgresError> {
+        const AUTHORITY: &str = "/etc/pgbouncer/authority.pem";
         let unlimited = logins.keys().filter(|login| !limits.users.contains_key(*login));
         PostgresError::unless("pooler", unlimited.map(|login| format!("has no connection for `{login}`")))?;
         let roots = match tls {
@@ -184,6 +179,23 @@ dns_nxdomain_ttl = 1
 
     // --- [FILES]
 
+    pub(crate) async fn change_files<T>(&self, decide: impl AsyncFnOnce(&mut PgConnection) -> Result<(T, Vec<Upload>), PostgresError>) -> Result<T, PostgresError> {
+        let lock = self.lock().await?;
+        let changing = self.with_console(async |console| {
+            let (decided, files) = decide(&mut *console).await?;
+            self.load(lock, console, files).await.map(|()| decided)
+        });
+        changing.await
+    }
+
+    pub(crate) async fn files(&self, limits: String, changes: BTreeMap<&str, Option<&SecretString>>) -> Result<Vec<Upload>, PostgresError> {
+        let logins = OptionFuture::from((!changes.is_empty()).then(|| self.logins())).await.transpose()?.map(|held| {
+            let secrets = changes.iter().filter_map(|(user, secret)| Some(((*user).to_owned(), (*secret)?.clone())));
+            self.render(&held.into_iter().filter(|(user, _)| !changes.contains_key(user.as_str())).chain(secrets).collect())
+        });
+        Ok(iter::once(upload(LIMITS, limits)).chain(logins.transpose()?).collect())
+    }
+
     fn render(&self, logins: &BTreeMap<String, SecretString>) -> Result<Upload, PostgresError> {
         let is_representable = |text: &str| !text.contains(char::is_control);
         let refused = logins.iter().filter(|(name, secret)| !is_representable(name) || name.contains(['\'', '"']) || !is_representable(secret.expose_secret()));
@@ -221,6 +233,7 @@ dns_nxdomain_ttl = 1
     }
 
     async fn lock(&self) -> Result<Process<DockerError>, PostgresError> {
+        const FOLDER: &str = "/etc/pgbouncer";
         let site = self.site()?;
         let (root, patience) = (ExecConfig { user: Some("0".to_owned()), ..ExecConfig::default() }, format!("--timeout={}", READY.as_secs()));
         let mut lock = site.docker.commands(&site.pooler_name()).with(root).open(["flock", &patience, FOLDER, "sh", "-c", "echo; exec sh -e"]).await?;
@@ -232,27 +245,20 @@ dns_nxdomain_ttl = 1
         }
     }
 
-    pub(crate) async fn change_files<T>(&self, decide: impl AsyncFnOnce(&mut PgConnection) -> Result<(T, Vec<Upload>), PostgresError>) -> Result<T, PostgresError> {
-        let lock = self.lock().await?;
-        let changing = self.with_console(async |console| {
-            let (decided, files) = decide(&mut *console).await?;
-            self.load(lock, console, files).await.map(|()| decided)
-        });
-        changing.await
-    }
-
-    // --- [OBSERVATION]
-
-    pub async fn observe(&self) -> Result<PoolerState, PostgresError> {
-        let asking = self.with_console(async |console| Ok((PoolerLimits::observe(console).await?, Live::read(console).await?.routes)));
-        let (answered, written, logins) = join3(asking, self.routes(), self.logins()).await;
-        let (limits, live) = answered?;
-        Ok(PoolerState { limits, routes: Routes { timeline: written?.timeline, ..live }, logins: logins?.into_keys().collect() })
-    }
-
     // --- [ROUTES]
 
-    async fn routes(&self) -> Result<Routes, PostgresError> { Ok(Routes::read(&self.read(ROUTES).await?)) }
+    pub async fn route(&self, routes: &Routes, within: Duration) -> Result<bool, PostgresError> {
+        let leading = self.with_console(async |console| {
+            let open = Live::read(console).await?.routes.names;
+            settle(console, &routes.due(|name, _| open.get(name).is_some_and(|held| !held.traffic.waits()))).await?;
+            let written = self.settled_routes().await?;
+            routes.supersede(&written)?;
+            let live = Live::read(console).await?;
+            self.lead(console, &live, &written, routes).await
+        });
+        leading.await?;
+        self.settles(within, async |console| Ok(!servers(console).await?.iter().any(|server| server.is_retired))).await
+    }
 
     pub(super) async fn settled_routes(&self) -> Result<Routes, PostgresError> {
         let lock = self.lock().await?;
@@ -280,7 +286,10 @@ dns_nxdomain_ttl = 1
         Ok(())
     }
 
+    async fn routes(&self) -> Result<Routes, PostgresError> { Ok(Routes::read(&self.read(ROUTES).await?)) }
+
     async fn pause(&self, console: &mut PgConnection, names: &[String]) -> Result<(), PostgresError> {
+        const ANSWER: Duration = Duration::from_secs(5);
         let pausing = join_all(names.iter().map(|name| self.with_console(async |own| Ok(command(own, "PAUSE", name).await?))));
         let paused = poll(ANSWER, async || {
             let live = Live::read(console).await?.routes.names;
@@ -293,34 +302,9 @@ dns_nxdomain_ttl = 1
             is_paused = paused => is_paused?.map_err(|open| PostgresError::refused("pooler", format_args!("does not pause {}", open.unwrap_or_else(|| names.join(", "))))),
         }
     }
-
-    pub async fn route(&self, routes: &Routes, within: Duration) -> Result<bool, PostgresError> {
-        let leading = self.with_console(async |console| {
-            let open = Live::read(console).await?.routes.names;
-            settle(console, &routes.due(|name, _| open.get(name).is_some_and(|held| !held.traffic.waits()))).await?;
-            let written = self.settled_routes().await?;
-            routes.supersede(&written)?;
-            let live = Live::read(console).await?;
-            self.lead(console, &live, &written, routes).await
-        });
-        leading.await?;
-        self.settles(within, async |console| Ok(!servers(console).await?.iter().any(|server| server.is_retired))).await
-    }
-
-    pub(crate) async fn files(&self, limits: String, changes: BTreeMap<&str, Option<&SecretString>>) -> Result<Vec<Upload>, PostgresError> {
-        let logins = OptionFuture::from((!changes.is_empty()).then(|| self.logins())).await.transpose()?.map(|held| {
-            let secrets = changes.iter().filter_map(|(user, secret)| Some(((*user).to_owned(), (*secret)?.clone())));
-            self.render(&held.into_iter().filter(|(user, _)| !changes.contains_key(user.as_str())).chain(secrets).collect())
-        });
-        Ok(iter::once(upload(LIMITS, limits)).chain(logins.transpose()?).collect())
-    }
 }
 
-// --- [CONSOLE]
-
 async fn command(console: &mut PgConnection, verb: &str, name: &str) -> Result<(), sqlx::Error> { answer(console, AssertSqlSafe(format!("{verb} {}", identifier(name)))).await.map(drop) }
-
-// --- [FILES]
 
 fn users(file: &str) -> impl Iterator<Item = (String, SecretString)> {
     let entries = file.lines().filter_map(|line| line.strip_prefix('"')?.strip_suffix('"')?.split_once("\" \""));

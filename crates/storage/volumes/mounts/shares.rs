@@ -29,11 +29,9 @@ pub(super) const FILESYSTEM: &str = "nfs4";
 
 const TUNNEL_PORT: u16 = 20049;
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Export {
-    // --- [UNITS]
-
     pub(super) fn device(&self) -> String { self.tunnel().map_or_else(|| self.source().to_string(), |tunnel| format!("{}:{}", tunnel.address(), self.path)) }
 
     pub(super) fn mount_options(&self) -> Vec<String> {
@@ -95,8 +93,6 @@ impl Export {
     }
 }
 
-// --- [TUNNELS]
-
 impl Tunnel {
     fn digest(&self) -> [u8; 32] { Sha256::digest(&self.name).0 }
 
@@ -155,14 +151,12 @@ impl Tunnel {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn server(mount: &MountInfo) -> Option<&str> { mount.super_options.get("addr")?.as_deref() }
-
 pub(crate) async fn identity(machine: &Machine) -> Result<Uuid, MachineError> {
     let own = machine.read("/etc/machine-id").await?.ok_or_else(|| machine.malformed("machine ID", None))?;
     Ok(Uuid::new_v5(&Uuid::NAMESPACE_OID, own.trim_ascii()))
 }
+
+fn server(mount: &MountInfo) -> Option<&str> { mount.super_options.get("addr")?.as_deref() }
 
 async fn prepare(machine: &Machine) -> Result<(), MachineError> {
     const PREPARE: &str = r#"

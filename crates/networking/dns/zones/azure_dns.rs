@@ -23,8 +23,6 @@ use crate::records::{RecordKey, RecordSet, relative_name};
 
 const ZONES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "dnsZones", version: "2023-07-01-preview" };
 
-const TEXT_LENGTH: usize = 4_096;
-
 const TYPES: &[RecordType] = &[
     RecordType::A,
     RecordType::AAAA,
@@ -106,7 +104,6 @@ impl Kind<Subscription> for Zone {
     }
 
     fn id(_: &Subscription, domain: &&str, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(bare_name(&apex(PROVIDER, domain)?))) }
-
     async fn find_order(account: &Subscription, domain: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { own_zone(account, domain, owner).await }
 
     async fn create(account: &Subscription, domain: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -189,11 +186,10 @@ impl ZoneProvider for Subscription {
     }
 }
 
-// --- [REQUESTS]
-
 fn set_url(account: &Subscription, zone: &str, apex: &Name, name: &Name, kind: RecordType) -> Result<Url, ProviderError> { account.below(ZONES, zone, &[kind.into(), &relative_name(name, apex)]) }
 
 fn body(set: &RecordSet, current: Option<&Observation<Record>>, owner: Option<Uuid>) -> Result<Value, DnsError> {
+    const TEXT_LENGTH: usize = 4_096;
     let (key, (property, names)) = (set.key(), layout(set.key())?);
     let held = current.map(|row| PROVIDER.decode::<RecordProperties>(&row.observed.native)).transpose().map_err(ProviderError::unread(key))?;
     let mark = owner.filter(|_| key.kind != RecordType::TXT || current.is_none()).map(|owner| (Owner::KEY.to_owned(), owner.to_string()));

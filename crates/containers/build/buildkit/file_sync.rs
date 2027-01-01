@@ -17,30 +17,6 @@ use crate::source::{Snapshot, SourceError, entries, permissions};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct FileTree {
-    source: Snapshot,
-    files: Arc<[(Stat, ObjectId)]>,
-}
-
-impl FileTree {
-    async fn read(snapshot: &Snapshot) -> Result<Self, SourceError> {
-        let source = snapshot.clone();
-        snapshot
-            .open(move |git, tree| {
-                let mut files = entries(&git, tree)?.into_iter().map(|entry| Ok((stat(&git, &entry)?, entry.oid))).collect::<Result<Vec<_>, SourceError>>()?;
-                files.sort_unstable_by(|(left, _), (right, _)| Path::new(&left.path).cmp(Path::new(&right.path)));
-                Ok(Self { source, files: files.into() })
-            })
-            .await
-    }
-
-    async fn content(self, id: u32) -> Result<Bytes, Status> {
-        let object = usize::try_from(id).ok().and_then(|index| self.files.get(index)).map(|(_, object)| *object).ok_or_else(|| Status::invalid_argument(format!("no source file with ID {id}")))?;
-        self.source.open(move |git, _| Ok(git.find_blob(object)?.take_data().into())).await.map_err(|error| Status::data_loss(error.to_string()))
-    }
-}
-
-#[derive(Clone)]
 pub(super) struct Folders(Arc<BTreeMap<String, FileTree>>);
 
 impl Folders {
@@ -74,6 +50,30 @@ impl FileSync for Folders {
     }
 
     async fn tar_stream(&self, _: Request<Streaming<Packet>>) -> Result<Response<Self::TarStreamStream>, Status> { Err(Status::unimplemented("this session serves FileSync DiffCopy")) }
+}
+
+#[derive(Clone)]
+struct FileTree {
+    source: Snapshot,
+    files: Arc<[(Stat, ObjectId)]>,
+}
+
+impl FileTree {
+    async fn read(snapshot: &Snapshot) -> Result<Self, SourceError> {
+        let source = snapshot.clone();
+        snapshot
+            .open(move |git, tree| {
+                let mut files = entries(&git, tree)?.into_iter().map(|entry| Ok((stat(&git, &entry)?, entry.oid))).collect::<Result<Vec<_>, SourceError>>()?;
+                files.sort_unstable_by(|(left, _), (right, _)| Path::new(&left.path).cmp(Path::new(&right.path)));
+                Ok(Self { source, files: files.into() })
+            })
+            .await
+    }
+
+    async fn content(self, id: u32) -> Result<Bytes, Status> {
+        let object = usize::try_from(id).ok().and_then(|index| self.files.get(index)).map(|(_, object)| *object).ok_or_else(|| Status::invalid_argument(format!("no source file with ID {id}")))?;
+        self.source.open(move |git, _| Ok(git.find_blob(object)?.take_data().into())).await.map_err(|error| Status::data_loss(error.to_string()))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

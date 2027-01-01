@@ -24,7 +24,7 @@ use zirbana_project_tests::document;
 use crate::closed;
 use crate::environments::{host, runtime};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn evaluated(host: &Host) -> Outcome<Definition> { evaluated_during(host, ready(Ok(()))) }
 
@@ -48,6 +48,8 @@ fn installed(host: &Host, lock: &Path, package: &Path, text: &str) -> Outcome<De
     assert_eq!(definition.document().backend.to_string(), "installed", "the package as it is once its installation has ended");
     Ok(definition)
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn folder<'file>(files: impl IntoIterator<Item = (&'file str, &'file str)>) -> Outcome<(TempDir, PathBuf)> {
     let folder = TempDir::new()?;

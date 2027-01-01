@@ -24,69 +24,12 @@ use crate::calls::internal;
 use crate::sessions::Sessions;
 use crate::tools;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const SCHEMA: &str = "zirbana://schema";
-
-const DOCUMENT: &str = "zirbana://document";
-
-const SESSIONS: &str = "zirbana://sessions";
-
-const INSTRUCTIONS: &str = "Operate a backend from its definition. `directory` under `in` selects a project by path. \
-    `plan`, `rollback`, `repeat` and `destroy` change nothing deployed: save their plan with `out` and pass that file to `apply` as `plan`. \
-    `up` answers once the apps run, also when a terminal already runs them, follows your edits, and `down` ends what it holds. \
-    Read zirbana://sessions after an edit. Under `up` and `running`, `settled` is true once the edit is through and `revision` names it. \
-    Each of the `components` has under `current` what runs, with the digest of its `source`, ports and URLs. \
-    Its `update` says what it waits for or the failure that keeps the earlier version serving. \
-    `failure` is what stopped the whole edit, such as a definition that does not evaluate. `lost` has the failure that ended a session. Call `up` again to restore one. \
-    Results include a completion or failure status. Progress notifications carry the change under `zirbana/progress` in `_meta`. \
-    Disconnecting requests cancellation of an attached apply. With `detach` or `handoff`, save the receipt's environment and run ID for `run-follow`, `run-resume` or `run-cancel`. \
-    A completed `run-follow` reports the run's outcome in `result.status.state`. Disconnecting a follower leaves the worker running. \
-    A failure names its class, the call to make next and what finished before it.";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct Server {
     host: Host,
     within: Option<Duration>,
-}
-
-struct ClientTransport<T> {
-    transport: T,
-    stopped: CancellationToken,
-}
-
-impl<T: Transport<RoleServer>> Transport<RoleServer> for ClientTransport<T> {
-    type Error = T::Error;
-
-    fn send(&mut self, item: TxJsonRpcMessage<RoleServer>) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        let stopped = self.stopped.clone();
-        let sending = self.transport.send(item);
-        async move { sending.await.inspect_err(|_| stopped.cancel()) }
-    }
-
-    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
-        self.transport.receive().await.or_else(|| {
-            self.stopped.cancel();
-            None
-        })
-    }
-
-    async fn close(&mut self) -> Result<(), Self::Error> { self.transport.close().await }
-}
-
-#[derive(Clone)]
-pub(crate) struct Connection(pub(crate) Rc<ConnectionState>);
-
-pub(crate) struct ConnectionState {
-    pub(crate) host: Host,
-    pub(crate) within: Option<Duration>,
-    pub(crate) stopped: CancellationToken,
-    pub(crate) children: TaskTracker,
-    pub(crate) tasks: TaskManager,
-    pub(crate) sessions: Sessions,
-    router: ToolRouter<Connection>,
 }
 
 impl Server {
@@ -140,7 +83,24 @@ impl Server {
     pub async fn serve_stdio(self, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> { self.serve(rmcp::transport::io::stdio_pipes(), shutdown).await }
 }
 
+pub(crate) struct ConnectionState {
+    pub(crate) host: Host,
+    pub(crate) within: Option<Duration>,
+    pub(crate) stopped: CancellationToken,
+    pub(crate) children: TaskTracker,
+    pub(crate) tasks: TaskManager,
+    pub(crate) sessions: Sessions,
+    router: ToolRouter<Connection>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Connection(pub(crate) Rc<ConnectionState>);
+
 impl Connection {
+    const SCHEMA: &str = "zirbana://schema";
+    const DOCUMENT: &str = "zirbana://document";
+    const SESSIONS: &str = "zirbana://sessions";
+
     async fn document(&self, stop: CancellationToken) -> Result<Vec<u8>, DeploymentError> {
         let (run, host) = self.begin("read document", stop);
         let (run, host) = Place::default().open(run, &host, Project::Required).await?;
@@ -150,6 +110,17 @@ impl Connection {
 
 impl ServerHandler for Connection {
     fn get_info(&self) -> ServerConfig {
+        const INSTRUCTIONS: &str = "Operate a backend from its definition. `directory` under `in` selects a project by path. \
+            `plan`, `rollback`, `repeat` and `destroy` change nothing deployed: save their plan with `out` and pass that file to `apply` as `plan`. \
+            `up` answers once the apps run, also when a terminal already runs them, follows your edits, and `down` ends what it holds. \
+            Read zirbana://sessions after an edit. Under `up` and `running`, `settled` is true once the edit is through and `revision` names it. \
+            Each of the `components` has under `current` what runs, with the digest of its `source`, ports and URLs. \
+            Its `update` says what it waits for or the failure that keeps the earlier version serving. \
+            `failure` is what stopped the whole edit, such as a definition that does not evaluate. `lost` has the failure that ended a session. Call `up` again to restore one. \
+            Results include a completion or failure status. Progress notifications carry the change under `zirbana/progress` in `_meta`. \
+            Disconnecting requests cancellation of an attached apply. With `detach` or `handoff`, save the receipt's environment and run ID for `run-follow`, `run-resume` or `run-cancel`. \
+            A completed `run-follow` reports the run's outcome in `result.status.state`. Disconnecting a follower leaves the worker running. \
+            A failure names its class, the call to make next and what finished before it.";
         ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().enable_tasks().build())
             .with_server_info(Implementation::new("zirbana", env!("CARGO_PKG_VERSION")))
             .with_instructions(INSTRUCTIONS)
@@ -172,9 +143,9 @@ impl ServerHandler for Connection {
     fn list_resources(&self, request: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> impl Future<Output = Result<ListResourcesResult, ErrorData>> {
         ready(reject_cursor(request.as_ref()).map(|()| {
             ListResourcesResult::with_all_items(vec![
-                Resource::new(SCHEMA, "schema").with_mime_type("application/schema+json").with_description("JSON Schema of a definition"),
-                Resource::new(DOCUMENT, "document").with_mime_type("application/json").with_description("The evaluated definition of the server's project"),
-                Resource::new(SESSIONS, "sessions")
+                Resource::new(Self::SCHEMA, "schema").with_mime_type("application/schema+json").with_description("JSON Schema of a definition"),
+                Resource::new(Self::DOCUMENT, "document").with_mime_type("application/json").with_description("The evaluated definition of the server's project"),
+                Resource::new(Self::SESSIONS, "sessions")
                     .with_mime_type("application/json")
                     .with_description("What `up` and others hold in each directory, with what runs at which address, what an edit still waits for or failed on, or the failure that ended the session"),
             ])
@@ -183,8 +154,8 @@ impl ServerHandler for Connection {
 
     async fn read_resource(&self, ReadResourceRequestParams { uri, .. }: ReadResourceRequestParams, context: RequestContext<RoleServer>) -> Result<ReadResourceResponse, ErrorData> {
         let (text, mime_type) = match uri.as_str() {
-            SCHEMA => (json!(Document::schema()).to_string(), "application/schema+json"),
-            DOCUMENT => {
+            Self::SCHEMA => (json!(Document::schema()).to_string(), "application/schema+json"),
+            Self::DOCUMENT => {
                 let read = self.0.children.track_future(self.document(context.ct)).await;
                 let document = read.map_err(|error| {
                     let failure = Failure::<()>::new(&error, None);
@@ -192,9 +163,33 @@ impl ServerHandler for Connection {
                 })?;
                 (String::from_utf8(document).map_err(internal)?, "application/json")
             }
-            SESSIONS => (json!(self.0.sessions.status()).to_string(), "application/json"),
+            Self::SESSIONS => (json!(self.0.sessions.status()).to_string(), "application/json"),
             _ => return Err(ErrorData::resource_not_found(uri, None)),
         };
         Ok(ReadResourceResult::new(vec![ResourceContents::text(text, uri).with_mime_type(mime_type)]).into())
     }
+}
+
+struct ClientTransport<T> {
+    transport: T,
+    stopped: CancellationToken,
+}
+
+impl<T: Transport<RoleServer>> Transport<RoleServer> for ClientTransport<T> {
+    type Error = T::Error;
+
+    fn send(&mut self, item: TxJsonRpcMessage<RoleServer>) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        let stopped = self.stopped.clone();
+        let sending = self.transport.send(item);
+        async move { sending.await.inspect_err(|_| stopped.cancel()) }
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        self.transport.receive().await.or_else(|| {
+            self.stopped.cancel();
+            None
+        })
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> { self.transport.close().await }
 }

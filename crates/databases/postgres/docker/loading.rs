@@ -23,9 +23,9 @@ use crate::server::{execute, execute_formatted, identifier, literal};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CRON_DATABASE: &str = "contrib_regression";
-
 pub(super) const JOBS: usize = 4;
+
+const CRON_DATABASE: &str = "contrib_regression";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -61,6 +61,11 @@ pub struct Admission {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn shortage(contents: &str, required: u64, free: Option<u64>) -> Option<String> {
+    let free = free.filter(|&free| free < required)?;
+    Some(format!("needs {} free for {contents}, where the server has {}", ByteSize(required), ByteSize(free)))
+}
 
 // --- [RECOVERY]
 
@@ -179,10 +184,6 @@ impl<'run> Session<'run> {
         manifest.restore(session, JOBS, None).await.map(|restored| (session, restored))
     }
 
-    async fn receive(self, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<(), PostgresError> {
-        Ok(self.commands.client.docker.upload_archive(self.commands.container, WORKING_DIRECTORY, archive).await?)
-    }
-
     pub(super) async fn check_relations(self, database: &str) -> Result<(), PostgresError> {
         let (database, jobs) = (identifier(database), format!("--jobs={JOBS}"));
         self.run("pg_amcheck", &["--database", &database, &jobs, "--install-missing", "--heapallindexed", "--checkunique"], None).await.map(drop)
@@ -206,6 +207,10 @@ while [ "$(available "$1")" -ge "$reserve" ]; do sleep 0.5; done
             outcome = work => outcome.map(Some),
             short = self.run("sh", &watching, None) => short.map(|_| None),
         }
+    }
+
+    async fn receive(self, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<(), PostgresError> {
+        Ok(self.commands.client.docker.upload_archive(self.commands.container, WORKING_DIRECTORY, archive).await?)
     }
 }
 
@@ -253,9 +258,4 @@ impl ArchivedDatabase {
         PostgresError::unless(format_args!("database `{target}`"), refusals.into_iter().flatten())?;
         Ok(Admission { required_bytes: transfer_bytes.saturating_add(archive.bytes), archive, destination })
     }
-}
-
-fn shortage(contents: &str, required: u64, free: Option<u64>) -> Option<String> {
-    let free = free.filter(|&free| free < required)?;
-    Some(format!("needs {} free for {contents}, where the server has {}", ByteSize(required), ByteSize(free)))
 }

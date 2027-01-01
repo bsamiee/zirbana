@@ -53,7 +53,7 @@ pub mod worker;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [STATUS]
+// --- [REPORTS]
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -66,42 +66,6 @@ pub struct Status {
     pub unmet: BTreeMap<Address, UnmetDemand>,
     pub waiting: BTreeMap<Address, WaitingApp>,
     pub unread: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct WaitingApp {
-    #[schemars(with = "String")]
-    pub since: Timestamp,
-    pub missing: BTreeMap<RecordedAddress, Absence>,
-    pub refused: Option<RefusedStart>,
-    pub failed_tasks: BTreeSet<Address>,
-}
-
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-#[expect(clippy::module_name_repetitions, reason = "`Status` is that of all controllers of an environment")]
-pub struct ControllerStatus {
-    #[serde(flatten)]
-    pub report: ControllerReport,
-    pub requested: Option<Request>,
-}
-
-#[derive(Debug, Deserialize, Serialize, JsonSchema)]
-#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
-#[expect(clippy::module_name_repetitions, reason = "`Report` alone names no source where readers import it")]
-pub enum ControllerReport {
-    Moved,
-    Enrolled,
-    Unread,
-    Reported {
-        active: bool,
-        #[schemars(with = "String")]
-        last_seen: Timestamp,
-        engine: RunningEngine,
-        #[schemars(with = "BTreeMap<String, Failure>")]
-        failures: BTreeMap<Duty, Failure>,
-    },
 }
 
 impl fmt::Display for Status {
@@ -153,7 +117,43 @@ impl fmt::Display for Status {
     }
 }
 
-// --- [CONTROLLER]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitingApp {
+    #[schemars(with = "String")]
+    pub since: Timestamp,
+    pub missing: BTreeMap<RecordedAddress, Absence>,
+    pub refused: Option<RefusedStart>,
+    pub failed_tasks: BTreeSet<Address>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[expect(clippy::module_name_repetitions, reason = "`Status` is that of all controllers of an environment")]
+pub struct ControllerStatus {
+    #[serde(flatten)]
+    pub report: ControllerReport,
+    pub requested: Option<Request>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[expect(clippy::module_name_repetitions, reason = "`Report` alone names no source where readers import it")]
+pub enum ControllerReport {
+    Moved,
+    Enrolled,
+    Unread,
+    Reported {
+        active: bool,
+        #[schemars(with = "String")]
+        last_seen: Timestamp,
+        engine: RunningEngine,
+        #[schemars(with = "BTreeMap<String, Failure>")]
+        failures: BTreeMap<Duty, Failure>,
+    },
+}
+
+// --- [SERVICE]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
@@ -196,6 +196,12 @@ impl Controller {
     }
 
     fn operator<'run>(&'run self, run: &'run Run) -> Result<Operator<'run>, DeploymentError> { Context::new(run, &self.host, &self.document).operator(&self.configuration.environment) }
+    fn period(&self) -> Duration { self.fleet.main.lease / 6 }
+
+    async fn is_superseded(&self) -> io::Result<bool> {
+        let revision = fs_err::tokio::canonicalize(self.installation.document()).await?;
+        Ok(revision != self.revision || modified(self.configuration.settings.credentials.as_deref()).await? != self.credentials)
+    }
 
     async fn begin(&self, run: &Run, record: &zirbana_state::Document<Heartbeat>) -> Result<(), DeploymentError> {
         let operator = self.operator(run)?;
@@ -209,18 +215,11 @@ impl Controller {
         DeploymentError::cleaned(begun, record.remove().await.map_err(DeploymentError::from))
     }
 
-    fn period(&self) -> Duration { self.fleet.main.lease / 6 }
-
     fn report<T>(&self, operation: impl fmt::Display, result: Result<T, DeploymentError>) -> Option<T> {
         match result {
             Err(error) if matches!(error.cancel(), Some(Cancel::Requested | Cancel::Signal(_))) => None,
             result => result.inspect_err(|error| tracing::warn!(environment = %self.configuration.environment, %operation, %error, "controller operation failed")).ok(),
         }
-    }
-
-    async fn is_superseded(&self) -> io::Result<bool> {
-        let revision = fs_err::tokio::canonicalize(self.installation.document()).await?;
-        Ok(revision != self.revision || modified(self.configuration.settings.credentials.as_deref()).await? != self.credentials)
     }
 
     async fn serve(&self, run: &Run) -> Result<Exit, DeploymentError> {
@@ -297,11 +296,6 @@ async fn modified(credentials: Option<&Path>) -> io::Result<Option<SystemTime>> 
 // --- [FLEET]
 
 impl Operator<'_> {
-    async fn controller_fleet(&self) -> Result<Fleet, DeploymentError> {
-        self.document.state.is_some().ok_or_else(|| DeploymentError::refused(self.name(), "controllers need a shared state store"))?;
-        self.run.bounded(async || Ok(Fleet::open(self.partition().await?).await?)).await
-    }
-
     pub async fn controllers(&self) -> Result<Status, DeploymentError> {
         let fleet = self.controller_fleet().await?;
         let reading = async || {
@@ -331,6 +325,11 @@ impl Operator<'_> {
             Ok(Status { environment: self.name().clone(), leader, machines: moved.chain(enrolled).collect(), silent, unmet: unmet.unwrap_or_default(), waiting, unread })
         };
         self.run.bounded(reading).await
+    }
+
+    async fn controller_fleet(&self) -> Result<Fleet, DeploymentError> {
+        self.document.state.is_some().ok_or_else(|| DeploymentError::refused(self.name(), "controllers need a shared state store"))?;
+        self.run.bounded(async || Ok(Fleet::open(self.partition().await?).await?)).await
     }
 
     async fn waiting_apps(&self, state: &Snapshot) -> BTreeMap<Address, WaitingApp> {

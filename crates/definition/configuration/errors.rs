@@ -65,9 +65,7 @@ pub enum RenderError {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn refused(path: &Path, reason: impl Display) -> ProjectError { ProjectError::new(path, ErrorKind::InvalidInput, reason) }
-
 pub(crate) fn taken(path: &Path, holder: impl Display) -> ProjectError { refused(path, format_args!("cannot be written, as {holder} takes its name")) }
-
 pub(crate) fn inaccessible(path: &Path) -> impl FnOnce(io::Error) -> ProjectError { move |source| ProjectError::new(path, source.kind(), format_args!("cannot be accessed: {source}")) }
 
 pub(crate) async fn blocking<T: Send + 'static>(path: &Path, work: impl FnOnce() -> Result<T, ProjectError> + Send + 'static) -> Result<T, ProjectError> {

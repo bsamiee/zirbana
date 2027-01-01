@@ -67,10 +67,6 @@ impl Kind<Team> for NatGateway {
 
     const ENDPOINT: Endpoint = Endpoint { collections: &["vpc_nat_gateways"], .. };
 
-    fn check(_: &Team, wanted: &NatGatewayRequest<'_>) -> Result<(), ProviderError> {
-        wanted.uplink.is_none().ok_or_else(|| PROVIDER.refuse("the NAT gateway", Refusal::Unsupported("the provider puts none into a subnet. Leave out its uplink")))
-    }
-
     fn observe(_: &Team, native: NativeGateway, (): &()) -> Result<Observation<Self>, ProviderError> {
         let state = native.state.ok_or_else(|| ProviderError::incomplete(PROVIDER, &native.id))?;
         let addresses = native.egresses.and_then(|egresses| egresses.public_gateways).into_iter().flatten().filter_map(|gateway| gateway.ipv4).collect();
@@ -78,6 +74,10 @@ impl Kind<Team> for NatGateway {
         let timeouts = TimeoutSeconds { tcp: native.tcp_timeout_seconds, udp: native.udp_timeout_seconds, icmp: native.icmp_timeout_seconds };
         let gateway = Self { integrity: Integrity::Intact, size: native.size, placements, uplink: None, addresses, timeouts };
         Ok(observed(&native.id, native.name, native.region, state.into(), gateway))
+    }
+
+    fn check(_: &Team, wanted: &NatGatewayRequest<'_>) -> Result<(), ProviderError> {
+        wanted.uplink.is_none().ok_or_else(|| PROVIDER.refuse("the NAT gateway", Refusal::Unsupported("the provider puts none into a subnet. Leave out its uplink")))
     }
 
     async fn create(team: &Team, wanted: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {

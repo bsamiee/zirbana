@@ -28,18 +28,8 @@ pub struct Export {
     pub table: Option<String>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 #[async_trait]
 impl Billing for Export {
-    async fn billing_account_id(&self) -> Result<Option<String>, ProviderError> {
-        const DISABLED: Refusal = Refusal::Unsupported("no open billing account pays for it, so it cannot use paid services");
-        let client = self.project.client.open(CloudBilling::builder()).await?;
-        let info = client.get_project_billing_info().set_name(format!("projects/{}", self.project.id)).send().await;
-        let info = info.map_err(ProviderError::sdk(PROVIDER, "read the project's billing account"))?;
-        info.billing_enabled.then_some(info.billing_account_name).ok_or_else(|| PROVIDER.refuse(format_args!("the project {}", info.project_id), DISABLED)).map(Some)
-    }
-
     fn charges(&self, period: Range<Date>, _: Timestamp) -> BoxStream<'_, Result<Charge, ProviderError>> {
         const UNNAMED: Refusal = Refusal::Unsupported("nobody named the BigQuery table of the billing export");
         const OTHER_EXPORT: Refusal = Refusal::Unsupported("a FOCUS export has other columns. Name the detailed one, `gcp_billing_export_resource_v1_…`, or `gcp_billing_export_v1_…`");
@@ -62,7 +52,17 @@ impl Billing for Export {
         };
         read.try_flatten_stream().map(move |row| row.flatten().and_then(owned)).boxed()
     }
+
+    async fn billing_account_id(&self) -> Result<Option<String>, ProviderError> {
+        const DISABLED: Refusal = Refusal::Unsupported("no open billing account pays for it, so it cannot use paid services");
+        let client = self.project.client.open(CloudBilling::builder()).await?;
+        let info = client.get_project_billing_info().set_name(format!("projects/{}", self.project.id)).send().await;
+        let info = info.map_err(ProviderError::sdk(PROVIDER, "read the project's billing account"))?;
+        info.billing_enabled.then_some(info.billing_account_name).ok_or_else(|| PROVIDER.refuse(format_args!("the project {}", info.project_id), DISABLED)).map(Some)
+    }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn page(limits: Limits, results: GetQueryResults) -> Result<(Vec<Result<Charge, ProviderError>>, Option<String>), ProviderError> {
     let unfinished = || {

@@ -57,6 +57,104 @@ impl Buckets {
     }
 
     pub fn bucket(&self, name: &str) -> object_store::Bucket { object_store::Bucket { name: name.to_owned(), ..self.objects.clone() } }
+
+    fn observe(&self, native: BucketRecord) -> Observation<Bucket> {
+        let name = &native.bucket_name;
+        let observed = Bucket {
+            access: Ok(PublicAccess::Switch(native.bucket_type == BucketType::AllPublic)),
+            public_access_block: Err(PROVIDER.refuse(name, Refusal::Unsupported("B2 has no access block"))),
+            versioning: Ok(Some(BucketVersioningStatus::Enabled)),
+            lifecycle: native.lifecycle(),
+            cors: native.cors_rules.iter().map(CorsRuleRecord::read).collect(),
+            retention: native.retention(),
+            encryption: native.default_server_side_encryption.read(name).map(|encryption| encryption.algorithm.iter().cloned().collect()),
+        };
+        let observation = Observation::new(name, &native.bucket_id, Owner::among(&native.bucket_info), Condition::Ready, observed);
+        Observation { location: self.storage.location().clone(), revision: Some(native.revision.to_string()), name: Some(native.bucket_name), ..observation }
+    }
+
+    async fn revise(&self, id: &str, merged: impl Fn(BucketRecord) -> Result<BucketRecord, ProviderError> + Sync) -> Result<BucketRecord, ProviderError> {
+        let attempt = async || {
+            let current = self.list_buckets(None, Some(id)).await?.pop().ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
+            let (revision, settings) = (current.revision, current.settings());
+            let desired = merged(current)?;
+            let fields = iter::zip(desired.settings(), settings).filter(|(field, before)| field != before).map(|(field, _)| field).collect::<Vec<_>>();
+            if fields.is_empty() {
+                return Ok(desired);
+            }
+            let guard = [("accountId", json!(self.account)), ("bucketId", json!(id)), ("ifRevisionIs", json!(revision))];
+            self.api.write(Method::POST, ["b2_update_bucket"], &iter::chain(guard, fields).collect::<Value>()).await
+        };
+        uncontended(self.limits(), Status::Conflict, attempt).await
+    }
+
+    async fn list_buckets(&self, name: Option<&str>, id: Option<&str>) -> Result<Vec<BucketRecord>, ProviderError> {
+        #[derive(Deserialize)]
+        struct Listing {
+            buckets: Vec<BucketRecord>,
+        }
+        let body = http::omit_nulls(json!({ "accountId": self.account, "bucketTypes": ["all"], "bucketName": name, "bucketId": id }));
+        Ok(present(self.api.ask::<Listing>(["b2_list_buckets"], &body).await)?.map_or_default(|listing| listing.buckets))
+    }
+}
+
+#[async_trait]
+impl Scope for Buckets {
+    fn provider(&self) -> Provider { PROVIDER }
+    fn location(&self) -> &Location { self.storage.location() }
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.account.clone())) }
+}
+
+#[async_trait]
+impl Supplier<Bucket> for Buckets {
+    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name } }
+    fn capabilities(&self) -> Capabilities { Capabilities::of(PROVIDER) }
+
+    fn list(&self) -> Discovery<'_, Bucket> {
+        let listed = stream::iter(self.granted.clone()).map(async |id| self.list_buckets(None, id.as_deref()).await).buffered(self.limits().concurrency.get());
+        listed.map_ok(|buckets| stream::iter(buckets.into_iter().map(|native| Ok(self.observe(native))))).try_flatten().boxed()
+    }
+
+    async fn find_by_id(&self, name: &str) -> Result<Option<Observation<Bucket>>, ProviderError> {
+        self.list_buckets(Some(name), None).await.map(|mut buckets| buckets.pop().map(|native| self.observe(native)))
+    }
+
+    async fn create(&self, (name, spec): <Bucket as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let info = json!({ (Owner::KEY): owner });
+        let body = json!({ "accountId": self.account, "bucketName": name, "bucketType": "allPrivate", "bucketInfo": info, "fileLockEnabled": spec.versions == Versions::Locked });
+        match self.api.submit(Method::POST, ["b2_create_bucket"], Some(&body)).await {
+            Err(error) if error.status() == Status::Conflict && has_owned_bucket(self, name, owner).await? => Ok(Submission::new(name, ())),
+            answer => answer.map(|operation| Submission::new(name, operation)),
+        }
+    }
+
+    async fn mark(&self, bucket: &Observation<Bucket>, owner: Uuid) -> Result<Operation, ProviderError> {
+        let with_owner = |native: BucketRecord| match Owner::among(&native.bucket_info) {
+            current if current == bucket.owner || current == Some(Owner::Request(owner)) => Ok(native.marked(&[(Owner::KEY.to_owned(), Some(owner.to_string()))])),
+            _ => Err(PROVIDER.refuse(&bucket.identity.id, Refusal::Foreign)),
+        };
+        self.revise(&bucket.identity.immutable, with_owner).await.map(|_| Operation::default())
+    }
+
+    async fn apply(&self, bucket: &Observation<Bucket>, spec: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+        let changes = planned(self, bucket, spec)?;
+        let Identity { id: name, immutable: id } = &bucket.identity;
+        let native = self.revise(id, |current| changes.iter().try_fold(current, |current, change| current.merged(&change.setting))).await?;
+        let retention_days = changes.iter().find_map(|change| if let Setting::Retention(days) = change.setting { Some(days) } else { None });
+        let Some(days) = retention_days else { return Ok(Operation::default()) };
+        let holding = async {
+            let (recorded, held) = self.storage.hold_versions(name, days, native.retention()?.recorded).await?;
+            self.revise(id, |current| Ok(current.marked(&recorded.marks()))).await?;
+            held
+        };
+        let is_changed = bucket.revision != Some(native.revision.to_string());
+        Box::pin(holding).await.map(Operation::from).map_err(|error| if is_changed { error.unconfirmed() } else { error })
+    }
+
+    async fn delete(&self, bucket: &Observation<Bucket>, _: Uuid) -> Result<Operation, ProviderError> {
+        let body = json!({ "accountId": self.account, "bucketId": bucket.identity.immutable });
+        gone(self.api.submit(Method::POST, ["b2_delete_bucket"], Some(&body)).await)
+    }
 }
 
 #[derive(Clone)]
@@ -120,23 +218,6 @@ enum BucketType {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BucketRecord {
-    bucket_id: String,
-    bucket_name: String,
-    bucket_type: BucketType,
-    #[serde(default)]
-    bucket_info: BTreeMap<String, String>,
-    #[serde(default)]
-    lifecycle_rules: Vec<LifecycleRuleRecord>,
-    #[serde(default)]
-    cors_rules: Vec<CorsRuleRecord>,
-    file_lock_configuration: Protected<FileLock>,
-    default_server_side_encryption: Protected<Encryption>,
-    revision: u64,
-}
-
-#[derive(Deserialize)]
 struct Protected<T> {
     value: Option<T>,
 }
@@ -150,11 +231,11 @@ struct Encryption {
     algorithm: Option<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct FileLock {
-    is_file_lock_enabled: bool,
-    default_retention: DefaultFileRetention,
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(tag = "unit", content = "duration", rename_all = "lowercase")]
+enum Period {
+    Days(i32),
+    Years(i32),
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -164,11 +245,11 @@ struct DefaultFileRetention {
     period: Option<Period>,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(tag = "unit", content = "duration", rename_all = "lowercase")]
-enum Period {
-    Days(i32),
-    Years(i32),
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileLock {
+    is_file_lock_enabled: bool,
+    default_retention: DefaultFileRetention,
 }
 
 impl FileLock {
@@ -233,9 +314,24 @@ impl From<CorsRule> for CorsRuleRecord {
     }
 }
 
-impl BucketRecord {
-    fn marked(self, marks: &[(String, Option<String>)]) -> Self { Self { bucket_info: marked(self.bucket_info, marks), ..self } }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BucketRecord {
+    bucket_id: String,
+    bucket_name: String,
+    bucket_type: BucketType,
+    #[serde(default)]
+    bucket_info: BTreeMap<String, String>,
+    #[serde(default)]
+    lifecycle_rules: Vec<LifecycleRuleRecord>,
+    #[serde(default)]
+    cors_rules: Vec<CorsRuleRecord>,
+    file_lock_configuration: Protected<FileLock>,
+    default_server_side_encryption: Protected<Encryption>,
+    revision: u64,
+}
 
+impl BucketRecord {
     fn owns(&self, rule: &LifecycleRuleRecord) -> bool {
         let recorded = self.bucket_info.get(ManagedRule::Expiration.id()).and_then(|text| http::parse::<LifecycleRuleRecord>(text.as_bytes()).ok());
         recorded == Some(LifecycleRuleRecord { others: Map::new(), ..rule.clone() })
@@ -264,6 +360,8 @@ impl BucketRecord {
         ]
     }
 
+    fn marked(self, marks: &[(String, Option<String>)]) -> Self { Self { bucket_info: marked(self.bucket_info, marks), ..self } }
+
     fn merged(self, setting: &Setting) -> Result<Self, ProviderError> {
         match setting {
             Setting::Public(is_public) => Ok(Self { bucket_type: if *is_public { BucketType::AllPublic } else { BucketType::AllPrivate }, ..self }),
@@ -290,47 +388,6 @@ impl BucketRecord {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Buckets {
-    fn observe(&self, native: BucketRecord) -> Observation<Bucket> {
-        let name = &native.bucket_name;
-        let observed = Bucket {
-            access: Ok(PublicAccess::Switch(native.bucket_type == BucketType::AllPublic)),
-            public_access_block: Err(PROVIDER.refuse(name, Refusal::Unsupported("B2 has no access block"))),
-            versioning: Ok(Some(BucketVersioningStatus::Enabled)),
-            lifecycle: native.lifecycle(),
-            cors: native.cors_rules.iter().map(CorsRuleRecord::read).collect(),
-            retention: native.retention(),
-            encryption: native.default_server_side_encryption.read(name).map(|encryption| encryption.algorithm.iter().cloned().collect()),
-        };
-        let observation = Observation::new(name, &native.bucket_id, Owner::among(&native.bucket_info), Condition::Ready, observed);
-        Observation { location: self.storage.location().clone(), revision: Some(native.revision.to_string()), name: Some(native.bucket_name), ..observation }
-    }
-
-    async fn revise(&self, id: &str, merged: impl Fn(BucketRecord) -> Result<BucketRecord, ProviderError> + Sync) -> Result<BucketRecord, ProviderError> {
-        let attempt = async || {
-            let current = self.list_buckets(None, Some(id)).await?.pop().ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
-            let (revision, settings) = (current.revision, current.settings());
-            let desired = merged(current)?;
-            let fields = iter::zip(desired.settings(), settings).filter(|(field, before)| field != before).map(|(field, _)| field).collect::<Vec<_>>();
-            if fields.is_empty() {
-                return Ok(desired);
-            }
-            let guard = [("accountId", json!(self.account)), ("bucketId", json!(id)), ("ifRevisionIs", json!(revision))];
-            self.api.write(Method::POST, ["b2_update_bucket"], &iter::chain(guard, fields).collect::<Value>()).await
-        };
-        uncontended(self.limits(), Status::Conflict, attempt).await
-    }
-
-    async fn list_buckets(&self, name: Option<&str>, id: Option<&str>) -> Result<Vec<BucketRecord>, ProviderError> {
-        #[derive(Deserialize)]
-        struct Listing {
-            buckets: Vec<BucketRecord>,
-        }
-        let body = http::omit_nulls(json!({ "accountId": self.account, "bucketTypes": ["all"], "bucketName": name, "bucketId": id }));
-        Ok(present(self.api.ask::<Listing>(["b2_list_buckets"], &body).await)?.map_or_default(|listing| listing.buckets))
-    }
-}
-
 fn open(answer: Response) -> Result<Response, ProviderError> {
     #[derive(Deserialize)]
     #[serde(tag = "code", rename_all = "snake_case")]
@@ -343,66 +400,4 @@ fn open(answer: Response) -> Result<Response, ProviderError> {
         Ok(Fault::DuplicateBucketName) => Status::Conflict.into(),
         Err(_) => answer.answer(),
     })
-}
-
-#[async_trait]
-impl Scope for Buckets {
-    fn provider(&self) -> Provider { PROVIDER }
-
-    fn location(&self) -> &Location { self.storage.location() }
-
-    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.account.clone())) }
-}
-
-#[async_trait]
-impl Supplier<Bucket> for Buckets {
-    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name } }
-
-    fn capabilities(&self) -> Capabilities { Capabilities::of(PROVIDER) }
-
-    fn list(&self) -> Discovery<'_, Bucket> {
-        let listed = stream::iter(self.granted.clone()).map(async |id| self.list_buckets(None, id.as_deref()).await).buffered(self.limits().concurrency.get());
-        listed.map_ok(|buckets| stream::iter(buckets.into_iter().map(|native| Ok(self.observe(native))))).try_flatten().boxed()
-    }
-
-    async fn find_by_id(&self, name: &str) -> Result<Option<Observation<Bucket>>, ProviderError> {
-        self.list_buckets(Some(name), None).await.map(|mut buckets| buckets.pop().map(|native| self.observe(native)))
-    }
-
-    async fn create(&self, (name, spec): <Bucket as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let info = json!({ (Owner::KEY): owner });
-        let body = json!({ "accountId": self.account, "bucketName": name, "bucketType": "allPrivate", "bucketInfo": info, "fileLockEnabled": spec.versions == Versions::Locked });
-        match self.api.submit(Method::POST, ["b2_create_bucket"], Some(&body)).await {
-            Err(error) if error.status() == Status::Conflict && has_owned_bucket(self, name, owner).await? => Ok(Submission::new(name, ())),
-            answer => answer.map(|operation| Submission::new(name, operation)),
-        }
-    }
-
-    async fn mark(&self, bucket: &Observation<Bucket>, owner: Uuid) -> Result<Operation, ProviderError> {
-        let with_owner = |native: BucketRecord| match Owner::among(&native.bucket_info) {
-            current if current == bucket.owner || current == Some(Owner::Request(owner)) => Ok(native.marked(&[(Owner::KEY.to_owned(), Some(owner.to_string()))])),
-            _ => Err(PROVIDER.refuse(&bucket.identity.id, Refusal::Foreign)),
-        };
-        self.revise(&bucket.identity.immutable, with_owner).await.map(|_| Operation::default())
-    }
-
-    async fn apply(&self, bucket: &Observation<Bucket>, spec: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
-        let changes = planned(self, bucket, spec)?;
-        let Identity { id: name, immutable: id } = &bucket.identity;
-        let native = self.revise(id, |current| changes.iter().try_fold(current, |current, change| current.merged(&change.setting))).await?;
-        let retention_days = changes.iter().find_map(|change| if let Setting::Retention(days) = change.setting { Some(days) } else { None });
-        let Some(days) = retention_days else { return Ok(Operation::default()) };
-        let holding = async {
-            let (recorded, held) = self.storage.hold_versions(name, days, native.retention()?.recorded).await?;
-            self.revise(id, |current| Ok(current.marked(&recorded.marks()))).await?;
-            held
-        };
-        let is_changed = bucket.revision != Some(native.revision.to_string());
-        Box::pin(holding).await.map(Operation::from).map_err(|error| if is_changed { error.unconfirmed() } else { error })
-    }
-
-    async fn delete(&self, bucket: &Observation<Bucket>, _: Uuid) -> Result<Operation, ProviderError> {
-        let body = json!({ "accountId": self.account, "bucketId": bucket.identity.immutable });
-        gone(self.api.submit(Method::POST, ["b2_delete_bucket"], Some(&body)).await)
-    }
 }

@@ -10,7 +10,7 @@ use zirbana_compute::addresses::Address;
 use zirbana_compute::inventory::{Inventory, Requested};
 use zirbana_compute::machines::Machine;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Told {

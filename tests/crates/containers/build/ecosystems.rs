@@ -18,10 +18,9 @@ use zirbana_registry::{PinnedImage, platforms};
 
 use crate::shell;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 type Files<'text> = &'text [(&'text str, &'text str)];
-
 type Offered = [Version; 2];
 
 #[derive(Debug, thiserror::Error)]
@@ -32,60 +31,11 @@ enum Read {
     Asked { image: String, key: Digest },
 }
 
-fn tree(files: Files<'_>) -> BTreeMap<String, Vec<u8>> { files.iter().map(|(path, text)| ((*path).to_owned(), text.as_bytes().to_vec())).collect() }
-
-async fn wrote(folder: &Path, files: impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<[u8]>)>) -> io::Result<()> {
-    for (path, bytes) in files {
-        let file = folder.join(path.as_ref());
-        fs_err::tokio::create_dir_all(file.parent().unwrap_or(folder)).await?;
-        fs_err::tokio::write(file, bytes).await?;
-    }
-    Ok(())
-}
-
-async fn recipe(application: &Application, purpose: Purpose, files: &BTreeMap<String, Vec<u8>>) -> Result<Recipe, Read> {
-    let platform = platforms::new(Os::Linux, Arch::Amd64, None);
-    application.recipe(purpose, files, async |evaluation: Evaluation<'_>| Err(Read::Asked { image: evaluation.image.reference.whole(), key: evaluation.key(&platform) })).await
-}
-
-async fn read(ecosystem: Ecosystem, files: &BTreeMap<String, Vec<u8>>) -> Result<Recipe, Read> { recipe(&Application { project: String::new(), ecosystem, .. }, Purpose::Release, files).await }
-
-// --- [NODE]
+// --- [VALUES] --------------------------------------------------------------------------
 
 const APP: &str = "apps/portfolio/package.json";
-
 const TOOLS: (&str, &str) = ("pnpm-lock.yaml", "importers: {.: {dependencies: {'@studio/ui': {specifier: 'workspace:*', version: 'link:packages/ui'}}}, apps/portfolio: {}, packages/ui: {}}");
-
 const V9: (&str, &str) = ("pnpm-lock.yaml", include_str!("fixtures/node/pnpm-lock.yaml"));
-
-fn workspace(lock: (&str, &str), changed: Files<'_>) -> BTreeMap<String, Vec<u8>> {
-    let root = r#"{ "devEngines": { "packageManager": [{ "name": "bun", "version": "1.5.0" }, { "name": "pnpm", "version": "12.23.0" }, { "name": "yarn", "version": "4.19.0" }] } }"#;
-    let files = [
-        lock,
-        ("package.json", root),
-        ("package.json.orig", "previous manifest"),
-        (APP, r#"{ "name": "portfolio", "dependencies": { "@studio/ui": "1.0.0" } }"#),
-        ("packages/tokens/package.json", r#"{ "name": "@studio/tokens" }"#),
-        ("packages/ui/package.json", r#"{ "name": "@studio/ui", "devDependencies": { "@studio/tokens": "1.0.0" } }"#),
-        ("packages/unrelated/package.json", r#"{ "name": "@studio/unrelated", "dependencies": { "@studio/ui": "1.0.0" } }"#),
-        ("vendor/foo/package.json", r#"{ "name": "foo" }"#),
-        ("patches/left-pad.patch", ""),
-        ("pnpm-workspace.yaml", ""),
-        ("tsconfig.base.json", ""),
-        (".npmrc", ""),
-        (".npmrc.local", "personal login"),
-    ];
-    files.iter().chain(changed).map(|(path, text)| (format!("web/{path}"), text.as_bytes().to_vec())).collect()
-}
-
-async fn node(folder: &str, lock: (&str, &str), changed: Files<'_>) -> Result<Recipe, Read> { read(Ecosystem::Node { folder: folder.into(), .. }, &workspace(lock, changed)).await }
-
-fn local(recipe: &Recipe) -> Vec<&str> {
-    let folders = |path: &&String| ["web/apps/", "web/packages/", "web/vendor/"].iter().any(|folder| path.starts_with(folder));
-    recipe.build.inputs.paths.iter().chain(&recipe.dependencies.inputs.paths).filter(folders).filter_map(|path| path.strip_prefix("web/")).collect()
-}
-
-// --- [PYTHON]
 
 const UV: Files<'_> = &[
     (
@@ -118,21 +68,57 @@ source = { path = "../external/other.whl" }
     ("apps/tools/.python-version", "3.13"),
 ];
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn local(recipe: &Recipe) -> Vec<&str> {
+    let folders = |path: &&String| ["web/apps/", "web/packages/", "web/vendor/"].iter().any(|folder| path.starts_with(folder));
+    recipe.build.inputs.paths.iter().chain(&recipe.dependencies.inputs.paths).filter(folders).filter_map(|path| path.strip_prefix("web/")).collect()
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn tree(files: Files<'_>) -> BTreeMap<String, Vec<u8>> { files.iter().map(|(path, text)| ((*path).to_owned(), text.as_bytes().to_vec())).collect() }
+
+async fn wrote(folder: &Path, files: impl IntoIterator<Item = (impl AsRef<str>, impl AsRef<[u8]>)>) -> io::Result<()> {
+    for (path, bytes) in files {
+        let file = folder.join(path.as_ref());
+        fs_err::tokio::create_dir_all(file.parent().unwrap_or(folder)).await?;
+        fs_err::tokio::write(file, bytes).await?;
+    }
+    Ok(())
+}
+
+async fn recipe(application: &Application, purpose: Purpose, files: &BTreeMap<String, Vec<u8>>) -> Result<Recipe, Read> {
+    let platform = platforms::new(Os::Linux, Arch::Amd64, None);
+    application.recipe(purpose, files, async |evaluation: Evaluation<'_>| Err(Read::Asked { image: evaluation.image.reference.whole(), key: evaluation.key(&platform) })).await
+}
+
+async fn read(ecosystem: Ecosystem, files: &BTreeMap<String, Vec<u8>>) -> Result<Recipe, Read> { recipe(&Application { project: String::new(), ecosystem, .. }, Purpose::Release, files).await }
+
+fn workspace(lock: (&str, &str), changed: Files<'_>) -> BTreeMap<String, Vec<u8>> {
+    let root = r#"{ "devEngines": { "packageManager": [{ "name": "bun", "version": "1.5.0" }, { "name": "pnpm", "version": "12.23.0" }, { "name": "yarn", "version": "4.19.0" }] } }"#;
+    let files = [
+        lock,
+        ("package.json", root),
+        ("package.json.orig", "previous manifest"),
+        (APP, r#"{ "name": "portfolio", "dependencies": { "@studio/ui": "1.0.0" } }"#),
+        ("packages/tokens/package.json", r#"{ "name": "@studio/tokens" }"#),
+        ("packages/ui/package.json", r#"{ "name": "@studio/ui", "devDependencies": { "@studio/tokens": "1.0.0" } }"#),
+        ("packages/unrelated/package.json", r#"{ "name": "@studio/unrelated", "dependencies": { "@studio/ui": "1.0.0" } }"#),
+        ("vendor/foo/package.json", r#"{ "name": "foo" }"#),
+        ("patches/left-pad.patch", ""),
+        ("pnpm-workspace.yaml", ""),
+        ("tsconfig.base.json", ""),
+        (".npmrc", ""),
+        (".npmrc.local", "personal login"),
+    ];
+    files.iter().chain(changed).map(|(path, text)| (format!("web/{path}"), text.as_bytes().to_vec())).collect()
+}
+
+async fn node(folder: &str, lock: (&str, &str), changed: Files<'_>) -> Result<Recipe, Read> { read(Ecosystem::Node { folder: folder.into(), .. }, &workspace(lock, changed)).await }
+
 fn python(folder: &str) -> Ecosystem { Ecosystem::Python { folder: folder.into() } }
-
-// --- [RUST]
-
-const LOCK: &str = "version = 4
-
-[[package]]
-name = \"tiler\"
-version = \"0.1.0\"
-";
-
 fn rust(folder: &str) -> Ecosystem { Ecosystem::Rust { folder: folder.into(), binary: None } }
-
-// --- [DOTNET]
-
 fn dotnet() -> Ecosystem { Ecosystem::Dotnet { project: "Api.csproj".into() } }
 
 fn selecting(sdk: &str) -> BTreeMap<String, Vec<u8>> { tree(&[("Api.csproj", ""), ("global.json", &format!(r#"{{ "sdk": {{ {sdk} }} }} // .NET reads comments here"#))]) }
@@ -151,8 +137,16 @@ async fn offered() -> Result<Offered, Box<dyn Error>> {
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [DISCOVERY]
+
 #[tokio::test]
 async fn a_folder_offers_each_app_once_and_names_the_manifest_it_cannot_read() -> Result<(), Box<dyn Error>> {
+    const LOCK: &str = "version = 4
+
+[[package]]
+name = \"tiler\"
+version = \"0.1.0\"
+";
     let files = [
         ("api/Dockerfile", "FROM scratch"),
         ("api/pyproject.toml", "[project]\nname = 'api'\n[project.scripts]\nserve = 'api:main'\n[build-system]\nrequires = ['setuptools']"),

@@ -16,206 +16,23 @@ use super::{REQUEST_LIMIT, ask, with_connection};
 use crate::errors::{ErrorCode, JobsError};
 use crate::schedule::PositiveDuration;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const DEFAULT_NAME: &str = "jobs";
-const DECLARATION: &str = concat!(
-    include_str!("schema/objects.sql"),
-    include_str!("schema/queues.sql"),
-    include_str!("schema/streams.sql"),
-    include_str!("schema/jobs.sql"),
-    include_str!("schema/workflows.sql"),
-    include_str!("schema/outbox.sql"),
-    include_str!("schema/moves.sql"),
-    include_str!("schema/retention.sql"),
-    include_str!("schema/statistics.sql"),
-    include_str!("schema/copies.sql"),
-);
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub struct Schema(Arc<str>);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Definition {
-    pub name: Arc<str>,
-    pub declaration: String,
-    pub rows: String,
-}
-
-impl Definition {
-    pub fn schema_objects(&self) -> SchemaObjects<'_> {
-        let Self { name, declaration, rows } = self;
-        let identity_column = Some(IdentityColumn { table: "installation", name: "origin", data_type: "uuid" });
-        SchemaObjects { name, declaration, rows, privileges: Privileges::WithheldRoutines, identity_column, .. }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QueueDefinition<Location = QueueLocation> {
-    pub name: String,
-    pub address: Option<String>,
-    pub senders: Vec<String>,
-    #[serde(flatten)]
-    pub location: Location,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum QueueLocation {
-    Remote { destination: Option<String>, receiver: Option<Receiver>, is_stream: bool },
-    Local(QueueStorage),
-}
-
-impl QueueDefinition {
-    pub const fn storage(&self) -> Option<&QueueStorage> {
-        match &self.location {
-            QueueLocation::Local(storage) => Some(storage),
-            QueueLocation::Remote { .. } => None,
-        }
-    }
-
-    pub const fn is_stream(&self) -> bool {
-        match &self.location {
-            QueueLocation::Local(storage) => storage.stream.is_some(),
-            QueueLocation::Remote { is_stream, .. } => *is_stream,
-        }
-    }
-
-    pub fn destination(&self) -> Option<&str> {
-        match &self.location {
-            QueueLocation::Local(_) => None,
-            QueueLocation::Remote { destination, .. } => destination.as_deref(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Receiver {
-    pub origin: Uuid,
-    pub former: BTreeSet<Uuid>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QueueStorage {
-    pub retention: PositiveDuration,
-    pub stream: Option<StreamStorage>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct StreamStorage {
-    pub partition_size: NonZero<u32> = const { NonZero::new(200_000).unwrap() },
-    pub max_bytes: Option<NonZero<u64>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct StoredQueue {
-    #[serde(flatten)]
-    pub definition: QueueDefinition,
-    pub stage: Stage,
-    pub former: BTreeMap<Uuid, Uuid>,
-    pub route: Uuid,
-    pub is_retired: bool,
-    pub contents: BTreeSet<Contents>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Stage {
-    Sending(Option<Uuid>),
-    Reserved(Uuid),
-    Frozen(Uuid),
-    Closing(Uuid),
-    Serving,
-    Arrived(Uuid),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Contents {
-    Work,
-    Expiring,
-    Records,
-    Schedules,
-    Undelivered,
-}
-
-impl StoredQueue {
-    pub const fn is_stored(&self) -> bool { self.definition.storage().is_some() }
-
-    pub const fn is_moving(&self) -> bool { !matches!(self.stage, Stage::Serving | Stage::Sending(_)) }
-
-    pub(super) const fn has_contents(&self) -> bool { !matches!(self.stage, Stage::Sending(_) | Stage::Reserved(_)) }
-
-    pub const fn receiver(&self) -> Option<Uuid> { if let Stage::Sending(receiver) = self.stage { receiver } else { None } }
-
-    pub fn holds(&self, contents: Contents) -> bool { self.contents.contains(&contents) }
-
-    pub fn is_publishing(&self) -> bool { !self.is_stored() && (!self.is_retired || self.holds(Contents::Undelivered)) }
-
-    pub fn needs_worker(&self) -> bool { self.holds(Contents::Work) || !self.is_retired && self.is_stored() }
-
-    pub fn is_drained(&self) -> bool { self.is_retired && !self.holds(Contents::Records) && !self.holds(Contents::Expiring) }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Installation {
-    pub origin: Uuid,
-    pub runs_schedules: bool = true,
-    pub queues: BTreeMap<String, StoredQueue>,
-}
-
-impl Installation {
-    pub fn receiver(&self, queue: &str) -> Receiver { Receiver { origin: self.origin, former: self.queues.get(queue).map_or_default(|stored| stored.former.keys().copied().collect()) } }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Installed<T = Installation> {
-    Absent,
-    Foreign,
-    Behind(T),
-    Current(T),
-}
-
-impl<T> Installed<T> {
-    pub const fn contents(&self) -> Option<&T> {
-        match self {
-            Self::Absent | Self::Foreign => None,
-            Self::Behind(contents) | Self::Current(contents) => Some(contents),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "lowercase")]
-pub enum History {
-    Keep,
-    Discard,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Discarded {
-    pub jobs: u64,
-    pub dead_letters: u64,
-    pub messages: u64,
-    pub records: u64,
-}
-
-impl Default for Schema {
-    fn default() -> Self { Self(DEFAULT_NAME.into()) }
-}
-
 impl Schema {
     pub const OLDEST_MAJOR: NonZero<u16> = NonZero::new(19).unwrap();
+
     pub const WORKER: SchemaGrant<'static> = SchemaGrant {
         tables: &[TablePrivilege::Select, TablePrivilege::Insert, TablePrivilege::Update, TablePrivilege::Delete],
         sequences: &[SequencePrivilege::Usage, SequencePrivilege::Select],
         routines: Routines::All,
     };
+
     pub const PRODUCER: SchemaGrant<'static> = SchemaGrant { tables: &[], sequences: &[], routines: Routines::Named(&["send", "send_batch", "signal"]) };
+
+    const DEFAULT_NAME: &str = "jobs";
 
     pub fn new(name: &str) -> Option<Self> {
         let is_identifier = (1..=MAX_IDENTIFIER_LENGTH).contains(&name.len()) && !name.starts_with("pg_") && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
@@ -223,6 +40,18 @@ impl Schema {
     }
 
     pub fn definition(&self) -> Definition {
+        const DECLARATION: &str = concat!(
+            include_str!("schema/objects.sql"),
+            include_str!("schema/queues.sql"),
+            include_str!("schema/streams.sql"),
+            include_str!("schema/jobs.sql"),
+            include_str!("schema/workflows.sql"),
+            include_str!("schema/outbox.sql"),
+            include_str!("schema/moves.sql"),
+            include_str!("schema/retention.sql"),
+            include_str!("schema/statistics.sql"),
+            include_str!("schema/copies.sql"),
+        );
         let [declaration, rows] = [DECLARATION, "insert into jobs.installation default values on conflict (one) do nothing"].map(|text| self.qualify(text).into_owned());
         Definition { name: Arc::clone(&self.0), declaration, rows }
     }
@@ -235,33 +64,6 @@ impl Schema {
 
     pub async fn installed(&self, connection: &mut PgConnection, owner: Option<&str>) -> Result<Installed, JobsError> {
         self.read(connection, owner, async |connection| self.installation(connection, None).await).await
-    }
-
-    pub(super) async fn installation(&self, connection: &mut PgConnection, queue: Option<&str>) -> Result<Installation, JobsError> {
-        Ok(ask!(self, connection, "(SELECT json_build_object('origin', i.origin, 'runs_schedules', i.schedules_from < 'infinity', 'queues', jobs.queues($1)) FROM jobs.installation i)", queue))
-    }
-
-    pub(super) async fn read<T>(&self, connection: &mut PgConnection, owner: Option<&str>, question: impl AsyncFn(&mut PgConnection) -> Result<T, JobsError>) -> Result<Installed<T>, JobsError> {
-        match self.definition().schema_objects().is_current(&mut *connection).await {
-            Ok(None) => Ok(Installed::Absent),
-            Err(PostgresError::UnmanagedSchema { .. }) => Ok(Installed::Foreign),
-            Ok(Some(true)) => question(connection).await.map(Installed::Current),
-            Ok(Some(false)) => match undone(connection, &question).await {
-                Ok(answer) => Ok(Installed::Behind(answer)),
-                Err(_) => {
-                    let upgraded = async |connection: &mut PgConnection| {
-                        self.reconcile(connection, owner).await?;
-                        question(connection).await
-                    };
-                    undone(connection, upgraded).await.map(Installed::Behind)
-                }
-            },
-            Err(source) => Err(self.failed()(source)),
-        }
-    }
-
-    pub(super) fn failed(&self) -> impl Fn(PostgresError) -> JobsError {
-        |source| JobsError::Schema { schema: self.to_string(), code: source.query().map_or(ErrorCode::Refused, ErrorCode::from), kind: source.kind(), source: Arc::new(source) }
     }
 
     pub async fn declare(&self, connection: &mut PgConnection, owner: Option<&str>, queues: &[QueueDefinition]) -> Result<BTreeMap<String, StoredQueue>, JobsError> {
@@ -306,13 +108,6 @@ impl Schema {
 
     pub async fn maintain(&self, executor: impl PgExecutor<'_>) -> Result<Duration, JobsError> { Ok(Duration::from_micros(ask!(self, executor, "jobs.microseconds(jobs.maintain())"))) }
 
-    pub(super) async fn keep_maintained(&self, pool: &PgPool) -> ! {
-        loop {
-            let maintained = with_connection(pool, REQUEST_LIMIT, async |connection| self.maintain(connection).await).await;
-            sleep(maintained.unwrap_or(REQUEST_LIMIT)).await;
-        }
-    }
-
     pub async fn hold_deliveries(&self, transaction: &mut Transaction<'_, sqlx::Postgres>) -> Result<(), JobsError> {
         let hold = "do $hold$ begin
             if to_regclass('jobs.inbox_position') is not null then
@@ -327,13 +122,46 @@ impl Schema {
         Ok(())
     }
 
-    pub(super) fn sql(&self, text: &'static str) -> SqlStr { AssertSqlSafe(self.qualify(text)).into_sql_str() }
+    pub(super) async fn installation(&self, connection: &mut PgConnection, queue: Option<&str>) -> Result<Installation, JobsError> {
+        Ok(ask!(self, connection, "(SELECT json_build_object('origin', i.origin, 'runs_schedules', i.schedules_from < 'infinity', 'queues', jobs.queues($1)) FROM jobs.installation i)", queue))
+    }
 
+    pub(super) async fn read<T>(&self, connection: &mut PgConnection, owner: Option<&str>, question: impl AsyncFn(&mut PgConnection) -> Result<T, JobsError>) -> Result<Installed<T>, JobsError> {
+        match self.definition().schema_objects().is_current(&mut *connection).await {
+            Ok(None) => Ok(Installed::Absent),
+            Err(PostgresError::UnmanagedSchema { .. }) => Ok(Installed::Foreign),
+            Ok(Some(true)) => question(connection).await.map(Installed::Current),
+            Ok(Some(false)) => match undone(connection, &question).await {
+                Ok(answer) => Ok(Installed::Behind(answer)),
+                Err(_) => {
+                    let upgraded = async |connection: &mut PgConnection| {
+                        self.reconcile(connection, owner).await?;
+                        question(connection).await
+                    };
+                    undone(connection, upgraded).await.map(Installed::Behind)
+                }
+            },
+            Err(source) => Err(self.failed()(source)),
+        }
+    }
+
+    pub(super) fn failed(&self) -> impl Fn(PostgresError) -> JobsError {
+        |source| JobsError::Schema { schema: self.to_string(), code: source.query().map_or(ErrorCode::Refused, ErrorCode::from), kind: source.kind(), source: Arc::new(source) }
+    }
+
+    pub(super) async fn keep_maintained(&self, pool: &PgPool) -> ! {
+        loop {
+            let maintained = with_connection(pool, REQUEST_LIMIT, async |connection| self.maintain(connection).await).await;
+            sleep(maintained.unwrap_or(REQUEST_LIMIT)).await;
+        }
+    }
+
+    pub(super) fn sql(&self, text: &'static str) -> SqlStr { AssertSqlSafe(self.qualify(text)).into_sql_str() }
     pub(super) fn relation(&self, name: &str) -> String { format!("\"{self}\".{name}") }
 
     fn qualify(&self, text: &'static str) -> Cow<'static, str> {
         match &*self.0 {
-            DEFAULT_NAME => Cow::Borrowed(text),
+            Self::DEFAULT_NAME => Cow::Borrowed(text),
             name => {
                 let own = format!("\"{name}\".");
                 let is_inside_name = |before: &str| before.ends_with(|last: char| last.is_ascii_alphanumeric() || last == '_');
@@ -345,6 +173,171 @@ impl Schema {
             }
         }
     }
+}
+
+impl Default for Schema {
+    fn default() -> Self { Self(Self::DEFAULT_NAME.into()) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Definition {
+    pub name: Arc<str>,
+    pub declaration: String,
+    pub rows: String,
+}
+
+impl Definition {
+    pub fn schema_objects(&self) -> SchemaObjects<'_> {
+        let Self { name, declaration, rows } = self;
+        let identity_column = Some(IdentityColumn { table: "installation", name: "origin", data_type: "uuid" });
+        SchemaObjects { name, declaration, rows, privileges: Privileges::WithheldRoutines, identity_column, .. }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueDefinition<Location = QueueLocation> {
+    pub name: String,
+    pub address: Option<String>,
+    pub senders: Vec<String>,
+    #[serde(flatten)]
+    pub location: Location,
+}
+
+impl QueueDefinition {
+    pub const fn storage(&self) -> Option<&QueueStorage> {
+        match &self.location {
+            QueueLocation::Local(storage) => Some(storage),
+            QueueLocation::Remote { .. } => None,
+        }
+    }
+
+    pub const fn is_stream(&self) -> bool {
+        match &self.location {
+            QueueLocation::Local(storage) => storage.stream.is_some(),
+            QueueLocation::Remote { is_stream, .. } => *is_stream,
+        }
+    }
+
+    pub fn destination(&self) -> Option<&str> {
+        match &self.location {
+            QueueLocation::Local(_) => None,
+            QueueLocation::Remote { destination, .. } => destination.as_deref(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum QueueLocation {
+    Remote { destination: Option<String>, receiver: Option<Receiver>, is_stream: bool },
+    Local(QueueStorage),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receiver {
+    pub origin: Uuid,
+    pub former: BTreeSet<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueStorage {
+    pub retention: PositiveDuration,
+    pub stream: Option<StreamStorage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StreamStorage {
+    pub partition_size: NonZero<u32> = const { NonZero::new(200_000).unwrap() },
+    pub max_bytes: Option<NonZero<u64>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StoredQueue {
+    #[serde(flatten)]
+    pub definition: QueueDefinition,
+    pub stage: Stage,
+    pub former: BTreeMap<Uuid, Uuid>,
+    pub route: Uuid,
+    pub is_retired: bool,
+    pub contents: BTreeSet<Contents>,
+}
+
+impl StoredQueue {
+    pub const fn is_stored(&self) -> bool { self.definition.storage().is_some() }
+    pub const fn is_moving(&self) -> bool { !matches!(self.stage, Stage::Serving | Stage::Sending(_)) }
+    pub const fn receiver(&self) -> Option<Uuid> { if let Stage::Sending(receiver) = self.stage { receiver } else { None } }
+    pub fn holds(&self, contents: Contents) -> bool { self.contents.contains(&contents) }
+    pub fn is_publishing(&self) -> bool { !self.is_stored() && (!self.is_retired || self.holds(Contents::Undelivered)) }
+    pub fn needs_worker(&self) -> bool { self.holds(Contents::Work) || !self.is_retired && self.is_stored() }
+    pub fn is_drained(&self) -> bool { self.is_retired && !self.holds(Contents::Records) && !self.holds(Contents::Expiring) }
+
+    pub(super) const fn has_contents(&self) -> bool { !matches!(self.stage, Stage::Sending(_) | Stage::Reserved(_)) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    Sending(Option<Uuid>),
+    Reserved(Uuid),
+    Frozen(Uuid),
+    Closing(Uuid),
+    Serving,
+    Arrived(Uuid),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Contents {
+    Work,
+    Expiring,
+    Records,
+    Schedules,
+    Undelivered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Installation {
+    pub origin: Uuid,
+    pub runs_schedules: bool = true,
+    pub queues: BTreeMap<String, StoredQueue>,
+}
+
+impl Installation {
+    pub fn receiver(&self, queue: &str) -> Receiver { Receiver { origin: self.origin, former: self.queues.get(queue).map_or_default(|stored| stored.former.keys().copied().collect()) } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Installed<T = Installation> {
+    Absent,
+    Foreign,
+    Behind(T),
+    Current(T),
+}
+
+impl<T> Installed<T> {
+    pub const fn contents(&self) -> Option<&T> {
+        match self {
+            Self::Absent | Self::Foreign => None,
+            Self::Behind(contents) | Self::Current(contents) => Some(contents),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[display(rename_all = "lowercase")]
+pub enum History {
+    Keep,
+    Discard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Discarded {
+    pub jobs: u64,
+    pub dead_letters: u64,
+    pub messages: u64,
+    pub records: u64,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -32,15 +32,6 @@ pub struct VolumeMount<'mount> {
     pub read_only: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "lowercase")]
-#[display(rename_all = "lowercase")]
-enum ContentType {
-    Block,
-    Filesystem,
-    Iso,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct StorageVolume {
     content_type: ContentType,
@@ -57,13 +48,21 @@ pub struct StorageVolume {
 
 impl StorageVolume {
     fn immutable(&self, id: &str) -> String { format!("{id}@{}", self.created_at) }
-
     fn mark(&self) -> String { format!("{}@{}=", Owner::KEY, self.created_at) }
 
     fn bytes(&self) -> Result<Option<u64>, ProviderError> {
         let size = self.config.as_ref().and_then(|config| config.text("size")).map(str::parse::<ByteSize>).transpose();
         Ok(size.map_err(ProviderError::sdk(PROVIDER, "decode the Incus volume size"))?.map(|size| size.as_u64()).filter(|&bytes| bytes > 0))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
+enum ContentType {
+    Block,
+    Filesystem,
+    Iso,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -85,6 +84,23 @@ struct Alias {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn volumes<'scope>(project: &'scope Project, recursion: &'static str) -> BoxStream<'scope, Result<Row<StorageVolume>, ProviderError>> {
+    let pools = async move {
+        match &project.pool {
+            Some(pool) => Ok(vec![pool.clone()]),
+            None => project.client.get::<Vec<String>>(["storage-pools"], &[]).await,
+        }
+    };
+    let contents = move |pool: String| {
+        let pool = pool.rsplit('/').next().unwrap_or_default().to_owned();
+        let volumes = project.client.rows::<Row<StorageVolume>>(["storage-pools", &pool, "volumes", "custom"], [("recursion", recursion)]);
+        volumes.map_err(ProviderError::unread(format!("storage pool {pool}"))).map_ok(move |volume| volume.below(&pool)).boxed()
+    };
+    pools.map_ok(|pools| stream::iter(pools).map(Ok)).try_flatten_stream().map_ok(contents).try_flatten_unordered(None).boxed()
+}
+
+// --- [DISKS]
+
 impl Kind<Project> for Disk {
     type Native = Row<StorageVolume>;
     type Related = Vec<Row<Instance>>;
@@ -92,8 +108,6 @@ impl Kind<Project> for Disk {
     const ENDPOINT: Endpoint = Endpoint { names: &["storage-pools", "volumes/custom"], .. };
 
     fn capabilities() -> Capabilities { Capabilities { allocation_unit: NonZero::<u64>::MIN, sells_rates: false, .. } }
-
-    fn id(project: &Project, _: &Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { volume_id(project, owner).map(Some) }
 
     fn rows<'scope>(project: &'scope Project, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Row<StorageVolume>, ProviderError>> { volumes(project, "1") }
 
@@ -128,14 +142,6 @@ impl Kind<Project> for Disk {
         Ok(Observation { name: Some(reference.name.to_owned()), location: member(&volume.location), ..Observation::new(&id, volume.immutable(&id), owner, Condition::Ready, disk) })
     }
 
-    async fn find_order(project: &Project, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
-        let Some(row) = Self::fetch(project, &volume_id(project, owner)?).await? else { return Ok(None) };
-        let created_at = row.native.created_at;
-        let is_copying = request.snapshot.is_some() && project.tasks().await?.iter().any(|task| task.created_at <= created_at && task.resources.as_ref().is_none_or(BTreeMap::is_empty));
-        let holders = Self::related(project, slice::from_ref(&row)).await?;
-        Ok(Some(Observation { condition: (!is_copying).into(), ..Self::observe(project, row, &holders)? }))
-    }
-
     fn check(project: &Project, request: &Request<'_>) -> Result<(), ProviderError> {
         let Some(Observation { identity, observed: source, .. }) = request.snapshot else { return Ok(()) };
         let is_moved = project.pool.as_deref() != Some(Volume::of(&identity.id)?.pool) && source.kind != Some(ContentType::Filesystem.to_string());
@@ -145,6 +151,16 @@ impl Kind<Project> for Disk {
             _ => return Ok(()),
         };
         Err(PROVIDER.refuse(&identity.id, Refusal::Unsupported(refusal)))
+    }
+
+    fn id(project: &Project, _: &Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { volume_id(project, owner).map(Some) }
+
+    async fn find_order(project: &Project, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+        let Some(row) = Self::fetch(project, &volume_id(project, owner)?).await? else { return Ok(None) };
+        let created_at = row.native.created_at;
+        let is_copying = request.snapshot.is_some() && project.tasks().await?.iter().any(|task| task.created_at <= created_at && task.resources.as_ref().is_none_or(BTreeMap::is_empty));
+        let holders = Self::related(project, slice::from_ref(&row)).await?;
+        Ok(Some(Observation { condition: (!is_copying).into(), ..Self::observe(project, row, &holders)? }))
     }
 
     async fn create(project: &Project, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -198,7 +214,14 @@ impl Kind<Project> for Disk {
     }
 }
 
-// --- [OBSERVATION]
+pub async fn mount(project: &Project, disk: &Observation<Disk>, machine: &Observation<Machine>, mount: VolumeMount<'_>) -> Result<Submission, ProviderError> {
+    let (id, path) = (&disk.identity.id, Path::new(mount.path));
+    let volume = Disk::current(project, disk).await?.native;
+    (volume.content_type == ContentType::Filesystem && path.is_absolute() && path.parent().is_some())
+        .ok_or_else(|| PROVIDER.refuse(id, "mounting requires a filesystem volume and an absolute guest path below the root"))?;
+    let device = Volume::of(id)?.device().with([("path", mount.path)]).with([("readonly", mount.read_only)]);
+    attach(project, machine, mount.device, device).await.map(|operation| Submission::new(id, operation))
+}
 
 fn guest_device(label: &str) -> GuestDevice {
     let escaped = label.replace('-', "--").replace('/', "-");
@@ -214,33 +237,7 @@ fn volume_id(project: &Project, owner: Uuid) -> Result<String, ProviderError> {
     Ok(format!("{pool}/{}", Owner::name("volume", owner)))
 }
 
-fn volumes<'scope>(project: &'scope Project, recursion: &'static str) -> BoxStream<'scope, Result<Row<StorageVolume>, ProviderError>> {
-    let pools = async move {
-        match &project.pool {
-            Some(pool) => Ok(vec![pool.clone()]),
-            None => project.client.get::<Vec<String>>(["storage-pools"], &[]).await,
-        }
-    };
-    let contents = move |pool: String| {
-        let pool = pool.rsplit('/').next().unwrap_or_default().to_owned();
-        let volumes = project.client.rows::<Row<StorageVolume>>(["storage-pools", &pool, "volumes", "custom"], [("recursion", recursion)]);
-        volumes.map_err(ProviderError::unread(format!("storage pool {pool}"))).map_ok(move |volume| volume.below(&pool)).boxed()
-    };
-    pools.map_ok(|pools| stream::iter(pools).map(Ok)).try_flatten_stream().map_ok(contents).try_flatten_unordered(None).boxed()
-}
-
 fn instance(project: &Project, address: &str) -> Option<String> { project.local_path(address)?.strip_prefix("/1.0/instances/").map(str::to_owned) }
-
-// --- [CHANGES]
-
-pub async fn mount(project: &Project, disk: &Observation<Disk>, machine: &Observation<Machine>, mount: VolumeMount<'_>) -> Result<Submission, ProviderError> {
-    let (id, path) = (&disk.identity.id, Path::new(mount.path));
-    let volume = Disk::current(project, disk).await?.native;
-    (volume.content_type == ContentType::Filesystem && path.is_absolute() && path.parent().is_some())
-        .ok_or_else(|| PROVIDER.refuse(id, "mounting requires a filesystem volume and an absolute guest path below the root"))?;
-    let device = Volume::of(id)?.device().with([("path", mount.path)]).with([("readonly", mount.read_only)]);
-    attach(project, machine, mount.device, device).await.map(|operation| Submission::new(id, operation))
-}
 
 async fn attach(project: &Project, machine: &Observation<Machine>, label: &str, device: Properties) -> Result<Operation, ProviderError> {
     project
@@ -273,8 +270,6 @@ impl Kind<Project> for Snapshot {
         taken.try_flatten().boxed()
     }
 
-    fn id(_: &Project, disk: &&Observation<Disk>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(format!("{}/{}", disk.identity.id, Owner::name("volume", owner)))) }
-
     fn observe(_: &Project, Row { id, native: volume, .. }: Row<StorageVolume>, (): &()) -> Result<Observation<Self>, ProviderError> {
         let (source, name) = id.rsplit_once('/').ok_or_else(|| ProviderError::incomplete(PROVIDER, &id))?;
         let mark = volume.mark();
@@ -283,6 +278,8 @@ impl Kind<Project> for Snapshot {
         let snapshot = Self { bytes: volume.bytes()?, kind: Some(volume.content_type.to_string()), source: Some(source.to_owned()), created_at: Some(volume.created_at) };
         Ok(Observation { name: Some(name.to_owned()), ..Observation::new(&id, volume.immutable(&id), owner, Condition::Ready, snapshot) })
     }
+
+    fn id(_: &Project, disk: &&Observation<Disk>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(format!("{}/{}", disk.identity.id, Owner::name("volume", owner)))) }
 
     async fn create(project: &Project, disk: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let body = async { Disk::current(project, disk).await.map(|_| json!({ "name": Owner::name("volume", owner) })) };
@@ -307,7 +304,6 @@ impl Kind<Project> for Image {
     const ENDPOINT: Endpoint = Endpoint { names: &["images"], .. };
 
     fn guarantees() -> Guarantees { Guarantees { .. } }
-
     fn capabilities() -> ImageCapabilities { ImageCapabilities { captures_snapshots: true } }
 
     fn observe(_: &Project, Row { native: image, .. }: Row<LocalImage>, (): &()) -> Result<Observation<Self>, ProviderError> {

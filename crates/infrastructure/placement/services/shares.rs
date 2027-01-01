@@ -33,13 +33,9 @@ pub struct Share {
 
 impl Share {
     pub fn sources(&self) -> impl Iterator<Item = &Address> { iter::chain([&self.owner], self.kind.messages().filter(|message| message.delivery.is_stored()).map(|message| &message.name)) }
-
     pub fn object(&self) -> &str { self.origin.id().unwrap_or(&self.native_name) }
-
     pub fn structure(&self) -> Option<&Structure> { self.kind.try_as_database_ref()?.structure.as_ref() }
-
     pub fn policy(&self) -> Option<&BucketPolicy> { self.kind.try_as_bucket_ref().filter(|_| !self.is_read()) }
-
     pub const fn is_read(&self) -> bool { matches!(self.origin, Origin::Existing(_)) }
 
     pub fn logins(&self) -> impl Iterator<Item = (&Address, Cow<'_, str>)> {
@@ -48,9 +44,9 @@ impl Share {
         own.chain(self.kind.senders().map(|(owner, sender)| (owner, Cow::Borrowed(sender.role.as_str()))))
     }
 
-    pub(super) fn database(&self) -> Option<(&str, &BTreeSet<Extension>)> { Some((self.object(), &self.kind.try_as_database_ref()?.extensions)) }
-
     pub(crate) fn installation(&self) -> Result<Installation, InvalidSettings> { installation(self.database()) }
+
+    pub(super) fn database(&self) -> Option<(&str, &BTreeSet<Extension>)> { Some((self.object(), &self.kind.try_as_database_ref()?.extensions)) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, strum::EnumTryAs, schemars::JsonSchema, zirbana::Rewrite)]
@@ -65,7 +61,6 @@ pub enum ShareKind {
 
 impl ShareKind {
     pub fn messages(&self) -> impl Iterator<Item = &MessageBinding> { self.try_as_database_ref().into_iter().flat_map(|database| &database.messages) }
-
     pub fn senders(&self) -> impl Iterator<Item = (&Address, &DirectSender)> { self.messages().flat_map(|message| message.delivery.senders()) }
 }
 

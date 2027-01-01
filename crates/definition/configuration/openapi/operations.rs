@@ -22,8 +22,6 @@ const CALLBACKS: &str = "describes calls that the process makes itself, which no
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [MEDIA_TYPES]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Format {
     Json,
@@ -75,7 +73,6 @@ impl<'doc> Offer<'doc> {
     }
 
     fn schema(&self) -> Result<Subschema, Omission> { self.schema.clone().unwrap_or_else(|| Ok(Subschema::default())) }
-
     fn beside(&self, taken: &Self) -> Omission { self.media.omit(format_args!("has other content than `{}`, which the client takes", taken.media_type)) }
 
     fn first<Content>(offers: &[Self], mut read: impl FnMut(Format, &Self) -> Result<Option<Content>, Omission>) -> Result<Option<(&Self, Content)>, Omission> {
@@ -92,8 +89,6 @@ impl<'doc> Offer<'doc> {
         }
     }
 }
-
-// --- [READING]
 
 struct Declared<'doc> {
     name: String,
@@ -117,36 +112,7 @@ struct Reading<'doc> {
     omissions: Vec<Omission>,
 }
 
-impl From<&Documents> for Description {
-    fn from(documents: &Documents) -> Self {
-        let root = documents.root();
-        let (declared, refused): (Vec<_>, Vec<_>) = declared_operations(&root).partition_result();
-        let named = grouped::<_, _, Vec<_>>(declared.into_iter().map(|declared| (declared.name.clone(), [declared])));
-        let names = named.iter().filter_map(|(name, declared)| Some((name.clone(), declared.first()?.node.place()))).collect();
-        let (unique, repeated): (Vec<_>, Vec<_>) = named.into_values().partition(|declared| declared.len() == 1);
-        let repeated = repeated.iter().flat_map(|declared| {
-            let others = declared.iter().cycle().skip(1).map(|other| other.node.place());
-            iter::zip(declared, others)
-                .map(|(Declared { name, node, .. }, other)| node.omit(format_args!("has the name `{name}` of the operation at {other}. Give each an `operationId` of its own")).without(name))
-        });
-        let omissions = uncalled(documents).chain(refused).chain(repeated).collect();
-
-        let mut reading = Reading { root, names, requests: Schemas::new(Direction::Sent), answers: Schemas::new(Direction::Received), omissions };
-        let read = unique.iter().flatten().map(|declared| {
-            let operations = reading.operations(declared);
-            let (sent, received) = (mem::take(&mut reading.requests.places), mem::take(&mut reading.answers.places));
-            operations.map(|operations| (operations, sent, received)).map_err(|omission| omission.without(&declared.name))
-        });
-        let (read, refused): (Vec<_>, Vec<_>) = read.partition_result();
-        let (operations, sent, received): (Vec<_>, Vec<_>, Vec<_>) = read.into_iter().multiunzip();
-        let omissions = refused.into_iter().chain(reading.omissions).unique_by(|omission| (omission.at.clone(), omission.operation.clone())).collect();
-        Self { operations: operations.concat(), requests: reading.requests.complete(sent), answers: reading.answers.complete(received), omissions }
-    }
-}
-
 impl<'doc> Reading<'doc> {
-    // --- [CALLS]
-
     fn operations(&mut self, Declared { name, method, template, item, node }: &Declared<'doc>) -> Result<Vec<Operation>, Omission> {
         self.omissions.extend(node.child("callbacks").map(|callbacks| callbacks.omit(CALLBACKS)));
         let body = node.child("requestBody").map(|body| self.body(name, body)).transpose()?.flatten();
@@ -411,6 +377,33 @@ impl<'doc> Reading<'doc> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [CALLS]
+
+impl From<&Documents> for Description {
+    fn from(documents: &Documents) -> Self {
+        let root = documents.root();
+        let (declared, refused): (Vec<_>, Vec<_>) = declared_operations(&root).partition_result();
+        let named = grouped::<_, _, Vec<_>>(declared.into_iter().map(|declared| (declared.name.clone(), [declared])));
+        let names = named.iter().filter_map(|(name, declared)| Some((name.clone(), declared.first()?.node.place()))).collect();
+        let (unique, repeated): (Vec<_>, Vec<_>) = named.into_values().partition(|declared| declared.len() == 1);
+        let repeated = repeated.iter().flat_map(|declared| {
+            let others = declared.iter().cycle().skip(1).map(|other| other.node.place());
+            iter::zip(declared, others)
+                .map(|(Declared { name, node, .. }, other)| node.omit(format_args!("has the name `{name}` of the operation at {other}. Give each an `operationId` of its own")).without(name))
+        });
+        let omissions = uncalled(documents).chain(refused).chain(repeated).collect();
+
+        let mut reading = Reading { root, names, requests: Schemas::new(Direction::Sent), answers: Schemas::new(Direction::Received), omissions };
+        let read = unique.iter().flatten().map(|declared| {
+            let operations = reading.operations(declared);
+            let (sent, received) = (mem::take(&mut reading.requests.places), mem::take(&mut reading.answers.places));
+            operations.map(|operations| (operations, sent, received)).map_err(|omission| omission.without(&declared.name))
+        });
+        let (read, refused): (Vec<_>, Vec<_>) = read.partition_result();
+        let (operations, sent, received): (Vec<_>, Vec<_>, Vec<_>) = read.into_iter().multiunzip();
+        let omissions = refused.into_iter().chain(reading.omissions).unique_by(|omission| (omission.at.clone(), omission.operation.clone())).collect();
+        Self { operations: operations.concat(), requests: reading.requests.complete(sent), answers: reading.answers.complete(received), omissions }
+    }
+}
 
 fn uncalled(documents: &Documents) -> impl Iterator<Item = Omission> {
     let webhooks = documents.root().child("webhooks").filter(|webhooks| !webhooks.children().is_empty()).map(|webhooks| webhooks.omit(CALLBACKS));

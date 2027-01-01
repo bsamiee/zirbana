@@ -1,5 +1,4 @@
-use core::cell::RefCell;
-use core::{assert_matches, net::Ipv4Addr, pin::pin, slice, time::Duration};
+use core::{assert_matches, cell::RefCell, net::Ipv4Addr, pin::pin, slice, time::Duration};
 use std::{collections::BTreeSet, io::ErrorKind, net::TcpListener, sync::Arc};
 
 use bollard::models::{HostConfig, Mount, MountType};
@@ -10,25 +9,16 @@ use rstest::rstest;
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
-use zirbana_docker::containers::{Container, events::Action, published_ports};
+use zirbana_docker::containers::{Container, events::Action, files::Upload, health::Probe, published_ports};
 use zirbana_docker::projects::plan::{Desired, at_once};
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_docker::{ContainerSpec, DockerError};
-use zirbana_docker::{containers::files::Upload, containers::health::Probe};
 use zirbana_docker_tests::{Call, events_during};
 use zirbana_faults::{Failpoint, Fault, Pause};
 
 use super::{ENDING, ORDERS, Outcome, PORT, STORED, Shop, at_each_write, check, echoed, orders, published, shell, words};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const WEB: Shape = Shape { names: &["web"], .. };
-const KEPT: Shape = Shape { former: Former::Stays, ..WEB };
-const STORE: Shape = Shape { names: &["store"], .. };
-const TEMPORARY: Shape = Shape { former: Former::RemovesItself, ..STORE };
-const WEB_AND_STORE: Shape = Shape { names: &["web", "store"], .. };
-const REVISION: &str = "/settings/revision";
-const FILES: [&str; 3] = [STORED, "/scratch/orders", "/settings/written"];
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Version {
@@ -61,7 +51,6 @@ struct Deployment {
 
 impl Deployment {
     fn open(shape: Shape) -> Outcome<Self> { Ok(Self { shop: Shop::open("replacement")?, shape }) }
-
     fn through(&self, shop: &Shop) -> Self { Self { shop: shop.clone(), shape: self.shape } }
 
     // --- [RELEASES]
@@ -124,9 +113,7 @@ impl Deployment {
     // --- [DISTURBANCES]
 
     async fn remove_former(&self) -> Result<(), DockerError> { self.remove(&self.version("first").await?.id).await }
-
     async fn end_successor(&self) -> Result<(), DockerError> { self.stop(&self.version("second").await?.id).await }
-
     async fn break_successor(&self) -> Result<(), DockerError> { self.commands(&self.version("second").await?.id).exec(shell("touch /tmp/refused")).await.map(drop) }
 
     async fn lose_port(&self, revision: &str) -> Result<(String, TcpListener), DockerError> {
@@ -171,12 +158,26 @@ impl Moment {
     const INSTALLED: Self = Self(Fault::CrashAfter, 1, Call::is_rename);
 }
 
-fn never_ready() -> Probe { Probe { check: Some(check("false")), within: Duration::from_millis(500), .. } }
+// --- [VALUES] --------------------------------------------------------------------------
+
+const WEB: Shape = Shape { names: &["web"], .. };
+const KEPT: Shape = Shape { former: Former::Stays, ..WEB };
+const STORE: Shape = Shape { names: &["store"], .. };
+const TEMPORARY: Shape = Shape { former: Former::RemovesItself, ..STORE };
+const WEB_AND_STORE: Shape = Shape { names: &["web", "store"], .. };
+
+const REVISION: &str = "/settings/revision";
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn revision(held: &Container) -> &str {
     let environment = held.inspection.config.as_ref().and_then(|config| config.env.as_deref()).unwrap_or_default();
     environment.iter().find_map(|entry| entry.strip_prefix("REVISION=")).unwrap_or_default()
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn never_ready() -> Probe { Probe { check: Some(check("false")), within: Duration::from_millis(500), .. } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -198,6 +199,7 @@ fn revision(held: &Container) -> &str {
 #[case::a_completion(KEPT, Operation::Settle(Handover::Complete), Fault::CrashAfter, false)]
 #[tokio::test]
 async fn one_whole_version_answers_with_its_files_wherever_this_was_interrupted(#[case] shape: Shape, #[case] operation: Operation, #[case] fault: Fault, #[case] recovers: bool) -> Outcome<()> {
+    const FILES: [&str; 3] = [STORED, "/scratch/orders", "/settings/written"];
     let idle = RefCell::new(Vec::new());
     let trial = async |point: &Arc<Failpoint>| {
         let deployed = idle.borrow_mut().pop();

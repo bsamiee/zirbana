@@ -18,19 +18,19 @@ mod queries;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const SOURCE_IMPORTS: &str = "allowImportingTsExtensions";
-
 pub(crate) const LAYOUT: Layout = Layout { folder: "zirbana", reader: "resources.ts", library: "zirbana", copies_fixtures: true, sources: || vec![("connections.ts", library())], render };
 
+pub(crate) const SOURCE_IMPORTS: &str = "allowImportingTsExtensions";
+
 const CONNECTIONS: &str = "zirbana/connections";
-
 const READING: &str = include_str!("typescript/reading.js");
-
 const LOADING: &str = include_str!("typescript/loading.js");
 
 const SPELLING: Spelling = Spelling { json: "object | string | number | bigint | boolean | null" };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [FILES]
 
 fn render(file: &Path, access: &Access<'_>) -> Files {
     let beside = |name: &str, title: &str, source: &str| (file.with_file_name(name), titled(access, title, source));
@@ -42,22 +42,30 @@ fn render(file: &Path, access: &Access<'_>) -> Files {
     Ok(iter::once((file.to_owned(), titled(access, "Resources", &reader(access)))).chain(messages).chain(queries).chain(clients.into_iter().flatten()).chain(script).collect())
 }
 
-fn titled(access: &Access<'_>, title: &str, source: &str) -> String {
-    let checks = if access.language == Language::JavaScript { "\n// @ts-nocheck" } else { "" };
-    format!("// {}\n/* eslint-disable */{checks}\n\n{source}", access.heading(title))
+fn library() -> String {
+    let unions = unions().map(|(capability, members)| format!("export type {capability}<Message = Payload> = {};", members.iter().map(|member| format!("{member}<Message>")).join(" | ")));
+    let words = request_words().map(|(word, interface)| (word, fields_name(interface))).collect_vec();
+    let fields = exported(
+        Some("Fields of the connection that each word of a request gives, such as `postgres`."),
+        "connectionFields",
+        &object(words.iter().map(|(word, fields)| format!("readonly {word}: typeof {fields};")), ""),
+        &object(words.iter().map(|(word, fields)| format!("{word}: {fields},")), ""),
+    );
+    join([format!("// {LIBRARY}"), connections(&Interface::VARIANTS.iter().copied().collect(), Audience::Server)].into_iter().chain(unions).chain([clients::TYPES.to_owned(), fields]))
 }
 
 // --- [TEXT]
 
 pub(crate) fn extension(features: &BTreeSet<String>) -> &'static str { if features.contains(SOURCE_IMPORTS) { "ts" } else { "js" } }
 
+fn titled(access: &Access<'_>, title: &str, source: &str) -> String {
+    let checks = if access.language == Language::JavaScript { "\n// @ts-nocheck" } else { "" };
+    format!("// {}\n/* eslint-disable */{checks}\n\n{source}", access.heading(title))
+}
+
 fn join(blocks: impl IntoIterator<Item = String>) -> String { format!("{}\n", blocks.into_iter().filter(|block| !block.is_empty()).format_with("\n\n", |block, format| format(&block.trim_end()))) }
-
 fn object(members: impl Iterator<Item = String>, indentation: &str) -> String { format!("{{\n{}{indentation}}}", members.map(|member| format!("{indentation}    {member}\n")).join("")) }
-
 fn exported(description: Option<&str>, name: &str, annotation: &str, value: &str) -> String { format!("{}export const {name}: {annotation} = {value};", documentation("", description)) }
-
-// --- [CONNECTIONS]
 
 const fn scalar(encoding: Encoding) -> &'static str {
     match encoding {
@@ -67,15 +75,18 @@ const fn scalar(encoding: Encoding) -> &'static str {
     }
 }
 
-fn fields_name(interface: Interface) -> String { format!("{}Fields", AsLowerCamelCase(interface.to_string())) }
+// --- [CONNECTIONS]
 
-fn fields(interface: Interface, audience: Audience) -> String {
-    let fields = audience.fields(interface).map(|(property, Attributes { encoding, description, .. })| {
-        let absent = if property.is_nullable() { r#", "absent""# } else { "" };
-        format!("{}    {}: [{}, {}{absent}],\n", documentation("    ", description), property.member(), text(&property.to_string()), text(encoding.into_str()))
-    });
-    let role = interface.role().map(|role| format!("    role: {},\n", text(role)));
-    format!("{{\n{}}}", fields.chain(role).join(""))
+fn connections(interfaces: &BTreeSet<Interface>, audience: Audience) -> String {
+    let has_messages = interfaces.iter().any(|&interface| !audience.capabilities(interface).is_empty());
+    let carried = has_messages.then(|| "declare const carried: unique symbol;".to_owned());
+    let read = exported(Some("Reads a value or connection of an app by its form. An error names each variable that is missing or malformed."), "read", "Read", "decoding.read");
+    join(
+        [include_str!("typescript/reading.d.ts").to_owned(), format!("{} as Decoding;", READING.trim_end()), read]
+            .into_iter()
+            .chain(carried)
+            .chain(interfaces.iter().map(|&interface| connection(interface, audience))),
+    )
 }
 
 fn connection(interface: Interface, audience: Audience) -> String {
@@ -105,53 +116,18 @@ export const {name} = {fields} as const;
     )
 }
 
-fn connections(interfaces: &BTreeSet<Interface>, audience: Audience) -> String {
-    let has_messages = interfaces.iter().any(|&interface| !audience.capabilities(interface).is_empty());
-    let carried = has_messages.then(|| "declare const carried: unique symbol;".to_owned());
-    let read = exported(Some("Reads a value or connection of an app by its form. An error names each variable that is missing or malformed."), "read", "Read", "decoding.read");
-    join(
-        [include_str!("typescript/reading.d.ts").to_owned(), format!("{} as Decoding;", READING.trim_end()), read]
-            .into_iter()
-            .chain(carried)
-            .chain(interfaces.iter().map(|&interface| connection(interface, audience))),
-    )
+fn fields(interface: Interface, audience: Audience) -> String {
+    let fields = audience.fields(interface).map(|(property, Attributes { encoding, description, .. })| {
+        let absent = if property.is_nullable() { r#", "absent""# } else { "" };
+        format!("{}    {}: [{}, {}{absent}],\n", documentation("    ", description), property.member(), text(&property.to_string()), text(encoding.into_str()))
+    });
+    let role = interface.role().map(|role| format!("    role: {},\n", text(role)));
+    format!("{{\n{}}}", fields.chain(role).join(""))
 }
 
-fn library() -> String {
-    let unions = unions().map(|(capability, members)| format!("export type {capability}<Message = Payload> = {};", members.iter().map(|member| format!("{member}<Message>")).join(" | ")));
-    let words = request_words().map(|(word, interface)| (word, fields_name(interface))).collect_vec();
-    let fields = exported(
-        Some("Fields of the connection that each word of a request gives, such as `postgres`."),
-        "connectionFields",
-        &object(words.iter().map(|(word, fields)| format!("readonly {word}: typeof {fields};")), ""),
-        &object(words.iter().map(|(word, fields)| format!("{word}: {fields},")), ""),
-    );
-    join([format!("// {LIBRARY}"), connections(&Interface::VARIANTS.iter().copied().collect(), Audience::Server)].into_iter().chain(unions).chain([clients::TYPES.to_owned(), fields]))
-}
+fn fields_name(interface: Interface) -> String { format!("{}Fields", AsLowerCamelCase(interface.to_string())) }
 
 // --- [RESOURCES]
-
-fn annotation(entry: &Entry<'_>, interface: Interface) -> String {
-    match entry.connection().and_then(|connection| connection.message.as_ref()) {
-        Some(message) => format!("{interface}<{}>", message.name),
-        None => interface.to_string(),
-    }
-}
-
-fn entry_type(entry: &Entry<'_>) -> String {
-    match &entry.form {
-        Form::Setting(encoding) => scalar(*encoding).to_owned(),
-        Form::Connection(connection) => annotation(entry, connection.interface),
-    }
-}
-
-fn entry_form(entry: &Entry<'_>) -> String {
-    match &entry.form {
-        Form::Setting(encoding) => text(encoding.into_str()),
-        Form::Connection(Connection { interface, message: None, .. }) => fields_name(*interface),
-        Form::Connection(Connection { interface, message: Some(message), .. }) => format!("{{ ...{}, message: {} }}", fields_name(*interface), literal(&message.schema)),
-    }
-}
 
 fn reader(access: &Access<'_>) -> String {
     let app = &text(access.app.as_ref());
@@ -185,8 +161,6 @@ fn reader(access: &Access<'_>) -> String {
     join([messages, connected, resources, table, whole].into_iter().chain(loading).chain(single).chain(fixtures))
 }
 
-fn table(access: &Access<'_>) -> String { object(access.entries.iter().map(|entry| format!("{}: [{}, {}],", entry.key, text(entry.variable.as_ref()), entry_form(entry))), "") }
-
 fn script(access: &Access<'_>) -> String {
     let app = &text(access.app.as_ref());
     let runtime = [READING, LOADING].map(|code| format!("{};", code.trim_end()));
@@ -195,8 +169,6 @@ fn script(access: &Access<'_>) -> String {
     let single = access.entries.iter().map(|entry| read(&format!("get{}", AsUpperCamelCase(entry.key.as_ref())), &format!("entries.{}", entry.key)));
     join(runtime.into_iter().chain(fields).chain([format!("const entries = {};", table(access)), read("resources", r#"["", entries]"#)]).chain(single))
 }
-
-// --- [FIXTURES]
 
 fn fixtures(access: &Access<'_>, Fixtures { local, processes }: &Fixtures<'_>) -> String {
     let app = &text(access.app.as_ref());
@@ -241,4 +213,28 @@ export const fixtures: Fixtures = {{
         object(members.into_iter(), ""),
         object(read, "        ")
     )
+}
+
+fn table(access: &Access<'_>) -> String { object(access.entries.iter().map(|entry| format!("{}: [{}, {}],", entry.key, text(entry.variable.as_ref()), entry_form(entry))), "") }
+
+fn entry_type(entry: &Entry<'_>) -> String {
+    match &entry.form {
+        Form::Setting(encoding) => scalar(*encoding).to_owned(),
+        Form::Connection(connection) => annotation(entry, connection.interface),
+    }
+}
+
+fn entry_form(entry: &Entry<'_>) -> String {
+    match &entry.form {
+        Form::Setting(encoding) => text(encoding.into_str()),
+        Form::Connection(Connection { interface, message: None, .. }) => fields_name(*interface),
+        Form::Connection(Connection { interface, message: Some(message), .. }) => format!("{{ ...{}, message: {} }}", fields_name(*interface), literal(&message.schema)),
+    }
+}
+
+fn annotation(entry: &Entry<'_>, interface: Interface) -> String {
+    match entry.connection().and_then(|connection| connection.message.as_ref()) {
+        Some(message) => format!("{interface}<{}>", message.name),
+        None => interface.to_string(),
+    }
 }

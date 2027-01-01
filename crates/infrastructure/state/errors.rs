@@ -64,7 +64,6 @@ impl StateFailure {
     }
 
     pub(crate) fn altered(at: impl Display) -> Self { Self::Altered { at: at.to_string(), source: None } }
-
     pub(crate) fn unread(at: impl Display, source: impl Into<Box<dyn Error + Send + Sync>>) -> Self { Self::Unread { at: at.to_string(), source: source.into() } }
 }
 

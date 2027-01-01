@@ -26,21 +26,6 @@ pub(super) const RUNTIME: Runtime = Runtime {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn dotnet(verb: &str) -> Command {
-    let mut dotnet = Command::new(RUNTIME.program);
-    dotnet.env("DOTNET_NOLOGO", "1").args([verb, "--property:PublishAot=false"]);
-    dotnet
-}
-
-fn exclude_from(project: PathBuf) -> io::Result<Option<PathBuf>> {
-    const END: &str = "</Project>";
-    let (file, text) = (RUNTIME.file, fs_err::read_to_string(&project)?);
-    let Some((body, rest)) = text.rsplit_once(END).filter(|_| !text.contains(file)) else { return Ok(None) };
-    let line = body.strip_suffix("\r\n").map_or("\n", |_| "\r\n");
-    let excluded = format!("{body}  <ItemGroup>{line}    <Compile Remove=\"{file}\" />{line}  </ItemGroup>{line}{END}{rest}");
-    replace(&project, None, excluded.as_bytes()).map(|()| Some(project))
-}
-
 fn evaluator(output: &Path) -> Command {
     let mut run = dotnet("run");
     run.args(["--no-launch-profile", "--property:DeterministicSourcePaths=false", "--file", RUNTIME.file, "--"]).arg(output);
@@ -77,4 +62,19 @@ fn restore() -> Command {
     let mut restore = dotnet("restore");
     restore.arg(RUNTIME.file);
     restore
+}
+
+fn dotnet(verb: &str) -> Command {
+    let mut dotnet = Command::new(RUNTIME.program);
+    dotnet.env("DOTNET_NOLOGO", "1").args([verb, "--property:PublishAot=false"]);
+    dotnet
+}
+
+fn exclude_from(project: PathBuf) -> io::Result<Option<PathBuf>> {
+    const END: &str = "</Project>";
+    let (file, text) = (RUNTIME.file, fs_err::read_to_string(&project)?);
+    let Some((body, rest)) = text.rsplit_once(END).filter(|_| !text.contains(file)) else { return Ok(None) };
+    let line = body.strip_suffix("\r\n").map_or("\n", |_| "\r\n");
+    let excluded = format!("{body}  <ItemGroup>{line}    <Compile Remove=\"{file}\" />{line}  </ItemGroup>{line}{END}{rest}");
+    replace(&project, None, excluded.as_bytes()).map(|()| Some(project))
 }

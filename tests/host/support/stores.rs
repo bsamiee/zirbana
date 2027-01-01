@@ -37,7 +37,6 @@ use super::machines::Machine;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const WRITER: [(&str, &str); 2] = [("S3_ACCESS_KEY_ID", ArchiveStore::WRITER.id), ("S3_SECRET_ACCESS_KEY", ArchiveStore::WRITER.secret)];
-
 pub(crate) const REMOVER: [(&str, &str); 2] = [("ARCHIVE_DELETE_S3_ACCESS_KEY_ID", ArchiveStore::REMOVER.id), ("ARCHIVE_DELETE_S3_SECRET_ACCESS_KEY", ArchiveStore::REMOVER.secret)];
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -72,40 +71,6 @@ impl From<Option<String>> for Answer {
 }
 
 #[derive(Debug, Clone)]
-struct Login {
-    object: String,
-    port: NonZero<u16>,
-    user: String,
-    password: SecretString,
-}
-
-impl Login {
-    fn new(object: String, port: NonZero<u16>, credential: Credential<'_>) -> Self {
-        let (user, password) = match credential {
-            Credential::Login { user, password } => (user, password),
-            Credential::Key { id, secret } => (id.expose_secret(), secret),
-        };
-        Self { object, port, user: user.to_owned(), password: password.clone() }
-    }
-
-    fn issued(state: &Snapshot, share: String) -> Outcome<Self> {
-        let ServedShare { endpoint, login, .. } = served(state, &share)?;
-        Ok(Self::new(share, endpoint.port, login))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn administrator(state: &Snapshot, beside: &str, object: String) -> Outcome<Self> {
-        let ServedShare { endpoint, administrator, .. } = served(state, beside)?;
-        Ok(Self::new(object, endpoint.port, administrator.ok_or_else(|| format!("the server of {beside} has no administrator"))?))
-    }
-
-    fn asked_by(&self, Self { user, password, .. }: &Self) -> Self { Self { user: user.clone(), password: password.clone(), ..self.clone() } }
-
-    #[cfg(target_os = "linux")]
-    async fn through(self, machine: &Machine) -> Outcome<Self> { Ok(Self { port: machine.forward(self.port).await?, ..self }) }
-}
-
-#[derive(Debug, Clone)]
 pub(crate) struct Bucket(Login);
 
 impl Bucket {
@@ -124,7 +89,6 @@ impl Bucket {
     }
 
     pub(crate) fn asked_by(&self, other: &Self) -> Self { Self(self.0.asked_by(&other.0)) }
-
     pub(crate) fn name(&self) -> &str { &self.0.object }
 
     pub(crate) fn storage(&self) -> ObjectStorage {
@@ -191,8 +155,6 @@ impl Tenant {
         Ok(Self { database: self.database.through(machine).await?, keys: self.keys.through(machine).await?, files: Bucket(self.files.0.through(machine).await?) })
     }
 
-    // --- [CONTENTS]
-
     pub(crate) async fn session(&self, pooler: Option<NonZero<u16>>) -> Result<PgConnection, sqlx::Error> {
         let Login { object, port, user, password } = &self.database;
         zirbana_postgres_tests::login(pooler.unwrap_or(*port), user, password, object).await
@@ -231,27 +193,52 @@ impl Tenant {
     }
 
     async fn client(&self) -> RedisResult<MultiplexedConnection> { login(self.keys.port, &self.keys.user, &self.keys.password).await }
-
     fn key(&self, name: &str) -> String { format!("{}:{name}", self.keys.object) }
 }
 
+#[derive(Debug, Clone)]
+struct Login {
+    object: String,
+    port: NonZero<u16>,
+    user: String,
+    password: SecretString,
+}
+
+impl Login {
+    fn new(object: String, port: NonZero<u16>, credential: Credential<'_>) -> Self {
+        let (user, password) = match credential {
+            Credential::Login { user, password } => (user, password),
+            Credential::Key { id, secret } => (id.expose_secret(), secret),
+        };
+        Self { object, port, user: user.to_owned(), password: password.clone() }
+    }
+
+    fn issued(state: &Snapshot, share: String) -> Outcome<Self> {
+        let ServedShare { endpoint, login, .. } = served(state, &share)?;
+        Ok(Self::new(share, endpoint.port, login))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn administrator(state: &Snapshot, beside: &str, object: String) -> Outcome<Self> {
+        let ServedShare { endpoint, administrator, .. } = served(state, beside)?;
+        Ok(Self::new(object, endpoint.port, administrator.ok_or_else(|| format!("the server of {beside} has no administrator"))?))
+    }
+
+    fn asked_by(&self, Self { user, password, .. }: &Self) -> Self { Self { user: user.clone(), password: password.clone(), ..self.clone() } }
+
+    #[cfg(target_os = "linux")]
+    async fn through(self, machine: &Machine) -> Outcome<Self> { Ok(Self { port: machine.forward(self.port).await?, ..self }) }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn served<'state>(state: &'state Snapshot, share: &str) -> Outcome<ServedShare<'state>> { Ok(state.served_share(share).ok_or_else(|| format!("no server is recorded for {share}"))?) }
-
-// --- [ANSWERS]
-
-pub(crate) fn holding(marks: [&str; 3]) -> [Answer; 3] { marks.map(|mark| Answer::Holds(mark.to_owned())) }
-
-// --- [ARCHIVES]
-
-pub(crate) fn bucket_of(store: &ArchiveStore) -> S3Compatible { s3_compatible(ArchiveStore::BUCKET, store.endpoint(), REGION) }
 
 impl Workspace {
     pub(crate) fn repository(&self, store: &ArchiveStore, folder: &str) -> Repository { store.repository(&format!("{}/production/{folder}/", self.backend)) }
 }
 
-// --- [KEYS]
+pub(crate) fn bucket_of(store: &ArchiveStore) -> S3Compatible { s3_compatible(ArchiveStore::BUCKET, store.endpoint(), REGION) }
+
+pub(crate) fn holding(marks: [&str; 3]) -> [Answer; 3] { marks.map(|mark| Answer::Holds(mark.to_owned())) }
 
 pub(crate) async fn login(port: NonZero<u16>, user: &str, password: &SecretString) -> RedisResult<MultiplexedConnection> {
     let credentials = RedisConnectionInfo::default().set_username(user).set_password(password.expose_secret());
@@ -261,3 +248,5 @@ pub(crate) async fn login(port: NonZero<u16>, user: &str, password: &SecretStrin
 }
 
 pub(crate) async fn call<T: FromRedisValue>(session: &MultiplexedConnection, words: impl ToRedisArgs) -> RedisResult<T> { Cmd::new().arg(words).query_async(&mut session.clone()).await }
+
+fn served<'state>(state: &'state Snapshot, share: &str) -> Outcome<ServedShare<'state>> { Ok(state.served_share(share).ok_or_else(|| format!("no server is recorded for {share}"))?) }

@@ -13,7 +13,7 @@ use crate::{Failure, at};
 
 type Expected = fn(&Verdict) -> bool;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const WITHIN: Expected = |verdict| matches!(verdict, Verdict::Within(_));
 const EXCEEDED: Expected = |verdict| matches!(verdict, Verdict::Exceeded(_));
@@ -24,16 +24,17 @@ const BEYOND: u64 = u64::MAX;
 const TIMES: [(u64, u64); 4] = [(100, 900), (119, 80), (141, 14), (BEYOND, 6)];
 const WORKER: Sample = Sample { requests: None, restarts: None };
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 fn failures(periods: impl IntoIterator<Item = (u64, u64)>) -> Sample {
     let periods = periods.into_iter().map(|(requests, failed)| Traffic { outcomes: Outcomes { succeeded: requests.saturating_sub(failed), failed, .. }, ..Traffic::default() });
     Sample { requests: Some(periods.collect()), restarts: Some(0) }
 }
 
 const fn restarted(times: u64) -> Sample { Sample { requests: None, restarts: Some(times) } }
-
 fn twice(sample: Sample) -> [Sample; 2] { [sample.clone(), sample] }
-
 fn latencies<const BUCKETS: usize>(buckets: [(u64, u64); BUCKETS], periods: usize) -> Sample { served(buckets, 0, periods) }
+fn steady(periods: usize) -> Sample { failures(iter::repeat_n((5_000, 50), periods)) }
 
 fn served<const BUCKETS: usize>(buckets: [(u64, u64); BUCKETS], failed: u64, periods: usize) -> Sample {
     let bound = |milliseconds| if milliseconds == BEYOND { Duration::MAX } else { Duration::from_millis(milliseconds) };
@@ -56,16 +57,10 @@ fn halved(sample: Sample, whole: usize) -> Sample {
     Sample { requests, ..sample }
 }
 
-fn steady(periods: usize) -> Sample { failures(iter::repeat_n((5_000, 50), periods)) }
-
 fn share(fraction: f64) -> Result<Share, Failure> { Ok(Share::try_from(fraction)?) }
-
 fn by_errors(limit: f64) -> Result<Limits, Failure> { Ok(Limits { errors: Some(share(limit)?), .. }) }
-
 fn by_latency() -> Result<Limits, Failure> { Ok(Limits { latency: Some(share(0.2)?), .. }) }
-
 fn by_errors_and_latency() -> Result<Limits, Failure> { Ok(Limits { errors: Some(share(0.01)?), ..by_latency()? }) }
-
 fn by_errors_and_restarts() -> Result<Limits, Failure> { Ok(Limits { restarts: Some(2), ..by_errors(0.01)? }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------

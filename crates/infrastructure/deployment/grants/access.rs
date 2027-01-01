@@ -37,6 +37,21 @@ impl GrantList {
     pub(crate) fn into_failures(self) -> Option<DeploymentError> { (!self.unread.is_empty()).then_some(DeploymentError::unresolved("what other backends publish")) }
 }
 
+impl fmt::Display for GrantList {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { environment, lent, borrowed, unread } = self;
+        match lent.as_slice() {
+            [] => writeln!(out, "{environment} lends nothing"),
+            [_, ..] => writeln!(out, "{environment} lends\n{}", lent.iter().format("\n")),
+        }?;
+        match borrowed.as_slice() {
+            [] => writeln!(out, "{environment} borrows nothing"),
+            [_, ..] => writeln!(out, "{environment} borrows\n{}", borrowed.iter().format("\n")),
+        }?;
+        unread.iter().try_for_each(|(environment, reason)| writeln!(out, "What `{environment}` publishes could not be read, so its last known state counts: {reason}"))
+    }
+}
+
 #[skip_serializing_none]
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -49,53 +64,6 @@ pub struct LentObject {
     pub programs: BTreeMap<Address, ProgramUse>,
     #[schemars(with = "Option<String>")]
     pub unused_since: Option<Timestamp>,
-}
-
-#[skip_serializing_none]
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct BorrowedObject {
-    pub program: Address,
-    pub contract: RecordedAddress,
-    pub terms: Option<Terms>,
-    pub usage: Option<ProgramUse>,
-    pub missing: Option<Absence>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum LoginStage {
-    #[display("waits for the next `apply`")]
-    Waiting,
-    #[display("issued")]
-    Issued,
-    #[display("ends with the next `apply`")]
-    Ending,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ProgramUse {
-    pub on: BTreeSet<ComputeTarget>,
-    pub copies: usize,
-    pub is_waiting: bool,
-    pub yields: bool,
-}
-
-impl From<&Use<Backends>> for ProgramUse {
-    fn from(Use { on, demand, holding, yields }: &Use<Backends>) -> Self { Self { on: on.clone(), copies: demand.copies, is_waiting: !holding.is_taken(), yields: *yields } }
-}
-
-impl fmt::Display for ProgramUse {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { on, copies, is_waiting, yields } = self;
-        match copies {
-            0 => write!(out, "keeps it for a rollback")?,
-            copies => write!(out, "{} on {copies} {}", if *is_waiting { "waits for it" } else { "uses it" }, if *copies == 1 { "copy" } else { "copies" })?,
-        }
-        on.iter().take(1).try_for_each(|_| write!(out, " ({})", on.iter().format(", ")))?;
-        if *yields { write!(out, ", and stays only because others use it") } else { Ok(()) }
-    }
 }
 
 impl fmt::Display for LentObject {
@@ -118,6 +86,17 @@ impl fmt::Display for LentObject {
     }
 }
 
+#[skip_serializing_none]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BorrowedObject {
+    pub program: Address,
+    pub contract: RecordedAddress,
+    pub terms: Option<Terms>,
+    pub usage: Option<ProgramUse>,
+    pub missing: Option<Absence>,
+}
+
 impl fmt::Display for BorrowedObject {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { program, contract, terms, usage, missing } = self;
@@ -128,19 +107,40 @@ impl fmt::Display for BorrowedObject {
     }
 }
 
-impl fmt::Display for GrantList {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum LoginStage {
+    #[display("waits for the next `apply`")]
+    Waiting,
+    #[display("issued")]
+    Issued,
+    #[display("ends with the next `apply`")]
+    Ending,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgramUse {
+    pub on: BTreeSet<ComputeTarget>,
+    pub copies: usize,
+    pub is_waiting: bool,
+    pub yields: bool,
+}
+
+impl fmt::Display for ProgramUse {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { environment, lent, borrowed, unread } = self;
-        match lent.as_slice() {
-            [] => writeln!(out, "{environment} lends nothing"),
-            [_, ..] => writeln!(out, "{environment} lends\n{}", lent.iter().format("\n")),
-        }?;
-        match borrowed.as_slice() {
-            [] => writeln!(out, "{environment} borrows nothing"),
-            [_, ..] => writeln!(out, "{environment} borrows\n{}", borrowed.iter().format("\n")),
-        }?;
-        unread.iter().try_for_each(|(environment, reason)| writeln!(out, "What `{environment}` publishes could not be read, so its last known state counts: {reason}"))
+        let Self { on, copies, is_waiting, yields } = self;
+        match copies {
+            0 => write!(out, "keeps it for a rollback")?,
+            copies => write!(out, "{} on {copies} {}", if *is_waiting { "waits for it" } else { "uses it" }, if *copies == 1 { "copy" } else { "copies" })?,
+        }
+        on.iter().take(1).try_for_each(|_| write!(out, " ({})", on.iter().format(", ")))?;
+        if *yields { write!(out, ", and stays only because others use it") } else { Ok(()) }
     }
+}
+
+impl From<&Use<Backends>> for ProgramUse {
+    fn from(Use { on, demand, holding, yields }: &Use<Backends>) -> Self { Self { on: on.clone(), copies: demand.copies, is_waiting: !holding.is_taken(), yields: *yields } }
 }
 
 // --- [REVOCATIONS]
@@ -193,29 +193,6 @@ impl fmt::Display for RevocationReport {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn unread(reading: &Reading<Backends>, of: impl IntoIterator<Item = EnvironmentAddress>) -> impl Iterator<Item = (EnvironmentAddress, DeploymentError)> {
-    of.into_iter().filter_map(|of| match reading.hosts(&of) {
-        Err(exchange::Absence::Unread(failure)) => Some((of, failure.into())),
-        Ok(_) | Err(_) => None,
-    })
-}
-
-impl Grants {
-    fn borrowed(&self, state: &Snapshot) -> Vec<BorrowedObject> {
-        let running = state.imports().into_iter().flat_map(|(program, imports)| imports.keys().map(move |contract| ((program.clone(), contract), (None, BTreeMap::new()))));
-        let waiting = state.waiting.iter().flat_map(|(program, release)| release.imports.iter().map(move |(contract, fields)| ((program.clone(), contract), (Some(fields), release.copies()))));
-        let borrowed = running.chain(waiting).collect::<BTreeMap<_, _>>().into_iter().map(|((program, contract), (fields, on))| {
-            let id = identified(contract);
-            let usage = self.uses().find(|(user, used, _)| **user == program && Some(*used) == id.as_ref()).map(|(.., used)| used.into());
-            let missing = self.absence(&program, contract, fields.into_iter().flatten(), on.into_keys());
-            BorrowedObject { program, contract: contract.clone(), terms: self.contract(contract).map(|offered| offered.terms.clone()), usage, missing }
-        });
-        borrowed.collect()
-    }
-}
-
-// --- [COMMANDS]
 
 impl Operator<'_> {
     pub async fn list_grants(&self) -> Result<GrantList, DeploymentError> {
@@ -311,4 +288,25 @@ impl Operator<'_> {
         };
         Ok((report(outcome, &state), failures))
     }
+}
+
+impl Grants {
+    fn borrowed(&self, state: &Snapshot) -> Vec<BorrowedObject> {
+        let running = state.imports().into_iter().flat_map(|(program, imports)| imports.keys().map(move |contract| ((program.clone(), contract), (None, BTreeMap::new()))));
+        let waiting = state.waiting.iter().flat_map(|(program, release)| release.imports.iter().map(move |(contract, fields)| ((program.clone(), contract), (Some(fields), release.copies()))));
+        let borrowed = running.chain(waiting).collect::<BTreeMap<_, _>>().into_iter().map(|((program, contract), (fields, on))| {
+            let id = identified(contract);
+            let usage = self.uses().find(|(user, used, _)| **user == program && Some(*used) == id.as_ref()).map(|(.., used)| used.into());
+            let missing = self.absence(&program, contract, fields.into_iter().flatten(), on.into_keys());
+            BorrowedObject { program, contract: contract.clone(), terms: self.contract(contract).map(|offered| offered.terms.clone()), usage, missing }
+        });
+        borrowed.collect()
+    }
+}
+
+fn unread(reading: &Reading<Backends>, of: impl IntoIterator<Item = EnvironmentAddress>) -> impl Iterator<Item = (EnvironmentAddress, DeploymentError)> {
+    of.into_iter().filter_map(|of| match reading.hosts(&of) {
+        Err(exchange::Absence::Unread(failure)) => Some((of, failure.into())),
+        Ok(_) | Err(_) => None,
+    })
 }

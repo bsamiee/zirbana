@@ -69,6 +69,91 @@ pub struct Limits {
     pub confidence: Probability = Probability(0.95),
 }
 
+impl Limits {
+    pub fn compare<'sample>(&self, programs: impl IntoIterator<Item = (Option<&'sample Sample>, &'sample Sample)>) -> Verdict {
+        let (unread, programs) = (Sample::default(), programs.into_iter().collect_vec());
+        let programs = if programs.is_empty() { vec![(Some(&unread), &unread)] } else { programs };
+        let limits = self.among(programs.iter().filter(|(_, candidate)| candidate.requests.is_some()).count());
+        let (measures, gaps): (Vec<_>, Vec<_>) = programs.iter().flat_map(|&(stable, candidate)| limits.judge(stable, candidate, identity)).flatten().partition_result();
+        let (exceeded, within): (Vec<_>, Vec<_>) = measures.into_iter().partition_map(|(is_exceeded, measure)| if is_exceeded { Either::Left(measure) } else { Either::Right(measure) });
+        let undecided = NEVec::try_from_vec(gaps).map(Verdict::Inconclusive);
+        NEVec::try_from_vec(exceeded).map(Verdict::Exceeded).or(undecided).unwrap_or(Verdict::Within(within))
+    }
+
+    pub fn needed<'sample>(&self, stable: impl IntoIterator<Item = &'sample Sample>, share: Share) -> Option<u32> {
+        const MOST: u64 = 1 << 20;
+        let served = stable.into_iter().filter(|sample| sample.requests.is_some()).collect_vec();
+        let limits = Self { restarts: None, ..self.among(served.len()) };
+        let is_short = |periods: u64| {
+            let mut judged = served.iter().flat_map(|&sample| limits.judge(Some(sample), sample, |[before, _]| before.continued(periods, share.0))).flatten();
+            judged.any(|judged| !matches!(judged, Ok((false, _))))
+        };
+        let is_awaited = !served.is_empty() && (self.errors.is_some() || self.latency.is_some());
+        let needed = is_awaited.then(|| partition_point(1..MOST, is_short))?;
+        u32::try_from(needed).ok().filter(|_| needed < MOST)
+    }
+
+    fn among(&self, programs: usize) -> Self {
+        let programs = u32::try_from(programs.max(1)).unwrap_or(u32::MAX);
+        Self { confidence: Probability(1.0 - (1.0 - self.confidence.0) / f64::from(programs)), ..*self }
+    }
+
+    fn judge(&self, stable: Option<&Sample>, candidate: &Sample, project: impl Fn([Periods; 2]) -> [Periods; 2]) -> [Option<Result<(bool, Measure), Gap>>; 3] {
+        let [before, after] = [stable, Some(candidate)].map(|sample| sample.filter(|sample| sample.requests.is_some()));
+        let errors = self.errors.zip(after).map(|(limit, after)| {
+            let read = |sample: &Sample| sample.failures().ok_or(Gap::Unread(Signal::Errors));
+            let (before, after) = (before.map(read).transpose()?, read(after)?);
+            let projected = before.map(|before| project([before, after]));
+            self.failures(limit, projected.map(|[before, _]| before), projected.map_or(after, |[_, after]| after))
+        });
+        let has_answered = |before: &&Sample| before.failures().is_none_or(|Periods { all, .. }| all.count <= 0.0 || all.failures < all.count);
+        let latency = self.latency.zip(before.filter(has_answered).zip(after)).map(|(limit, samples)| {
+            let slower = Sample::slower(samples.into()).ok_or(Gap::Unread(Signal::Latency))?;
+            self.slowness(limit, slower.into_iter().map(|(bound, periods)| (bound, project(periods))))
+        });
+        let restarts = self.restarts.map(|limit| {
+            let candidate = candidate.restarts.ok_or(Gap::Unread(Signal::Restarts))?;
+            Ok((candidate > u64::from(limit), Measure::Restarts { candidate, limit }))
+        });
+        [errors, latency, restarts]
+    }
+
+    fn intervals(&self, stable: Option<Periods>, candidate: Periods) -> [Interval<f64>; 2] {
+        let (sides, correlation) = (1 + u8::from(stable.is_some()), stable.unwrap_or(candidate).correlation);
+        let compared = u8::from(self.errors.is_some()) + u8::from(self.latency.is_some() && stable.is_some());
+        let evidence = (f64::from(compared * sides) / (1.0 - self.confidence.0)).ln();
+        [stable.map_or(Interval { low: 0.0, high: 0.0 }, |stable| stable.interval(correlation, evidence)), candidate.interval(correlation, evidence)]
+    }
+
+    fn failures(&self, limit: Share, stable: Option<Periods>, candidate: Periods) -> Result<(bool, Measure), Gap> {
+        let [before, after] = self.intervals(stable, candidate);
+        let is_exceeded = after.exceeds(before, |share| share + limit.0).filter(|_| candidate.all.count > 0.0);
+        Measure::Errors { candidate: after, stable: before, limit }.judged(is_exceeded, Gap::Undecided)
+    }
+
+    fn slowness(&self, limit: Share, slower: impl Iterator<Item = (Duration, [Periods; 2])>) -> Result<(bool, Measure), Gap> {
+        let (left, raised) = (1.0 - self.percentile.0, |latency: Duration| Duration::try_from_secs_f64(latency.as_secs_f64() * (1.0 + limit.0)).unwrap_or(Duration::MAX));
+        let hides = |Interval { low, high }: Interval<Duration>| raised(low) < high && high.saturating_sub(low) > Duration::from_millis(1);
+        let shares = slower.map(|(bound, [stable, candidate])| {
+            let [before, after] = self.intervals(Some(stable), candidate);
+            ((bound, before), (bound, after))
+        });
+        let buckets = <[Vec<_>; 2]>::from(shares.unzip()).map(|shares| {
+            let bucket = |end: fn(Interval<f64>) -> f64| {
+                let edges = chain!([(Duration::ZERO, 1.0)], shares.iter().map(|&(bound, share)| (bound, end(share))), [(Duration::MAX, 0.0)]);
+                let ((low, above), (high, below)) = edges.tuple_windows::<(_, _)>().find(|&(_, (_, below))| below <= left).unwrap_or(((Duration::ZERO, 1.0), (Duration::MAX, 0.0)));
+                let seconds = ((above - left) / (above - below)).mul_add(high.saturating_sub(low).as_secs_f64(), low.as_secs_f64());
+                (Interval { low, high }, Duration::try_from_secs_f64(seconds).unwrap_or(high))
+            };
+            [bucket(|share| share.low), bucket(|share| share.high)]
+        });
+        let [before, after] = buckets.map(|[(first, fastest), (last, slowest)]| Interval { low: if hides(first) { first.low } else { fastest }, high: if hides(last) { last.high } else { slowest } });
+        let is_coarse = buckets.iter().all(|[(first, _), (last, _)]| first == last) && buckets.iter().any(|&[(bucket, _), _]| hides(bucket));
+        let measure = Measure::Latency { percentile: self.percentile, candidate: after, stable: before, limit };
+        measure.judged(after.exceeds(before, raised), if is_coarse { Gap::Coarse } else { Gap::Undecided })
+    }
+}
+
 // --- [SAMPLES]
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -103,8 +188,6 @@ impl Sample {
         known.map(|(bound, trials)| Some((latency(bound), trials.try_map(|trials| Periods::new(&trials))?))).collect()
     }
 }
-
-// --- [TRIALS]
 
 #[derive(Clone, Copy, Default)]
 struct Trials {
@@ -265,91 +348,6 @@ impl fmt::Display for Verdict {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Limits {
-    pub fn compare<'sample>(&self, programs: impl IntoIterator<Item = (Option<&'sample Sample>, &'sample Sample)>) -> Verdict {
-        let (unread, programs) = (Sample::default(), programs.into_iter().collect_vec());
-        let programs = if programs.is_empty() { vec![(Some(&unread), &unread)] } else { programs };
-        let limits = self.among(programs.iter().filter(|(_, candidate)| candidate.requests.is_some()).count());
-        let (measures, gaps): (Vec<_>, Vec<_>) = programs.iter().flat_map(|&(stable, candidate)| limits.judge(stable, candidate, identity)).flatten().partition_result();
-        let (exceeded, within): (Vec<_>, Vec<_>) = measures.into_iter().partition_map(|(is_exceeded, measure)| if is_exceeded { Either::Left(measure) } else { Either::Right(measure) });
-        let undecided = NEVec::try_from_vec(gaps).map(Verdict::Inconclusive);
-        NEVec::try_from_vec(exceeded).map(Verdict::Exceeded).or(undecided).unwrap_or(Verdict::Within(within))
-    }
-
-    pub fn needed<'sample>(&self, stable: impl IntoIterator<Item = &'sample Sample>, share: Share) -> Option<u32> {
-        const MOST: u64 = 1 << 20;
-        let served = stable.into_iter().filter(|sample| sample.requests.is_some()).collect_vec();
-        let limits = Self { restarts: None, ..self.among(served.len()) };
-        let is_short = |periods: u64| {
-            let mut judged = served.iter().flat_map(|&sample| limits.judge(Some(sample), sample, |[before, _]| before.continued(periods, share.0))).flatten();
-            judged.any(|judged| !matches!(judged, Ok((false, _))))
-        };
-        let is_awaited = !served.is_empty() && (self.errors.is_some() || self.latency.is_some());
-        let needed = is_awaited.then(|| partition_point(1..MOST, is_short))?;
-        u32::try_from(needed).ok().filter(|_| needed < MOST)
-    }
-
-    fn among(&self, programs: usize) -> Self {
-        let programs = u32::try_from(programs.max(1)).unwrap_or(u32::MAX);
-        Self { confidence: Probability(1.0 - (1.0 - self.confidence.0) / f64::from(programs)), ..*self }
-    }
-
-    fn judge(&self, stable: Option<&Sample>, candidate: &Sample, project: impl Fn([Periods; 2]) -> [Periods; 2]) -> [Option<Result<(bool, Measure), Gap>>; 3] {
-        let [before, after] = [stable, Some(candidate)].map(|sample| sample.filter(|sample| sample.requests.is_some()));
-        let errors = self.errors.zip(after).map(|(limit, after)| {
-            let read = |sample: &Sample| sample.failures().ok_or(Gap::Unread(Signal::Errors));
-            let (before, after) = (before.map(read).transpose()?, read(after)?);
-            let projected = before.map(|before| project([before, after]));
-            self.failures(limit, projected.map(|[before, _]| before), projected.map_or(after, |[_, after]| after))
-        });
-        let has_answered = |before: &&Sample| before.failures().is_none_or(|Periods { all, .. }| all.count <= 0.0 || all.failures < all.count);
-        let latency = self.latency.zip(before.filter(has_answered).zip(after)).map(|(limit, samples)| {
-            let slower = Sample::slower(samples.into()).ok_or(Gap::Unread(Signal::Latency))?;
-            self.slowness(limit, slower.into_iter().map(|(bound, periods)| (bound, project(periods))))
-        });
-        let restarts = self.restarts.map(|limit| {
-            let candidate = candidate.restarts.ok_or(Gap::Unread(Signal::Restarts))?;
-            Ok((candidate > u64::from(limit), Measure::Restarts { candidate, limit }))
-        });
-        [errors, latency, restarts]
-    }
-
-    fn intervals(&self, stable: Option<Periods>, candidate: Periods) -> [Interval<f64>; 2] {
-        let (sides, correlation) = (1 + u8::from(stable.is_some()), stable.unwrap_or(candidate).correlation);
-        let compared = u8::from(self.errors.is_some()) + u8::from(self.latency.is_some() && stable.is_some());
-        let evidence = (f64::from(compared * sides) / (1.0 - self.confidence.0)).ln();
-        [stable.map_or(Interval { low: 0.0, high: 0.0 }, |stable| stable.interval(correlation, evidence)), candidate.interval(correlation, evidence)]
-    }
-
-    fn failures(&self, limit: Share, stable: Option<Periods>, candidate: Periods) -> Result<(bool, Measure), Gap> {
-        let [before, after] = self.intervals(stable, candidate);
-        let is_exceeded = after.exceeds(before, |share| share + limit.0).filter(|_| candidate.all.count > 0.0);
-        Measure::Errors { candidate: after, stable: before, limit }.judged(is_exceeded, Gap::Undecided)
-    }
-
-    fn slowness(&self, limit: Share, slower: impl Iterator<Item = (Duration, [Periods; 2])>) -> Result<(bool, Measure), Gap> {
-        let (left, raised) = (1.0 - self.percentile.0, |latency: Duration| Duration::try_from_secs_f64(latency.as_secs_f64() * (1.0 + limit.0)).unwrap_or(Duration::MAX));
-        let hides = |Interval { low, high }: Interval<Duration>| raised(low) < high && high.saturating_sub(low) > Duration::from_millis(1);
-        let shares = slower.map(|(bound, [stable, candidate])| {
-            let [before, after] = self.intervals(Some(stable), candidate);
-            ((bound, before), (bound, after))
-        });
-        let buckets = <[Vec<_>; 2]>::from(shares.unzip()).map(|shares| {
-            let bucket = |end: fn(Interval<f64>) -> f64| {
-                let edges = chain!([(Duration::ZERO, 1.0)], shares.iter().map(|&(bound, share)| (bound, end(share))), [(Duration::MAX, 0.0)]);
-                let ((low, above), (high, below)) = edges.tuple_windows::<(_, _)>().find(|&(_, (_, below))| below <= left).unwrap_or(((Duration::ZERO, 1.0), (Duration::MAX, 0.0)));
-                let seconds = ((above - left) / (above - below)).mul_add(high.saturating_sub(low).as_secs_f64(), low.as_secs_f64());
-                (Interval { low, high }, Duration::try_from_secs_f64(seconds).unwrap_or(high))
-            };
-            [bucket(|share| share.low), bucket(|share| share.high)]
-        });
-        let [before, after] = buckets.map(|[(first, fastest), (last, slowest)]| Interval { low: if hides(first) { first.low } else { fastest }, high: if hides(last) { last.high } else { slowest } });
-        let is_coarse = buckets.iter().all(|[(first, _), (last, _)]| first == last) && buckets.iter().any(|&[(bucket, _), _]| hides(bucket));
-        let measure = Measure::Latency { percentile: self.percentile, candidate: after, stable: before, limit };
-        measure.judged(after.exceeds(before, raised), if is_coarse { Gap::Coarse } else { Gap::Undecided })
-    }
-}
-
 fn partition_point(Range { start, end }: Range<u64>, precedes: impl Fn(u64) -> bool + Copy) -> u64 {
     let middle = u64::midpoint(start, end);
     match start < end {
@@ -360,7 +358,6 @@ fn partition_point(Range { start, end }: Range<u64>, precedes: impl Fn(u64) -> b
 }
 
 fn percent(share: f64) -> String { format!("{}%", (share * 1.0e4).round() / 1.0e2) }
-
 fn rounded(latency: Duration) -> String { format!("{latency:.1?}") }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

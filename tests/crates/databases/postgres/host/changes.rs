@@ -88,12 +88,6 @@ const OBJECTS: &[(&[&str], &str, &[&str])] = &[
     (&["remark_on_key"], "COMMENT ON @", &["CONSTRAINT key ON orders IS '1'", "INDEX key IS '2'"]),
 ];
 
-const FILLED: &str = "DO $$ DECLARE filling text; BEGIN
-    FOR filling IN SELECT format('INSERT INTO %s (%s) VALUES (%s)', oid::regclass, string_agg(quote_ident(attname), ', '), string_agg('''1''', ', '))
-        FROM pg_class JOIN pg_attribute ON attrelid = oid AND attnum > 0 AND NOT attisdropped AND attgenerated = ''
-        WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' GROUP BY oid ORDER BY oid
-    LOOP EXECUTE filling; END LOOP; END $$";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -116,24 +110,7 @@ impl Pair {
     }
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn schema(objects: &[Option<(&str, &str)>]) -> String {
-    let names = OBJECTS.iter().flat_map(|&(names, ..)| names).copied().collect::<BTreeSet<_>>();
-    let mut held = BTreeSet::<&str>::new();
-    let stated = iter::zip(OBJECTS, objects).filter_map(|((_, shape, _), object)| {
-        let (name, form) = (*object)?;
-        let statement = shape.replace('@', form);
-        let has_its_needs = statement.split(|letter: char| !letter.is_alphanumeric() && letter != '_').all(|word| !names.contains(word) || held.contains(word));
-        (has_its_needs && held.insert(name)).then(|| statement.replace('$', name))
-    });
-    stated.format(";\n").to_string()
-}
-
-async fn holding(server: &SharedServer, sql: &str) -> Result<Database, sqlx::Error> {
-    let database = server.database("schema").await?;
-    database.execute(sql).await.map(|()| database)
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn values(database: &Database) -> Result<BTreeSet<(String, Option<String>)>, sqlx::Error> {
     const VALUES: &str = "SELECT format('public.%s.%s', relname, key), value
@@ -174,12 +151,36 @@ async fn converge(live: &Database, second: &str, stop: Option<Index>) -> Result<
     }
 }
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn schema(objects: &[Option<(&str, &str)>]) -> String {
+    let names = OBJECTS.iter().flat_map(|&(names, ..)| names).copied().collect::<BTreeSet<_>>();
+    let mut held = BTreeSet::<&str>::new();
+    let stated = iter::zip(OBJECTS, objects).filter_map(|((_, shape, _), object)| {
+        let (name, form) = (*object)?;
+        let statement = shape.replace('@', form);
+        let has_its_needs = statement.split(|letter: char| !letter.is_alphanumeric() && letter != '_').all(|word| !names.contains(word) || held.contains(word));
+        (has_its_needs && held.insert(name)).then(|| statement.replace('$', name))
+    });
+    stated.format(";\n").to_string()
+}
+
+async fn holding(server: &SharedServer, sql: &str) -> Result<Database, sqlx::Error> {
+    let database = server.database("schema").await?;
+    database.execute(sql).await.map(|()| database)
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [RESULTS]
 
 #[test]
 fn a_change_ends_as_the_second_schema_alone_and_keeps_all_it_does_not_name_also_where_it_was_stopped() -> Result<(), Box<dyn Error>> {
+    const FILLED: &str = "DO $$ DECLARE filling text; BEGIN
+    FOR filling IN SELECT format('INSERT INTO %s (%s) VALUES (%s)', oid::regclass, string_agg(quote_ident(attname), ', '), string_agg('''1''', ', '))
+        FROM pg_class JOIN pg_attribute ON attrelid = oid AND attnum > 0 AND NOT attisdropped AND attgenerated = ''
+        WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' GROUP BY oid ORDER BY oid
+    LOOP EXECUTE filling; END LOOP; END $$";
     let runtime = Builder::new_current_thread().enable_all().build()?;
     let _context = runtime.enter();
     let server = SharedServer::of_this_run()?;

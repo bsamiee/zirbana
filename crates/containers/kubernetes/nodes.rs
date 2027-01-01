@@ -143,9 +143,7 @@ pub struct Drain {
 
 impl Cluster {
     pub async fn nodes(&self) -> Result<Vec<Node>, KubernetesError> { Ok(self.members().list(&ListParams::default()).await?.items.into_iter().map(Node::from).collect()) }
-
     pub async fn node(&self, name: &str) -> Result<Option<Node>, KubernetesError> { Ok(self.members().get_opt(name).await?.map(Node::from)) }
-
     pub async fn remove_node(&self, name: &str, uid: &str) -> Result<(), KubernetesError> { delete(&self.members(), name, uid).await }
 
     fn members(&self) -> Api<v1::Node> { Api::all(self.api().clone()) }
@@ -155,7 +153,6 @@ impl Cluster {
 
 impl Cluster {
     pub async fn cordon(&self, node: &str) -> Result<(), KubernetesError> { Ok(self.members().cordon(node).await.map(drop)?) }
-
     pub async fn uncordon(&self, node: &str) -> Result<(), KubernetesError> { Ok(self.members().uncordon(node).await.map(drop)?) }
 
     pub async fn take_out_of_service(&self, node: &str) -> Result<(), KubernetesError> {

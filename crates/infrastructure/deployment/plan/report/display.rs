@@ -23,7 +23,7 @@ use crate::plan::{Origin, Provenance, VersionChange};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [PLAN]
+// --- [ENVIRONMENT]
 
 impl fmt::Display for Plan {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -74,60 +74,6 @@ impl fmt::Display for Plan {
         self.routes.iter().try_for_each(|route| writeln!(out, "{route}"))?;
         let inventory = format!("{}{}", self.images.iter().format_with("", |image, line| line(&format_args!("image {image}\n"))), self.inventory);
         Some(inventory).filter(|inventory| !inventory.is_empty()).map_or(Ok(()), |inventory| write!(out, "Inventory\n{inventory}"))
-    }
-}
-
-impl fmt::Display for Volume {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { id, on, storage } = self;
-        let on = (!on.is_empty()).then(|| on.iter().format(", "));
-        writeln!(out, "{id}{}{}", prefixed(" on ", storage.as_ref()), prefixed(" at ", on))
-    }
-}
-
-impl fmt::Display for Archiving {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { backup, coverage: Coverage { archived, excluded } } = self;
-        backup.iter().try_for_each(|backup| writeln!(out, "Archive bucket {}", backup.store.name()))?;
-        match (backup.as_ref().map(|backup| backup.schedule), archived.is_empty()) {
-            (Some(Some(policy)), false) => writeln!(out, "Archives every {} within {}, with a retention period of {}, of", policy.every, policy.limit(), policy.keep)?,
-            (Some(None), false) => writeln!(out, "No automatic archive schedule for")?,
-            (None, false) => writeln!(out, "No archive destination for")?,
-            (Some(None), true) => writeln!(out, "No data on a machine to archive")?,
-            (Some(Some(_)) | None, true) => (),
-        }
-        archived.iter().try_for_each(|data| writeln!(out, "  {data}"))?;
-        excluded.iter().try_for_each(|share| writeln!(out, "Outside archive coverage, {share}"))?;
-        let Some(backup) = backup else { return Ok(()) };
-        backup.lock.iter().try_for_each(|period| writeln!(out, "Lock each archive for {period}"))?;
-        let keeps_all = backup.schedule.is_some() && backup.deletion.is_none();
-        keeps_all.then(|| writeln!(out, "Nothing deletes earlier archives and unfinished uploads until `deletion` states a credential of its own")).transpose().map(drop)
-    }
-}
-
-// --- [WORKLOADS]
-
-fn limits(memory: Option<Size>, cpus: Option<impl fmt::Display>) -> impl fmt::Display {
-    fmt::from_fn(move |out| write!(out, "{}{}", prefixed(", memory ", memory.map(|size| bytesize::ByteSize(size.0.get()))), prefixed(", cpus ", cpus.as_ref())))
-}
-
-fn timing(schedule: Option<&Schedule>, timeout: Option<Duration>) -> impl fmt::Display {
-    fmt::from_fn(move |out| {
-        schedule.iter().try_for_each(|Schedule { cron, missed, overlap }| {
-            write!(out, " on schedule {cron}, missed ")?;
-            missed.serialize(&mut *out)?;
-            out.write_str(", overlap ")?;
-            overlap.serialize(&mut *out)
-        })?;
-        write!(out, "{}", prefixed(", timeout ", timeout))
-    })
-}
-
-impl fmt::Display for ObservedContainer {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = [self.status.map(|status| status.to_string()), self.health.map(|health| format!("health {health}")), self.exit_code.map(|code| format!("exit {code}"))];
-        writeln!(out, " {}", state.iter().flatten().format(", "))?;
-        self.ports.iter().try_for_each(|(port, bindings)| writeln!(out, "    {port} at {}", bindings.iter().format(", ")))
     }
 }
 
@@ -183,6 +129,36 @@ impl Plan {
     }
 }
 
+impl fmt::Display for Volume {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { id, on, storage } = self;
+        let on = (!on.is_empty()).then(|| on.iter().format(", "));
+        writeln!(out, "{id}{}{}", prefixed(" on ", storage.as_ref()), prefixed(" at ", on))
+    }
+}
+
+impl fmt::Display for Archiving {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { backup, coverage: Coverage { archived, excluded } } = self;
+        backup.iter().try_for_each(|backup| writeln!(out, "Archive bucket {}", backup.store.name()))?;
+        match (backup.as_ref().map(|backup| backup.schedule), archived.is_empty()) {
+            (Some(Some(policy)), false) => writeln!(out, "Archives every {} within {}, with a retention period of {}, of", policy.every, policy.limit(), policy.keep)?,
+            (Some(None), false) => writeln!(out, "No automatic archive schedule for")?,
+            (None, false) => writeln!(out, "No archive destination for")?,
+            (Some(None), true) => writeln!(out, "No data on a machine to archive")?,
+            (Some(Some(_)) | None, true) => (),
+        }
+        archived.iter().try_for_each(|data| writeln!(out, "  {data}"))?;
+        excluded.iter().try_for_each(|share| writeln!(out, "Outside archive coverage, {share}"))?;
+        let Some(backup) = backup else { return Ok(()) };
+        backup.lock.iter().try_for_each(|period| writeln!(out, "Lock each archive for {period}"))?;
+        let keeps_all = backup.schedule.is_some() && backup.deletion.is_none();
+        keeps_all.then(|| writeln!(out, "Nothing deletes earlier archives and unfinished uploads until `deletion` states a credential of its own")).transpose().map(drop)
+    }
+}
+
+// --- [WORKLOADS]
+
 impl fmt::Display for AppImage {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -220,6 +196,14 @@ impl fmt::Display for Process {
     }
 }
 
+impl fmt::Display for ObservedContainer {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = [self.status.map(|status| status.to_string()), self.health.map(|health| format!("health {health}")), self.exit_code.map(|code| format!("exit {code}"))];
+        writeln!(out, " {}", state.iter().flatten().format(", "))?;
+        self.ports.iter().try_for_each(|(port, bindings)| writeln!(out, "    {port} at {}", bindings.iter().format(", ")))
+    }
+}
+
 impl fmt::Display for Service {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { instance: Instance { category, shares, hosting, memory, cpus, volume, .. }, major, bridge, proxy, ready, roles } = self;
@@ -239,4 +223,20 @@ impl fmt::Display for Service {
             write!(out, "  {} {} {}{}\n{}", share.owner, if share.is_read() { "reads" } else { "owns" }, share.object(), roles.unwrap_or_default(), share.kind)
         })
     }
+}
+
+fn limits(memory: Option<Size>, cpus: Option<impl fmt::Display>) -> impl fmt::Display {
+    fmt::from_fn(move |out| write!(out, "{}{}", prefixed(", memory ", memory.map(|size| bytesize::ByteSize(size.0.get()))), prefixed(", cpus ", cpus.as_ref())))
+}
+
+fn timing(schedule: Option<&Schedule>, timeout: Option<Duration>) -> impl fmt::Display {
+    fmt::from_fn(move |out| {
+        schedule.iter().try_for_each(|Schedule { cron, missed, overlap }| {
+            write!(out, " on schedule {cron}, missed ")?;
+            missed.serialize(&mut *out)?;
+            out.write_str(", overlap ")?;
+            overlap.serialize(&mut *out)
+        })?;
+        write!(out, "{}", prefixed(", timeout ", timeout))
+    })
 }

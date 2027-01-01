@@ -16,11 +16,8 @@ use crate::{Failure, Fleet, copies, in_cluster, office, on, production, program,
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn outside() -> Cluster { cluster("main", kubernetes()) }
-
 fn installed<const COUNT: usize>(members: [&str; COUNT]) -> Cluster { cluster("main", k3s("v1.37.4+k3s1", members.map(server))) }
-
 fn files() -> Volume { volume("files").size("1 GiB") }
-
 fn stored() -> Address { Address::from(&literal!(Id<Volume>, "files")) }
 
 // --- [TESTS] ---------------------------------------------------------------------------

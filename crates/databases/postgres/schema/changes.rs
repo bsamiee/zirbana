@@ -21,6 +21,8 @@ mod steps;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+type Objects = BTreeMap<Id, Object>;
+
 // --- [CHANGES]
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
@@ -35,9 +37,7 @@ pub struct Changes {
 
 impl Changes {
     pub const fn is_empty(&self) -> bool { self.steps.is_empty() }
-
     pub fn statements(&self) -> impl Iterator<Item = &String> { self.steps.iter().flat_map(|step| &step.statements) }
-
     pub fn unapproved(&self, allowed: &BTreeSet<Hazard>) -> Option<NEVec<Hazard>> { NEVec::try_from_vec(self.hazards.difference(allowed).cloned().collect()) }
 }
 
@@ -117,9 +117,9 @@ pub enum Disposition {
 }
 
 impl Disposition {
-    const fn is_kept(&self) -> bool { !matches!(self, Self::Relaxed | Self::Dropped) }
-
     pub(super) const fn hazard(&self) -> Option<&Hazard> { if let Self::Deferred { hazard, .. } = self { hazard.as_ref() } else { None } }
+
+    const fn is_kept(&self) -> bool { !matches!(self, Self::Relaxed | Self::Dropped) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -137,8 +137,6 @@ pub enum Conflict {
     #[error("keeps what the declared schema cannot live with: {}", _0.iter().format(", "))]
     Obstructed(NEVec<Obstacle>),
 }
-
-type Objects = BTreeMap<Id, Object>;
 
 // --- [LIVE_SCHEMA]
 
@@ -240,10 +238,6 @@ impl Catalog {
     pub(crate) fn creation(&self) -> Result<Vec<String>, Conflict> { Ok(Self::default().changes(self, &Retention { .. })?.statements().cloned().collect()) }
 }
 
-fn dependents<'schema>(objects: impl Iterator<Item = (&'schema Id, &'schema Object)>) -> HashMap<&'schema Id, Vec<&'schema Id>> {
-    objects.flat_map(|(id, object)| object.requirements().map(move |need| (need, id))).into_group_map()
-}
-
 pub(super) fn reach<Node: Copy + Ord, Next: IntoIterator<Item = Node>>(starts: impl IntoIterator<Item = Node>, next: impl Fn(Node) -> Next) -> BTreeSet<Node> {
     let mut reached = BTreeSet::new();
     let mut pending = starts.into_iter().collect::<Vec<_>>();
@@ -253,4 +247,8 @@ pub(super) fn reach<Node: Copy + Ord, Next: IntoIterator<Item = Node>>(starts: i
         }
     }
     reached
+}
+
+fn dependents<'schema>(objects: impl Iterator<Item = (&'schema Id, &'schema Object)>) -> HashMap<&'schema Id, Vec<&'schema Id>> {
+    objects.flat_map(|(id, object)| object.requirements().map(move |need| (need, id))).into_group_map()
 }

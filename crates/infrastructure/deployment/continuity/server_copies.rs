@@ -46,8 +46,6 @@ pub(super) const LONGEST: Duration = Duration::from_hours(24);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [REPORT]
-
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RemovedCopy {
@@ -65,8 +63,6 @@ impl fmt::Display for RemovedCopy {
         copying.recoverable.iter().try_for_each(|window| write!(out, ", and its supplier can bring it back for {window:#}"))
     }
 }
-
-// --- [COPIES]
 
 pub(super) struct CopiedServer<'run> {
     pub(super) order: &'run ServerCopy,
@@ -171,6 +167,16 @@ impl<'run> Copier<'run> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Operator<'_> {
+    pub(crate) async fn settle_server_copies(&self) -> Result<(), DeploymentError> {
+        let state = self.state().await?;
+        let left = state.unfinished_copies().filter(|address| matches!(address.segments(), [Segment::Operation, ..]));
+        let settling = stream::iter(left).then(async |address| {
+            let command = format!("remove the copy of {}", address.subject());
+            self.claimed(Scope::write([&address]), command, async |claimed| Copier::new(claimed).settle(&address).await).await
+        });
+        DeploymentError::collected(settling.collect::<Vec<_>>().await)
+    }
+
     pub(super) async fn sanitize_server_copy(&self, state: &Snapshot, databases: &[ArchiveSource], archiver: &Archiver) -> Result<CreatedArchives, DeploymentError> {
         let Some(server) = databases.first().and_then(|database| database.data.server(state)) else { return Ok(CreatedArchives::default()) };
         let (server, address, sanitized) = (&server, &server.operation(), OnceLock::new());
@@ -214,16 +220,6 @@ impl Operator<'_> {
             (Err(failure), Some(made)) => Ok(made.beside(CreatedArchives { failures: vec![failure], ..CreatedArchives::default() })),
             (Err(failure), None) => Err(failure),
         }
-    }
-
-    pub(crate) async fn settle_server_copies(&self) -> Result<(), DeploymentError> {
-        let state = self.state().await?;
-        let left = state.unfinished_copies().filter(|address| matches!(address.segments(), [Segment::Operation, ..]));
-        let settling = stream::iter(left).then(async |address| {
-            let command = format!("remove the copy of {}", address.subject());
-            self.claimed(Scope::write([&address]), command, async |claimed| Copier::new(claimed).settle(&address).await).await
-        });
-        DeploymentError::collected(settling.collect::<Vec<_>>().await)
     }
 
     async fn ordered_copy(&self, state: &Snapshot, server: &Address) -> Result<ServerCopy, DeploymentError> {

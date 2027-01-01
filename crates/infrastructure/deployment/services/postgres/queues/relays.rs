@@ -42,29 +42,6 @@ use crate::state::work::steps::StepKind;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize, Serialize)]
-struct Access {
-    database: Database,
-    host: Host<String>,
-    port: NonZero<u16>,
-    tls: Tls,
-    login: PasswordLogin,
-}
-
-impl Access {
-    fn new(database: &Database, record: &Record, DatabaseEndpoint { host, port, tls, pool: _ }: DatabaseEndpoint) -> Result<Self, DeploymentError> {
-        let mover = record.instances.get(&database.instance).and_then(|held| held.login(&engine_role(&database.name, EngineRole::Mover)));
-        let login = mover.cloned().ok_or_else(|| PlanError::unissued(Segment::Instance(database.instance.0.clone()).into(), IssuedValue::Login))?;
-        Ok(Self { database: database.clone(), host, port, tls, login })
-    }
-
-    fn options(&self) -> Result<PgConnectOptions, DeploymentError> {
-        let Self { database, host, port, tls, login: PasswordLogin { user, password } } = self;
-        let options = Connection { host, port: *port, tls, user, password, database: &database.name, .. }.maintenance_options(LOCK_TIMEOUT)?;
-        Ok(options.options([("role", engine_role(&database.name, EngineRole::Mover))]))
-    }
-}
-
-#[derive(Deserialize, Serialize)]
 pub(crate) struct Relay {
     sources: BTreeSet<Database>,
     logins: Vec<Access>,
@@ -93,7 +70,15 @@ impl Relay {
     }
 }
 
-// --- [HOSTS]
+impl Duty for Relay {
+    const NAME: &'static str = HostDuty::OutboxRelay.into_str();
+
+    async fn perform(self, run: &Run, _: &mut Output<'_>) -> Result<(), DeploymentError> {
+        let relays = self.start()?;
+        let result = run.serve(async || pending().await).await;
+        finish(relays, result).await
+    }
+}
 
 pub(crate) struct RelayHost<'run> {
     pub(crate) exchange: &'run MessageExchange,
@@ -159,9 +144,7 @@ impl<'run> RelayHost<'run> {
     }
 
     fn holds(&self, server: &Name) -> bool { self.connectivity.state.writes_on(server, Some(self.machine.name())) }
-
     fn declared(&self, server: &Name) -> Option<&'run Instance<Hosting>> { self.connectivity.placement.resources.instances.iter().find(|instance| instance.name() == server) }
-
     fn is_hosted(&self, server: &Name) -> bool { self.connectivity.state.is_hosted(server) || self.declared(server).is_some_and(|instance| instance.hosting.provider().is_some()) }
 
     fn passes_on(&self, database: &Database) -> bool {
@@ -200,13 +183,26 @@ impl<'run> RelayHost<'run> {
     }
 }
 
-impl Duty for Relay {
-    const NAME: &'static str = HostDuty::OutboxRelay.into_str();
+#[derive(Deserialize, Serialize)]
+struct Access {
+    database: Database,
+    host: Host<String>,
+    port: NonZero<u16>,
+    tls: Tls,
+    login: PasswordLogin,
+}
 
-    async fn perform(self, run: &Run, _: &mut Output<'_>) -> Result<(), DeploymentError> {
-        let relays = self.start()?;
-        let result = run.serve(async || pending().await).await;
-        finish(relays, result).await
+impl Access {
+    fn new(database: &Database, record: &Record, DatabaseEndpoint { host, port, tls, pool: _ }: DatabaseEndpoint) -> Result<Self, DeploymentError> {
+        let mover = record.instances.get(&database.instance).and_then(|held| held.login(&engine_role(&database.name, EngineRole::Mover)));
+        let login = mover.cloned().ok_or_else(|| PlanError::unissued(Segment::Instance(database.instance.0.clone()).into(), IssuedValue::Login))?;
+        Ok(Self { database: database.clone(), host, port, tls, login })
+    }
+
+    fn options(&self) -> Result<PgConnectOptions, DeploymentError> {
+        let Self { database, host, port, tls, login: PasswordLogin { user, password } } = self;
+        let options = Connection { host, port: *port, tls, user, password, database: &database.name, .. }.maintenance_options(LOCK_TIMEOUT)?;
+        Ok(options.options([("role", engine_role(&database.name, EngineRole::Mover))]))
     }
 }
 
@@ -216,10 +212,10 @@ pub(crate) fn loopback(record: &Record, server: &Name, machine: Option<&Name>) -
     Ok(record.member(server, machine).map_err(|_| unissued(record, server))?.loopback()?.into())
 }
 
-fn unissued(record: &Record, server: &Name) -> DeploymentError { PlanError::unissued(record.address(server), IssuedValue::Endpoint).into() }
-
 pub(crate) async fn finish<T>(relays: Vec<OutboxRelay>, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let left = join_all(relays.into_iter().map(OutboxRelay::close)).await.into_iter().flatten();
     let failures = left.filter(|(_, source)| !matches!(source, JobsError::UnknownDestination { .. })).map(|(database, source)| failed(&database, source));
     DeploymentError::cleaned(result, DeploymentError::all(failures))
 }
+
+fn unissued(record: &Record, server: &Name) -> DeploymentError { PlanError::unissued(record.address(server), IssuedValue::Endpoint).into() }

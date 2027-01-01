@@ -12,11 +12,13 @@ use zirbana_terminal::process::{ExitStatus, is_closed};
 
 use super::server;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const LENGTH: usize = 1 << 22;
 const LOOPBACK: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn exchange(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), byte: u8) -> io::Result<Vec<u8>> {
     let (mut read, mut write) = split(stream);

@@ -2,9 +2,10 @@ use core::{error::Error, time::Duration};
 
 use futures::FutureExt;
 use proptest::collection::vec;
+use proptest::option;
 use proptest::prelude::{Strategy, prop_assert_eq};
+use proptest::property_test;
 use proptest::sample::select;
-use proptest::{option, property_test};
 use rstest::rstest;
 use tokio::time::sleep;
 use zirbana_accounts::{Guarantees, Idempotency, Ownership};
@@ -42,6 +43,20 @@ struct Attempt {
     interruption: Option<((Fault, Option<Signal>), usize)>,
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn is_in_order(commands: &[Command]) -> bool {
+    const FORWARD: [Command; 5] = [Command::Ordering, Command::Reviewing, Command::Stopping, Command::Switching, Command::Removing];
+    commands.split_inclusive(|command| *command == Command::Restoring).all(|attempt| {
+        let mut passed = attempt.to_vec();
+        passed.dedup();
+        match passed.as_slice() {
+            [forward @ .., Command::Restoring] => FORWARD[..3].starts_with(forward),
+            forward => FORWARD.starts_with(forward),
+        }
+    })
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn declared(size: u32) -> Work { [Call::Clear, CREATE, Call::Resize(size)].into() }
@@ -62,18 +77,6 @@ fn attempts() -> impl Strategy<Value = Attempt> {
     ];
     let interruptions = option::of((select(INTERRUPTIONS.to_vec()), 0_usize..50));
     (select(works), vec(select(answers), 0..6), interruptions).prop_map(|(work, answers, interruption)| Attempt { work, answers, interruption })
-}
-
-fn is_in_order(commands: &[Command]) -> bool {
-    const FORWARD: [Command; 5] = [Command::Ordering, Command::Reviewing, Command::Stopping, Command::Switching, Command::Removing];
-    commands.split_inclusive(|command| *command == Command::Restoring).all(|attempt| {
-        let mut passed = attempt.to_vec();
-        passed.dedup();
-        match passed.as_slice() {
-            [forward @ .., Command::Restoring] => FORWARD[..3].starts_with(forward),
-            forward => FORWARD.starts_with(forward),
-        }
-    })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

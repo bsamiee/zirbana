@@ -13,6 +13,9 @@
 
 # --- [GENERATED] ------------------------------------------------------------------------
 
+crates/definition/declarations/*.rs linguist-generated=true
+crates/definition/declarations/declaration.rs -linguist-generated
+crates/definition/declarations/evaluation.rs -linguist-generated
 crates/definition/resources/connections.rs linguist-generated=true
 sdks/dotnet/Zirbana/Connections.g.cs linguist-generated=true
 sdks/dotnet/Zirbana.Engine/Operations.g.cs linguist-generated=true

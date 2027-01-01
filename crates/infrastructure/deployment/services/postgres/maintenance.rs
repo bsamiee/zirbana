@@ -25,22 +25,6 @@ use crate::state::record::Engine;
 use crate::state::work::continuity::Database;
 use crate::state::work::databases::{Maintenance, Share};
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-impl Maintenance {
-    fn new(at: Timestamp, partitions: impl IntoIterator<Item = Partitioning>, unresolved: &[Option<String>]) -> Self {
-        let repeated = if unresolved.contains(&None) { 1.hour() } else { 1.day() };
-        let retiring = partitions.into_iter().filter_map(|partitioning| match partitioning {
-            Partitioning::Time { every, keep: Some(_), .. } => Some(Span::from(every)),
-            Partitioning::Time { keep: None, .. } | Partitioning::Count { .. } => None,
-        });
-        let later = |span: Span| at.to_zoned_datetime(TimeZone::UTC).checked_add(span).map(|due| due.timestamp()).ok();
-        Self { at, due: iter::once(repeated).chain(retiring).filter_map(later).min().unwrap_or(at), unresolved: unresolved.iter().flatten().cloned().collect() }
-    }
-
-    fn is_due(&self, opened: Option<Timestamp>, now: Timestamp) -> bool { self.due <= now || opened.is_some_and(|opened| self.at < opened) }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [DATABASES]
@@ -173,4 +157,18 @@ impl Operator<'_> {
         });
         recording.await
     }
+}
+
+impl Maintenance {
+    fn new(at: Timestamp, partitions: impl IntoIterator<Item = Partitioning>, unresolved: &[Option<String>]) -> Self {
+        let repeated = if unresolved.contains(&None) { 1.hour() } else { 1.day() };
+        let retiring = partitions.into_iter().filter_map(|partitioning| match partitioning {
+            Partitioning::Time { every, keep: Some(_), .. } => Some(Span::from(every)),
+            Partitioning::Time { keep: None, .. } | Partitioning::Count { .. } => None,
+        });
+        let later = |span: Span| at.to_zoned_datetime(TimeZone::UTC).checked_add(span).map(|due| due.timestamp()).ok();
+        Self { at, due: iter::once(repeated).chain(retiring).filter_map(later).min().unwrap_or(at), unresolved: unresolved.iter().flatten().cloned().collect() }
+    }
+
+    fn is_due(&self, opened: Option<Timestamp>, now: Timestamp) -> bool { self.due <= now || opened.is_some_and(|opened| self.at < opened) }
 }

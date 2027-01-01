@@ -13,34 +13,6 @@ use crate::{Cancel, DeploymentError, Failure, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ANSWERS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    Single,
-    List,
-    Watch { overlaps: bool },
-    Process,
-}
-
-pub(crate) trait Completion<Report> {
-    fn report(&self) -> &Report;
-
-    fn into_failures(self) -> Vec<DeploymentError>;
-}
-
-impl<Report> Completion<Report> for Report {
-    fn report(&self) -> &Self { self }
-
-    fn into_failures(self) -> Vec<DeploymentError> { Vec::new() }
-}
-
-impl<Report, Failures: IntoIterator<Item = DeploymentError>> Completion<Report> for (Report, Failures) {
-    fn report(&self) -> &Report { &self.0 }
-
-    fn into_failures(self) -> Vec<DeploymentError> { self.1.into_iter().collect() }
-}
-
 // --- [REPLIES]
 
 pub trait Surface {
@@ -65,6 +37,32 @@ impl<O: Operation, S: Surface> Reply<O> for S {
     fn settled(&mut self) { self.settle(); }
 
     fn output<'run>(&'run mut self, stdin: Option<&'run str>) -> Option<Console<'run>> { self.console().map(|console| stdin.map(str::as_bytes).into_iter().fold(console, Console::with_input)) }
+}
+
+pub(crate) trait Completion<Report> {
+    fn report(&self) -> &Report;
+
+    fn into_failures(self) -> Vec<DeploymentError>;
+}
+
+impl<Report> Completion<Report> for Report {
+    fn report(&self) -> &Self { self }
+
+    fn into_failures(self) -> Vec<DeploymentError> { Vec::new() }
+}
+
+impl<Report, Failures: IntoIterator<Item = DeploymentError>> Completion<Report> for (Report, Failures) {
+    fn report(&self) -> &Report { &self.0 }
+
+    fn into_failures(self) -> Vec<DeploymentError> { self.1.into_iter().collect() }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Single,
+    List,
+    Watch { overlaps: bool },
+    Process,
 }
 
 struct Collected {
@@ -223,14 +221,14 @@ impl<O: Operation> Request<O> {
 impl Run {
     pub fn failure<T>(&self, error: &DeploymentError, partial: Option<T>) -> Failure<T> { Failure::new(error, partial).in_directory(self.directory.as_deref()) }
 
-    fn failed(&self, error: DeploymentError, partial: Option<Value>) -> Invocation {
-        Invocation { result: OperationResult::Failed { failure: Box::new(self.failure(&error, partial)) }, ended: Err(error) }
-    }
-
     pub fn answer(&self, outcome: Result<Value, DeploymentError>) -> Invocation {
         match outcome {
             Ok(result) => Invocation { result: OperationResult::Completed { result }, ended: Ok(Ok(ExitStatus::Exited(0))) },
             Err(error) => self.failed(error, None),
         }
+    }
+
+    fn failed(&self, error: DeploymentError, partial: Option<Value>) -> Invocation {
+        Invocation { result: OperationResult::Failed { failure: Box::new(self.failure(&error, partial)) }, ended: Err(error) }
     }
 }

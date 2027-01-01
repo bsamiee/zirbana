@@ -19,13 +19,9 @@ use crate::operation::{Answer, Operation, Reservation};
 
 pub(crate) trait Store: Send + Sync + 'static {
     fn lease(&self, request: &LeaseRequest, worker: &WorkerRecord) -> impl Future<Output = Result<Leased, JobsError>> + Send;
-
     fn update(&self, changes: &[(Lease, DeliveryChange)], worker: &WorkerRecord) -> impl Future<Output = Result<Vec<LeaseStatus>, JobsError>> + Send;
-
     fn enqueue_scheduled(&self, name: &str, due: Option<Timestamp>) -> impl Future<Output = Result<ScheduleState, JobsError>> + Send;
-
     fn record_step(&self, step: &StepRequest) -> impl Future<Output = Result<Answer, JobsError>> + Send;
-
     fn observe(&self, worker: &WorkerRecord) -> impl Future<Output = ()> + Send;
 }
 
@@ -70,9 +66,8 @@ pub(crate) struct LeaseRequest {
 impl LeaseRequest {
     pub(crate) const fn new(slots: NonZero<u16>) -> Self { Self { slots, submitted: OnceLock::new() } }
 
-    pub(crate) fn submit(&self) -> &[Uuid] { self.submitted.get_or_init(|| iter::repeat_with(Uuid::now_v7).take(NonZero::<usize>::from(self.slots).get()).collect()) }
-
     pub(crate) fn submitted(&self) -> Option<&[Uuid]> { self.submitted.get().map(Vec::as_slice) }
+    pub(crate) fn submit(&self) -> &[Uuid] { self.submitted.get_or_init(|| iter::repeat_with(Uuid::now_v7).take(NonZero::<usize>::from(self.slots).get()).collect()) }
 }
 
 #[derive(Debug)]

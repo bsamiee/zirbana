@@ -14,7 +14,7 @@ use serde_json::json;
 use zirbana_dns::DnsError;
 use zirbana_dns::records::{RecordSet, Ttl};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const RECORD_NAME: &str = "www.example.com.";
 const TTL: Ttl = Ttl::Seconds(120);
@@ -22,30 +22,31 @@ const TTL: Ttl = Ttl::Seconds(120);
 const PARAMETERS: [(&str, [&str; 2]); 5] =
     [("alpn", ["h2", "h3"]), ("port", ["8443", "443"]), ("ipv4hint", ["192.0.2.1", "192.0.2.2"]), ("ipv6hint", ["2001:db8::1", "2001:db8::2"]), ("key667", ["hello", "world"])];
 
-const TARGETED: [fn(Name) -> RData; 5] = [
-    |target| RData::CNAME(CNAME(target)),
-    |target| RData::NS(NS(target)),
-    |target| RData::PTR(PTR(target)),
-    |target| RData::MX(MX::new(10, target)),
-    |target| RData::SRV(SRV::new(5, 60, 5_060, target)),
-];
-const TEXTS: [(RecordType, &str); 9] = [
-    (RecordType::CAA, r#"0 issue "ca.example; \"a\"""#),
-    (RecordType::CAA, r#"128 iodef "mailto:team@example.net""#),
-    (RecordType::HTTPS, "1 . alpn=h2,h3 no-default-alpn port=8443"),
-    (RecordType::NAPTR, r#"100 50 "s" "http+N2L+N2C+N2R" "" www.example.com."#),
-    (RecordType::SSHFP, "4 2 123456789ABCDEF67890123456789ABCDEF67890123456789ABCDEF678901234"),
-    (RecordType::SVCB, "16 svc.example.net. mandatory=port,alpn alpn=h2 port=8443"),
-    (RecordType::SVCB, "7 svc.example.net. ipv4hint=192.0.2.1,192.0.2.2 ech=AAECAw== ipv6hint=2001:db8::1"),
-    (RecordType::SVCB, "1 svc.example.net. key667=hello"),
-    (RecordType::TLSA, "3 1 1 D2ABDE240D7CD3EE6B4B28C54DF034B97983A1D16E8A410E4561CB106618E971"),
-];
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn names(labels: Range<usize>) -> impl Strategy<Value = Name> {
     vec(vec(any::<u8>(), 1..64), labels).prop_filter_map("a name", |labels| Name::from_labels(labels.into_iter().chain([b"example".to_vec(), b"com".to_vec()])).ok())
 }
 
 fn values() -> impl Strategy<Value = RData> {
+    const TARGETED: [fn(Name) -> RData; 5] = [
+        |target| RData::CNAME(CNAME(target)),
+        |target| RData::NS(NS(target)),
+        |target| RData::PTR(PTR(target)),
+        |target| RData::MX(MX::new(10, target)),
+        |target| RData::SRV(SRV::new(5, 60, 5_060, target)),
+    ];
+    const TEXTS: [(RecordType, &str); 9] = [
+        (RecordType::CAA, r#"0 issue "ca.example; \"a\"""#),
+        (RecordType::CAA, r#"128 iodef "mailto:team@example.net""#),
+        (RecordType::HTTPS, "1 . alpn=h2,h3 no-default-alpn port=8443"),
+        (RecordType::NAPTR, r#"100 50 "s" "http+N2L+N2C+N2R" "" www.example.com."#),
+        (RecordType::SSHFP, "4 2 123456789ABCDEF67890123456789ABCDEF67890123456789ABCDEF678901234"),
+        (RecordType::SVCB, "16 svc.example.net. mandatory=port,alpn alpn=h2 port=8443"),
+        (RecordType::SVCB, "7 svc.example.net. ipv4hint=192.0.2.1,192.0.2.2 ech=AAECAw== ipv6hint=2001:db8::1"),
+        (RecordType::SVCB, "1 svc.example.net. key667=hello"),
+        (RecordType::TLSA, "3 1 1 D2ABDE240D7CD3EE6B4B28C54DF034B97983A1D16E8A410E4561CB106618E971"),
+    ];
     prop_oneof![
         any::<IpAddr>().prop_map(RData::from),
         select(&TEXTS[..]).prop_filter_map("a value in text", |(kind, text)| RData::try_from_str(kind, text).ok()),

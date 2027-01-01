@@ -84,7 +84,7 @@ fn holders(address: &Resource<PublicAddress>) -> impl Iterator<Item = &str> {
     holders.into_iter().flatten().filter_map(|holder| holder.id.as_deref())
 }
 
-// --- [ASSIGNMENT]
+// --- [ASSIGNMENTS]
 
 async fn unassign(subscription: &Subscription, id: &str, attachment: &Attachment, request: Uuid) -> Result<Operation, ProviderError> {
     let interface = attachment.interface.as_deref().and_then(interface_of).ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("no network interface holds it")))?;

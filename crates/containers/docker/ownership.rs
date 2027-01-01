@@ -102,13 +102,14 @@ pub struct Project {
 }
 
 impl Project {
-    const HELPER: &str = "helper";
-
     pub fn new(namespace: Namespace, name: impl Into<String>) -> Self { Self { namespace, name: name.into(), owner: None, folder: None, journal: None, external_network: None } }
 
-    pub fn owned_by(self, owner: Owner) -> Self { Self { owner: Some(owner), ..self } }
+    pub fn helper(namespace: Namespace) -> Self {
+        const HELPER: &str = "helper";
+        Self::new(namespace, HELPER)
+    }
 
-    pub fn helper(namespace: Namespace) -> Self { Self::new(namespace, Self::HELPER) }
+    pub fn owned_by(self, owner: Owner) -> Self { Self { owner: Some(owner), ..self } }
 
     pub fn container_name(&self, name: impl fmt::Display) -> String { format!("{}.{self}.{name}", self.namespace) }
 
@@ -116,8 +117,6 @@ impl Project {
         let own = self.folder.iter().map(|folder| (Label::Folder, folder)).chain([(Label::Project, &self.name)]);
         self.owner.iter().flat_map(|owner| owner.labels(&self.namespace)).chain(self.namespace.keyed(own)).collect()
     }
-
-    pub(crate) fn volume_labels(&self, identity: &str) -> HashMap<String, String> { self.labels().into_iter().chain(self.namespace.keyed([(Label::Name, identity)])).collect() }
 
     pub fn network(&self) -> NetworkCreateRequest {
         let options = [("enable_icc", "true"), ("gateway_mode_ipv4", "nat"), ("gateway_mode_ipv6", "nat")].map(|(option, value)| (format!("com.docker.network.bridge.{option}"), value.to_owned()));
@@ -141,15 +140,14 @@ impl Project {
         self.namespace.value(labels, Label::Invocation) == Some(name) && self.matches(labels)
     }
 
-    pub(crate) fn manages(&self, labels: Option<&HashMap<String, String>>) -> bool { self.owns(labels) && self.namespace.value(labels, Label::Invocation).is_none() }
-
     pub fn matches<S>(&self, labels: Option<&HashMap<String, String, S>>) -> bool
     where S: BuildHasher {
         self.owns(labels) && Owner::read(&self.namespace, labels) == self.owner
     }
 
+    pub(crate) fn volume_labels(&self, identity: &str) -> HashMap<String, String> { self.labels().into_iter().chain(self.namespace.keyed([(Label::Name, identity)])).collect() }
+    pub(crate) fn manages(&self, labels: Option<&HashMap<String, String>>) -> bool { self.owns(labels) && self.namespace.value(labels, Label::Invocation).is_none() }
     pub(crate) fn conflict(&self, held: Option<&HashMap<String, String>>, id: Option<&str>) -> Option<ConflictReason> { self.namespace.conflict(Some(&self.labels()), held, id) }
-
     pub(crate) fn filter(&self) -> HashMap<String, Vec<String>> { HashMap::from([("label".to_owned(), vec![format!("{}={self}", self.namespace.key(Label::Project))])]) }
 }
 
@@ -196,18 +194,6 @@ impl Conflict {
     pub(crate) fn over(resource: Resource, reason: Option<ConflictReason>) -> Result<(), Self> { reason.map_or(Ok(()), |reason| Err(Self { resource, reason })) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConflictReason {
-    Outside(Option<String>),
-    Session(Owner),
-    Settings(NEVec<String>),
-    User(String),
-    Attached { network: String },
-    Replacement,
-    Serving,
-    Unselected(Resource),
-}
-
 impl fmt::Display for Conflict {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { resource, reason } = self;
@@ -230,4 +216,16 @@ impl fmt::Display for Conflict {
             ConflictReason::Unselected(needed) => write!(out, "{resource} needs a change of {needed}, which is not part of this selection"),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictReason {
+    Outside(Option<String>),
+    Session(Owner),
+    Settings(NEVec<String>),
+    User(String),
+    Attached { network: String },
+    Replacement,
+    Serving,
+    Unselected(Resource),
 }

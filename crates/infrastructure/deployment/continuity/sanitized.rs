@@ -26,10 +26,6 @@ use crate::state::controllers::Fleet;
 use crate::state::work::duties::ArchiveFolder;
 use crate::{DeploymentError, FailureClass};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const ATTEMPTS: &str = "sanitized-archives";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,8 +36,9 @@ struct Attempt {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn subjects(view: &View<'_>) -> BTreeSet<Subject> { view.apps().flat_map(App::copied).map(|owner| subject(&owner)).collect() }
+// --- [SUBJECTS]
 
+pub(super) fn subjects(view: &View<'_>) -> BTreeSet<Subject> { view.apps().flat_map(App::copied).map(|owner| subject(&owner)).collect() }
 pub(super) fn subject(owner: &Address) -> Subject { Subject { service: owner.to_string(), name: owner.kind().to_string() } }
 
 pub(super) fn copied<'placed, P>(view: &View<'_>, instances: &'placed [Instance<P>]) -> impl Iterator<Item = (&'placed Instance<P>, Vec<&'placed Address>)> + use<'placed, P> {
@@ -53,24 +50,9 @@ pub(super) fn copied<'placed, P>(view: &View<'_>, instances: &'placed [Instance<
     instances.iter().map(move |instance| (instance, owners(instance))).filter(|(_, owners)| !owners.is_empty())
 }
 
-// --- [MAKING]
-
-async fn attempted(claim: &Claim<Address, Attempt>, subject: &Address, making: impl Future<Output = CreatedArchives>) -> Result<(), DeploymentError> {
-    let begun = Attempt { at: Timestamp::now(), failures: BTreeSet::from(["the controller ended while it made sanitized archives".to_owned()]) };
-    claim.set(subject.clone(), Some(begun.clone())).await?;
-    let is_unattempted = |failure: &DeploymentError| failure.is_postponed() && failure.pending().is_none();
-    let (postponed, failed): (Vec<_>, Vec<_>) = making.await.failures.into_iter().partition(is_unattempted);
-    if let postponed @ Err(_) = DeploymentError::all(postponed) {
-        let restored = claim.set(subject.clone(), claim.found().get(subject).cloned()).await;
-        return DeploymentError::cleaned(postponed, restored.map_err(DeploymentError::from));
-    }
-    let failures = failed.iter().map(ToString::to_string).collect();
-    Ok(claim.set(subject.clone(), Some(Attempt { failures, ..begun }).filter(|attempt| !attempt.failures.is_empty())).await?)
-}
+// --- [SCHEDULE]
 
 impl Operator<'_> {
-    // --- [SCHEDULE]
-
     pub(crate) async fn require_sanitizing<P: ServicePlacement>(&self, instances: &[Instance<P>]) -> Result<(), DeploymentError> {
         let Some(policy) = self.environment.backup.as_ref().filter(|policy| policy.sanitized.is_some()) else { return Ok(()) };
         let servers = copied(self, instances).map(|(instance, _)| (instance.name(), instance.hosting.provider()));
@@ -95,6 +77,7 @@ impl Operator<'_> {
     }
 
     pub(crate) async fn sanitize_archives(&self) -> Result<(), DeploymentError> {
+        const ATTEMPTS: &str = "sanitized-archives";
         let Some(schedule) = self.environment.backup.as_ref().and_then(|policy| policy.sanitized) else { return Ok(()) };
         let limited = || self.run.unlimited().renewed().within(Some(schedule.limit()));
         let run = &limited();
@@ -142,9 +125,24 @@ impl Operator<'_> {
         });
         Box::pin(working).await
     }
+}
 
-    // --- [FINDING]
+async fn attempted(claim: &Claim<Address, Attempt>, subject: &Address, making: impl Future<Output = CreatedArchives>) -> Result<(), DeploymentError> {
+    let begun = Attempt { at: Timestamp::now(), failures: BTreeSet::from(["the controller ended while it made sanitized archives".to_owned()]) };
+    claim.set(subject.clone(), Some(begun.clone())).await?;
+    let is_unattempted = |failure: &DeploymentError| failure.is_postponed() && failure.pending().is_none();
+    let (postponed, failed): (Vec<_>, Vec<_>) = making.await.failures.into_iter().partition(is_unattempted);
+    if let postponed @ Err(_) = DeploymentError::all(postponed) {
+        let restored = claim.set(subject.clone(), claim.found().get(subject).cloned()).await;
+        return DeploymentError::cleaned(postponed, restored.map_err(DeploymentError::from));
+    }
+    let failures = failed.iter().map(ToString::to_string).collect();
+    Ok(claim.set(subject.clone(), Some(Attempt { failures, ..begun }).filter(|attempt| !attempt.failures.is_empty())).await?)
+}
 
+// --- [FINDING]
+
+impl Operator<'_> {
     pub(crate) async fn latest_sanitized(&self, resources: &BTreeSet<Address>) -> Result<Vec<(Address, Archive)>, DeploymentError> {
         self.each_sanitized(resources, async |repository, subject| Ok(repository.find(subject, &Selection::Latest).await?)).await
     }

@@ -26,15 +26,7 @@ use crate::partition::{Loaded, OBJECTS, Partition};
 use crate::records::{Address, Change, Fingerprint, Snapshot, Value};
 use crate::scope::{Holder, Scope, Subtree};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const SHORTEST_PAUSE: Duration = Duration::from_millis(100);
-
-const CONTENTION: ExponentialBuilder = ExponentialBuilder::new().with_min_delay(SHORTEST_PAUSE).with_max_delay(Duration::from_secs(2)).without_max_times().with_jitter();
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [REQUESTS]
 
 #[derive(Debug)]
 #[must_use = "it claims nothing until it is awaited"]
@@ -70,13 +62,10 @@ impl<'env, A: Address, V: Value, Stop: Future> ClaimRequest<'env, A, V, Stop> {
 
 impl<A: Address, V: Value, Stop: Future> IntoFuture for ClaimRequest<'_, A, V, Stop> {
     type Output = Result<Claim<A, V>, StateFailure>;
-
     type IntoFuture = impl Future<Output = Self::Output>;
 
     fn into_future(self) -> Self::IntoFuture { self.acquire() }
 }
-
-// --- [CLAIMS]
 
 #[derive(Debug)]
 struct View<A, V> {
@@ -110,17 +99,13 @@ pub struct Claim<A, V> {
 
 impl<A: Address, V: Value> Claim<A, V> {
     pub fn partition(&self) -> &Partition { &self.guard.partition }
-
     pub fn id(&self) -> Uuid { self.guard.claim }
-
     pub const fn found(&self) -> &Snapshot<A, V> { &self.found }
-
     pub fn state(&self) -> Snapshot<A, V> { self.view.lock().state.clone() }
 
     // --- [CHANGES]
 
     pub async fn set(&self, address: A, value: Option<V>) -> Result<(), StateFailure> { self.update(|state| state.set(address, value)).await }
-
     pub async fn update<T>(&self, change: impl FnOnce(&mut Snapshot<A, V>) -> T) -> Result<T, StateFailure> { self.try_update(|state| Ok(change(state))).await }
 
     pub async fn try_update<T, E: From<StateFailure>>(&self, change: impl FnOnce(&mut Snapshot<A, V>) -> Result<T, E>) -> Result<T, E> {
@@ -169,12 +154,6 @@ impl<A: Address, V: Value> Claim<A, V> {
     // --- [OWNERSHIP]
 
     pub async fn require_current(&self) -> Result<(), StateFailure> { self.guard.confirm().await }
-
-    pub(crate) async fn require_writes(&self, address: &impl Display) -> Result<(), StateFailure> {
-        self.require_scope(address)?;
-        self.require_current().await
-    }
-
     pub async fn admit(&self) -> Result<(), StateFailure> { self.guard.pass().await }
 
     pub fn fence<E: From<StateFailure> + Send + 'static>(&self) -> impl Fn() -> BoxFuture<'static, Result<(), E>> + Clone + Send + Sync + use<A, V, E> {
@@ -206,6 +185,11 @@ impl<A: Address, V: Value> Claim<A, V> {
         }
     }
 
+    pub(crate) async fn require_writes(&self, address: &impl Display) -> Result<(), StateFailure> {
+        self.require_scope(address)?;
+        self.require_current().await
+    }
+
     // --- [ENDS]
 
     pub async fn narrow(&self, scope: Scope) -> Result<(), StateFailure> {
@@ -232,18 +216,6 @@ impl<A: Address, V: Value> Claim<A, V> {
         Ok(())
     }
 
-    async fn advance(&self, log: &Log<A, V>, next: impl Fn(Head) -> Head) -> Result<(), StateFailure> {
-        let (partition, clock) = (self.partition(), self.partition().clock());
-        let advancing = partition.change(async |head| {
-            let head = self.guard.held(head)?;
-            let written = log.written.iter().skip(head.claim(self.id()).map_or(0, |record| record.compacted)).cloned().collect();
-            partition.succeed(&head, next(head.clone()), written, &self.seal, &clock).await
-        });
-        let unused = Box::pin(advancing).await?;
-        drop(partition.remove_all(unused).await);
-        Ok(())
-    }
-
     pub async fn reset(self) -> Result<(), StateFailure> {
         let (partition, clock) = (self.partition(), self.partition().clock());
         Scope::everything().excess(&self.view.lock().scope).map_or(Ok(()), |address| Err(StateFailure::unclaimed(&address)))?;
@@ -260,9 +232,19 @@ impl<A: Address, V: Value> Claim<A, V> {
             }
         }
     }
-}
 
-// --- [ATTEMPTS]
+    async fn advance(&self, log: &Log<A, V>, next: impl Fn(Head) -> Head) -> Result<(), StateFailure> {
+        let (partition, clock) = (self.partition(), self.partition().clock());
+        let advancing = partition.change(async |head| {
+            let head = self.guard.held(head)?;
+            let written = log.written.iter().skip(head.claim(self.id()).map_or(0, |record| record.compacted)).cloned().collect();
+            partition.succeed(&head, next(head.clone()), written, &self.seal, &clock).await
+        });
+        let unused = Box::pin(advancing).await?;
+        drop(partition.remove_all(unused).await);
+        Ok(())
+    }
+}
 
 #[derive(Debug, derive_more::Deref)]
 pub(crate) struct Attempt {
@@ -274,6 +256,46 @@ pub(crate) struct Attempt {
 
 impl Attempt {
     pub(crate) fn new(partition: &Partition, displaced: &[Partition]) -> Self { Self { clock: partition.clock(), displaced: displaced.to_vec(), is_proven: AtomicBool::new(false) } }
+
+    pub(crate) async fn admitted(&self, head: &Head, seals: bool) -> Result<Option<Seal>, StateFailure> {
+        let (partition, above) = (&self.partition, self.free_ancestors().await?);
+        if above.is_empty() && head.is_blank() && !self.is_proven.swap(true, Ordering::Relaxed) {
+            partition.head().require_conditional_writes().await?;
+            return Ok(None);
+        }
+        let seal = match &head.vault {
+            None if seals => Seal::create(partition.inherited(above).await?),
+            vault => Seal::of(vault.as_ref(), partition.key.as_deref()),
+        };
+        seal.map(Some)
+    }
+
+    pub(crate) async fn free_ancestors(&self) -> Result<Vec<Head>, StateFailure> {
+        let everything = Scope::everything();
+        let freeing = stream::iter(self.partition.ancestors().await?).map(Ok).try_filter_map(async |(ancestor, head)| {
+            let mut found = Some(head);
+            while let Some(head) = &found {
+                let ended = self.unattended(&ancestor, head.rivals(&everything).filter(|(record, _)| record.covers_children)).await?;
+                if ended.is_empty() {
+                    break;
+                }
+                ancestor.end(&ended).await?;
+                found = ancestor.current().await?;
+            }
+            Ok::<_, StateFailure>(found)
+        });
+        freeing.try_collect().await
+    }
+
+    pub(crate) async fn unattended<'head>(&self, partition: &Partition, rivals: impl Iterator<Item = (&'head ClaimRecord, &'head Subtree)>) -> Result<BTreeSet<Uuid>, StateFailure> {
+        let is_displaced = self.displaced.iter().any(|displaced| displaced.root == partition.root);
+        let judging = stream::iter(rivals).then(async |(rival, contested)| {
+            let held = || StateFailure::Held { partition: partition.name(), address: contested.name().map(str::to_owned), holder: Box::new(rival.holder.clone()) };
+            (is_displaced || self.is_abandoned(&partition.lease_of(rival.id)).await?).ok_or_else(held)?;
+            Ok::<_, StateFailure>(rival.id)
+        });
+        judging.try_collect().await
+    }
 
     async fn enter<T>(&self, record: &ClaimRecord, load: &impl AsyncFn(Head, Uuid, &Self) -> Result<T, StateFailure>) -> Result<(LeaseGuard, T), StateFailure> {
         let lease = OnceCell::new();
@@ -317,55 +339,11 @@ impl Attempt {
         drop(partition.remove_all(unused).await);
         Ok(head)
     }
-
-    // --- [ADMISSION]
-
-    pub(crate) async fn admitted(&self, head: &Head, seals: bool) -> Result<Option<Seal>, StateFailure> {
-        let (partition, above) = (&self.partition, self.free_ancestors().await?);
-        if above.is_empty() && head.is_blank() && !self.is_proven.swap(true, Ordering::Relaxed) {
-            partition.head().require_conditional_writes().await?;
-            return Ok(None);
-        }
-        let seal = match &head.vault {
-            None if seals => Seal::create(partition.inherited(above).await?),
-            vault => Seal::of(vault.as_ref(), partition.key.as_deref()),
-        };
-        seal.map(Some)
-    }
-
-    pub(crate) async fn free_ancestors(&self) -> Result<Vec<Head>, StateFailure> {
-        let everything = Scope::everything();
-        let freeing = stream::iter(self.partition.ancestors().await?).map(Ok).try_filter_map(async |(ancestor, head)| {
-            let mut found = Some(head);
-            while let Some(head) = &found {
-                let ended = self.unattended(&ancestor, head.rivals(&everything).filter(|(record, _)| record.covers_children)).await?;
-                if ended.is_empty() {
-                    break;
-                }
-                ancestor.end(&ended).await?;
-                found = ancestor.current().await?;
-            }
-            Ok::<_, StateFailure>(found)
-        });
-        freeing.try_collect().await
-    }
-
-    pub(crate) async fn unattended<'head>(&self, partition: &Partition, rivals: impl Iterator<Item = (&'head ClaimRecord, &'head Subtree)>) -> Result<BTreeSet<Uuid>, StateFailure> {
-        let is_displaced = self.displaced.iter().any(|displaced| displaced.root == partition.root);
-        let judging = stream::iter(rivals).then(async |(rival, contested)| {
-            let held = || StateFailure::Held { partition: partition.name(), address: contested.name().map(str::to_owned), holder: Box::new(rival.holder.clone()) };
-            (is_displaced || self.is_abandoned(&partition.lease_of(rival.id)).await?).ok_or_else(held)?;
-            Ok::<_, StateFailure>(rival.id)
-        });
-        judging.try_collect().await
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Partition {
-    // --- [CLAIMS]
-
     pub fn claim<'env, A: Address, V: Value>(&'env self, scope: Scope, holder: &'env Holder) -> ClaimRequest<'env, A, V> {
         ClaimRequest { partition: self, scope, holder, stop: ready(()), claim: PhantomData }
     }
@@ -398,8 +376,6 @@ impl Partition {
         withdrawing.await
     }
 
-    // --- [REGISTRATION]
-
     pub(crate) async fn enter<T>(
         &self,
         record: impl Fn(Uuid) -> ClaimRecord,
@@ -407,6 +383,8 @@ impl Partition {
         stop: impl Future,
         load: impl AsyncFn(Head, Uuid, &Attempt) -> Result<T, StateFailure>,
     ) -> Result<(LeaseGuard, T), StateFailure> {
+        const SHORTEST_PAUSE: Duration = Duration::from_millis(100);
+        const CONTENTION: ExponentialBuilder = ExponentialBuilder::new().with_min_delay(SHORTEST_PAUSE).with_max_delay(Duration::from_secs(2)).without_max_times().with_jitter();
         let (attempt, mut stop) = (Attempt::new(self, displaced), pin!(stop));
         let (mut pauses, mut notices) = (CONTENTION.build(), Notices::new(&self.store, &self.root));
         loop {

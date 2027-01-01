@@ -15,7 +15,7 @@ use crate::stores::{Hold, Object};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ARCHIVES]
+// --- [RECORDS]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Subject {
@@ -66,6 +66,15 @@ pub struct Archive {
 }
 
 impl Archive {
+    pub(crate) fn from_object(subject: Subject, uuid: Uuid, Object { version, bytes, record, hold }: Object) -> Result<Self, RepositoryError> {
+        let (id, record) = (ArchiveId { uuid, version }, record.unwrap_or_default());
+        let mut reader = serde_json::Deserializer::from_reader(DeflateDecoder::new(DecoderReader::new(record.as_bytes(), &STANDARD)));
+        match serde_path_to_error::deserialize::<_, Self>(&mut reader) {
+            Ok(archive) => Ok(Self { subject, id, bytes, hold, ..archive }),
+            Err(malformed) => Err(Unread { subject, id, bytes: Some(bytes), hold, reason: format!("its metadata is missing or in another form: {}", Report::new(malformed)) }.into()),
+        }
+    }
+
     pub const fn capture_order(&self) -> (Timestamp, Uuid) { (self.captured, self.id.uuid) }
 
     pub fn started(&self) -> Timestamp {
@@ -86,15 +95,6 @@ impl Archive {
         let mut record = DeflateEncoder::new(EncoderStringWriter::new(&STANDARD), Compression::best());
         serde_json::to_writer(&mut record, self)?;
         Ok(record.finish()?.into_inner())
-    }
-
-    pub(crate) fn from_object(subject: Subject, uuid: Uuid, Object { version, bytes, record, hold }: Object) -> Result<Self, RepositoryError> {
-        let (id, record) = (ArchiveId { uuid, version }, record.unwrap_or_default());
-        let mut reader = serde_json::Deserializer::from_reader(DeflateDecoder::new(DecoderReader::new(record.as_bytes(), &STANDARD)));
-        match serde_path_to_error::deserialize::<_, Self>(&mut reader) {
-            Ok(archive) => Ok(Self { subject, id, bytes, hold, ..archive }),
-            Err(malformed) => Err(Unread { subject, id, bytes: Some(bytes), hold, reason: format!("its metadata is missing or in another form: {}", Report::new(malformed)) }.into()),
-        }
     }
 }
 
@@ -122,10 +122,6 @@ impl fmt::Display for ArchiveId {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("`{0}` names no archive. Expected UUID or UUID@VERSION")]
-pub struct InvalidArchiveId(String);
-
 impl FromStr for ArchiveId {
     type Err = InvalidArchiveId;
 
@@ -135,6 +131,10 @@ impl FromStr for ArchiveId {
         uuid.map(|uuid| Self { uuid, version }).ok_or_else(|| InvalidArchiveId(text.to_owned()))
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` names no archive. Expected UUID or UUID@VERSION")]
+pub struct InvalidArchiveId(String);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, DeserializeFromStr, derive_more::Display, derive_more::From, schemars::JsonSchema)]
 #[schemars(with = "String", description = "Archive UUID, UUID@VERSION or latest")]

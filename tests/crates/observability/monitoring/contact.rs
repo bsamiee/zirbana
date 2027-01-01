@@ -8,19 +8,17 @@ use zirbana_monitoring::contact::{Attempt, Contact, Doubt, Locations, Observatio
 
 use crate::at;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const NOW: i64 = 1_000;
 const BOOT: Uuid = Uuid::from_u128(7);
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
 #[derive(Clone, Copy)]
 struct Message(&'static str, i64, &'static [(&'static str, bool)]);
 
-fn round(answers: impl IntoIterator<Item = (&'static str, bool)>) -> BTreeMap<&'static str, Option<Attempt>> {
-    let attempt = |answers: bool| if answers { Attempt::Answered { boot: Some(BOOT) } } else { Attempt::Failed };
-    let subjects = ["db", "edge", "gate", "mail", "shop", "vault", "web"].map(|subject| (subject, None));
-    subjects.into_iter().chain(answers.into_iter().map(|(subject, answers)| (subject, Some(attempt(answers))))).collect()
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn judged(subject: &'static str, messages: &[Message]) -> Contact<&'static str, &'static str> {
     let locations = Locations {
@@ -35,6 +33,14 @@ fn judged(subject: &'static str, messages: &[Message]) -> Contact<&'static str, 
         records
     });
     locations.contacts(&records, StoreTime(at(NOW))).remove(subject).unwrap_or(Contact::Unknown { reason: Unobserved::Unwatched })
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn round(answers: impl IntoIterator<Item = (&'static str, bool)>) -> BTreeMap<&'static str, Option<Attempt>> {
+    let attempt = |answers: bool| if answers { Attempt::Answered { boot: Some(BOOT) } } else { Attempt::Failed };
+    let subjects = ["db", "edge", "gate", "mail", "shop", "vault", "web"].map(|subject| (subject, None));
+    subjects.into_iter().chain(answers.into_iter().map(|(subject, answers)| (subject, Some(attempt(answers))))).collect()
 }
 
 fn silence(since: i64, counts: [usize; 2]) -> Silence {

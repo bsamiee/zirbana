@@ -27,7 +27,6 @@ use crate::archiving::{AZURE, azure, google, s3};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const ARCHIVER: [&str; 2] = ["archiver", "archiver-secret"];
-
 const BUCKET: &str = "archives";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -40,12 +39,6 @@ pub(super) struct Archived {
 }
 
 impl Archived {
-    async fn of(store: Service, archiving: Archiving) -> Result<Self, Box<dyn Error>> {
-        let own = OwnServer::of(Configuration { image: image("postgres")?, archiving: Some(archiving.clone()), memory: const { NonZero::new(1 << 30) }, .. }).await?;
-        docker(&["network", "connect", &own.docker.project.network().name, &store.container], "")?;
-        Ok(Self { own, archiving, store, locks: tempfile::tempdir()? })
-    }
-
     pub(super) async fn new(start: fn(&str, &str) -> io::Result<Service>, objective: Duration) -> Result<Self, Box<dyn Error>> {
         const DAY: Duration = Duration::from_hours(24);
         let [id, secret] = ARCHIVER;
@@ -66,9 +59,15 @@ impl Archived {
     }
 
     pub(super) async fn archive(&self) -> Result<Archive, PostgresError> { self.own.server().archive(&self.archiving.stanza, &Archive::default()).await }
+
+    async fn of(store: Service, archiving: Archiving) -> Result<Self, Box<dyn Error>> {
+        let own = OwnServer::of(Configuration { image: image("postgres")?, archiving: Some(archiving.clone()), memory: const { NonZero::new(1 << 30) }, .. }).await?;
+        docker(&["network", "connect", &own.docker.project.network().name, &store.container], "")?;
+        Ok(Self { own, archiving, store, locks: tempfile::tempdir()? })
+    }
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn put(store: &Service, path: &str, contents: &[&str]) -> io::Result<String> {
     let (network, login, url) = (format!("container:{}", store.container), ARCHIVER.join(":"), format!("http://127.0.0.1:{}/{BUCKET}{path}", store.port));
@@ -90,6 +89,8 @@ async fn write_segment(own: &OwnServer) -> Result<String, sqlx::Error> {
 async fn archived(own: &OwnServer, segment: &str) -> Result<(), Box<dyn Error>> {
     own.until(ADMINISTRATOR, &format!("(SELECT coalesce(last_archived_wal, '') >= '{segment}' FROM pg_stat_archiver)")).await
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn service_account() -> Result<SecretString, Box<dyn Error>> {
     let CertifiedKey { signing_key, .. } = generate_simple_self_signed(["shop".to_owned()])?;

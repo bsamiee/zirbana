@@ -22,17 +22,21 @@ pub struct Fixture<C> {
     lease: Lease,
 }
 
+impl<C> Fixture<C> {
+    pub fn variables(&self) -> &BTreeMap<String, String> { &self.lease.values.variables }
+    pub async fn release(self) -> Result<(), FixtureError> { self.lease.release().await }
+}
+
 impl<C> Deref for Fixture<C> {
     type Target = C;
 
     fn deref(&self) -> &C { &self.contents }
 }
 
-impl<C> Fixture<C> {
-    pub fn variables(&self) -> &BTreeMap<String, String> { &self.lease.values.variables }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-    pub async fn release(self) -> Result<(), FixtureError> { self.lease.release().await }
-}
+pub async fn fixture<S: Selection>(selection: S) -> Result<Fixture<S::Connections>, FixtureError> { Engine::default().fixture(selection).await }
+pub async fn own_fixture<S: Selection>(selection: S) -> Result<Fixture<S::Containers>, FixtureError> { Engine::default().own_fixture(selection).await }
 
 impl Engine {
     pub async fn fixture<S: Selection>(&self, selection: S) -> Result<Fixture<S::Connections>, FixtureError> {
@@ -47,12 +51,6 @@ impl Engine {
         Ok(Fixture { contents: selection.containers(&lease)?, lease })
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub async fn fixture<S: Selection>(selection: S) -> Result<Fixture<S::Connections>, FixtureError> { Engine::default().fixture(selection).await }
-
-pub async fn own_fixture<S: Selection>(selection: S) -> Result<Fixture<S::Containers>, FixtureError> { Engine::default().own_fixture(selection).await }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

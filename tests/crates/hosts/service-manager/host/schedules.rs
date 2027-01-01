@@ -23,7 +23,7 @@ use zirbana_terminal::process::ExitStatus;
 use super::fixtures::{DEADLINE, Host, NOTHING, exporting, pending, settles};
 use crate::fixtures::{HOURLY, property_list, service, services};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const BEGIN: &str = "systemctl start --no-block example.export.service; until test -e /tmp/armed; do sleep 0.1; done";
 
@@ -40,12 +40,16 @@ const SLOW: &str = r#"
     systemctl daemon-reload
     systemctl start --no-block example.export.service"#;
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 fn weekly(script: &str) -> Service {
     let schedule = Schedule { timing: Timing::Interval(const { Period::from_mins(7 * 24 * 60).unwrap() }), within: Duration::from_secs(2) };
     Service { trigger: Trigger::Schedule { schedule, .. }, stop: Stop { signal: None, within: Duration::from_secs(1) }, ..exporting(script) }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [RUNS]
 
 #[rstest]
 #[case::stopped_by_a_signal(exporting("touch /tmp/armed; exec sleep 600"), BEGIN, async |services: &ServiceManager, id: &ServiceId| services.stop(id).await, ExitStatus::Signalled(15), "")]

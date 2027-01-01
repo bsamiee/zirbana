@@ -25,29 +25,6 @@ pub fn observed(environment: &Environment) -> Evidence {
     Evidence { machines: machines.collect(), hosts: hosts(environment), ..Evidence::default() }
 }
 
-fn hosts(environment: &Environment) -> Vec<Host<Address>> {
-    let supplied = environment.shared_filesystems.iter().filter(|filesystem| filesystem.source.provider_scope().is_some()).map(|filesystem| Address::from(&filesystem.id));
-    let interfaces = environment.networks.iter().flat_map(|declared| {
-        let network = Network { name: declared.id.to_string(), declared_by: environment.id.to_string(), prefixes: declared.blocks.iter().copied().collect(), .. };
-        let supplied = supplied.clone();
-        declared.subnets.iter().flat_map(move |subnet| {
-            let network = network.clone();
-            let routes = subnet.routes.iter().map(|route| (route.to, Address::from(&route.via))).collect::<BTreeMap<_, _>>();
-            let machines = environment.members(declared, Some(subnet.cidr)).map(|machine| Address::from(&machine.id)).collect::<BTreeSet<_>>();
-            let machines = machines.into_iter().zip(subnet.cidr.hosts().skip(6));
-            machines.chain(supplied.clone().zip(subnet.cidr.hosts().skip(100))).map(move |(host, address)| {
-                let attachment = Attachment { range: subnet.cidr, address: Some(address) };
-                (host, [Interface { routes: routes.clone(), forwards: true, ..Interface::new(network.clone(), attachment) }])
-            })
-        })
-    });
-    let hosts = grouped::<_, _, Vec<_>>(interfaces).into_iter().map(|(id, interfaces)| {
-        let addresses = interfaces.iter().filter_map(|interface| interface.attachment.address).collect();
-        Host { id, addresses, interfaces, .. }
-    });
-    hosts.collect()
-}
-
 pub fn deployed(placement: &Placement, observed: Evidence) -> Evidence {
     let on_machines = placement.allocations.iter().map(|held| (held.workload.clone(), Assignment::from_iter([(held.machine.clone(), held.copies)])));
     let in_clusters = placement.places().map(|(workload, on)| (workload, on.0.into_iter().filter(|(target, copies)| *copies > 0 && target.try_as_cluster_ref().is_some()).collect::<Assignment>()));
@@ -76,3 +53,26 @@ pub fn changed(document: &Document, environment: &Environment, change: Change, e
 }
 
 pub fn solved(document: &Document, environment: &Environment, evidence: Evidence) -> Result<Placement, PlanError> { changed(document, environment, Change::default(), evidence) }
+
+fn hosts(environment: &Environment) -> Vec<Host<Address>> {
+    let supplied = environment.shared_filesystems.iter().filter(|filesystem| filesystem.source.provider_scope().is_some()).map(|filesystem| Address::from(&filesystem.id));
+    let interfaces = environment.networks.iter().flat_map(|declared| {
+        let network = Network { name: declared.id.to_string(), declared_by: environment.id.to_string(), prefixes: declared.blocks.iter().copied().collect(), .. };
+        let supplied = supplied.clone();
+        declared.subnets.iter().flat_map(move |subnet| {
+            let network = network.clone();
+            let routes = subnet.routes.iter().map(|route| (route.to, Address::from(&route.via))).collect::<BTreeMap<_, _>>();
+            let machines = environment.members(declared, Some(subnet.cidr)).map(|machine| Address::from(&machine.id)).collect::<BTreeSet<_>>();
+            let machines = machines.into_iter().zip(subnet.cidr.hosts().skip(6));
+            machines.chain(supplied.clone().zip(subnet.cidr.hosts().skip(100))).map(move |(host, address)| {
+                let attachment = Attachment { range: subnet.cidr, address: Some(address) };
+                (host, [Interface { routes: routes.clone(), forwards: true, ..Interface::new(network.clone(), attachment) }])
+            })
+        })
+    });
+    let hosts = grouped::<_, _, Vec<_>>(interfaces).into_iter().map(|(id, interfaces)| {
+        let addresses = interfaces.iter().filter_map(|interface| interface.attachment.address).collect();
+        Host { id, addresses, interfaces, .. }
+    });
+    hosts.collect()
+}

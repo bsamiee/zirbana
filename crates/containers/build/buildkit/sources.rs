@@ -67,8 +67,6 @@ impl Sources {
         Ok(recorded.transpose().map_err(|source| io::Error::new(ErrorKind::InvalidData, source))?.unwrap_or_default())
     }
 
-    pub(super) fn record(&self) -> Option<(String, String)> { (!self.is_empty()).then(|| (Self::KEY.to_owned(), json!(self).to_string())) }
-
     async fn named(registry: &Client, definition: &Definition) -> Result<Self, BuildError> {
         let is_foreign = |syntax: &&str| syntax.parse::<Reference>().is_ok_and(|reference| !reference.repository().starts_with("docker/dockerfile"));
         let declared = definition.apps().into_iter().filter(|app| !app.is_generated());
@@ -87,10 +85,9 @@ impl Sources {
     }
 
     pub const fn is_empty(&self) -> bool { self.0.is_empty() }
-
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Pin)> { self.0.iter().map(|(input, pin)| (input.as_str(), pin)) }
 
-    // --- [POLICY]
+    pub(super) fn record(&self) -> Option<(String, String)> { (!self.is_empty()).then(|| (Self::KEY.to_owned(), json!(self).to_string())) }
 
     pub(super) fn policy(&self) -> Policy {
         let rule = |action: PolicyAction, matching: MatchType, identifier: &str, updates| {
@@ -108,6 +105,8 @@ impl Sources {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [RESOLUTION]
 
 impl Capture {
     pub async fn sources(&self, platforms: &NEVec<Platform>, build: &Build<'_>) -> Result<Sources, BuildError> {

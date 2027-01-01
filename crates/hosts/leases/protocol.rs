@@ -88,16 +88,12 @@ impl<R: DeserializeOwned> Call<R> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [REQUESTS]
+// --- [ENCODING]
 
 pub(crate) fn request(id: u64, method: Method, params: &impl Serialize) -> Result<String, LeaseError> {
     let params = to_raw_value(params).map_err(LeaseError::Encode)?;
     serde_json::to_string(&Request::borrowed(method.into(), Some(&params), Id::Number(id))).map_err(LeaseError::Encode)
 }
-
-pub(crate) fn decode<P: DeserializeOwned>(params: &RawValue) -> Result<P, Refusal> { read(params.get()).map_err(|error| invalid(error.inner(), &error.path().to_string())) }
-
-// --- [RESPONSES]
 
 pub(crate) fn response(id: Id<'_>, outcome: Result<&impl Serialize, Refusal>) -> Result<String, serde_json::Error> {
     let payload = match outcome {
@@ -108,6 +104,10 @@ pub(crate) fn response(id: Id<'_>, outcome: Result<&impl Serialize, Refusal>) ->
 }
 
 pub(crate) fn invalid(reason: impl Display, path: &str) -> Refusal { ErrorObject::owned(ErrorCode::InvalidParams.code(), reason.to_string(), Some(path)).into() }
+
+// --- [DECODING]
+
+pub(crate) fn decode<P: DeserializeOwned>(params: &RawValue) -> Result<P, Refusal> { read(params.get()).map_err(|error| invalid(error.inner(), &error.path().to_string())) }
 
 pub(crate) fn outcome<V: DeserializeOwned>(line: &str) -> Result<(Id<'static>, Result<V, LeaseError>), LeaseError> {
     let Response { id, payload, .. } = read::<Response<'_, &RawValue>>(line)?;

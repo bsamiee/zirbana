@@ -25,15 +25,6 @@ pub enum Stage {
     Ended(Outcome<Result<String, String>>),
 }
 
-#[derive(derive_more::Display)]
-#[display(rename_all = "lowercase")]
-enum Mark {
-    Outcome,
-    Started,
-    Withdrawn,
-    Ready,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Run {
@@ -117,6 +108,15 @@ impl Run {
         let outcome = docker.supervise(&self.container, limit, each_end, decide).await?;
         Ok(Some(outcome.map(|output| output.map_err(|unread| Report::new(unread).to_string()), convert::identity)))
     }
+}
+
+#[derive(derive_more::Display)]
+#[display(rename_all = "lowercase")]
+enum Mark {
+    Outcome,
+    Started,
+    Withdrawn,
+    Ready,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

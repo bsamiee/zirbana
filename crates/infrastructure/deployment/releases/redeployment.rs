@@ -156,14 +156,14 @@ impl Snapshot {
     }
 }
 
-pub(super) fn require_apart(from: &Name, environment: &Name) -> Result<(), DeploymentError> {
-    (from != environment).ok_or_else(|| DeploymentError::refused(from, "is both the source and the target of the promotion. Name two environments"))
-}
-
 pub(crate) fn changed_schemas(promoted: &BTreeMap<Name, Release>, declared: BTreeMap<Address, String>) -> impl Iterator<Item = DeploymentError> {
     let release = |database: &Address| promoted.get(database.root().try_as_app_ref()?);
     let changed = declared.into_iter().filter(move |(owner, digest)| release(owner).is_some_and(|release| release.contents.schema(owner) != Some(digest.as_str())));
     changed.map(|(owner, _)| refused(&owner, "the checkout declares another schema than the promoted release was tested with. Check out the files of that release and plan again"))
+}
+
+pub(super) fn require_apart(from: &Name, environment: &Name) -> Result<(), DeploymentError> {
+    (from != environment).ok_or_else(|| DeploymentError::refused(from, "is both the source and the target of the promotion. Name two environments"))
 }
 
 fn tested_release(state: &Snapshot, from: &Name, app: &Id<{ Kind::App }>) -> Result<(Uuid, Release), DeploymentError> {

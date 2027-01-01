@@ -28,6 +28,31 @@ pub struct Dump<'session> {
     pub(super) available: Option<&'session BTreeSet<String>> = None,
 }
 
+impl Dump<'_> {
+    pub async fn write(self, archive: &mut (impl AsyncWrite + Unpin)) -> Result<Snapshot, PostgresError> {
+        let Self { snapshot, session, exported, jobs, sections, scope, available } = self;
+        let exported = exported.as_deref();
+        let Description { major, bytes, max_wal_size, replica } = session.describe(exported, scope).await?;
+        let (replica, missing) = match available {
+            Some(available) => replica.narrowed(available)?,
+            None => (replica, Vec::new()),
+        };
+        let omitted = exclusions(missing.iter().map(|extension| &extension.name));
+        let arguments = exported.map_or_default(|identity| vec!["--snapshot", identity]).into_iter().chain(sections.iter().copied()).chain(omitted.iter().map(String::as_str)).collect_vec();
+        let reserve = match session.rights {
+            Rights::Superuser => max_wal_size,
+            Rights::Administrator => 0,
+        };
+        let (inventory, dumped) = join(session.inventory(1, exported), session.pg_dump(jobs, reserve, &arguments)).await;
+        dumped?;
+        let compressed_bytes = session.archived_bytes().await?;
+        let manifest = ArchivedDatabase { snapshot, major, bytes, compressed_bytes, replica, inventory: inventory? }.without(&missing);
+        manifest.write(archive).await?;
+        session.commands.client.download_archive(session.commands.container, DIRECTORY, archive).await?;
+        Ok(manifest.snapshot)
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct Description {
     major: u16,
@@ -89,31 +114,6 @@ impl Instance<'_> {
             holding.await
         });
         exporting.await
-    }
-}
-
-impl Dump<'_> {
-    pub async fn write(self, archive: &mut (impl AsyncWrite + Unpin)) -> Result<Snapshot, PostgresError> {
-        let Self { snapshot, session, exported, jobs, sections, scope, available } = self;
-        let exported = exported.as_deref();
-        let Description { major, bytes, max_wal_size, replica } = session.describe(exported, scope).await?;
-        let (replica, missing) = match available {
-            Some(available) => replica.narrowed(available)?,
-            None => (replica, Vec::new()),
-        };
-        let omitted = exclusions(missing.iter().map(|extension| &extension.name));
-        let arguments = exported.map_or_default(|identity| vec!["--snapshot", identity]).into_iter().chain(sections.iter().copied()).chain(omitted.iter().map(String::as_str)).collect_vec();
-        let reserve = match session.rights {
-            Rights::Superuser => max_wal_size,
-            Rights::Administrator => 0,
-        };
-        let (inventory, dumped) = join(session.inventory(1, exported), session.pg_dump(jobs, reserve, &arguments)).await;
-        dumped?;
-        let compressed_bytes = session.archived_bytes().await?;
-        let manifest = ArchivedDatabase { snapshot, major, bytes, compressed_bytes, replica, inventory: inventory? }.without(&missing);
-        manifest.write(archive).await?;
-        session.commands.client.download_archive(session.commands.container, DIRECTORY, archive).await?;
-        Ok(manifest.snapshot)
     }
 }
 

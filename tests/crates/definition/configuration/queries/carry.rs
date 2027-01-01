@@ -1,6 +1,10 @@
+use crate::resources::queries::db;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
 mod resources;
 
-use resources::queries::db;
+// --- [ENTRY_POINTS] --------------------------------------------------------------------
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

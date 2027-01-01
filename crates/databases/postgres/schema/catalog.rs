@@ -55,6 +55,10 @@ pub struct Id {
     pub path: String,
 }
 
+impl Id {
+    fn column(&self, name: &str) -> Self { Self { kind: Kind::Column, path: format!("{}.{name}", self.path) } }
+}
+
 impl FromStr for Id {
     type Err = strum::ParseError;
 
@@ -62,10 +66,6 @@ impl FromStr for Id {
         let (kind, path) = text.split_once(' ').ok_or(strum::ParseError::VariantNotFound)?;
         Ok(Self { kind: kind.parse()?, path: path.to_owned() })
     }
-}
-
-impl Id {
-    fn column(&self, name: &str) -> Self { Self { kind: Kind::Column, path: format!("{}.{name}", self.path) } }
 }
 
 // --- [OBJECTS]
@@ -139,14 +139,11 @@ pub(crate) struct Object {
 
 impl Object {
     pub(crate) fn requirements(&self) -> impl Iterator<Item = &Id> { self.needs.iter().chain(&self.parent) }
+    pub(crate) const fn column(&self) -> Option<&Column> { if let Detail::Column(column) = &self.detail { Some(column) } else { None } }
+    pub(crate) const fn rule(&self) -> Option<&Rule> { if let Detail::Rule(rule) = &self.detail { Some(rule) } else { None } }
+    pub(crate) fn view_columns(&self) -> &[ViewColumn] { if let Detail::View(view) = &self.detail { &view.columns } else { &[] } }
 
     fn signature(&self, id: &Id) -> String { format!("{id}\0{}\0{}", self.definition, self.is_unfinished) }
-
-    pub(crate) const fn column(&self) -> Option<&Column> { if let Detail::Column(column) = &self.detail { Some(column) } else { None } }
-
-    pub(crate) const fn rule(&self) -> Option<&Rule> { if let Detail::Rule(rule) = &self.detail { Some(rule) } else { None } }
-
-    pub(crate) fn view_columns(&self) -> &[ViewColumn] { if let Detail::View(view) = &self.detail { &view.columns } else { &[] } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -326,6 +323,19 @@ pub(crate) struct Routine {
     pub(crate) body: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct Call {
+    signature: String,
+    pub(crate) defaults: i16,
+}
+
+impl Call {
+    fn reason(&self, current: &Self) -> Option<Reason> {
+        let omissible = |call: &Self| format!("with {} defaults", call.defaults);
+        Reason::changed(&self.signature, &current.signature).or_else(|| (current.defaults < self.defaults).then(|| Reason::Changed { from: omissible(self), to: omissible(current) }))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Sequence {
     #[serde(default)]
@@ -393,6 +403,25 @@ impl Catalog {
 
     pub async fn read(connection: &mut PgConnection, scope: &Scope<'_>) -> Result<Self, sqlx::Error> { Self::read_within(connection, scope.settings()).await }
 
+    pub fn is_empty(&self) -> bool { self.objects.iter().all(|(id, object)| id.kind == Kind::External || object.parent.as_ref().is_some_and(|parent| parent.kind == Kind::Schema)) }
+    pub fn ids(&self) -> impl Iterator<Item = &Id> { self.objects.keys() }
+    pub fn digest(&self) -> String { digest(self.definitions()) }
+    pub fn interface(&self) -> Interface { Interface::new(self.objects.iter()) }
+
+    pub(crate) fn get(&self, id: &Id) -> Option<&Object> { self.objects.get(id) }
+    pub(crate) fn unusable_indexes(&self) -> impl Iterator<Item = &Id> { self.objects.iter().filter(|(id, object)| id.kind == Kind::Index && object.is_unfinished).map(|(id, _)| id) }
+
+    pub(crate) fn columns<'catalog>(&'catalog self, relation: &'catalog Id) -> impl Iterator<Item = (&'catalog Id, &'catalog Column)> {
+        let columns = self.objects.iter().filter(move |(_, object)| object.parent.as_ref() == Some(relation)).filter_map(|(id, object)| Some((object.ordinal, id, object.column()?)));
+        columns.sorted_unstable_by_key(|(ordinal, ..)| *ordinal).map(|(_, id, column)| (id, column))
+    }
+
+    pub(crate) fn stage(&self, excluded: &BTreeSet<Id>) -> String {
+        let is_ours = |id: &Id| !lineage(|id| self.objects.get(id), id).any(|held| excluded.contains(held));
+        let is_reached = |id: &Id, object: &Object| object.origin == Origin::Declared && (id.kind != Kind::Index || !object.is_unfinished) && is_ours(id);
+        digest(self.objects.iter().filter(|(id, object)| is_reached(id, object)).map(|(id, object)| object.signature(id)))
+    }
+
     pub(super) async fn read_within(connection: &mut PgConnection, scope: String) -> Result<Self, sqlx::Error> {
         let mut transaction = connection.begin().await?;
         let reading = async {
@@ -403,36 +432,7 @@ impl Catalog {
         rolled_back(transaction, catalog).await
     }
 
-    pub fn is_empty(&self) -> bool { self.objects.iter().all(|(id, object)| id.kind == Kind::External || object.parent.as_ref().is_some_and(|parent| parent.kind == Kind::Schema)) }
-
-    pub fn ids(&self) -> impl Iterator<Item = &Id> { self.objects.keys() }
-
-    pub fn digest(&self) -> String { digest(self.definitions()) }
-
-    pub(crate) fn stage(&self, excluded: &BTreeSet<Id>) -> String {
-        let is_ours = |id: &Id| !lineage(|id| self.objects.get(id), id).any(|held| excluded.contains(held));
-        let is_reached = |id: &Id, object: &Object| object.origin == Origin::Declared && (id.kind != Kind::Index || !object.is_unfinished) && is_ours(id);
-        digest(self.objects.iter().filter(|(id, object)| is_reached(id, object)).map(|(id, object)| object.signature(id)))
-    }
-
     pub(super) fn definitions(&self) -> impl Iterator<Item = String> { self.objects.iter().filter(|(_, object)| object.origin != Origin::Managed).map(|(id, object)| object.signature(id)) }
-
-    // --- [OBJECTS]
-
-    pub(crate) fn get(&self, id: &Id) -> Option<&Object> { self.objects.get(id) }
-
-    pub(crate) fn unusable_indexes(&self) -> impl Iterator<Item = &Id> { self.objects.iter().filter(|(id, object)| id.kind == Kind::Index && object.is_unfinished).map(|(id, _)| id) }
-
-    pub(crate) fn columns<'catalog>(&'catalog self, relation: &'catalog Id) -> impl Iterator<Item = (&'catalog Id, &'catalog Column)> {
-        let columns = self.objects.iter().filter(move |(_, object)| object.parent.as_ref() == Some(relation)).filter_map(|(id, object)| Some((object.ordinal, id, object.column()?)));
-        columns.sorted_unstable_by_key(|(ordinal, ..)| *ordinal).map(|(_, id, column)| (id, column))
-    }
-
-    pub fn interface(&self) -> Interface { Interface::new(self.objects.iter()) }
-}
-
-pub(super) fn lineage<'schema>(object: impl Fn(&Id) -> Option<&'schema Object>, id: &'schema Id) -> impl Iterator<Item = &'schema Id> {
-    iter::successors(Some(id), move |held| object(held)?.parent.as_ref())
 }
 
 // --- [COMPATIBILITY]
@@ -448,6 +448,13 @@ pub enum Reason {
     Restricts,
     #[display("can hold a value nobody declared")]
     Widens,
+}
+
+impl Reason {
+    fn changed(from: &(impl Display + PartialEq), to: &(impl Display + PartialEq)) -> Option<Self> {
+        let (from, to) = (from.to_string(), to.to_string());
+        (from != to).then_some(Self::Changed { from, to })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize, derive_more::Display)]
@@ -468,63 +475,8 @@ pub enum Compatibility {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Interface(BTreeMap<Id, Term>);
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-enum Term {
-    Relation { table: Id, is_updatable: bool },
-    Column { table: Id, column: Column },
-    Rule { table: Id, definition: String, rule: Rule },
-    Routine(Call),
-    Sequence { is_owned: bool },
-    Type(Type),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) struct Call {
-    signature: String,
-    pub(crate) defaults: i16,
-}
-
 impl Interface {
-    pub(super) fn new<'schema>(objects: impl Iterator<Item = (&'schema Id, &'schema Object)>) -> Self {
-        let objects = objects.filter(|(_, object)| object.origin != Origin::Managed).collect::<BTreeMap<_, _>>();
-        let refusing = objects.values().filter(|object| object.rule().is_some_and(|rule| rule.class == RuleClass::NotNull)).filter_map(|object| object.parent.as_ref()).collect::<BTreeSet<_>>();
-        let column = |id: &Id| {
-            let column = objects.get(id)?.column()?;
-            Some(Column { is_not_null: column.is_typed_not_null || refusing.contains(id), ..column.clone() })
-        };
-        let shown = |view: &Id, base: Option<&Id>, ViewColumn { name, data_type, base: source, .. }: &ViewColumn| {
-            let source = base.zip(source.as_ref()).and_then(|(table, source)| Some(Term::Column { table: table.clone(), column: column(&table.column(source))? }));
-            let computed = || Column { name: name.clone(), data_type: data_type.clone(), is_not_null: false, is_typed_not_null: false, value: ColumnValue::Virtual, keys: BTreeSet::new() };
-            (view.column(name), source.unwrap_or_else(|| Term::Column { table: view.clone(), column: computed() }))
-        };
-        let terms = objects.iter().flat_map(|(&id, &object)| {
-            let base = if let Detail::View(view) = &object.detail { view.base.as_ref() } else { None };
-            let term = match &object.detail {
-                Detail::Table { .. } => Some(Term::Relation { table: id.clone(), is_updatable: true }),
-                Detail::View(view) => Some(Term::Relation { table: base.unwrap_or(id).clone(), is_updatable: view.is_updatable }),
-                Detail::Column(_) => object.parent.clone().zip(column(id)).map(|(table, column)| Term::Column { table, column }),
-                Detail::Routine(routine) => Some(Term::Routine(routine.call.clone())),
-                Detail::Sequence(sequence) => (id.kind == Kind::Sequence).then_some(Term::Sequence { is_owned: sequence.owner.is_some() }),
-                Detail::Type(form) => Some(Term::Type(form.clone())),
-                Detail::Rule(Rule { class: RuleClass::NotNull, columns, .. }) if !columns.is_empty() => None,
-                Detail::Rule(rule) => object.parent.clone().map(|table| Term::Rule { table, definition: object.definition.clone(), rule: rule.clone() }),
-                Detail::Plain => None,
-            };
-            chain!(term.map(|term| (id.clone(), term)), object.view_columns().iter().map(move |column| shown(id, base, column)))
-        });
-        Self(terms.collect())
-    }
-
     pub fn names(&self, id: &Id) -> bool { self.entry(id).is_some_and(|(_, term)| !matches!(term, Term::Rule { .. } | Term::Sequence { is_owned: true })) }
-
-    pub(super) fn holds(&self, id: &Id) -> bool { self.0.contains_key(id) }
-
-    fn entry(&self, id: &Id) -> Option<(&Id, &Term)> {
-        const RELATIONS: [Kind; 3] = [Kind::Table, Kind::View, Kind::MaterializedView];
-        let others = RELATIONS.into_iter().filter(|_| RELATIONS.contains(&id.kind));
-        iter::once(id.kind).chain(others).find_map(|kind| self.0.get_key_value(&Id { kind, path: id.path.clone() }))
-    }
 
     pub fn compatibility(&self, database: &Self, renamed: &BTreeSet<Id>) -> Compatibility {
         let reached = self.0.keys().filter_map(|id| database.entry(id)).flat_map(|(id, term)| iter::once(id.clone()).chain(term.source())).collect::<BTreeSet<_>>();
@@ -557,6 +509,44 @@ impl Interface {
         NEVec::try_from_vec(blocking).map_or(Compatibility::Compatible { widened }, Compatibility::Incompatible)
     }
 
+    pub(super) fn new<'schema>(objects: impl Iterator<Item = (&'schema Id, &'schema Object)>) -> Self {
+        let objects = objects.filter(|(_, object)| object.origin != Origin::Managed).collect::<BTreeMap<_, _>>();
+        let refusing = objects.values().filter(|object| object.rule().is_some_and(|rule| rule.class == RuleClass::NotNull)).filter_map(|object| object.parent.as_ref()).collect::<BTreeSet<_>>();
+        let column = |id: &Id| {
+            let column = objects.get(id)?.column()?;
+            Some(Column { is_not_null: column.is_typed_not_null || refusing.contains(id), ..column.clone() })
+        };
+        let shown = |view: &Id, base: Option<&Id>, ViewColumn { name, data_type, base: source, .. }: &ViewColumn| {
+            let source = base.zip(source.as_ref()).and_then(|(table, source)| Some(Term::Column { table: table.clone(), column: column(&table.column(source))? }));
+            let computed = || Column { name: name.clone(), data_type: data_type.clone(), is_not_null: false, is_typed_not_null: false, value: ColumnValue::Virtual, keys: BTreeSet::new() };
+            (view.column(name), source.unwrap_or_else(|| Term::Column { table: view.clone(), column: computed() }))
+        };
+        let terms = objects.iter().flat_map(|(&id, &object)| {
+            let base = if let Detail::View(view) = &object.detail { view.base.as_ref() } else { None };
+            let term = match &object.detail {
+                Detail::Table { .. } => Some(Term::Relation { table: id.clone(), is_updatable: true }),
+                Detail::View(view) => Some(Term::Relation { table: base.unwrap_or(id).clone(), is_updatable: view.is_updatable }),
+                Detail::Column(_) => object.parent.clone().zip(column(id)).map(|(table, column)| Term::Column { table, column }),
+                Detail::Routine(routine) => Some(Term::Routine(routine.call.clone())),
+                Detail::Sequence(sequence) => (id.kind == Kind::Sequence).then_some(Term::Sequence { is_owned: sequence.owner.is_some() }),
+                Detail::Type(form) => Some(Term::Type(form.clone())),
+                Detail::Rule(Rule { class: RuleClass::NotNull, columns, .. }) if !columns.is_empty() => None,
+                Detail::Rule(rule) => object.parent.clone().map(|table| Term::Rule { table, definition: object.definition.clone(), rule: rule.clone() }),
+                Detail::Plain => None,
+            };
+            chain!(term.map(|term| (id.clone(), term)), object.view_columns().iter().map(move |column| shown(id, base, column)))
+        });
+        Self(terms.collect())
+    }
+
+    pub(super) fn holds(&self, id: &Id) -> bool { self.0.contains_key(id) }
+
+    fn entry(&self, id: &Id) -> Option<(&Id, &Term)> {
+        const RELATIONS: [Kind; 3] = [Kind::Table, Kind::View, Kind::MaterializedView];
+        let others = RELATIONS.into_iter().filter(|_| RELATIONS.contains(&id.kind));
+        iter::once(id.kind).chain(others).find_map(|kind| self.0.get_key_value(&Id { kind, path: id.path.clone() }))
+    }
+
     fn judgements<'schema>(&'schema self, database: &Self, renamed: &BTreeSet<Id>) -> HashMap<Id, Vec<Judgement<'schema>>> {
         let source = |column: &Id| {
             let Some(Term::Column { table, column }) = database.0.get(column) else { return None };
@@ -574,6 +564,17 @@ impl Interface {
         });
         judgements.into_group_map()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Term {
+    Relation { table: Id, is_updatable: bool },
+    Column { table: Id, column: Column },
+    Rule { table: Id, definition: String, rule: Rule },
+    Routine(Call),
+    Sequence { is_owned: bool },
+    Type(Type),
 }
 
 impl Term {
@@ -598,20 +599,6 @@ impl Term {
     }
 }
 
-impl Reason {
-    fn changed(from: &(impl Display + PartialEq), to: &(impl Display + PartialEq)) -> Option<Self> {
-        let (from, to) = (from.to_string(), to.to_string());
-        (from != to).then_some(Self::Changed { from, to })
-    }
-}
-
-impl Call {
-    fn reason(&self, current: &Self) -> Option<Reason> {
-        let omissible = |call: &Self| format!("with {} defaults", call.defaults);
-        Reason::changed(&self.signature, &current.signature).or_else(|| (current.defaults < self.defaults).then(|| Reason::Changed { from: omissible(self), to: omissible(current) }))
-    }
-}
-
 struct Judgement<'schema> {
     id: &'schema Id,
     rule: &'schema Rule,
@@ -626,6 +613,12 @@ impl Judgement<'_> {
         let is_stricter = || self.rule.class == RuleClass::Key && self.rule.is_total && self.keys.is_subset(&other.keys) && (self.rule.rejects_null || !other.rule.rejects_null);
         self.rule.class == other.rule.class && (!self.rule.is_deferrable || other.rule.is_deferrable) && (is_same() || is_stricter())
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn lineage<'schema>(object: impl Fn(&Id) -> Option<&'schema Object>, id: &'schema Id) -> impl Iterator<Item = &'schema Id> {
+    iter::successors(Some(id), move |held| object(held)?.parent.as_ref())
 }
 
 fn lacking<'rules, 'schema>(

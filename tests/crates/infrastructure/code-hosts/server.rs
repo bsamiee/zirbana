@@ -14,7 +14,6 @@ use crate::repositories::{git, http_backend};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const TOKEN: &str = "ghs_16C7e42F292c6912E7710c838347Ae178B4a";
-
 pub const LOGIN: &str = "Basic eC1hY2Nlc3MtdG9rZW46Z2hzXzE2QzdlNDJGMjkyYzY5MTJFNzcxMGM4MzgzNDdBZTE3OEI0YQ==";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -30,7 +29,6 @@ impl CodeHosts {
     pub fn new(folder: &Path, prepare: impl Fn(&mut Objects) + Send + Sync + 'static) -> Self { Self { folder: folder.to_owned(), github: Arc::new(Shelf::github(prepare)), logins: Arc::default() } }
 
     pub fn repository(&self, name: &str) -> PathBuf { self.folder.join(format!("github.com/{name}.git")) }
-
     pub fn logins(&self) -> BTreeSet<(String, Option<String>)> { self.logins.lock().clone() }
 
     fn tip(&self, path: &str) -> Option<Reply> {

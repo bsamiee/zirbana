@@ -29,14 +29,18 @@ use zirbana_registry::{Client, PinnedImage, ResolvedImage, platforms, tagged};
 use super::{NAMESPACE, Outcome, application, captured, checkout, engine, evaluating, repository, run, unique};
 use crate::{capture, shell};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const LABEL: &str = "shop.example/app";
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn architectures(image: &ResolvedImage) -> BTreeSet<String> { image.variants.iter().map(|variant| variant.platform.architecture().to_string()).collect() }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 fn client() -> Client { Client::default() }
-
 fn named(host: &str, repository: &str) -> Reference { Reference::with_tag(host.to_owned(), repository.to_owned(), String::new()) }
-
 fn on(architectures: NEVec<Arch>) -> NEVec<Platform> { architectures.into_nonempty_iter().map(|architecture| platforms::new(Os::Linux, architecture, None)).collect() }
 
 async fn page() -> Outcome<Capture> {
@@ -61,8 +65,6 @@ async fn published(docker: &Docker, capture: &Capture, repository: &Reference, p
     capture.build(Destination::Registry(repository, platforms), &Build { builders: &builders, registry: &registry, .. }).await
 }
 
-fn architectures(image: &ResolvedImage) -> BTreeSet<String> { image.variants.iter().map(|variant| variant.platform.architecture().to_string()).collect() }
-
 async fn builder() -> Outcome<Builder> {
     let name = buildkit(&["--network=host"], &[])?;
     let open = move || {
@@ -75,6 +77,8 @@ async fn builder() -> Outcome<Builder> {
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [BUILDS]
 
 #[tokio::test]
 async fn runners_that_publish_one_capture_together_end_with_one_image_for_every_platform() -> Outcome<()> {

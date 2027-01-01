@@ -14,8 +14,6 @@ use crate::reachability::reachable;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DISCRIMINATORS]
-
 struct Tags<'doc> {
     property: &'doc str,
     mapping: Vec<(&'doc str, Node<'doc>)>,
@@ -54,8 +52,6 @@ impl<'doc> Subtypes<'doc> {
         Ok((!schemas.is_empty()).then_some(Self { tags, schemas }))
     }
 }
-
-// --- [TRANSLATION]
 
 struct Composition<'node, 'doc> {
     root: &'node Node<'doc>,
@@ -121,7 +117,6 @@ impl<'doc> Schemas<'doc> {
     // --- [FORMS]
 
     pub(super) fn forms(&self, schema: &Subschema) -> Vec<Subschema> { Contract::new(self.direction, &self.definitions).forms(schema) }
-
     pub(super) fn types(&self, schema: &Subschema) -> JsonTypeSet { self.forms(schema).iter().map(|form| form.form.types()).fold(JsonTypeSet::empty(), JsonTypeSet::union) }
 
     pub(super) fn is_within(&self, levels: usize, schema: &Subschema) -> bool {
@@ -231,7 +226,6 @@ impl<'doc> Schemas<'doc> {
 pub(super) const fn is_compound(schema: &Subschema) -> bool { matches!(schema.form, Form::Array { .. } | Form::Tuple(_) | Form::Object(_)) }
 
 fn decoded(node: &Node<'_>, schema: &Value) -> Result<Subschema, Omission> { Subschema::deserialize(schema).map_err(|refused| node.omit(format_args!("becomes no type: {refused}"))) }
-
 fn extension(keyword: &str) -> String { if keyword.starts_with("content") { format!("x-{keyword}") } else { keyword.to_owned() } }
 
 fn types(schema: &Node<'_>, stated: &Value) -> Value {

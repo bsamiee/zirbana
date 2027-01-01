@@ -18,13 +18,19 @@ use zirbana_reverse_proxy::traefik::startup::EntryPoint;
 use zirbana_reverse_proxy::traefik::{self, Http, RouteState, Routes};
 use zirbana_state::records::Revision;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const EDGE: &str = "machine:edge/ingress";
-
 const GATEWAY: &str = "cluster:main/ingress";
-
 const WEB: &str = "machine:web/ingress";
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+pub(crate) fn carried(state: &mut Snapshot, carrier: fn(Id<{ Kind::Machine }>) -> Carrier) -> Outcome {
+    let publication = Publication { former: None, ..published(&["next"], [&[&carrier(literal!(Id<Machine>, "web")).to_string()], &[]])? };
+    state.publications.insert(workload().child(Segment::Ingress), publication);
+    Ok(())
+}
 
 fn workload() -> Address { Address::from(Segment::App(literal!(Name, "web"))).child(Segment::Process(literal!(Name, "serve"))) }
 
@@ -52,12 +58,6 @@ fn entered<const COUNT: usize>(publication: Publication, entrances: [(&str, Entr
     Ok(state)
 }
 
-pub(crate) fn carried(state: &mut Snapshot, carrier: fn(Id<{ Kind::Machine }>) -> Carrier) -> Outcome {
-    let publication = Publication { former: None, ..published(&["next"], [&[&carrier(literal!(Id<Machine>, "web")).to_string()], &[]])? };
-    state.publications.insert(workload().child(Segment::Ingress), publication);
-    Ok(())
-}
-
 fn attached(_: &mut Entrance, publication: &mut Publication) {
     let listener = Listener { namespace: "shop".to_owned(), gateway: "public".to_owned(), name: "https".to_owned() };
     let route = zirbana_kubernetes::routes::Route { listener, hostname: "next.test".to_owned(), path: "/".to_owned(), timeout: None, split: BTreeMap::new() };
@@ -65,9 +65,7 @@ fn attached(_: &mut Entrance, publication: &mut Publication) {
 }
 
 const fn second(second: i64) -> Timestamp { Timestamp::constant(second, 0) }
-
 const fn reached(at: i64) -> Contact<&'static str, &'static str> { Contact::Reachable { boot: None, at: StoreTime(second(at)), missed_by: BTreeSet::new() } }
-
 const fn missed() -> Contact<&'static str, &'static str> { Contact::Silent(Silence { since: StoreTime(second(0)), observers: NonZero::<usize>::MIN, of: NonZero::<usize>::MIN }) }
 
 fn withdrawn(cached_until: Option<i64>) -> Withdrawal {

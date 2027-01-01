@@ -32,31 +32,6 @@ const NO_EVICTION: &str = "noeviction";
 
 // --- [CONFIGURATION]
 
-impl Engine {
-    pub fn ready(self) -> NEVec<String> { self.administrative(&["-e", "ping"]) }
-
-    fn reload(self) -> NEVec<String> { self.administrative(&["-e", "CONFIG", "SET", "tls-cert-file", CERTIFICATE, "tls-key-file", CERTIFICATE]) }
-
-    fn administrative(self, arguments: &[&str]) -> NEVec<String> {
-        const SIGN_IN: &str = r#"{ IFS= read -r user && IFS= read -r REDISCLI_AUTH; } < "$1"
-export REDISCLI_AUTH
-client=$2
-shift 2
-exec "$client" --user "$user" "$@""#;
-        once("sh".to_owned()).chain(["-ec", SIGN_IN, "sh", LOGIN].map(str::to_owned)).chain([format!("{self}-cli")]).chain(arguments.iter().copied().map(str::to_owned)).collect()
-    }
-
-    fn administration(self, login: Login<'_>, users: &BTreeMap<&str, Option<Grant<'_>>>) -> Upload {
-        let (users, overrides) = (iter::chain([(&ADMINISTRATOR, &None)], users).collect::<BTreeMap<_, _>>(), CommandOverrides::default());
-        let entries = users.into_iter().format_with("", |(user, grant), entry| entry(&format_args!("user {user} {}\n", overrides.rules(grant.as_ref()))));
-        self.file(LOGIN, format!("{}\n{}\n{entries}", login.user, login.password.expose_secret()), UploadChange::Keep)
-    }
-
-    fn file(self, path: &str, contents: String, on_change: UploadChange) -> Upload {
-        Upload { path: path.to_owned(), owner: FileOwner::Named { user: self.to_string(), group: None }, bytes: contents.into_bytes().into(), on_change, .. }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Storage {
     Cache,
@@ -82,6 +57,20 @@ pub struct ServerConfig<'login> {
 }
 
 impl ServerConfig<'_> {
+    pub fn container(&self, project: &Project, name: &str, image: PinnedImage, published: Option<NonZero<u16>>) -> Result<ContainerSpec, ValkeyError> {
+        let (kind, source) = match &self.storage {
+            Storage::Cache => (MountType::VOLUME, None),
+            Storage::Durable { volume } => (MountType::VOLUME, volume.clone()),
+            Storage::Memory => (MountType::TMPFS, None),
+        };
+        let data = Mount { target: Some(DATA.to_owned()), source, typ: Some(kind), ..Mount::default() };
+        let host = HostConfig { init: Some(true), mounts: Some(vec![data]), ..HostConfig::default() };
+        let body = ContainerCreateBody { cmd: Some(self.command()?.into()), host_config: Some(host), ..ContainerCreateBody::default() };
+        let ports = iter::once((PORT, published)).chain(self.certificate.map(|_| (TLS_PORT, None))).collect::<Vec<_>>();
+        let (probe, reload) = (Probe { check: Some(Check::Command(self.engine.ready())), .. }, Reload::Command(self.engine.reload()));
+        Ok(ContainerSpec { probe, reload, uploads: self.uploads(), ..ContainerSpec::service(project, name, image, &ports, body) })
+    }
+
     fn command(&self) -> Result<NEVec<String>, ValkeyError> {
         let (appends, policy) = match self.storage {
             Storage::Cache => ("no", "allkeys-lru"),
@@ -122,20 +111,6 @@ impl ServerConfig<'_> {
         let administration = self.engine.administration(self.administrator, &administrators(iter::chain([self.administrator], self.former_administrator)));
         iter::once(administration).chain(certificate).collect()
     }
-
-    pub fn container(&self, project: &Project, name: &str, image: PinnedImage, published: Option<NonZero<u16>>) -> Result<ContainerSpec, ValkeyError> {
-        let (kind, source) = match &self.storage {
-            Storage::Cache => (MountType::VOLUME, None),
-            Storage::Durable { volume } => (MountType::VOLUME, volume.clone()),
-            Storage::Memory => (MountType::TMPFS, None),
-        };
-        let data = Mount { target: Some(DATA.to_owned()), source, typ: Some(kind), ..Mount::default() };
-        let host = HostConfig { init: Some(true), mounts: Some(vec![data]), ..HostConfig::default() };
-        let body = ContainerCreateBody { cmd: Some(self.command()?.into()), host_config: Some(host), ..ContainerCreateBody::default() };
-        let ports = iter::once((PORT, published)).chain(self.certificate.map(|_| (TLS_PORT, None))).collect::<Vec<_>>();
-        let (probe, reload) = (Probe { check: Some(Check::Command(self.engine.ready())), .. }, Reload::Command(self.engine.reload()));
-        Ok(ContainerSpec { probe, reload, uploads: self.uploads(), ..ContainerSpec::service(project, name, image, &ports, body) })
-    }
 }
 
 // --- [SERVERS]
@@ -148,20 +123,9 @@ pub struct Container<'server> {
 }
 
 impl Container<'_> {
-    async fn port(&self) -> Result<NonZero<u16>, DockerError> {
-        let container = self.docker.container(self.name).await?;
-        let on_loopback = |address: &IpAddr| [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED].iter().any(|loopback| address == loopback);
-        let socket = container.and_then(|container| container.endpoint(PORT, on_loopback));
-        socket.and_then(|socket| NonZero::new(socket.port())).ok_or_else(|| DockerError::missing(format!("published port {PORT} of container {}", self.name)))
-    }
-
     pub async fn connected<T, E: From<DockerError> + From<ValkeyError>>(&self, login: Login<'_>, timeout: Duration, work: impl AsyncFnOnce(Server) -> Result<T, E>) -> Result<T, E> {
         let connecting = async |port| work(Server::connect(&Endpoint::loopback(port), login, timeout).await?).await;
         self.docker.with_loopback(self.port().await?, connecting).await
-    }
-
-    async fn reconcile(&self, login: Login<'_>, timeout: Duration, changes: &Changes<'_>) -> Result<(), ValkeyError> {
-        self.connected(login, timeout, async |server| server.reconcile(changes).await).await
     }
 
     pub async fn issue(&self, administrator: Login<'_>, login: Login<'_>, scope: Scope<'_>, timeout: Duration) -> Result<(), ValkeyError> {
@@ -169,8 +133,6 @@ impl Container<'_> {
         self.reconcile(administrator, timeout, &Changes { users: [(login.user, Some(grant))].into(), .. }).await?;
         self.sign_in(login, timeout).await
     }
-
-    async fn sign_in(&self, login: Login<'_>, timeout: Duration) -> Result<(), ValkeyError> { self.connected(login, timeout, async |_| Ok(())).await }
 
     pub async fn capture<T, E: From<DockerError> + From<ValkeyError>>(&self, login: Login<'_>, timeout: Duration, work: impl AsyncFnOnce(Dataset, Snapshot) -> Result<T, E>) -> Result<T, E> {
         let image = self.docker.image_of(self.name).await?.portable();
@@ -181,19 +143,10 @@ impl Container<'_> {
         self.docker.with_loopback(self.port().await?, capturing).await
     }
 
-    // --- [STATISTICS]
-
     pub async fn statistics(&self) -> Result<ServerSample, DockerError> {
         let info = self.docker.commands(self.name).exec(self.engine.administrative(&["-e", "--raw", "INFO", "ALL"])).await?;
         Ok(ServerSample::from_info(&String::from_utf8_lossy(&info), Timestamp::now()))
     }
-
-    async fn wait_ready(&self) -> Result<(), DockerError> {
-        let polling = ["sh", "-c", "until \"$@\" >/dev/null 2>&1; do sleep 0.05; done", "sh"].map(str::to_owned).into_iter().chain(self.engine.ready());
-        self.docker.commands(self.name).within(Duration::MAX).exec(polling).await.map(drop)
-    }
-
-    // --- [ADMINISTRATORS]
 
     pub async fn administrator(&self) -> Result<Option<(String, SecretString)>, ValkeyError> {
         let login = self.docker.read_file(self.name, LOGIN).await?;
@@ -216,13 +169,56 @@ impl Container<'_> {
         self.reconcile(active, timeout, &changes).await
     }
 
+    async fn port(&self) -> Result<NonZero<u16>, DockerError> {
+        let container = self.docker.container(self.name).await?;
+        let on_loopback = |address: &IpAddr| [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED].iter().any(|loopback| address == loopback);
+        let socket = container.and_then(|container| container.endpoint(PORT, on_loopback));
+        socket.and_then(|socket| NonZero::new(socket.port())).ok_or_else(|| DockerError::missing(format!("published port {PORT} of container {}", self.name)))
+    }
+
+    async fn reconcile(&self, login: Login<'_>, timeout: Duration, changes: &Changes<'_>) -> Result<(), ValkeyError> {
+        self.connected(login, timeout, async |server| server.reconcile(changes).await).await
+    }
+
+    async fn sign_in(&self, login: Login<'_>, timeout: Duration) -> Result<(), ValkeyError> { self.connected(login, timeout, async |_| Ok(())).await }
+
     async fn record_administrators(&self, login: Login<'_>, changes: &Changes<'_>) -> Result<(), ValkeyError> {
         let update = FileUpdate { uploads: vec![self.engine.administration(login, &changes.users)], .. };
         Ok(self.docker.update_files(self.name, &update).await?)
     }
+
+    async fn wait_ready(&self) -> Result<(), DockerError> {
+        let polling = ["sh", "-c", "until \"$@\" >/dev/null 2>&1; do sleep 0.05; done", "sh"].map(str::to_owned).into_iter().chain(self.engine.ready());
+        self.docker.commands(self.name).within(Duration::MAX).exec(polling).await.map(drop)
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Engine {
+    pub fn ready(self) -> NEVec<String> { self.administrative(&["-e", "ping"]) }
+
+    fn reload(self) -> NEVec<String> { self.administrative(&["-e", "CONFIG", "SET", "tls-cert-file", CERTIFICATE, "tls-key-file", CERTIFICATE]) }
+
+    fn administrative(self, arguments: &[&str]) -> NEVec<String> {
+        const SIGN_IN: &str = r#"{ IFS= read -r user && IFS= read -r REDISCLI_AUTH; } < "$1"
+export REDISCLI_AUTH
+client=$2
+shift 2
+exec "$client" --user "$user" "$@""#;
+        once("sh".to_owned()).chain(["-ec", SIGN_IN, "sh", LOGIN].map(str::to_owned)).chain([format!("{self}-cli")]).chain(arguments.iter().copied().map(str::to_owned)).collect()
+    }
+
+    fn administration(self, login: Login<'_>, users: &BTreeMap<&str, Option<Grant<'_>>>) -> Upload {
+        let (users, overrides) = (iter::chain([(&ADMINISTRATOR, &None)], users).collect::<BTreeMap<_, _>>(), CommandOverrides::default());
+        let entries = users.into_iter().format_with("", |(user, grant), entry| entry(&format_args!("user {user} {}\n", overrides.rules(grant.as_ref()))));
+        self.file(LOGIN, format!("{}\n{}\n{entries}", login.user, login.password.expose_secret()), UploadChange::Keep)
+    }
+
+    fn file(self, path: &str, contents: String, on_change: UploadChange) -> Upload {
+        Upload { path: path.to_owned(), owner: FileOwner::Named { user: self.to_string(), group: None }, bytes: contents.into_bytes().into(), on_change, .. }
+    }
+}
 
 fn administrators<'login>(logins: impl IntoIterator<Item = Login<'login>>) -> BTreeMap<&'login str, Option<Grant<'login>>> {
     let passwords = logins.into_iter().map(|Login { user, password }| (user, password)).into_group_map().into_iter();

@@ -37,17 +37,6 @@ use crate::state::work::continuity::{
 
 // --- [SELECTION]
 
-impl RestoreScope {
-    fn includes(&self, data: &Data, awaited: &lost_machine::Awaited<'_>) -> bool {
-        match self {
-            Self::Selected(selector) => selector.selects(data),
-            Self::Server(instance) => data.database().is_some_and(|database| database.instance == *instance),
-            Self::Databases => matches!(data, Data::Database(_) | Data::KeyValue(_)),
-            Self::MachineRecovery => awaited.archive(data).is_some(),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum RestorePoint {
     Archive(Selection),
@@ -77,62 +66,6 @@ impl fmt::Display for Selected {
         write!(out, "on {} for {}", self.on, self.owners.iter().format(", "))?;
         self.reservation.iter().try_for_each(|reservation| write!(out, ", awaited since the loss of its machine in reservation {reservation}"))
     }
-}
-
-// --- [PLANS]
-
-impl Restoration {
-    fn repeats(&self, scope: &RestoreScope, point: &RestorePoint) -> bool {
-        let is_whole = |scope: &RestoreScope| matches!(scope, RestoreScope::Databases | RestoreScope::MachineRecovery);
-        is_whole(&self.scope) && is_whole(scope)
-            || self.scope == *scope && self.entries.iter().all(|entry| point.reads(entry) || entry.reservation.is_some() && matches!(point, RestorePoint::Archive(Selection::Latest)))
-    }
-
-    pub(super) fn replaced(&self, completed: &CompletedRestore) -> impl Iterator<Item = (&RestoredData, FormerData)> {
-        self.with(&completed.writes, RestoreOutcome::Restored).filter_map(|(_, entry)| Some((entry, FormerData { data: entry.data.clone(), location: entry.change.former_location()? })))
-    }
-
-    fn outcomes(&self, writes: &BTreeMap<usize, Write>) -> Vec<DataOutcome> {
-        self.entries().map(|(index, entry)| DataOutcome { data: entry.data.clone(), on: entry.on.clone(), owners: entry.owners.clone(), outcome: entry.outcome(writes.get(&index)) }).collect()
-    }
-}
-
-impl RestoredData {
-    pub(super) fn holder<'held>(&'held self, state: &'held Snapshot) -> Option<&'held Name> { self.data.machine(state).ok().or_else(|| self.machine().map(Id::name)) }
-
-    pub(super) fn is_gone(&self, state: &Snapshot) -> bool {
-        let awaited = lost_machine::Awaited::of(state).archive(&self.data).map(|awaited| awaited.reservation);
-        self.holder(state).is_some_and(|machine| !state.target(machine).retains_work()) || awaited.is_some_and(|reservation| self.reservation != Some(reservation))
-    }
-
-    pub(super) fn is_replaced(&self, state: &Snapshot, since: Timestamp) -> bool {
-        let system = self.change.restoration().map(|restoration| restoration.system).or_else(|| Some(self.change.recovery()?.backup().position.system));
-        match system {
-            Some(_) => self.data.instance().and_then(|instance| state.services.instances.get(instance)?.cluster()?.system) != system,
-            None => self.machine().and_then(|machine| state.current(&Address::from(machine))).is_some_and(|ordered| ordered.at > since),
-        }
-    }
-
-    pub(super) fn revises(&self, former: &Self) -> bool {
-        let has_history = match (self.former_archives.as_slice(), former.former_archives.as_slice()) {
-            ([saved @ .., next], former) if saved == former => saved.iter().all(|former| former.id != next.id),
-            ([saved @ .., next], [former @ .., last]) => saved == former && next.id == last.id && next.keep_until >= last.keep_until,
-            ([], _) | (_, []) => false,
-        };
-        let are_buckets = matches!((&self.change, &former.change), (DataChange::Bucket { .. }, DataChange::Bucket { .. }));
-        are_buckets && has_history && *self == Self { change: self.change.clone(), former_archives: self.former_archives.clone(), ..former.clone() }
-    }
-}
-
-impl Open<'_, Restoration> {
-    pub(in crate::continuity) fn reserves(&self, selector: &Selector, archive: &ArchiveId) -> bool {
-        self.work.entries.iter().filter(|entry| selector.selects(&entry.data)).any(|entry| {
-            let is_former = entry.former_archives.iter().any(|former| former.id == archive.uuid);
-            is_former || entry.archive.as_ref().is_some_and(|restored| archive.selects(&restored.id))
-        })
-    }
-
-    pub(super) fn remains(&self, state: &Snapshot) -> Remains { Remains::Data { outcomes: self.work.outcomes(&self.stage.writes(self.work, state)) } }
 }
 
 // --- [REPORTS]
@@ -181,6 +114,27 @@ impl Restored {
     }
 }
 
+impl fmt::Display for Restored {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { restoration, outcomes, retained, verified, reached, logins, unrelayed, withdrawn } = self;
+        match withdrawn {
+            Some(reason) => writeln!(out, "Gave up restore {} in {}: {reason}", restoration.id, restoration.environment)?,
+            None => writeln!(out, "Restored {} in {}", restoration.id, restoration.environment)?,
+        }
+        outcomes.iter().filter(|entry| withdrawn.is_some() || entry.outcome != RestoreOutcome::Restored).try_for_each(|entry| entry.fmt(out))?;
+        verified.iter().try_for_each(|(database, verified)| verified.changed.iter().try_for_each(|difference| writeln!(out, "  {database} {difference}")))?;
+        reached.iter().try_for_each(|(data, end)| writeln!(out, "  {data} returned to {end}"))?;
+        let logins = logins.iter().flat_map(|RecoveredLogins { ended, passwordless, withheld }| {
+            [(ended, "ended, as they are valid no longer"), (passwordless, "have no password until you set one"), (withheld, "wait for the next `apply`, as they need roles made since")]
+        });
+        logins.filter(|(logins, _)| !logins.is_empty()).try_for_each(|(logins, state)| writeln!(out, "  Logins that {state}: {}", logins.iter().format(", ")))?;
+        unrelayed.iter().try_for_each(|database| writeln!(out, "  Messages of {database} stay in its outbox until it is restored again, as its queues disagree with the databases beside it"))?;
+        retained.iter().try_for_each(|former| writeln!(out, "  {} keeps its former data at {} until at least {}", former.data, former.location, restoration.keep_until))?;
+        let archived = restoration.entries.iter().flat_map(|entry| entry.former_archives.iter().map(move |former| (&entry.data, former)));
+        archived.into_iter().try_for_each(|(data, FormerArchive { id, keep_until })| writeln!(out, "  {data} has its former contents in archive {id}, kept until {keep_until}"))
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [SELECTION]
@@ -215,6 +169,17 @@ pub(super) fn select(placement: &Intent, state: &Snapshot, awaited: &lost_machin
         Ok::<_, DeploymentError>((data, Selected { owners, on, reservation }))
     });
     selected.collect()
+}
+
+impl RestoreScope {
+    fn includes(&self, data: &Data, awaited: &lost_machine::Awaited<'_>) -> bool {
+        match self {
+            Self::Selected(selector) => selector.selects(data),
+            Self::Server(instance) => data.database().is_some_and(|database| database.instance == *instance),
+            Self::Databases => matches!(data, Data::Database(_) | Data::KeyValue(_)),
+            Self::MachineRecovery => awaited.archive(data).is_some(),
+        }
+    }
 }
 
 impl<P: ServicePlacement> Declared<'_, P> {
@@ -350,20 +315,21 @@ impl Archives<'_> {
     }
 }
 
-fn covers(reviewed: &BucketRestore, current: &DataChange) -> Result<bool, DeploymentError> {
-    let DataChange::Bucket { restore } = current else { return Ok(false) };
-    match reviewed.covers(restore) {
-        Ok(()) => Ok(true),
-        Err(BucketError::Changed(_)) => Ok(false),
-        Err(error) => Err(bucket_error(error)),
+impl Restoration {
+    pub(super) fn replaced(&self, completed: &CompletedRestore) -> impl Iterator<Item = (&RestoredData, FormerData)> {
+        self.with(&completed.writes, RestoreOutcome::Restored).filter_map(|(_, entry)| Some((entry, FormerData { data: entry.data.clone(), location: entry.change.former_location()? })))
+    }
+
+    fn repeats(&self, scope: &RestoreScope, point: &RestorePoint) -> bool {
+        let is_whole = |scope: &RestoreScope| matches!(scope, RestoreScope::Databases | RestoreScope::MachineRecovery);
+        is_whole(&self.scope) && is_whole(scope)
+            || self.scope == *scope && self.entries.iter().all(|entry| point.reads(entry) || entry.reservation.is_some() && matches!(point, RestorePoint::Archive(Selection::Latest)))
+    }
+
+    fn outcomes(&self, writes: &BTreeMap<usize, Write>) -> Vec<DataOutcome> {
+        self.entries().map(|(index, entry)| DataOutcome { data: entry.data.clone(), on: entry.on.clone(), owners: entry.owners.clone(), outcome: entry.outcome(writes.get(&index)) }).collect()
     }
 }
-
-pub(super) fn is_restored_since(state: &Snapshot, since: Timestamp, is_same: impl Fn(&Data) -> bool) -> bool {
-    completed(state).any(|(ended, work, result)| ended > since && work.with(&result.writes, RestoreOutcome::Restored).any(|(_, entry)| is_same(&entry.data)))
-}
-
-// --- [TEXT]
 
 impl fmt::Display for Restoration {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -372,6 +338,33 @@ impl fmt::Display for Restoration {
         self.unsent.iter().try_for_each(|queue| writeln!(out, "  Jobs of {queue} that the archive never sent go on without the rows they were sent with"))?;
         let has_former = self.entries.iter().any(|entry| entry.change.former_location().is_some());
         if has_former { writeln!(out, "Former contents beside them stay until `backup forget`, and at least until {}", self.keep_until) } else { Ok(()) }
+    }
+}
+
+impl RestoredData {
+    pub(super) fn holder<'held>(&'held self, state: &'held Snapshot) -> Option<&'held Name> { self.data.machine(state).ok().or_else(|| self.machine().map(Id::name)) }
+
+    pub(super) fn is_gone(&self, state: &Snapshot) -> bool {
+        let awaited = lost_machine::Awaited::of(state).archive(&self.data).map(|awaited| awaited.reservation);
+        self.holder(state).is_some_and(|machine| !state.target(machine).retains_work()) || awaited.is_some_and(|reservation| self.reservation != Some(reservation))
+    }
+
+    pub(super) fn is_replaced(&self, state: &Snapshot, since: Timestamp) -> bool {
+        let system = self.change.restoration().map(|restoration| restoration.system).or_else(|| Some(self.change.recovery()?.backup().position.system));
+        match system {
+            Some(_) => self.data.instance().and_then(|instance| state.services.instances.get(instance)?.cluster()?.system) != system,
+            None => self.machine().and_then(|machine| state.current(&Address::from(machine))).is_some_and(|ordered| ordered.at > since),
+        }
+    }
+
+    pub(super) fn revises(&self, former: &Self) -> bool {
+        let has_history = match (self.former_archives.as_slice(), former.former_archives.as_slice()) {
+            ([saved @ .., next], former) if saved == former => saved.iter().all(|former| former.id != next.id),
+            ([saved @ .., next], [former @ .., last]) => saved == former && next.id == last.id && next.keep_until >= last.keep_until,
+            ([], _) | (_, []) => false,
+        };
+        let are_buckets = matches!((&self.change, &former.change), (DataChange::Bucket { .. }, DataChange::Bucket { .. }));
+        are_buckets && has_history && *self == Self { change: self.change.clone(), former_archives: self.former_archives.clone(), ..former.clone() }
     }
 }
 
@@ -414,23 +407,26 @@ impl fmt::Display for RestoredData {
     }
 }
 
-impl fmt::Display for Restored {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { restoration, outcomes, retained, verified, reached, logins, unrelayed, withdrawn } = self;
-        match withdrawn {
-            Some(reason) => writeln!(out, "Gave up restore {} in {}: {reason}", restoration.id, restoration.environment)?,
-            None => writeln!(out, "Restored {} in {}", restoration.id, restoration.environment)?,
-        }
-        outcomes.iter().filter(|entry| withdrawn.is_some() || entry.outcome != RestoreOutcome::Restored).try_for_each(|entry| entry.fmt(out))?;
-        verified.iter().try_for_each(|(database, verified)| verified.changed.iter().try_for_each(|difference| writeln!(out, "  {database} {difference}")))?;
-        reached.iter().try_for_each(|(data, end)| writeln!(out, "  {data} returned to {end}"))?;
-        let logins = logins.iter().flat_map(|RecoveredLogins { ended, passwordless, withheld }| {
-            [(ended, "ended, as they are valid no longer"), (passwordless, "have no password until you set one"), (withheld, "wait for the next `apply`, as they need roles made since")]
-        });
-        logins.filter(|(logins, _)| !logins.is_empty()).try_for_each(|(logins, state)| writeln!(out, "  Logins that {state}: {}", logins.iter().format(", ")))?;
-        unrelayed.iter().try_for_each(|database| writeln!(out, "  Messages of {database} stay in its outbox until it is restored again, as its queues disagree with the databases beside it"))?;
-        retained.iter().try_for_each(|former| writeln!(out, "  {} keeps its former data at {} until at least {}", former.data, former.location, restoration.keep_until))?;
-        let archived = restoration.entries.iter().flat_map(|entry| entry.former_archives.iter().map(move |former| (&entry.data, former)));
-        archived.into_iter().try_for_each(|(data, FormerArchive { id, keep_until })| writeln!(out, "  {data} has its former contents in archive {id}, kept until {keep_until}"))
+impl Open<'_, Restoration> {
+    pub(in crate::continuity) fn reserves(&self, selector: &Selector, archive: &ArchiveId) -> bool {
+        self.work.entries.iter().filter(|entry| selector.selects(&entry.data)).any(|entry| {
+            let is_former = entry.former_archives.iter().any(|former| former.id == archive.uuid);
+            is_former || entry.archive.as_ref().is_some_and(|restored| archive.selects(&restored.id))
+        })
+    }
+
+    pub(super) fn remains(&self, state: &Snapshot) -> Remains { Remains::Data { outcomes: self.work.outcomes(&self.stage.writes(self.work, state)) } }
+}
+
+pub(super) fn is_restored_since(state: &Snapshot, since: Timestamp, is_same: impl Fn(&Data) -> bool) -> bool {
+    completed(state).any(|(ended, work, result)| ended > since && work.with(&result.writes, RestoreOutcome::Restored).any(|(_, entry)| is_same(&entry.data)))
+}
+
+fn covers(reviewed: &BucketRestore, current: &DataChange) -> Result<bool, DeploymentError> {
+    let DataChange::Bucket { restore } = current else { return Ok(false) };
+    match reviewed.covers(restore) {
+        Ok(()) => Ok(true),
+        Err(BucketError::Changed(_)) => Ok(false),
+        Err(error) => Err(bucket_error(error)),
     }
 }

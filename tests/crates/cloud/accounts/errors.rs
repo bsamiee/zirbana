@@ -20,9 +20,7 @@ fn amazon(code: &str) -> ProviderError {
 }
 
 fn unanswered(failure: ConnectorError) -> ProviderError { aws_sdk::write_error(Provider::Aws)(SdkError::<ErrorMetadata, _>::dispatch_failure(failure)) }
-
 fn cloud(failure: error::Error) -> ProviderError { google::write_error("insert the instance")(failure) }
-
 fn exhausted(seconds: u64) -> error::Error { error::Error::exhausted(error::Error::http(429, HeaderMap::from_iter([(RETRY_AFTER, seconds.into())]), Bytes::new())) }
 
 fn forbidden(body: &'static str) -> ProviderError {

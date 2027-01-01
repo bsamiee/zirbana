@@ -71,13 +71,9 @@ pub(crate) struct Waiting {
 
 impl Waiting {
     const fn new(awaited: Awaited, reason: DeploymentError) -> Self { Self { part: Part::Present, awaited, reason } }
-
     fn stated(part: Part, awaited: Awaited, reason: fmt::Arguments<'_>) -> Self { Self { part, awaited, reason: DeploymentError::reported(FailureClass::Unavailable, reason.to_string()) } }
-
     fn claimed(held: DeploymentError) -> Self { Self::new(Awaited::Holder, held.during("go on")) }
-
     fn stopping(failure: DeploymentError) -> Self { Self::new(Awaited::Removal, failure.during("end its copies")) }
-
     fn unprepared(on: &ComputeTarget, missing: &Address) -> Self { Self::stated(Part::Present, Awaited::Preparation, format_args!("waits for {missing}, as {on} starts no copy before that")) }
 }
 
@@ -93,6 +89,12 @@ impl Converged {
 }
 
 // --- [PROGRESS]
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Update {
+    Rolling,
+    Recreate,
+}
 
 #[derive(PartialEq, Eq)]
 enum Subject {
@@ -129,12 +131,6 @@ impl Finding {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Update {
-    Rolling,
-    Recreate,
-}
-
 struct Status {
     is_down: bool = false,
     waits: Vec<(Subject, Waiting)> = Vec::new(),
@@ -144,16 +140,13 @@ struct Status {
 
 impl Status {
     fn has_ended(&self) -> bool { self.waits.iter().any(|(subject, _)| *subject == Subject::Process) }
+    fn is_closed(&self, on: &ComputeTarget) -> bool { self.at(on).next().is_some() }
+    fn is_silent(&self, on: &ComputeTarget) -> bool { self.at(on).contains(&Awaited::Answer) }
+    fn copies(&self) -> impl Iterator<Item = &str> { self.waits.iter().filter_map(|(subject, _)| if let Subject::Copy(name) = subject { Some(name.as_str()) } else { None }) }
 
     fn at(&self, on: &ComputeTarget) -> impl Iterator<Item = Awaited> {
         self.waits.iter().filter(move |(subject, _)| matches!(subject, Subject::Place(place) if place == on)).map(|(_, waiting)| waiting.awaited)
     }
-
-    fn is_closed(&self, on: &ComputeTarget) -> bool { self.at(on).next().is_some() }
-
-    fn is_silent(&self, on: &ComputeTarget) -> bool { self.at(on).contains(&Awaited::Answer) }
-
-    fn copies(&self) -> impl Iterator<Item = &str> { self.waits.iter().filter_map(|(subject, _)| if let Subject::Copy(name) = subject { Some(name.as_str()) } else { None }) }
 }
 
 struct Progress {
@@ -187,7 +180,7 @@ impl Progress {
     }
 }
 
-// --- [CONVERGENCE]
+// --- [RECONCILIATION]
 
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub(crate) struct Convergence<'run, P> {
@@ -248,7 +241,6 @@ struct Reconciler<'run, P> {
 
 impl<P: Platform> Reconciler<'_, P> {
     fn read<'state>(&'state self, state: &'state Snapshot) -> Vec<Process<'state>> { self.request.processes.iter().filter_map(|process| Process::read(state, process, &self.progress)).collect() }
-
     fn open<'state>(&'state self, state: &'state Snapshot) -> Vec<Process<'state>> { self.read(state).into_iter().filter(|process| !process.status.has_ended()).collect() }
 
     fn workloads(&self) -> Result<BTreeMap<ProcessReference, Workload<ComputeTarget, String>>, DeploymentError> {
@@ -283,8 +275,6 @@ impl<P: Platform> Reconciler<'_, P> {
         };
         self.progress.note(findings)
     }
-
-    // --- [ROUNDS]
 
     async fn converge(&mut self) -> Result<(), DeploymentError> {
         let is_open = |process: &Process<'_>| !process.status.is_down && !process.status.has_ended();
@@ -357,8 +347,6 @@ impl<P: Platform> Reconciler<'_, P> {
         Ok(steps)
     }
 
-    // --- [LOOKS]
-
     async fn examine(&mut self) -> Result<(), DeploymentError> {
         let platform = self.request.platform;
         self.each(|process| !process.status.is_down, async |copies, process| copies.perform(process, &process.looks(platform)).await).await?;
@@ -371,8 +359,6 @@ impl<P: Platform> Reconciler<'_, P> {
         };
         self.each(|_| true, measuring).await
     }
-
-    // --- [CONTAINERS]
 
     async fn runtime(&self, on: &ComputeTarget) -> Result<Box<dyn Runtime + '_>, DeploymentError> {
         self.request.platform.runtime(on, self.claimed.claim).await.map_err(|source| unreached(on, source))
@@ -515,8 +501,6 @@ impl<P: Platform> Reconciler<'_, P> {
         self.runtime(&copy.member.on).await?.resume(copy.container(), &kept, None).await.map(|_| kept)
     }
 
-    // --- [FIREWALL]
-
     async fn rule(&self, process: &Process<'_>, change: Change) -> Vec<Finding> {
         let state = match self.claimed.claim.current().await {
             Ok(state) => state,
@@ -527,8 +511,6 @@ impl<P: Platform> Reconciler<'_, P> {
         let refused = self.claimed.rule_copies(&process.address, change, answering).await;
         refused.into_iter().map(|(on, error)| Finding::new(Some(&on), error)).collect()
     }
-
-    // --- [ENDS]
 
     async fn settle(&mut self) -> Result<(), DeploymentError> {
         boxed(|| self.converge()).await?;

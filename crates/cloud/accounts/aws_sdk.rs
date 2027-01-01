@@ -73,7 +73,6 @@ impl ClassifyRetry for SafeMutationRetries {
     }
 
     fn name(&self) -> &'static str { stringify!(SafeMutationRetries) }
-
     fn priority(&self) -> RetryClassifierPriority { RetryClassifierPriority::run_after(RetryClassifierPriority::transient_error_classifier()) }
 }
 
@@ -131,14 +130,6 @@ pub fn status(code: &str) -> Option<Status> {
     }
 }
 
-pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
-    let failure = cause.downcast_ref::<CredentialsError>()?;
-    let is_refused = causes(failure).filter_map(<dyn error::Error>::downcast_ref).any(|failure: &CredentialsError| {
-        matches!(failure, CredentialsError::CredentialsNotLoaded(_) | CredentialsError::InvalidConfiguration(_) | CredentialsError::NonRecoverable(_) | CredentialsError::SourceExpired(_))
-    });
-    Some(if is_refused { Status::Unauthenticated } else { Status::Unsent }.into())
-}
-
 pub fn read_error<E>(provider: Provider) -> impl Fn(SdkError<E, HttpResponse>) -> ProviderError
 where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
     move |source| {
@@ -156,6 +147,14 @@ pub fn write_error<E>(provider: Provider) -> impl Fn(SdkError<E, HttpResponse>) 
 where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
     let failed = read_error(provider);
     move |source| failed(source).mutation()
+}
+
+pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
+    let failure = cause.downcast_ref::<CredentialsError>()?;
+    let is_refused = causes(failure).filter_map(<dyn error::Error>::downcast_ref).any(|failure: &CredentialsError| {
+        matches!(failure, CredentialsError::CredentialsNotLoaded(_) | CredentialsError::InvalidConfiguration(_) | CredentialsError::NonRecoverable(_) | CredentialsError::SourceExpired(_))
+    });
+    Some(if is_refused { Status::Unauthenticated } else { Status::Unsent }.into())
 }
 
 pub(crate) fn response_status<E: ProvideErrorMetadata>(source: &SdkError<E, HttpResponse>) -> Option<Status> {

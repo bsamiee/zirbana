@@ -13,8 +13,6 @@ use crate::schedule::Schedule;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CODES]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
@@ -46,21 +44,6 @@ impl ErrorCode {
         Option::<String>::deserialize(deserializer).map(|state| state.as_deref().and_then(Self::from_state))
     }
 }
-
-impl From<&JobsError> for Failure {
-    fn from(error: &JobsError) -> Self { Self { reason: Some(error.to_string()), code: error.code() } }
-}
-
-impl<E> From<&StepError<E>> for Failure {
-    fn from(error: &StepError<E>) -> Self {
-        match error {
-            StepError::Worker(error) => Self::from(error),
-            StepError::Handler(_) => Self::default(),
-        }
-    }
-}
-
-// --- [ERRORS]
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
@@ -151,13 +134,8 @@ impl From<serde_path_to_error::Error<serde_json::Error>> for JobsError {
     fn from(source: serde_path_to_error::Error<serde_json::Error>) -> Self { Self::Payload { source: Arc::new(source) } }
 }
 
-impl From<StepError<Self>> for Outcome {
-    fn from(error: StepError<Self>) -> Self {
-        match error {
-            StepError::Worker(error) => error.into(),
-            StepError::Handler(outcome) => outcome,
-        }
-    }
+impl From<&JobsError> for Failure {
+    fn from(error: &JobsError) -> Self { Self { reason: Some(error.to_string()), code: error.code() } }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -173,6 +151,24 @@ impl From<StepError<Self>> for JobsError {
     fn from(error: StepError<Self>) -> Self {
         let (StepError::Worker(error) | StepError::Handler(error)) = error;
         error
+    }
+}
+
+impl<E> From<&StepError<E>> for Failure {
+    fn from(error: &StepError<E>) -> Self {
+        match error {
+            StepError::Worker(error) => Self::from(error),
+            StepError::Handler(_) => Self::default(),
+        }
+    }
+}
+
+impl From<StepError<Self>> for Outcome {
+    fn from(error: StepError<Self>) -> Self {
+        match error {
+            StepError::Worker(error) => error.into(),
+            StepError::Handler(outcome) => outcome,
+        }
     }
 }
 

@@ -9,10 +9,6 @@ use rstest::rstest;
 use zirbana_terminal::console::OutputStream::{self, Stderr, Stdout};
 use zirbana_terminal::logs::{Line, Log, Opening, Selection};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const SECOND: i64 = 1_766_991_600;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 type Records = Vec<Result<Line, ErrorKind>>;
@@ -35,13 +31,7 @@ impl Log for Program {
     fn is_lost(&self, failure: &io::Error) -> bool { failure.kind() == ErrorKind::ConnectionReset }
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const fn at(second: i64) -> Timestamp { Timestamp::constant(SECOND + second, 0) }
-
-fn record(second: i64, stream: OutputStream, text: &str) -> Line { Line { at: at(second), stream, bytes: text.as_bytes().to_vec() } }
-
-fn cut(lines: Vec<Line>, failure: Option<ErrorKind>) -> Records { lines.into_iter().map(Ok).chain(failure.map(Err)).collect() }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn read(selection: Selection, openings: impl IntoIterator<Item = Records>) -> (io::Result<Vec<String>>, Vec<(Opening, Selection)>) {
     let program = Program { openings: openings.into_iter().collect(), ..Program::default() };
@@ -50,6 +40,16 @@ async fn read(selection: Selection, openings: impl IntoIterator<Item = Records>)
     let asked = asked.lock().clone();
     (lines, asked)
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+const fn at(second: i64) -> Timestamp {
+    const SECOND: i64 = 1_766_991_600;
+    Timestamp::constant(SECOND + second, 0)
+}
+
+fn record(second: i64, stream: OutputStream, text: &str) -> Line { Line { at: at(second), stream, bytes: text.as_bytes().to_vec() } }
+fn cut(lines: Vec<Line>, failure: Option<ErrorKind>) -> Records { lines.into_iter().map(Ok).chain(failure.map(Err)).collect() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

@@ -4,7 +4,7 @@ use super::{choice, operations};
 use crate::containers::volumes::transfer::{Course, Transfer};
 use crate::containers::volumes::versions::{Listing, Origin, Publication};
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 choice! {
     Course {

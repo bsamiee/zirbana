@@ -58,11 +58,6 @@ impl BuildValues {
     fn mounted(&self, id: &names::VariableName) -> Option<&str> { str::from_utf8(self.secrets.get::<str>(id.as_ref())?.expose_secret()).ok() }
 }
 
-struct Located {
-    reader: Result<Reader, ProjectError>,
-    generated: OnceCell<Vec<(String, String)>>,
-}
-
 pub(crate) struct Sources {
     host: Host,
     document: Document,
@@ -74,10 +69,6 @@ pub(crate) struct Sources {
 }
 
 impl Sources {
-    pub(crate) fn tree(&self) -> impl core::fmt::Display { self.working.tree() }
-
-    pub(super) fn identity(&self, app: &Name) -> Result<Value, serde_json::Error> { serde_json::to_value((self.tree().to_string(), self.located.get(app).and_then(|located| located.generated.get()))) }
-
     pub(crate) async fn open(context: &Context<'_>, sources: &[(&App, &BuildValues)], working: impl Future<Output = Result<WorkingTree, SourceError>>) -> Result<Self, DeploymentError> {
         let (host, document, bound) = (context.host, context.document, context.run.parallel);
         let read = sources.iter().flat_map(|&(app, values)| document.built_apps(app).into_iter().map(move |app| (app, values))).unique_by(|(app, _)| app.id.clone());
@@ -103,6 +94,30 @@ impl Sources {
         Ok(Self { host, document: document.clone(), bound, working, evaluator, local: OnceCell::new(), located })
     }
 
+    pub(crate) fn tree(&self) -> impl core::fmt::Display { self.working.tree() }
+
+    pub(crate) async fn write(&self, declared: &[App], app: &App, values: &BuildValues) -> Result<Vec<PathBuf>, DeploymentError> {
+        let files = self.generated(app, values).await?.iter().map(|(path, text)| (app, PathBuf::from(path), text.clone()));
+        Ok(place(&self.host, declared, files).await?.files)
+    }
+
+    pub(crate) async fn develop(
+        &self,
+        (app, reaction, process): (&App, Reaction, &ProcessReference),
+        engine: (&Docker, &Platform),
+        registry: &Client,
+        values: &BuildValues,
+    ) -> Result<Development, DeploymentError> {
+        let image = &self.image(app, values).await?;
+        let refused = || Site::from(process).key("develop").refuse("has no recipe for a development server yet. Without it, each edited version takes over once it is ready");
+        (reaction != Reaction::Reload || image.reloads()).ok_or_else(refused)?;
+        let evaluate = async |evaluation: Evaluation<'_>| self.evaluate(Some(engine), evaluation, values).await;
+        let paths = async |capture: &Capture| Ok::<_, DeploymentError>(self.evaluator.paths(engine.0, engine.1, registry, app.id.name().as_ref(), capture).await?);
+        self.working.develop(image, engine.1, reaction, evaluate, paths).await
+    }
+
+    pub(super) fn identity(&self, app: &Name) -> Result<Value, serde_json::Error> { serde_json::to_value((self.tree().to_string(), self.located.get(app).and_then(|located| located.generated.get()))) }
+
     pub(super) async fn generated(&self, app: &App, values: &BuildValues) -> Result<&[(String, String)], DeploymentError> {
         let rendering = self.located.get(app.id.name()).map(|Located { reader, generated }| {
             generated.get_or_try_init(async || {
@@ -119,29 +134,9 @@ impl Sources {
         Ok(OptionFuture::from(rendering).await.transpose()?.map_or_default(Vec::as_slice))
     }
 
-    pub(crate) async fn write(&self, declared: &[App], app: &App, values: &BuildValues) -> Result<Vec<PathBuf>, DeploymentError> {
-        let files = self.generated(app, values).await?.iter().map(|(path, text)| (app, PathBuf::from(path), text.clone()));
-        Ok(place(&self.host, declared, files).await?.files)
-    }
-
     pub(super) async fn capture(&self, app: &App, engine: Option<Engine<'_>>, values: &BuildValues) -> Result<Capture, DeploymentError> {
         let (image, engine) = (self.image(app, values).await?, engine.map(|Engine { docker, platform, .. }| (docker, platform)));
         self.working.capture(&image, async |evaluation: Evaluation<'_>| self.evaluate(engine, evaluation, values).await).await
-    }
-
-    pub(crate) async fn develop(
-        &self,
-        (app, reaction, process): (&App, Reaction, &ProcessReference),
-        engine: (&Docker, &Platform),
-        registry: &Client,
-        values: &BuildValues,
-    ) -> Result<Development, DeploymentError> {
-        let image = &self.image(app, values).await?;
-        let refused = || Site::from(process).key("develop").refuse("has no recipe for a development server yet. Without it, each edited version takes over once it is ready");
-        (reaction != Reaction::Reload || image.reloads()).ok_or_else(refused)?;
-        let evaluate = async |evaluation: Evaluation<'_>| self.evaluate(Some(engine), evaluation, values).await;
-        let paths = async |capture: &Capture| Ok::<_, DeploymentError>(self.evaluator.paths(engine.0, engine.1, registry, app.id.name().as_ref(), capture).await?);
-        self.working.develop(image, engine.1, reaction, evaluate, paths).await
     }
 
     async fn context(&self, context: &BuildContext, values: &BuildValues) -> Result<zirbana_build::BuildContext, DeploymentError> {
@@ -198,12 +193,14 @@ impl Sources {
     }
 }
 
+struct Located {
+    reader: Result<Reader, ProjectError>,
+    generated: OnceCell<Vec<(String, String)>>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [READERS]
-
 pub(crate) fn source_tree(host: &Host, bound: NonZero<usize>) -> SourceTree<'_> { SourceTree { root: &host.root, path: Some(&host.path), bound: Some(bound), .. } }
-
 pub(crate) fn discovery_secrets(app: &App) -> bool { SourceTree::reader_secrets(app).next().is_some() }
 
 pub(crate) async fn place<'app>(host: &Host, declared: &[App], files: impl IntoIterator<Item = (&'app App, PathBuf, String)>) -> Result<Written, DeploymentError> {
@@ -212,8 +209,6 @@ pub(crate) async fn place<'app>(host: &Host, declared: &[App], files: impl IntoI
     written.kept.iter().for_each(|path| tracing::warn!(path = %path.display(), "no app needs the file generated here, and what your team changed or added stays"));
     Ok(written)
 }
-
-// --- [IMAGES]
 
 fn named<T>(values: impl IntoIterator<Item = (String, T)>) -> Result<BTreeMap<VariableName, T>, EcosystemError> { values.into_iter().map(|(name, value)| Ok((name.parse()?, value))).collect() }
 

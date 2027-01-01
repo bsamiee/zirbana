@@ -5,12 +5,13 @@ use itertools::Itertools;
 use nonempty_collections::{nebts, nev};
 use rstest::rstest;
 use serde_json::json;
+use zirbana::Document;
 use zirbana::errors::Site;
 use zirbana::hosting::ComputeTargets;
 use zirbana::machine::{Reach, ServerConnection};
 use zirbana::reference::{Address, Collision, Definition, Rewrite};
 use zirbana::route::Issuance;
-use zirbana::{Document, values::View};
+use zirbana::values::View;
 use zirbana_declarations::{
     Acme, App, Bake, Binding, Capacity, Challenge, Container, Environment, ExternalEndpoint, ExternalEndpointFields, Ingress, Machine, MachineConnection, Postgres, PostgresLimits, Process,
     ReleaseLimits, Rollout, Route, RouteTarget, ScalingTarget, SchemaAuthority, Unnamed, Visibility, Zone, acme, app, autoscale, aws, azure, backend, bucket, cache, cloudflare, cluster, container,
@@ -24,35 +25,25 @@ use crate::places::Places;
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn production(change: impl FnOnce(Environment) -> Environment) -> io::Result<Document> { document(&backend("studio").environments(change(environment("production")))) }
-
 fn web() -> Machine { machine("web", ssh("web.internal")) }
-
 fn spare() -> Machine { machine("spare", ssh("spare.internal")) }
-
 fn search() -> Container { container("search", "busybox:1.37.0").port(7700) }
-
 fn open() -> Route { route(search()) }
-
 fn private() -> Route { open().visibility(Visibility::Private) }
-
 fn of_a_customer(route: Route) -> Route { route.zone(external_zone("customer.example")) }
-
 fn proven() -> Acme { acme("ops@example.com") }
-
 fn certified() -> Ingress { ingress(web()).certificates(proven()) }
+fn connection(user: &str, port: u16, private: Option<bool>) -> Result<ServerConnection, Box<dyn Error>> { Ok(ServerConnection { user: user.parse()?, port: port.try_into()?, private }) }
+fn elsewhere(schema: SchemaAuthority) -> Binding { Binding::endpoint(ExternalEndpoint::new(ExternalEndpointFields::new().url("postgresql://shop@db.example/ledger"), "billing").schema(schema)) }
 
 fn entered(zone: impl Into<Zone>, ingress: Ingress, routes: Vec<Route>) -> io::Result<Document> {
     production(|live| live.zone(zone).machines([web(), spare()]).clusters(cluster("main", kubernetes())).containers(search()).ingress(ingress).routes(routes))
 }
 
-fn connection(user: &str, port: u16, private: Option<bool>) -> Result<ServerConnection, Box<dyn Error>> { Ok(ServerConnection { user: user.parse()?, port: port.try_into()?, private }) }
-
 fn demanding() -> Postgres {
     let limits = PostgresLimits::new().reserved_connections(4).temp_files(0.2).unused_space(0.3);
     postgres().structure("./sql").extensions("vector").settings("work_mem", "9MB").limits(limits).max_staleness("10s")
 }
-
-fn elsewhere(schema: SchemaAuthority) -> Binding { Binding::endpoint(ExternalEndpoint::new(ExternalEndpointFields::new().url("postgresql://shop@db.example/ledger"), "billing").schema(schema)) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

@@ -21,8 +21,6 @@ use crate::values::View;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ROUTES]
-
 #[record]
 #[schemars(description = "Map a hostname and path to an app process, container, or identity endpoint.", transform = builder(&["target"]))]
 pub struct Route {
@@ -67,7 +65,6 @@ impl Addressed {
     }
 
     pub fn publishes(&self, workload: &Address) -> bool { self.route.visibility == Visibility::Public && self.route.target.declared() == Some(workload) && self.hostname.wildcard_domain().is_none() }
-
     pub fn is_published(&self) -> bool { self.route.visibility == Visibility::Public || self.zone.managed().is_some() }
 
     pub(crate) const fn claim(&self) -> (Visibility, &Hostname) { (self.route.visibility, &self.hostname) }
@@ -113,13 +110,9 @@ where Address: From<T>
     fn from(value: T) -> Self { Self::Declared(value.into()) }
 }
 
-// --- [PATHS]
-
 text! {
     Subdomain(named "a subdomain such as `api`, or `*` or `*.api` for every name one level below", &format!(r"\*|(?:\*\.)?{}", domain()), 253);
 }
-
-// --- [EDGE]
 
 #[record(derive_more::Display, derive_more::From)]
 pub enum Edge {
@@ -156,9 +149,7 @@ impl Ingress {
     pub const PRIVATE_HTTPS_PORT: u16 = 8443;
 
     pub fn ports(&self) -> impl Iterator<Item = u16> + Clone + use<> { iter::chain([Self::HTTP_PORT], self.certificates.as_ref().map(|_| Self::HTTPS_PORT)) }
-
     pub fn machines(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> + Clone { self.entrances.iter().filter_map(Entrance::machine) }
-
     pub fn gateways(&self) -> impl Iterator<Item = &Gateway> + Clone { self.entrances.iter().filter_map(Entrance::try_as_gateway_ref) }
 
     pub(crate) fn is_clustered(&self) -> bool { self.machines().next().is_none() }

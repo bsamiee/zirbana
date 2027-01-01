@@ -13,10 +13,6 @@ use super::transport;
 use crate::aws_sdk::{self, AccessKey, response_status};
 use crate::errors::{Answer, Status, causes};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const SESSION: &str = "resource-operations";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
@@ -30,6 +26,7 @@ pub enum Credential<'credential> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkConfig {
+    const SESSION: &str = "resource-operations";
     let region = RegionProviderChain::first_try(region.map(|region| Region::new(region.to_owned()))).or_default_provider();
     let config = aws_config::defaults(BehaviorVersion::latest()).region(region).http_client(transport()).load().await;
     let credentials = match credential {
@@ -48,8 +45,6 @@ pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkCon
     };
     config.into_builder().credentials_provider(credentials).build()
 }
-
-// --- [ANSWERS]
 
 pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
     let answer = aws_sdk::answer(cause)?;

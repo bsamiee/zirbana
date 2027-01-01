@@ -24,8 +24,6 @@ use crate::inventory::{Availability, Resource};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [GOALS]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Goal {
@@ -61,17 +59,15 @@ pub(super) struct Objective<'held> {
 }
 
 impl Objective<'_> {
-    fn weights(&self) -> BTreeMap<Variable, i128> { self.terms.iter().map(|term| (term.variable, term.weight)).into_grouping_map().sum().into_iter().collect() }
-
     pub(super) fn value(&self, domain: &Domain) -> i128 { self.terms.iter().map(|term| term.weight * i128::from(domain.range(term.variable).least)).sum() }
 
     pub(super) fn part(&self, domain: &Domain, workload: &Address) -> usize {
         let own = self.terms.iter().filter(|term| term.weight > 0 && term.of.contains(workload));
         own.map(|term| domain.range(term.variable).least as usize).sum()
     }
-}
 
-// --- [SOLUTIONS]
+    fn weights(&self) -> BTreeMap<Variable, i128> { self.terms.iter().map(|term| (term.variable, term.weight)).into_grouping_map().sum().into_iter().collect() }
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct Solution<'held> {
@@ -79,8 +75,6 @@ pub(super) struct Solution<'held> {
     pub costs: BTreeMap<&'held ComputeTarget, Option<Cost>>,
     pub interruption: Option<Interruption>,
 }
-
-// --- [MODELS]
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Seat {
@@ -153,13 +147,13 @@ impl<'held> Model<'held> {
 
     // --- [SEATS]
 
-    fn awake(&self) -> impl Iterator<Item = (&'held Address, &Requested<'held>)> {
-        self.requested.iter().filter(|(_, requested)| !requested.demand.is_asleep()).map(|(&workload, requested)| (workload, requested))
-    }
-
     pub(super) fn seats(&self, workload: &Address) -> impl Iterator<Item = (&'held ComputeTarget, Seat)> {
         let awake = self.requested.get(workload).filter(|requested| !requested.demand.is_asleep());
         awake.into_iter().flat_map(|requested| &requested.seats).map(|(&target, &seat)| (target, seat))
+    }
+
+    fn awake(&self) -> impl Iterator<Item = (&'held Address, &Requested<'held>)> {
+        self.requested.iter().filter(|(_, requested)| !requested.demand.is_asleep()).map(|(&workload, requested)| (workload, requested))
     }
 
     fn hosts(&self, workload: &Address) -> Option<Vec<(Id<{ Kind::Machine }>, Variable)>> {
@@ -382,6 +376,11 @@ impl<'held> Model<'held> {
 
     // --- [OBJECTIVES]
 
+    pub(super) fn costs(&self, domain: &Domain) -> BTreeMap<&'held ComputeTarget, Option<Cost>> {
+        let vacant = self.opened.iter().filter(|(machine, is_opened)| domain.range(**is_opened).most > 0 && self.occupancy.is_vacant(machine));
+        vacant.filter_map(|(&machine, _)| Some((machine, self.occupancy.evidence.limits(machine)?.cost))).collect()
+    }
+
     fn aims(&mut self) -> Vec<Objective<'held>> {
         let (occupancy, Occupancy { evidence, workloads, fleet, .. }) = (self.occupancy, self.occupancy);
         let everything = |variable: Variable, weight: i128| Term { of: BTreeSet::new(), variable, weight };
@@ -426,11 +425,6 @@ impl<'held> Model<'held> {
         let leaving = self.seats(caller).map(|(_, seat)| (seat.is_taken, -1)).collect_vec();
         let joined = at.into_iter().filter_map(|(host, at)| Some(self.program.least(1, vec![(vec![at], 1), (vec![*from.get(&host)?], 1)]))).collect_vec();
         joined.into_iter().map(|both| (both, 1)).chain(leaving).map(|(variable, weight)| Term { of: BTreeSet::from(of), variable, weight }).collect()
-    }
-
-    pub(super) fn costs(&self, domain: &Domain) -> BTreeMap<&'held ComputeTarget, Option<Cost>> {
-        let vacant = self.opened.iter().filter(|(machine, is_opened)| domain.range(**is_opened).most > 0 && self.occupancy.is_vacant(machine));
-        vacant.filter_map(|(&machine, _)| Some((machine, self.occupancy.evidence.limits(machine)?.cost))).collect()
     }
 
     fn cost(&self, costs: &BTreeMap<&'held ComputeTarget, Option<Cost>>) -> BTreeMap<Variable, i128> {
@@ -497,15 +491,6 @@ impl<'held> Model<'held> {
         Ok(Solution { domain, costs, interruption })
     }
 
-    fn search(&self, tightened: &Domain, goals: impl IntoIterator<Item = BTreeMap<Variable, i128>>, limits: &mut SearchLimits) -> Result<(Domain, Option<Interruption>), PlanError> {
-        let solved = self.program.maximize(tightened, goals, limits).map_err(|error| match error {
-            PlanError::Solver(microlp::Error::Infeasible) => NEVec::try_from_vec(self.shortages(tightened, limits)).map_or(error, PlanError::Conflicts),
-            error => error,
-        })?;
-        require_empty(self.conflicts(&solved.0)).map_err(PlanError::Conflicts)?;
-        Ok(solved)
-    }
-
     pub(super) fn assignments(&self, domain: &Domain) -> BTreeMap<Address, Assignment> {
         let prepared = self.occupancy.movable().map(|(workload, demand)| {
             let machines = demand.targets.keys().filter(|target| target.try_as_machine_ref().is_some());
@@ -530,6 +515,15 @@ impl<'held> Model<'held> {
         distinct(refuted.chain(stranded.flatten()))
     }
 
+    fn search(&self, tightened: &Domain, goals: impl IntoIterator<Item = BTreeMap<Variable, i128>>, limits: &mut SearchLimits) -> Result<(Domain, Option<Interruption>), PlanError> {
+        let solved = self.program.maximize(tightened, goals, limits).map_err(|error| match error {
+            PlanError::Solver(microlp::Error::Infeasible) => NEVec::try_from_vec(self.shortages(tightened, limits)).map_or(error, PlanError::Conflicts),
+            error => error,
+        })?;
+        require_empty(self.conflicts(&solved.0)).map_err(PlanError::Conflicts)?;
+        Ok(solved)
+    }
+
     fn shortages(&self, domain: &Domain, limits: &mut SearchLimits) -> Vec<PlacementConflict> {
         let is_open = |requested: &Requested<'_>| requested.seats.values().any(|seat| domain.range(seat.copies).least < domain.range(seat.copies).most);
         let movable = self.requested.iter().filter(|(_, requested)| is_open(requested)).map(|(&workload, _)| workload.clone()).collect();
@@ -546,6 +540,14 @@ pub(super) fn incomparable<'held>(costs: &BTreeMap<&'held ComputeTarget, Option<
     costs.iter().find(|(_, cost)| cost.is_none_or(|cost| Some(cost.currency) != currency)).map(|(&machine, &cost)| (machine, cost))
 }
 
+pub(super) fn unsuitable(workload: &Address, machine: &Id<{ Kind::Machine }>, reason: UnsuitableReason) -> PlacementConflict {
+    PlacementConflict::Unsuitable { workload: workload.clone(), machine: machine.name().clone(), reason }
+}
+
+pub(super) fn distinct(conflicts: impl IntoIterator<Item = PlacementConflict>) -> Vec<PlacementConflict> {
+    conflicts.into_iter().fold(Vec::new(), |seen, conflict| if seen.contains(&conflict) { seen } else { iter::chain(seen, [conflict]).collect() })
+}
+
 const fn name(target: &ComputeTarget) -> &Name {
     match target {
         ComputeTarget::Machine(machine) => machine.name(),
@@ -554,11 +556,3 @@ const fn name(target: &ComputeTarget) -> &Name {
 }
 
 fn nanos(cost: Cost) -> i128 { (cost.hourly.round_dp(9) * Decimal::from(1_000_000_000_u64)).to_i128().unwrap_or(i128::MAX) }
-
-pub(super) fn unsuitable(workload: &Address, machine: &Id<{ Kind::Machine }>, reason: UnsuitableReason) -> PlacementConflict {
-    PlacementConflict::Unsuitable { workload: workload.clone(), machine: machine.name().clone(), reason }
-}
-
-pub(super) fn distinct(conflicts: impl IntoIterator<Item = PlacementConflict>) -> Vec<PlacementConflict> {
-    conflicts.into_iter().fold(Vec::new(), |seen, conflict| if seen.contains(&conflict) { seen } else { iter::chain(seen, [conflict]).collect() })
-}

@@ -18,12 +18,6 @@ use zirbana_filesystem::locks::{Access, Lock, LockFile};
 use crate::errors::BuildError;
 use crate::source::{Snapshot, SourceError, append, entries, path_from_bytes};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const IMAGE: &str = "image";
-
-const BUILD: &str = "build";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -32,10 +26,28 @@ pub struct Archives {
 }
 
 impl Archives {
+    const IMAGE: &str = "image";
+    const BUILD: &str = "build";
+
     pub const fn new(folder: PathBuf) -> Self { Self { folder } }
 
-    pub(super) fn revision(&self, digest: &Digest) -> Revision { Revision::new(&self.folder, digest.clone()) }
+    // --- [REVISIONS]
 
+    pub async fn retain<'digest>(&self, needed: impl IntoIterator<Item = &'digest Digest>) -> io::Result<()> {
+        let needed = needed.into_iter().map(|digest| self.revision(digest).archive).collect::<BTreeSet<_>>();
+        let archives = zirbana_filesystem::entries(self.folder.clone()).await?.into_iter().map(|(archive, _)| archive);
+        let unneeded = archives.filter(|archive| match archive.extension().and_then(OsStr::to_str) {
+            Some("tar") => !needed.contains(archive),
+            kind => kind.is_some_and(|kind| [Self::IMAGE, Self::BUILD].contains(&kind)),
+        });
+        let removing = unneeded.map(async |archive| {
+            let Some(_lock) = existing(LockFile::existing(&archive).try_lock(Access::Exclusive))?.flatten() else { return Ok(()) };
+            existing(fs_err::tokio::remove_file(&archive).await).map(drop)
+        });
+        join_all(removing).await.into_iter().collect()
+    }
+
+    pub(super) fn revision(&self, digest: &Digest) -> Revision { Revision::new(&self.folder, digest.clone()) }
     pub(super) async fn find(&self, digest: &Digest) -> io::Result<Option<Lock>> { existing(LockFile::existing(self.revision(digest).archive).lock_async(Access::Shared).await) }
 
     pub(super) async fn find_or_write(&self, digest: &Digest, write: impl AsyncFn(File) -> Result<(), BuildError>) -> Result<Lock, BuildError> {
@@ -57,34 +69,20 @@ impl Archives {
         }
     }
 
-    pub async fn retain<'digest>(&self, needed: impl IntoIterator<Item = &'digest Digest>) -> io::Result<()> {
-        let needed = needed.into_iter().map(|digest| self.revision(digest).archive).collect::<BTreeSet<_>>();
-        let archives = zirbana_filesystem::entries(self.folder.clone()).await?.into_iter().map(|(archive, _)| archive);
-        let unneeded = archives.filter(|archive| match archive.extension().and_then(OsStr::to_str) {
-            Some("tar") => !needed.contains(archive),
-            kind => kind.is_some_and(|kind| [IMAGE, BUILD].contains(&kind)),
-        });
-        let removing = unneeded.map(async |archive| {
-            let Some(_lock) = existing(LockFile::existing(&archive).try_lock(Access::Exclusive))?.flatten() else { return Ok(()) };
-            existing(fs_err::tokio::remove_file(&archive).await).map(drop)
-        });
-        join_all(removing).await.into_iter().collect()
+    // --- [IMAGES]
+
+    pub async fn hold_image<T, E: From<io::Error>>(&self, image: &Reference, build: impl AsyncFnOnce() -> Result<T, E>) -> Result<(T, Lock), E> {
+        let held = self.image(image, Self::IMAGE).lock_async(Access::Shared).await?;
+        let _turn = self.image(image, Self::BUILD).lock_async(Access::Exclusive).await?;
+        Ok((build().await?, held))
     }
 
-    // --- [IMAGES]
+    pub fn release_image(&self, image: &Reference) -> io::Result<Option<Lock>> { self.image(image, Self::IMAGE).try_lock(Access::Exclusive) }
 
     fn image(&self, image: &Reference, kind: &str) -> LockFile {
         let app = image.repository().rsplit('/').next().unwrap_or_default();
         LockFile::new(self.folder.join([app, image.tag().unwrap_or_default(), kind].join(".")))
     }
-
-    pub async fn hold_image<T, E: From<io::Error>>(&self, image: &Reference, build: impl AsyncFnOnce() -> Result<T, E>) -> Result<(T, Lock), E> {
-        let held = self.image(image, IMAGE).lock_async(Access::Shared).await?;
-        let _turn = self.image(image, BUILD).lock_async(Access::Exclusive).await?;
-        Ok((build().await?, held))
-    }
-
-    pub fn release_image(&self, image: &Reference) -> io::Result<Option<Lock>> { self.image(image, IMAGE).try_lock(Access::Exclusive) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

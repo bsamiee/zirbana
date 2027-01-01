@@ -53,7 +53,6 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub const fn tree(&self) -> ObjectId { self.tree }
-
     pub fn repository(&self) -> &Path { self.store.folder.path() }
 
     pub(crate) fn at(&self, tree: ObjectId) -> Self { Self { tree, store: self.store.clone() } }
@@ -111,9 +110,9 @@ impl Store {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, SourceError> + Send + 'static) -> Result<T, SourceError> { task::spawn_blocking(work).await.map_err(io::Error::from)? }
-
 pub(crate) fn path_from_bytes(path: &[u8]) -> &Path { Path::new(OsStr::from_bytes(path)) }
+
+pub(super) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, SourceError> + Send + 'static) -> Result<T, SourceError> { task::spawn_blocking(work).await.map_err(io::Error::from)? }
 
 // --- [REPOSITORIES]
 
@@ -140,21 +139,6 @@ pub(crate) fn find(repository: &Repository, tree: ObjectId, path: &Path) -> Resu
     Ok(repository.find_tree(tree)?.lookup_entry_by_path(path)?.map(|entry| File { kind: entry.mode().kind(), id: entry.object_id() }))
 }
 
-pub(super) fn difference(repository: &Repository, from: ObjectId, to: ObjectId) -> Result<BTreeMap<PathBuf, Option<File>>, SourceError> {
-    let mut before = Vec::new();
-    let mut after = Vec::new();
-    let mut recorder = tree::Recorder::default();
-    tree(repository.find_tree_iter(&from, &mut before)?, repository.find_tree_iter(&to, &mut after)?, tree::State::default(), repository, &mut recorder).map_err(gix::Error::from_error)?;
-    let changes = recorder.records.into_iter().filter_map(|change| {
-        let (mode, path, file) = match change {
-            Change::Addition { entry_mode, oid, path, .. } | Change::Modification { entry_mode, oid, path, .. } => (entry_mode, path, Some(File { kind: entry_mode.kind(), id: oid })),
-            Change::Deletion { entry_mode, path, .. } => (entry_mode, path, None),
-        };
-        (!mode.is_tree()).then(|| (path_from_bytes(&path).to_owned(), file))
-    });
-    Ok(changes.collect())
-}
-
 pub(crate) fn edit_tree(repository: &Repository, tree: ObjectId, edits: impl IntoIterator<Item = (impl AsRef<Path>, Option<File>)>) -> Result<ObjectId, SourceError> {
     let mut editor = repository.edit_tree(tree)?.detach();
     edits.into_iter().try_for_each(|(path, file)| {
@@ -175,6 +159,21 @@ pub(crate) fn select(repository: &Repository, tree: ObjectId, is_selected: impl 
     let entries = entries(repository, tree)?;
     let files = entries.iter().filter(|entry| entry.mode.is_no_tree()).map(|entry| (path_from_bytes(&entry.filepath), Some(File { kind: entry.mode.kind(), id: entry.oid })));
     edit_tree(repository, ObjectId::empty_tree(repository.object_hash()), files.filter(|(path, _)| is_selected(path)))
+}
+
+pub(super) fn difference(repository: &Repository, from: ObjectId, to: ObjectId) -> Result<BTreeMap<PathBuf, Option<File>>, SourceError> {
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut recorder = tree::Recorder::default();
+    tree(repository.find_tree_iter(&from, &mut before)?, repository.find_tree_iter(&to, &mut after)?, tree::State::default(), repository, &mut recorder).map_err(gix::Error::from_error)?;
+    let changes = recorder.records.into_iter().filter_map(|change| {
+        let (mode, path, file) = match change {
+            Change::Addition { entry_mode, oid, path, .. } | Change::Modification { entry_mode, oid, path, .. } => (entry_mode, path, Some(File { kind: entry_mode.kind(), id: oid })),
+            Change::Deletion { entry_mode, path, .. } => (entry_mode, path, None),
+        };
+        (!mode.is_tree()).then(|| (path_from_bytes(&path).to_owned(), file))
+    });
+    Ok(changes.collect())
 }
 
 // --- [INDEXES]

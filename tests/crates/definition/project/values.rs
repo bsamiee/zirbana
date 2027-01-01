@@ -21,13 +21,30 @@ use zirbana_project_tests::document;
 
 const CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn connection(document: &Document) -> impl Iterator<Item = (String, Input<'_>)> {
+    let commands = View::local(document).programs().into_iter().filter(|program| matches!(program.kind, ProgramKind::Command(_)));
+    commands.flat_map(|program| program.inputs).filter_map(|input| Some((input.name().strip_prefix("ZIRBANA_IT_")?.to_owned(), input)))
+}
+
+fn variables(document: &Document, address: &str) -> BTreeMap<String, Result<String, Site>> {
+    let read = read(address);
+    connection(document).filter_map(|(name, input)| Some((name, input.content.text(&read).map_err(|refusal: Refusal| refusal.at).transpose()?))).collect()
+}
+
+fn content(document: &Document) -> Result<Content<'_>, Refusal> {
+    let mut inputs = View::local(document).running().flat_map(|program| program.inputs);
+    let config = inputs.find(|input| input.destination == Destination::Variable("CONFIG"));
+    config.map(|input| input.content).ok_or_else(|| Site::from(Subject::Backend).refuse("no program reads `CONFIG`"))
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn reached() -> ExternalEndpointFields { ExternalEndpointFields::new().url(secret("ADDRESS")) }
-
 fn certified() -> ExternalEndpointFields { ExternalEndpointFields::new().url("rediss://cache.example/").authority(secret("AUTHORITY")) }
-
 fn elsewhere(fields: ExternalEndpointFields) -> Binding { Binding::endpoint(ExternalEndpoint::new(fields, "studio/staging")) }
+fn configured(app: App) -> io::Result<Document> { document(&backend("studio").apps(app)) }
 
 fn bound(request: impl Into<AppResourcesValue>, fields: ExternalEndpointFields) -> io::Result<Document> {
     let web = app("web", node("web")).processes("web", Process::new().port(3000));
@@ -49,24 +66,6 @@ fn read(secret: &str) -> impl Fn(&Site, &Source<'_>) -> Result<Option<String>, R
             property => Err(at.clone().refuse(format!("supplies no {property}"))),
         },
     }
-}
-
-fn connection(document: &Document) -> impl Iterator<Item = (String, Input<'_>)> {
-    let commands = View::local(document).programs().into_iter().filter(|program| matches!(program.kind, ProgramKind::Command(_)));
-    commands.flat_map(|program| program.inputs).filter_map(|input| Some((input.name().strip_prefix("ZIRBANA_IT_")?.to_owned(), input)))
-}
-
-fn variables(document: &Document, address: &str) -> BTreeMap<String, Result<String, Site>> {
-    let read = read(address);
-    connection(document).filter_map(|(name, input)| Some((name, input.content.text(&read).map_err(|refusal: Refusal| refusal.at).transpose()?))).collect()
-}
-
-fn configured(app: App) -> io::Result<Document> { document(&backend("studio").apps(app)) }
-
-fn content(document: &Document) -> Result<Content<'_>, Refusal> {
-    let mut inputs = View::local(document).running().flat_map(|program| program.inputs);
-    let config = inputs.find(|input| input.destination == Destination::Variable("CONFIG"));
-    config.map(|input| input.content).ok_or_else(|| Site::from(Subject::Backend).refuse("no program reads `CONFIG`"))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

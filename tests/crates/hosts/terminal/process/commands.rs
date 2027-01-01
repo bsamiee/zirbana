@@ -22,7 +22,7 @@ use zirbana_terminal::standard_streams::Reader;
 use super::{DEADLINE, shell};
 use crate::{open_terminal, resize};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const GRACE: Duration = Duration::from_secs(1);
 
@@ -55,6 +55,8 @@ def report():
 threading.Thread(target=report).start()
 ctypes.CDLL(None).syscall({"aarch64": 93, "x86_64": 60}[os.uname().machine], 0)'"#;
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
 struct Held {
     folder: TempDir,
     _release: OwnedFd,
@@ -82,6 +84,8 @@ enum Ending {
     StoppedAndDropped,
     Dropped,
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn program(script: &str, trap: Option<&str>) -> Command {
     let mut command = shell(script);

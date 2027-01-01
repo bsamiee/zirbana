@@ -30,7 +30,7 @@ use crate::support::services::{credential, recorded_port};
 use crate::support::stores::{call, login};
 use crate::support::{BUSYBOX, Invocation, WITHIN, succeeded, unique};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn moved_away(checkout: &Checkout) -> io::Result<TempDir> {
     let away = TempDir::new_in(checkout.home.path())?;

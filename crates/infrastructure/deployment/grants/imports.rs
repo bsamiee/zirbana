@@ -39,8 +39,6 @@ use crate::state::work::Work;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ABSENCE]
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Absence {
@@ -68,17 +66,6 @@ impl Absence {
             exchange::Absence::Unsealed => Self::Unsealed,
             exchange::Absence::Unannounced | exchange::Absence::Unread(_) => Self::Unread { reason: Report::new(absence).to_string() },
         }
-    }
-
-    pub(crate) fn wait(&self, contract: &RecordedAddress) -> Wait {
-        let value = match self {
-            Self::Ungranted | Self::Withdrawn | Self::Revoked | Self::Withheld { .. } | Self::Unread { .. } => "grant",
-            Self::Unpinned { .. } => "revision",
-            Self::Unissued if KnownSince::of(contract.address.kind()) != Some(KnownSince::Login) => "address",
-            Self::Unissued | Self::Unsealed => "login",
-            Self::Unlocated { .. } | Self::Apart { .. } | Self::Unadmitted { .. } => "path",
-        };
-        Wait::Values([value.to_owned()].into())
     }
 
     pub fn of(&self, contract: &RecordedAddress) -> impl fmt::Display {
@@ -116,19 +103,16 @@ impl Absence {
             }
         })
     }
-}
 
-// --- [IMPORTS]
-
-struct Import {
-    connection: Connection<Backends>,
-    paths: BTreeMap<ComputeTarget, Result<NEVec<Path<String>>, Absence>>,
-}
-
-impl Import {
-    fn reached(self) -> Result<(Connection<Backends>, BTreeMap<ComputeTarget, NEVec<Path<String>>>), Absence> {
-        let paths = self.paths.into_iter().map(|(target, paths)| paths.map(|paths| (target, paths)));
-        Ok((self.connection, paths.collect::<Result<_, _>>()?))
+    pub(crate) fn wait(&self, contract: &RecordedAddress) -> Wait {
+        let value = match self {
+            Self::Ungranted | Self::Withdrawn | Self::Revoked | Self::Withheld { .. } | Self::Unread { .. } => "grant",
+            Self::Unpinned { .. } => "revision",
+            Self::Unissued if KnownSince::of(contract.address.kind()) != Some(KnownSince::Login) => "address",
+            Self::Unissued | Self::Unsealed => "login",
+            Self::Unlocated { .. } | Self::Apart { .. } | Self::Unadmitted { .. } => "path",
+        };
+        Wait::Values([value.to_owned()].into())
     }
 }
 
@@ -176,7 +160,17 @@ impl Imports {
     }
 }
 
-// --- [USES]
+struct Import {
+    connection: Connection<Backends>,
+    paths: BTreeMap<ComputeTarget, Result<NEVec<Path<String>>, Absence>>,
+}
+
+impl Import {
+    fn reached(self) -> Result<(Connection<Backends>, BTreeMap<ComputeTarget, NEVec<Path<String>>>), Absence> {
+        let paths = self.paths.into_iter().map(|(target, paths)| paths.map(|paths| (target, paths)));
+        Ok((self.connection, paths.collect::<Result<_, _>>()?))
+    }
+}
 
 struct Borrower<'held> {
     program: Address,
@@ -210,7 +204,45 @@ impl<'held> Borrower<'held> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Grants {
-    // --- [RESOLUTION]
+    pub(crate) fn missing(&self, placement: &Placement) -> BTreeMap<Address, BTreeMap<RecordedAddress, Absence>> {
+        let absent = self.demands.iter().map(|(program, contracts)| (program.clone(), self.absent(program, contracts, &placement.on(program).occupied().keys())));
+        absent.filter(|(_, absent)| !absent.is_empty()).collect()
+    }
+
+    pub(crate) fn waiting(&self, state: &Snapshot) -> BTreeMap<Address, BTreeMap<RecordedAddress, Absence>> {
+        let absent = state.waiting.iter().map(|(program, release)| (program.clone(), self.absent(program, &release.imports, &release.copies().keys())));
+        absent.filter(|(_, absent)| !absent.is_empty()).collect()
+    }
+
+    pub(crate) fn receipts(&self, program: &Address) -> BTreeMap<RecordedAddress, Receipt> {
+        let demanded = self.demands.get(program).into_iter().flatten();
+        demanded.filter_map(|(contract, fields)| Some((contract.clone(), self.import(program, contract, fields, []).ok()?.connection.receipt))).collect()
+    }
+
+    pub(super) fn absence<'field>(
+        &self,
+        program: &Address,
+        contract: &RecordedAddress,
+        demanded: impl IntoIterator<Item = &'field Property>,
+        on: impl IntoIterator<Item = ComputeTarget>,
+    ) -> Option<Absence> {
+        self.import(program, contract, demanded, on).and_then(Import::reached).err()
+    }
+
+    pub(super) fn brings_logins(&self, state: &Snapshot) -> bool {
+        let starts = |(program, release): (&Address, &WaitingVersion)| release.refused.is_none() && self.absent(program, &release.imports, &release.copies().keys()).is_empty();
+        let rolling = state.rolling_apps().map(|app| Address::from(&app)).collect::<BTreeSet<_>>();
+        let renews = |(program, held): (Address, &BTreeMap<RecordedAddress, Receipt>)| {
+            let received = self.receipts(&program);
+            let is_outdated = !rolling.contains(&program) && held.iter().any(|(contract, receipt)| received.get(contract).is_some_and(|next| next != receipt));
+            is_outdated
+                && self.demands.get(&program).is_some_and(|contracts| {
+                    let on = state.uses().filter(|((user, _), _)| *user == program).flat_map(|(_, used)| used.on).collect::<BTreeSet<_>>();
+                    self.absent(&program, contracts, &on.iter()).is_empty()
+                })
+        };
+        state.waiting.iter().any(starts) || state.imports().into_iter().any(renews)
+    }
 
     fn import<'field>(
         &self,
@@ -252,48 +284,8 @@ impl Grants {
         Import { connection, paths }
     }
 
-    pub(super) fn absence<'field>(
-        &self,
-        program: &Address,
-        contract: &RecordedAddress,
-        demanded: impl IntoIterator<Item = &'field Property>,
-        on: impl IntoIterator<Item = ComputeTarget>,
-    ) -> Option<Absence> {
-        self.import(program, contract, demanded, on).and_then(Import::reached).err()
-    }
-
     fn absent<'on>(&self, program: &Address, contracts: &BTreeMap<RecordedAddress, BTreeSet<Property>>, on: &(impl Iterator<Item = &'on ComputeTarget> + Clone)) -> BTreeMap<RecordedAddress, Absence> {
         contracts.iter().filter_map(|(contract, fields)| Some((contract.clone(), self.absence(program, contract, fields, on.clone().cloned())?))).collect()
-    }
-
-    pub(crate) fn missing(&self, placement: &Placement) -> BTreeMap<Address, BTreeMap<RecordedAddress, Absence>> {
-        let absent = self.demands.iter().map(|(program, contracts)| (program.clone(), self.absent(program, contracts, &placement.on(program).occupied().keys())));
-        absent.filter(|(_, absent)| !absent.is_empty()).collect()
-    }
-
-    pub(crate) fn waiting(&self, state: &Snapshot) -> BTreeMap<Address, BTreeMap<RecordedAddress, Absence>> {
-        let absent = state.waiting.iter().map(|(program, release)| (program.clone(), self.absent(program, &release.imports, &release.copies().keys())));
-        absent.filter(|(_, absent)| !absent.is_empty()).collect()
-    }
-
-    pub(crate) fn receipts(&self, program: &Address) -> BTreeMap<RecordedAddress, Receipt> {
-        let demanded = self.demands.get(program).into_iter().flatten();
-        demanded.filter_map(|(contract, fields)| Some((contract.clone(), self.import(program, contract, fields, []).ok()?.connection.receipt))).collect()
-    }
-
-    pub(super) fn brings_logins(&self, state: &Snapshot) -> bool {
-        let starts = |(program, release): (&Address, &WaitingVersion)| release.refused.is_none() && self.absent(program, &release.imports, &release.copies().keys()).is_empty();
-        let rolling = state.rolling_apps().map(|app| Address::from(&app)).collect::<BTreeSet<_>>();
-        let renews = |(program, held): (Address, &BTreeMap<RecordedAddress, Receipt>)| {
-            let received = self.receipts(&program);
-            let is_outdated = !rolling.contains(&program) && held.iter().any(|(contract, receipt)| received.get(contract).is_some_and(|next| next != receipt));
-            is_outdated
-                && self.demands.get(&program).is_some_and(|contracts| {
-                    let on = state.uses().filter(|((user, _), _)| *user == program).flat_map(|(_, used)| used.on).collect::<BTreeSet<_>>();
-                    self.absent(&program, contracts, &on.iter()).is_empty()
-                })
-        };
-        state.waiting.iter().any(starts) || state.imports().into_iter().any(renews)
     }
 
     // --- [VALUES]
@@ -335,12 +327,6 @@ impl Grants {
 
     // --- [REPORTS]
 
-    pub(super) fn contract(&self, address: &RecordedAddress) -> Option<&Contract<Backends>> {
-        let is_named =
-            |id: &ContractId<EnvironmentAddress>, object: &Address| id.producer == address.producer && address.revision.map_or_else(|| *object == address.address, |pinned| pinned == id.revision);
-        self.reading().ok()?.contracts().find(|(id, contract, _)| is_named(id, &contract.object)).map(|(_, contract, _)| contract)
-    }
-
     pub(crate) fn contracts(&self, placement: &Placement) -> BTreeMap<RecordedAddress, ImportReport> {
         let demands = self.demands.iter().flat_map(|(program, contracts)| contracts.iter().map(move |(contract, fields)| (contract, [(program, fields)])));
         let reports = grouped::<_, _, Vec<_>>(demands).into_iter().map(|(address, programs)| {
@@ -376,9 +362,16 @@ impl Grants {
         reports.collect()
     }
 
+    pub(super) fn contract(&self, address: &RecordedAddress) -> Option<&Contract<Backends>> {
+        let is_named =
+            |id: &ContractId<EnvironmentAddress>, object: &Address| id.producer == address.producer && address.revision.map_or_else(|| *object == address.address, |pinned| pinned == id.revision);
+        self.reading().ok()?.contracts().find(|(id, contract, _)| is_named(id, &contract.object)).map(|(_, contract, _)| contract)
+    }
+
     // --- [USES]
 
     pub(crate) fn uses(&self) -> impl Iterator<Item = (&Address, &ContractId<EnvironmentAddress>, &Use<Backends>)> { self.reading().ok().into_iter().flat_map(Reading::uses) }
+    pub(crate) fn imported(&self, program: &Address) -> BTreeMap<RecordedAddress, BTreeSet<Property>> { self.demands.get(program).cloned().unwrap_or_default() }
 
     pub(super) fn planned_uses<'held>(&'held self, view: &'held View<'held>, placement: &'held Placement) -> impl Iterator<Item = ((Address, ContractId<EnvironmentAddress>), Use<Backends>)> {
         let overrides = view.environment.overrides.as_slice();
@@ -388,8 +381,6 @@ impl Grants {
             contracts.keys().filter_map(move |contract| borrower.used(contract, Holding::Awaited))
         })
     }
-
-    pub(crate) fn imported(&self, program: &Address) -> BTreeMap<RecordedAddress, BTreeSet<Property>> { self.demands.get(program).cloned().unwrap_or_default() }
 }
 
 impl Snapshot {

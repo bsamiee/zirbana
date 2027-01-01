@@ -24,10 +24,6 @@ use crate::state::Snapshot;
 use crate::state::work::routes::{Carrier, Entrance};
 use crate::{DeploymentError, FailureClass};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const ORDERS_WITHIN: Duration = Duration::from_mins(3);
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -55,14 +51,9 @@ impl<'state> CertificateFiles<'state> {
         Self { preview, issued, recorded: recorded.into_keys().collect(), installed, returning }
     }
 
-    pub(super) const fn is_empty(&self) -> bool { self.recorded.is_empty() }
+    pub(crate) async fn is_installed(&self, proxy: &Proxy<Container>) -> Result<bool, RouteError> { Ok(self.due(&proxy.certificates().await?, false).is_empty()) }
 
-    fn changes<'files>(&'files self, held: &'files Certificates) -> BTreeMap<CertificateName<'files>, Option<&'files Certificate>> {
-        held.changes(named(&self.installed), |name| match name {
-            CertificateName::Named(file) => is_own(self.preview, file) && (self.returning.contains_key(file) || !self.recorded.contains(file)),
-            CertificateName::Default => false,
-        })
-    }
+    pub(super) const fn is_empty(&self) -> bool { self.recorded.is_empty() }
 
     fn is_returning(&self, name: CertificateName<'_>) -> bool { matches!(name, CertificateName::Named(file) if self.returning.contains_key(file)) }
 
@@ -76,73 +67,40 @@ impl<'state> CertificateFiles<'state> {
         Ok((changed.into(), if is_stopping { Interruption::Service } else { Interruption::None }))
     }
 
+    pub(super) async fn install(&self, proxy: &Proxy<Container>, removes: bool) -> Result<(), RouteError> {
+        let held = proxy.certificates().await?;
+        proxy.install_certificates(self.due(&held, removes), LOADS_WITHIN).await
+    }
+
+    fn changes<'files>(&'files self, held: &'files Certificates) -> BTreeMap<CertificateName<'files>, Option<&'files Certificate>> {
+        held.changes(named(&self.installed), |name| match name {
+            CertificateName::Named(file) => is_own(self.preview, file) && (self.returning.contains_key(file) || !self.recorded.contains(file)),
+            CertificateName::Default => false,
+        })
+    }
+
     fn due<'files>(&'files self, held: &'files Certificates, removes: bool) -> Vec<(CertificateName<'files>, Option<&'files Certificate>)> {
         let ordered = held.ordered().collect::<BTreeSet<_>>();
         let is_shadowed = |certificate: &Certificate| ordered.iter().any(|name| certificate.answers_for(name));
         self.changes(held).into_iter().filter(|(name, certificate)| !(self.is_returning(*name) || certificate.map_or(!removes, is_shadowed))).collect()
     }
-
-    pub(crate) async fn is_installed(&self, proxy: &Proxy<Container>) -> Result<bool, RouteError> { Ok(self.due(&proxy.certificates().await?, false).is_empty()) }
-
-    pub(super) async fn install(&self, proxy: &Proxy<Container>, removes: bool) -> Result<(), RouteError> {
-        let held = proxy.certificates().await?;
-        proxy.install_certificates(self.due(&held, removes), LOADS_WITHIN).await
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn file(preview: Option<&Name>, subject: &Hostname) -> String { iter::chain(preview.map(ToString::to_string), [subject.as_ref().replace('*', "_")]).join(".") }
-
-fn named<'files>(files: &'files BTreeMap<String, &'files Certificate>) -> Vec<(CertificateName<'files>, &'files Certificate)> {
-    files.iter().map(|(file, certificate)| (file.as_str().into(), *certificate)).collect()
-}
 
 impl Operator<'_> {
     pub(crate) fn certificate_files<'state>(&'state self, state: Option<&'state Snapshot>) -> CertificateFiles<'state> { CertificateFiles::new(self.preview(), self.issuances(), state) }
 }
 
 impl Entrances<'_> {
-    pub(super) async fn install_certificates(&self, carrier: &Carrier, proxy: &Proxy<Container>, state: &Snapshot) -> Result<(), RouteError> {
-        let Carrier::Entrance(machine) = carrier else { return Ok(()) };
-        let files = self.certificate_files(Some(state));
-        let is_certified = !files.is_empty() || self.public_ingress().is_some_and(|public| public.certificates.is_some());
-        if is_certified { files.install(proxy, self.is_declared(machine)).await } else { Ok(()) }
-    }
-
     pub(crate) async fn refresh_certificates(&self, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
         let (state, carrier) = (self.state(), Carrier::Entrance(machine.clone()));
         let Some(proxy) = self.proxy(&carrier, &state).await? else { return Ok(()) };
         Ok(self.install_certificates(&carrier, &proxy, &state).await?)
     }
 
-    pub(super) async fn replace_ordered(&self, proxy: &Proxy<Container>, state: &Snapshot) -> Result<(), RouteError> {
-        let files = self.certificate_files(Some(state));
-        if files.is_empty() { Ok(()) } else { proxy.move_certificates(&named(&files.installed), &named(&files.returning), LOADS_WITHIN).await }
-    }
-
-    pub(super) async fn order(&self, carrier: &Carrier, proxy: &Proxy<Container>, domains: &BTreeSet<Domain>, within: Duration) -> Result<(), RouteError> {
-        let ordered = join_all(domains.iter().map(async |domain| proxy.certify(domain, within).await.map(drop))).await.into_iter().collect();
-        self.keep_ordered(carrier, proxy).await;
-        ordered
-    }
-
-    pub(super) async fn keep_ordered(&self, carrier: &Carrier, proxy: &Proxy<Container>) {
-        let keeping = async {
-            let Some(held) = OptionFuture::from(self.preview().is_none().then(|| proxy.account())).await.transpose()?.flatten() else { return Ok(()) };
-            let storage = str::from_utf8(held.expose_secret()).map_err(|error| DeploymentError::reported(FailureClass::Defect, error))?;
-            let ordered = Some(Secret::from(SecretString::from(storage)));
-            if self.state().entrance(carrier.machine()).is_none_or(|entrance| entrance.ordered == ordered) {
-                return Ok(());
-            }
-            let recording = async |claimed: &Claimed<'_>| Ok(claimed.claim.record_entrance(carrier.machine(), |known| Some(Entrance { ordered, ..known? })).await?);
-            self.beside([Address::from(carrier).operation()], recording).await
-        };
-        let kept: Result<(), DeploymentError> = keeping.await;
-        kept.unwrap_or_else(|error| tracing::warn!(%carrier, %error, "the certificates that its proxy ordered are not kept for a server that takes its place"));
-    }
-
     pub(crate) async fn withdraw_certificate(&self, subject: &Hostname) -> Result<(), DeploymentError> {
+        const ORDERS_WITHIN: Duration = Duration::from_mins(3);
         let serving = self.claim.current().await?.serving_machines().map(|machine| Address::from(&machine)).collect::<BTreeSet<_>>();
         let withdrawing = self.holding(serving, async |entrances| {
             let state = entrances.state();
@@ -178,4 +136,43 @@ impl Entrances<'_> {
         });
         withdrawing.await
     }
+
+    pub(super) async fn install_certificates(&self, carrier: &Carrier, proxy: &Proxy<Container>, state: &Snapshot) -> Result<(), RouteError> {
+        let Carrier::Entrance(machine) = carrier else { return Ok(()) };
+        let files = self.certificate_files(Some(state));
+        let is_certified = !files.is_empty() || self.public_ingress().is_some_and(|public| public.certificates.is_some());
+        if is_certified { files.install(proxy, self.is_declared(machine)).await } else { Ok(()) }
+    }
+
+    pub(super) async fn replace_ordered(&self, proxy: &Proxy<Container>, state: &Snapshot) -> Result<(), RouteError> {
+        let files = self.certificate_files(Some(state));
+        if files.is_empty() { Ok(()) } else { proxy.move_certificates(&named(&files.installed), &named(&files.returning), LOADS_WITHIN).await }
+    }
+
+    pub(super) async fn order(&self, carrier: &Carrier, proxy: &Proxy<Container>, domains: &BTreeSet<Domain>, within: Duration) -> Result<(), RouteError> {
+        let ordered = join_all(domains.iter().map(async |domain| proxy.certify(domain, within).await.map(drop))).await.into_iter().collect();
+        self.keep_ordered(carrier, proxy).await;
+        ordered
+    }
+
+    pub(super) async fn keep_ordered(&self, carrier: &Carrier, proxy: &Proxy<Container>) {
+        let keeping = async {
+            let Some(held) = OptionFuture::from(self.preview().is_none().then(|| proxy.account())).await.transpose()?.flatten() else { return Ok(()) };
+            let storage = str::from_utf8(held.expose_secret()).map_err(|error| DeploymentError::reported(FailureClass::Defect, error))?;
+            let ordered = Some(Secret::from(SecretString::from(storage)));
+            if self.state().entrance(carrier.machine()).is_none_or(|entrance| entrance.ordered == ordered) {
+                return Ok(());
+            }
+            let recording = async |claimed: &Claimed<'_>| Ok(claimed.claim.record_entrance(carrier.machine(), |known| Some(Entrance { ordered, ..known? })).await?);
+            self.beside([Address::from(carrier).operation()], recording).await
+        };
+        let kept: Result<(), DeploymentError> = keeping.await;
+        kept.unwrap_or_else(|error| tracing::warn!(%carrier, %error, "the certificates that its proxy ordered are not kept for a server that takes its place"));
+    }
+}
+
+fn file(preview: Option<&Name>, subject: &Hostname) -> String { iter::chain(preview.map(ToString::to_string), [subject.as_ref().replace('*', "_")]).join(".") }
+
+fn named<'files>(files: &'files BTreeMap<String, &'files Certificate>) -> Vec<(CertificateName<'files>, &'files Certificate)> {
+    files.iter().map(|(file, certificate)| (file.as_str().into(), *certificate)).collect()
 }

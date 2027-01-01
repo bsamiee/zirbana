@@ -95,8 +95,6 @@ impl fmt::Display for Rewritten {
     }
 }
 
-// --- [REWRITING]
-
 struct Rewriting<'run> {
     context: &'run Context<'run>,
     holder: Holder,
@@ -195,8 +193,6 @@ impl Rewriting<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn location(store: Option<&Store>) -> String { store.map_or_else(|| "the files of this computer".to_owned(), ToString::to_string) }
-
 impl Context<'_> {
     pub async fn move_state(&self, to: Option<Store>) -> Result<(Rewritten, Option<DeploymentError>), DeploymentError> {
         let present = || {
@@ -215,6 +211,8 @@ impl Context<'_> {
         Box::pin(Rewriting { context: self, holder: self.host.claimant("state share"), target: self.document, rewrite: Rewrite::Shared { readers } }.finish()).await
     }
 }
+
+fn location(store: Option<&Store>) -> String { store.map_or_else(|| "the files of this computer".to_owned(), ToString::to_string) }
 
 fn unless_moved<T>(answer: Result<T, StateFailure>) -> Result<Option<T>, StateFailure> {
     match answer {

@@ -28,10 +28,6 @@ use zirbana_terminal::raw_mode::Terminal;
 use crate::client::Namespace;
 use crate::errors::{KubernetesError, ObjectName};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const BUFFER: usize = 1 << 16;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [LOGS]
@@ -130,15 +126,11 @@ pub struct Commands<'client> {
 }
 
 impl<'client> Commands<'client> {
-    // --- [SETTINGS]
+    const BUFFER: usize = 1 << 16;
 
     pub const fn container(self, name: &'client str) -> Self { Self { container: Some(name), ..self } }
-
     pub const fn with_input(self, input: &'client [u8]) -> Self { Self { input, ..self } }
-
     pub const fn within(self, limit: Duration) -> Self { Self { limit, ..self } }
-
-    // --- [EXECUTION]
 
     pub async fn open(self, words: impl IntoIterator<Item: AsRef<str>>) -> Result<Process<KubernetesError>, KubernetesError> { self.start(words, Capture::default()).await }
 
@@ -147,33 +139,6 @@ impl<'client> Commands<'client> {
     }
 
     pub async fn exec(self, words: impl IntoIterator<Item: AsRef<str>>) -> Result<Vec<u8>, KubernetesError> { self.bounded(async { self.open(words).await?.success(self.input).await }).await }
-
-    async fn bounded<T>(self, work: impl Future<Output = Result<T, KubernetesError>>) -> Result<T, KubernetesError> {
-        timeout(self.limit, work).await.map_err(|source| KubernetesError::TimedOut { subject: format!("a command in pod `{}`", self.pod), source })?
-    }
-
-    async fn start(self, words: impl IntoIterator<Item: AsRef<str>>, mut diagnostics: Capture) -> Result<Process<KubernetesError>, KubernetesError> {
-        let (words, [pod, subject]) = (owned(words), [self.pod; 2].map(str::to_owned));
-        let mut attached = self.attach(&words, AttachParams::default().stdin(true)).await?;
-        let (input, output, (sink, stdout)) = (self.input_of(&mut attached)?, frames(&mut attached), simplex::new(BUFFER));
-        let ended = async move {
-            _ = Console::new(sink, &mut diagnostics).relay(output).await?;
-            Ok((exit_status(&pod, attached).await?, diagnostics))
-        };
-        Ok(Process::new(line(&words), input, stdout, ended, move |source| KubernetesError::Failed { pod: subject.clone(), source }))
-    }
-
-    async fn attach(self, words: &[String], params: AttachParams) -> Result<AttachedProcess, KubernetesError> {
-        let size = Some(BUFFER);
-        let params = AttachParams { container: self.container.map(str::to_owned), max_stdin_buf_size: size, max_stdout_buf_size: size, max_stderr_buf_size: size, ..params };
-        Ok(self.namespace.objects::<Pod>().exec(self.pod, words, &params).await?)
-    }
-
-    fn input_of(self, attached: &mut AttachedProcess) -> Result<impl AsyncWrite + Send + use<>, KubernetesError> {
-        attached.stdin().ok_or_else(|| KubernetesError::Disconnected { pod: self.pod.to_owned(), source: None })
-    }
-
-    // --- [INTERACTION]
 
     pub async fn interact(self, words: impl IntoIterator<Item: AsRef<str>>, console: Console<'_>) -> Result<Option<ExitStatus>, KubernetesError> {
         let size = console.terminal.as_ref().map(Terminal::size).transpose()?;
@@ -191,6 +156,31 @@ impl<'client> Commands<'client> {
             ControlFlow::Continue(()) => exit_status(self.pod, attached).await.map(Some),
             ControlFlow::Break(()) => Ok(None),
         }
+    }
+
+    async fn bounded<T>(self, work: impl Future<Output = Result<T, KubernetesError>>) -> Result<T, KubernetesError> {
+        timeout(self.limit, work).await.map_err(|source| KubernetesError::TimedOut { subject: format!("a command in pod `{}`", self.pod), source })?
+    }
+
+    async fn start(self, words: impl IntoIterator<Item: AsRef<str>>, mut diagnostics: Capture) -> Result<Process<KubernetesError>, KubernetesError> {
+        let (words, [pod, subject]) = (owned(words), [self.pod; 2].map(str::to_owned));
+        let mut attached = self.attach(&words, AttachParams::default().stdin(true)).await?;
+        let (input, output, (sink, stdout)) = (self.input_of(&mut attached)?, frames(&mut attached), simplex::new(Self::BUFFER));
+        let ended = async move {
+            _ = Console::new(sink, &mut diagnostics).relay(output).await?;
+            Ok((exit_status(&pod, attached).await?, diagnostics))
+        };
+        Ok(Process::new(line(&words), input, stdout, ended, move |source| KubernetesError::Failed { pod: subject.clone(), source }))
+    }
+
+    async fn attach(self, words: &[String], params: AttachParams) -> Result<AttachedProcess, KubernetesError> {
+        let size = Some(Self::BUFFER);
+        let params = AttachParams { container: self.container.map(str::to_owned), max_stdin_buf_size: size, max_stdout_buf_size: size, max_stderr_buf_size: size, ..params };
+        Ok(self.namespace.objects::<Pod>().exec(self.pod, words, &params).await?)
+    }
+
+    fn input_of(self, attached: &mut AttachedProcess) -> Result<impl AsyncWrite + Send + use<>, KubernetesError> {
+        attached.stdin().ok_or_else(|| KubernetesError::Disconnected { pod: self.pod.to_owned(), source: None })
     }
 }
 

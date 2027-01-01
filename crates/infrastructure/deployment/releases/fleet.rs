@@ -38,10 +38,6 @@ use crate::state::availability::Availability;
 use crate::state::release::ReleaseVersion;
 use crate::state::replicas::{Member, Placed};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PAUSE: Duration = Duration::from_secs(2);
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
@@ -132,8 +128,6 @@ impl<'run> Fleet<'run> {
         Ok(Self { operator, processes: moving.into_keys().collect(), moves, unmet, placement, inventory, reached, releases: releases.collect(), sources: OnceCell::new() })
     }
 
-    // --- [COPIES]
-
     pub(super) fn engines(&self) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, &ProjectClient)> {
         self.reached.iter().filter_map(|(machine, reached)| Some((machine, &reached.as_ref().ok()?.0.docker)))
     }
@@ -142,21 +136,18 @@ impl<'run> Fleet<'run> {
         Convergence { platform: self, processes, placed: Some(&self.moves), .. }
     }
 
+    pub(crate) async fn settle(&self, processes: &BTreeSet<ProcessReference>) -> Result<Converged, DeploymentError> { self.convergence(processes).settle().await }
+
     fn relocated(&self, state: &Snapshot) -> BTreeSet<ProcessReference> {
         let relocated = self.relocations(state, state.replicas.values());
         state.processes().filter(|(_, replicas)| replicas.members.keys().any(|name| relocated.contains_key(name))).map(|(process, _)| process).collect()
     }
-
-    pub(crate) async fn settle(&self, processes: &BTreeSet<ProcessReference>) -> Result<Converged, DeploymentError> { self.convergence(processes).settle().await }
 }
 
 impl Platform for Fleet<'_> {
     fn operator(&self) -> &Operator<'_> { self.operator }
-
     fn holds(&self, _: &Address) -> bool { false }
-
     fn placement(&self) -> &Placement { &self.placement }
-
     fn evidence(&self, state: &Snapshot) -> Evidence { self.operator.evidence(&self.inventory, state) }
 
     fn reports(&self) -> Reports<'_> {
@@ -201,21 +192,13 @@ impl Operator<'_> {
         self.update_copies(state, processes, Update::Rolling).await
     }
 
-    async fn update_copies(&self, state: &Snapshot, processes: &BTreeSet<ProcessReference>, update: Update) -> Result<Converged, DeploymentError> {
-        if processes.is_empty() {
-            return Ok(Converged::default());
-        }
-        let apps = processes.iter().map(|process| Address::from(&process.app)).collect();
-        let updating = async |fleet: &Fleet<'_>| Convergence { update, ..fleet.convergence(processes) }.settle().await;
-        Box::pin(self.fleet(state, Selection::Apps(&apps), updating)).await
-    }
-
     pub(crate) async fn settle_copies(
         &self,
         update: Update,
         unsettled: impl Fn(&Snapshot) -> Result<BTreeSet<ProcessReference>, DeploymentError>,
         goes_on: impl Fn(&Converged, &ProcessReference) -> bool,
     ) -> Result<Converged, DeploymentError> {
+        const PAUSE: Duration = Duration::from_secs(2);
         let mut told = BTreeMap::new();
         loop {
             let state = self.state().await?;
@@ -256,6 +239,15 @@ impl Operator<'_> {
             DeploymentError::all(staying.map(|(process, waiting)| waiting.reason.at(Address::from(&process))).chain(failures))
         };
         Box::pin(self.fleet(&state, Selection::Apps(&bound), following)).await
+    }
+
+    async fn update_copies(&self, state: &Snapshot, processes: &BTreeSet<ProcessReference>, update: Update) -> Result<Converged, DeploymentError> {
+        if processes.is_empty() {
+            return Ok(Converged::default());
+        }
+        let apps = processes.iter().map(|process| Address::from(&process.app)).collect();
+        let updating = async |fleet: &Fleet<'_>| Convergence { update, ..fleet.convergence(processes) }.settle().await;
+        Box::pin(self.fleet(state, Selection::Apps(&apps), updating)).await
     }
 
     // --- [MACHINES]
@@ -318,7 +310,7 @@ impl Operator<'_> {
         DeploymentError::all(waiting.into_iter().chain(unled.filter(|_| is_awaited)).chain(state.left_on(&on)).map(DeploymentError::waiting))
     }
 
-    // --- [LOOKS]
+    // --- [PLACEMENT]
 
     async fn look(&self, intent: &Intent, machine: &Machine, state: &Snapshot) -> Result<(Facts, (Engine, BTreeMap<String, DeviceRequest>)), DeploymentError> {
         let workloads = gpu_workloads(&self.project, intent, &machine.id);
@@ -328,8 +320,6 @@ impl Operator<'_> {
         let devices = devices.map_err(|error| DeploymentError::from(error).at(&machine.id))?.unwrap_or_default();
         Ok((facts, (engine, devices)))
     }
-
-    // --- [MOVES]
 
     async fn solve_moves(
         &self,

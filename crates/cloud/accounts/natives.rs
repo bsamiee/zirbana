@@ -18,21 +18,12 @@ pub trait Endpoint: Copy + Send + Sync + 'static {
     const ONLY: Option<Self> = None;
 }
 
-impl Endpoint for () {
-    const ONLY: Option<Self> = Some(());
-}
-
-impl Endpoint for &'static str {}
-
 pub trait Natives<Native: Send>: Scope {
     type Endpoint: Endpoint = ();
 
     fn guarantees(_: Self::Endpoint) -> Guarantees { Guarantees { .. } }
-
     fn rows(&self, endpoint: Self::Endpoint, lookup: Option<Lookup<'_>>) -> BoxStream<'_, Result<Native, ProviderError>>;
-
     fn fetch(&self, endpoint: Self::Endpoint, id: &str) -> impl Future<Output = Result<Option<Native>, ProviderError>> + Send;
-
     fn id(&self, _: Self::Endpoint, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
 
     fn tag<T: Sync>(&self, _: Self::Endpoint, found: &Observation<T>, _: Uuid) -> impl Future<Output = Result<Operation, ProviderError>> + Send {
@@ -51,19 +42,14 @@ where Account: Natives<Self::Native>
     const ENDPOINT: <Account as Natives<Self::Native>>::Endpoint = <Account as Natives<Self::Native>>::Endpoint::ONLY.expect("each kind of this account states its endpoint");
 
     fn guarantees() -> Guarantees { <Account as Natives<Self::Native>>::guarantees(Self::ENDPOINT) }
-
     fn capabilities() -> Self::Capabilities { Self::Capabilities::default() }
 
     // --- [OBSERVATION]
 
     fn rows<'scope>(account: &'scope Account, lookup: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Self::Native, ProviderError>> { account.rows(Self::ENDPOINT, lookup) }
-
     fn fetch(account: &Account, id: &str) -> impl Future<Output = Result<Option<Self::Native>, ProviderError>> + Send { account.fetch(Self::ENDPOINT, id) }
-
     fn complete(_: &Account, native: Self::Native) -> impl Future<Output = Result<Self::Native, ProviderError>> + Send { ready(Ok(native)) }
-
     fn related(_: &Account, _: &[Self::Native]) -> impl Future<Output = Result<Self::Related, ProviderError>> + Send { ready(Ok(Self::Related::default())) }
-
     fn observe(account: &Account, native: Self::Native, related: &Self::Related) -> Result<Observation<Self>, ProviderError>;
 
     fn current(account: &Account, found: &Observation<Self>) -> impl Future<Output = Result<Self::Native, ProviderError>> + Send {
@@ -99,9 +85,16 @@ where Account: Natives<Self::Native>
     }
 
     fn check_removal(_: &Account, _: &Observation<Self>) -> impl Future<Output = Result<(), ProviderError>> + Send { ready(Ok(())) }
-
     fn delete(account: &Account, found: &Observation<Self>, request: Uuid) -> impl Future<Output = Result<Operation, ProviderError>> + Send { account.erase(Self::ENDPOINT, found, request) }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Endpoint for () {
+    const ONLY: Option<Self> = Some(());
+}
+
+impl Endpoint for &'static str {}
 
 #[async_trait]
 impl<Account, T> Supplier<T> for Account
@@ -110,11 +103,8 @@ where
     T: Kind<Account>,
 {
     fn guarantees(&self) -> Guarantees { T::guarantees() }
-
     fn capabilities(&self) -> T::Capabilities { T::capabilities() }
-
     fn list(&self) -> Discovery<'_, T> { discovery(self, None) }
-
     fn list_owned(&self, owner: Uuid) -> Discovery<'_, T> { discovery(self, Some(Lookup::Owner(owner))) }
 
     async fn find_by_id(&self, id: &str) -> Result<Option<Observation<T>>, ProviderError> {
@@ -125,13 +115,9 @@ where
     }
 
     fn check(&self, request: &T::Request<'_>) -> Result<(), ProviderError> { T::check(self, request) }
-
     async fn find_order(&self, request: &T::Request<'_>, owner: Uuid) -> Result<Option<Observation<T>>, ProviderError> { T::find_order(self, request, owner).await }
-
     async fn create(&self, request: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> { T::create(self, request, owner).await }
-
     async fn mark(&self, found: &Observation<T>, owner: Uuid) -> Result<Operation, ProviderError> { T::mark(self, found, owner).await }
-
     async fn apply(&self, found: &Observation<T>, change: &T::Change<'_>, request: Uuid) -> Result<Operation, ProviderError> { T::apply(self, found, change, request).await }
 
     async fn delete(&self, found: &Observation<T>, request: Uuid) -> Result<Operation, ProviderError> {
@@ -139,8 +125,6 @@ where
         T::delete(self, found, request).await
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn discovery<'scope, Account, T>(account: &'scope Account, lookup: Option<Lookup<'_>>) -> Discovery<'scope, T>
 where

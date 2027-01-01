@@ -44,19 +44,6 @@ pub struct Offer {
     pub restrictions: Vec<Restriction> = Vec::new(),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum Restriction {
-    #[display("no version of the engine is available")]
-    Unversioned,
-    #[display("version {major} is not listed for this size")]
-    Unlisted { major: NonZero<u16> },
-    #[display("version {major} is too old, as {oldest} is the first one that is supported")]
-    Outdated { major: NonZero<u16>, oldest: NonZero<u16> },
-    #[display("{reason}")]
-    Restricted { reason: String },
-}
-
 impl Offer {
     pub(crate) fn reviewed(self, Terms { size, major, oldest_major, .. }: &Terms<'_>) -> Self {
         let majors = self.versions.as_ref().map(|versions| versions.iter().filter_map(|version| major_version(version)).collect::<BTreeSet<_>>());
@@ -89,4 +76,17 @@ impl fmt::Display for Offer {
         self.notes.iter().try_for_each(|note| write!(formatter, "\n  note: {note}"))?;
         self.restrictions.iter().try_for_each(|restriction| write!(formatter, "\n  restriction: {restriction}"))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum Restriction {
+    #[display("no version of the engine is available")]
+    Unversioned,
+    #[display("version {major} is not listed for this size")]
+    Unlisted { major: NonZero<u16> },
+    #[display("version {major} is too old, as {oldest} is the first one that is supported")]
+    Outdated { major: NonZero<u16>, oldest: NonZero<u16> },
+    #[display("{reason}")]
+    Restricted { reason: String },
 }

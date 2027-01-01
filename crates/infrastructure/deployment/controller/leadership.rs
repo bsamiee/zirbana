@@ -33,6 +33,17 @@ pub(super) struct Leader<'controller> {
 }
 
 impl Leader<'_> {
+    pub(super) async fn deployed(&self, run: &Run) -> Result<Option<(Arc<Deployed>, Snapshot)>, DeploymentError> {
+        let operator = self.controller.operator(run)?;
+        run.bounded(async || {
+            let fleet = &self.controller.fleet;
+            let state = fleet.state().await?;
+            let deployed = operator.deployment(&fleet.main, &state, &mut *self.release.lock().await).await?;
+            Ok(deployed.map(|deployed| (deployed, state)))
+        })
+        .await
+    }
+
     async fn work(&self, run: &Run) {
         let lease = self.controller.fleet.main.lease;
         let cancellation = CancellationToken::new();
@@ -77,19 +88,6 @@ impl Leader<'_> {
         });
         let health = ControllerHealth { session: self.session, through: at, failures, unmet, waiting: waiting.collect() };
         Context::new(run, host, document).operator(&self.controller.configuration.environment)?.review_controllers(health).await
-    }
-
-    // --- [CONDITIONS]
-
-    pub(super) async fn deployed(&self, run: &Run) -> Result<Option<(Arc<Deployed>, Snapshot)>, DeploymentError> {
-        let operator = self.controller.operator(run)?;
-        run.bounded(async || {
-            let fleet = &self.controller.fleet;
-            let state = fleet.state().await?;
-            let deployed = operator.deployment(&fleet.main, &state, &mut *self.release.lock().await).await?;
-            Ok(deployed.map(|deployed| (deployed, state)))
-        })
-        .await
     }
 }
 

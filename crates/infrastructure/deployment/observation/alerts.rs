@@ -26,6 +26,8 @@ use crate::operator::Operator;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [MONITORS]
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AlertListReport {
     pub machines: BTreeMap<Name, History>,
@@ -59,7 +61,7 @@ pub struct AlertAcknowledgeReport {
     pub alert: Occurrence,
 }
 
-// --- [JUDGMENTS]
+// --- [EVALUATION]
 
 #[derive(Debug)]
 pub struct Dispatch {

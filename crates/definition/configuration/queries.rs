@@ -12,6 +12,14 @@ use crate::errors::RenderError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+pub(crate) trait Driver {
+    type Codec;
+
+    fn name(&self, file: &str) -> String;
+    fn reserved(&self, _resource: &str, _functions: &[String]) -> Vec<String> { Vec::new() }
+    fn codec(&self, place: &Place, scalar: &Scalar<'_>) -> Result<Self::Codec, Vec<&'static str>>;
+}
+
 // --- [STATEMENTS]
 
 #[derive(Debug)]
@@ -21,12 +29,12 @@ pub struct Query<'app> {
 }
 
 impl Query<'_> {
-    fn file(&self) -> SqlFile { SqlFile { resource: self.resource.to_owned(), query: self.description.name.clone() } }
-
     pub(crate) fn scalars(&self) -> impl Iterator<Item = &Type> {
         let types = iter::chain(&self.description.parameters, self.description.columns.iter().map(|column| &column.data_type));
         types.map(Type::base).map(|data_type| if let Type::Array(item) = data_type { item.base() } else { data_type })
     }
+
+    fn file(&self) -> SqlFile { SqlFile { resource: self.resource.to_owned(), query: self.description.name.clone() } }
 }
 
 // --- [VALUES]
@@ -91,16 +99,6 @@ pub(crate) struct Enumeration<'query> {
 }
 
 // --- [FUNCTIONS]
-
-pub(crate) trait Driver {
-    type Codec;
-
-    fn name(&self, file: &str) -> String;
-
-    fn reserved(&self, _resource: &str, _functions: &[String]) -> Vec<String> { Vec::new() }
-
-    fn codec(&self, place: &Place, scalar: &Scalar<'_>) -> Result<Self::Codec, Vec<&'static str>>;
-}
 
 pub(crate) struct Database<'query, D: Driver> {
     pub(crate) resource: &'query str,
@@ -184,17 +182,17 @@ impl fmt::Display for Place {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn resolve<'query, D: Driver>(driver: &D, queries: &'query [Query<'query>]) -> Validated<Vec<Database<'query, D>>, RenderError> {
+    let resources = grouped::<_, _, Vec<_>>(queries.iter().map(|query| (query.resource, [query])));
+    resources.into_iter().map(|(resource, queries)| Database::new(driver, resource, &queries)).collect()
+}
+
 pub(crate) fn remedy(features: &[&str]) -> impl fmt::Display {
     fmt::from_fn(move |formatter| match features {
         [] => formatter.write_str("for which `sqlx` has no type. Cast it to `text`"),
         features =>
             write!(formatter, "which needs the feature {}. Enable it in `Cargo.toml`, or cast to `text`", features.iter().format_with(" or ", |feature, format| format(&format_args!("`{feature}`")))),
     })
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn resolve<'query, D: Driver>(driver: &D, queries: &'query [Query<'query>]) -> Validated<Vec<Database<'query, D>>, RenderError> {
-    let resources = grouped::<_, _, Vec<_>>(queries.iter().map(|query| (query.resource, [query])));
-    resources.into_iter().map(|(resource, queries)| Database::new(driver, resource, &queries)).collect()
 }

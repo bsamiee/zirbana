@@ -36,9 +36,42 @@ pub(super) struct Hosts<'seen> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [REVIEW]
+// --- [OBSERVATION]
 
 impl Survey<'_> {
+    pub(super) async fn observe_volume(&self, volume: VolumeEntry<'_>, docker: &ProjectClient, on: &Name) -> Result<Option<Volume>, DeploymentError> {
+        self.recorded_volume(volume, docker, on).await?.observe(docker, EngineHome::System).await
+    }
+
+    pub(super) async fn storage(&self, target: &Address, volumes: &[VolumeEntry<'_>], hosts: Hosts<'_>) -> Result<Effect, DeploymentError> {
+        let state = self.state;
+        let data = volumes.iter().flat_map(|volume| state.services.occupants(volume.name())).collect::<BTreeSet<_>>();
+        let refusal = match target.segments() {
+            _ if !self.is_chosen(target) => Some(Reason::Data(BTreeSet::from([target.clone()]))),
+            [Segment::App(_), Segment::Process(_), Segment::Replica(_)] if !volumes.iter().copied().filter_map(VolumeEntry::machine).all_equal() =>
+                Some(Reason::Stated(format!("more than one machine has `{target}`. Insert `/machine:<name>` before the replica number"))),
+            _ if let Some(moving) = volumes.iter().find_map(|volume| state.volumes.moves.get(volume.key)) => Some(Reason::Stated(moving.to_string())),
+            _ => data.iter().find(|owner| self.declares(owner) && !self.is_abandoned(owner)).map(needed_by),
+        };
+        refusal.map_or(Ok(()), Err)?;
+        if let [volume] = volumes
+            && let Some(claim) = self.claim(*volume, hosts.leaving).await?
+        {
+            return Ok(claim);
+        }
+        let places = volumes.iter().map(|&volume| Ok::<_, Reason>(self.places(volume, hosts.absent)?.into_iter().map(move |on| (on, volume))));
+        let (deleted, forgotten): (Vec<_>, Vec<_>) = places.flatten_ok().collect::<Result<Vec<_>, _>>()?.into_iter().partition_map(|(on, volume)| match on {
+            Some(on) => Either::Left((on, volume)),
+            None => Either::Right(volume),
+        });
+        let mut identities = BTreeSet::new();
+        for (on, volume) in &deleted {
+            identities.extend(self.review_volume(*volume, on, hosts).await?);
+        }
+        let deleted = deleted.into_iter().into_group_map().into_iter().map(|(on, volumes)| (on, volumes.into_iter().collect()));
+        Ok(Effect::Storage { deleted: deleted.collect(), forgotten: forgotten.into_iter().collect(), data, identities })
+    }
+
     async fn recorded_volume(&self, volume: VolumeEntry<'_>, docker: &ProjectClient, on: &Name) -> Result<RecordedVolume, DeploymentError> {
         let recorded = RecordedVolume::of(self.state, volume, Some(on))?;
         let mounting = volume.disk().map(async |disk| {
@@ -47,10 +80,6 @@ impl Survey<'_> {
         });
         OptionFuture::from(mounting).await.transpose()?;
         Ok(recorded)
-    }
-
-    pub(super) async fn observe_volume(&self, volume: VolumeEntry<'_>, docker: &ProjectClient, on: &Name) -> Result<Option<Volume>, DeploymentError> {
-        self.recorded_volume(volume, docker, on).await?.observe(docker, EngineHome::System).await
     }
 
     async fn review_volume(&self, volume: VolumeEntry<'_>, on: &Name, hosts: Hosts<'_>) -> Result<Option<(String, Fingerprint)>, DeploymentError> {
@@ -84,57 +113,6 @@ impl Survey<'_> {
             (None, None) => Ok(vec![volume.machine().filter(|on| !absent.contains(*on) && (!self.has_left(on) || is_enrolled(on))).cloned()]),
         }
     }
-
-    pub(super) async fn storage(&self, target: &Address, volumes: &[VolumeEntry<'_>], hosts: Hosts<'_>) -> Result<Effect, DeploymentError> {
-        let state = self.state;
-        let data = volumes.iter().flat_map(|volume| state.services.occupants(volume.name())).collect::<BTreeSet<_>>();
-        let refusal = match target.segments() {
-            _ if !self.is_chosen(target) => Some(Reason::Data(BTreeSet::from([target.clone()]))),
-            [Segment::App(_), Segment::Process(_), Segment::Replica(_)] if !volumes.iter().copied().filter_map(VolumeEntry::machine).all_equal() =>
-                Some(Reason::Stated(format!("more than one machine has `{target}`. Insert `/machine:<name>` before the replica number"))),
-            _ if let Some(moving) = volumes.iter().find_map(|volume| state.volumes.moves.get(volume.key)) => Some(Reason::Stated(moving.to_string())),
-            _ => data.iter().find(|owner| self.declares(owner) && !self.is_abandoned(owner)).map(needed_by),
-        };
-        refusal.map_or(Ok(()), Err)?;
-        if let [volume] = volumes
-            && let Some(claim) = self.claim(*volume, hosts.leaving).await?
-        {
-            return Ok(claim);
-        }
-        let places = volumes.iter().map(|&volume| Ok::<_, Reason>(self.places(volume, hosts.absent)?.into_iter().map(move |on| (on, volume))));
-        let (deleted, forgotten): (Vec<_>, Vec<_>) = places.flatten_ok().collect::<Result<Vec<_>, _>>()?.into_iter().partition_map(|(on, volume)| match on {
-            Some(on) => Either::Left((on, volume)),
-            None => Either::Right(volume),
-        });
-        let mut identities = BTreeSet::new();
-        for (on, volume) in &deleted {
-            identities.extend(self.review_volume(*volume, on, hosts).await?);
-        }
-        let deleted = deleted.into_iter().into_group_map().into_iter().map(|(on, volumes)| (on, volumes.into_iter().collect()));
-        Ok(Effect::Storage { deleted: deleted.collect(), forgotten: forgotten.into_iter().collect(), data, identities })
-    }
-
-    // --- [REMOVAL]
-
-    async fn remove_volume(&self, volume: VolumeEntry<'_>, on: &Name, runtime: &Runtime, admit: impl AsyncFn() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
-        let (name, docker) = (volume.name(), &runtime.docker);
-        let reviewed = runtime.storage.get().and_then(|inventory| inventory.volume(name));
-        let recorded = self.recorded_volume(volume, docker, on).await?;
-        let exclusive = async || {
-            let inventory = Inventory::read(runtime.current().await?).await?;
-            inventory.shared(&recorded, |_| false).map_or(Ok(()), |reason| Err(refusal(reason.to_string())))?;
-            admit().await?;
-            Ok::<_, DeploymentError>(inventory)
-        };
-        let unregister = async || {
-            exclusive().await?;
-            if let Some(volume) = reviewed {
-                docker.remove_observed_volume(volume).await?;
-            }
-            exclusive().await?.volume(name).is_none().ok_or_else(|| refusal(format!("{name} was made again after its removal was planned")))
-        };
-        recorded.remove(docker, reviewed, unregister).await
-    }
 }
 
 impl Inventory {
@@ -154,6 +132,8 @@ impl Inventory {
     }
 }
 
+// --- [REMOVAL]
+
 impl Removing<'_> {
     pub(super) async fn delete_volumes(&self, step: &Step<'_, Infrastructure, DeploymentError>, deleted: &BTreeMap<Name, Volumes>) -> Result<(), DeploymentError> {
         let state = self.claimed.state();
@@ -165,5 +145,27 @@ impl Removing<'_> {
         let directories = deleted.values().flat_map(Volumes::iter).filter(|volume| volume.shared_filesystem().is_some()).unique_by(|volume| volume.owner());
         let deleting = directories.map(|volume| self.inputs.operator.delete_shared_volume(&state, volume, &admit));
         DeploymentError::settled(deleting).await
+    }
+}
+
+impl Survey<'_> {
+    async fn remove_volume(&self, volume: VolumeEntry<'_>, on: &Name, runtime: &Runtime, admit: impl AsyncFn() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
+        let (name, docker) = (volume.name(), &runtime.docker);
+        let reviewed = runtime.storage.get().and_then(|inventory| inventory.volume(name));
+        let recorded = self.recorded_volume(volume, docker, on).await?;
+        let exclusive = async || {
+            let inventory = Inventory::read(runtime.current().await?).await?;
+            inventory.shared(&recorded, |_| false).map_or(Ok(()), |reason| Err(refusal(reason.to_string())))?;
+            admit().await?;
+            Ok::<_, DeploymentError>(inventory)
+        };
+        let unregister = async || {
+            exclusive().await?;
+            if let Some(volume) = reviewed {
+                docker.remove_observed_volume(volume).await?;
+            }
+            exclusive().await?.volume(name).is_none().ok_or_else(|| refusal(format!("{name} was made again after its removal was planned")))
+        };
+        recorded.remove(docker, reviewed, unregister).await
     }
 }

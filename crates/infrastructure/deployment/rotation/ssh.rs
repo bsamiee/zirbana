@@ -50,6 +50,8 @@ struct Host<'run> {
 }
 
 impl Host<'_> {
+    fn public_key(&self, login: &KeyLogin) -> Result<PublicKey, DeploymentError> { PublicKey::from_openssh(&login.public).map_err(|error| unsupported(self.machine, error)) }
+
     async fn supplied<T>(
         &self,
         effect: impl AsyncFnOnce(&dyn zirbana_compute::Compute, &zirbana_accounts::Observation<zirbana_compute::machines::Machine>) -> Result<T, DeploymentError>,
@@ -78,8 +80,6 @@ impl Host<'_> {
         zirbana_machine::Machine::from(self.client.clone()).place(placements).await?;
         Ok(revised)
     }
-
-    fn public_key(&self, login: &KeyLogin) -> Result<PublicKey, DeploymentError> { PublicKey::from_openssh(&login.public).map_err(|error| unsupported(self.machine, error)) }
 
     async fn auth(&self, login: &KeyLogin) -> Result<Option<Auth>, DeploymentError> {
         let connection = &self.machine.connection;
@@ -167,6 +167,29 @@ impl Selection<'_> {
 }
 
 impl Keys {
+    pub(super) async fn change(&self, claimed: &Claimed<'_>, state: &Snapshot, machine: &Machine, (change, direction): (Change, Direction)) -> Result<(), DeploymentError> {
+        let host = Host { operator: claimed, state, machine, client: claimed.client(machine, state).await? };
+        claimed.claim.admit().await?;
+        (self.successor.accepts(machine) && &*host.client.config().user == self.successor.user.as_ref()).ok_or_else(|| unsupported(machine, "the SSH login changed during rotation"))?;
+        let next = private_key(&self.successor.secret, None)?;
+        let public = next.public_key().to_openssh().map_err(|error| unsupported(machine, error))?;
+        if change == Change::Issue {
+            return self.issue(&host, next, &public).await;
+        }
+        let is_next = host.client.config().auth.public_key().key_data() == next.public_key().key_data();
+        (is_next == (direction == Direction::Forward)).ok_or_else(|| unsupported(machine, "the SSH key that stays is not the active one"))?;
+        let successor = KeyLogin { public, private: Some(self.successor.secret.clone()) };
+        let ending = match direction {
+            Direction::Forward => self.former.as_ref(),
+            Direction::Back => Some(&successor),
+        };
+        let Some(ending) = ending else { return Ok(()) };
+        if self.is_supplied {
+            self.change_metadata(&host, KeyChange::Revoke(LoginKey { user: self.successor.user.as_ref(), public: &ending.public })).await?;
+        }
+        host.end(ending, self.is_supplied.then(|| machine.connection.timeout.into())).await
+    }
+
     async fn prepare(host: &Host<'_>, user: UserName) -> Result<Preparation, DeploymentError> {
         let Host { state, machine, client, .. } = host;
         let failure = |error: ssh_key::Error| unsupported(machine, format!("could not prepare a client key: {error}"));
@@ -200,29 +223,6 @@ impl Keys {
         let successor = ManagedKey::new(machine, user, next.to_openssh(LineEnding::LF).map_err(failure)?.as_str().into())?;
         let keys = Self { host: state.hosts.get(&machine.id).cloned(), former, is_supplied, recorded: state.ssh_keys.get(machine.id.name()).cloned(), successor };
         Ok(Preparation::Replaced(Box::new(keys)))
-    }
-
-    pub(super) async fn change(&self, claimed: &Claimed<'_>, state: &Snapshot, machine: &Machine, (change, direction): (Change, Direction)) -> Result<(), DeploymentError> {
-        let host = Host { operator: claimed, state, machine, client: claimed.client(machine, state).await? };
-        claimed.claim.admit().await?;
-        (self.successor.accepts(machine) && &*host.client.config().user == self.successor.user.as_ref()).ok_or_else(|| unsupported(machine, "the SSH login changed during rotation"))?;
-        let next = private_key(&self.successor.secret, None)?;
-        let public = next.public_key().to_openssh().map_err(|error| unsupported(machine, error))?;
-        if change == Change::Issue {
-            return self.issue(&host, next, &public).await;
-        }
-        let is_next = host.client.config().auth.public_key().key_data() == next.public_key().key_data();
-        (is_next == (direction == Direction::Forward)).ok_or_else(|| unsupported(machine, "the SSH key that stays is not the active one"))?;
-        let successor = KeyLogin { public, private: Some(self.successor.secret.clone()) };
-        let ending = match direction {
-            Direction::Forward => self.former.as_ref(),
-            Direction::Back => Some(&successor),
-        };
-        let Some(ending) = ending else { return Ok(()) };
-        if self.is_supplied {
-            self.change_metadata(&host, KeyChange::Revoke(LoginKey { user: self.successor.user.as_ref(), public: &ending.public })).await?;
-        }
-        host.end(ending, self.is_supplied.then(|| machine.connection.timeout.into())).await
     }
 
     async fn change_metadata(&self, host: &Host<'_>, change: KeyChange<'_>) -> Result<(), DeploymentError> {

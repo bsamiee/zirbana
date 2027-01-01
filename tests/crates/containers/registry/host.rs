@@ -17,16 +17,33 @@ use zirbana_registry::layout::Layer;
 use zirbana_registry::removal::StoredManifest;
 use zirbana_registry::{Client, Layout, PinnedImage, RegistryError, platforms, sha256, tagged};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const BOTH: [&str; 2] = ["linux/amd64", "linux/arm64"];
-
 const KIND: &str = "application/x.capture+json";
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 type Outcome<T> = Result<T, Box<dyn Error>>;
 
-fn client() -> Client { Client::default() }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
+async fn program(client: &Client, image: &PinnedImage) -> Result<String, RegistryError> {
+    let read = client.unpack(image, |_: &Value, mut layers| {
+        let mut text = String::new();
+        layers.iter_mut().try_for_each(|files| files.entries()?.try_for_each(|entry| entry?.read_to_string(&mut text).map(drop))).map(|()| text)
+    });
+    Ok(read.await?.1)
+}
+
+async fn programs(client: &Client, image: &Reference) -> Result<Vec<String>, RegistryError> {
+    let resolved = client.resolve(image).await?;
+    join_all(resolved.variants.into_iter().map(async |variant| program(client, &resolved.image.with_digest(variant.manifest)).await)).await.into_iter().collect()
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn client() -> Client { Client::default() }
 fn named(host: &str, repository: &str, tag: &str) -> Reference { Reference::with_tag(host.to_owned(), repository.to_owned(), tag.to_owned()) }
 
 async fn relayed(server: SocketAddr, point: &Arc<Failpoint>) -> io::Result<(String, AbortOnDropHandle<io::Result<()>>)> {
@@ -52,20 +69,9 @@ async fn artifact(client: &Client, host: &str) -> Result<PinnedImage, RegistryEr
     client.publish(&layout, &named(host, "statements", "source")).await
 }
 
-async fn program(client: &Client, image: &PinnedImage) -> Result<String, RegistryError> {
-    let read = client.unpack(image, |_: &Value, mut layers| {
-        let mut text = String::new();
-        layers.iter_mut().try_for_each(|files| files.entries()?.try_for_each(|entry| entry?.read_to_string(&mut text).map(drop))).map(|()| text)
-    });
-    Ok(read.await?.1)
-}
-
-async fn programs(client: &Client, image: &Reference) -> Result<Vec<String>, RegistryError> {
-    let resolved = client.resolve(image).await?;
-    join_all(resolved.variants.into_iter().map(async |variant| program(client, &resolved.image.with_digest(variant.manifest)).await)).await.into_iter().collect()
-}
-
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [WRITING]
 
 #[rstest]
 #[tokio::test]

@@ -8,8 +8,6 @@ use crate::machines::Machine;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ATTACHMENTS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Attachment {
     pub machine: String,
@@ -81,8 +79,6 @@ impl Position {
         attached.iter().map(position).max().unwrap_or(Self::Free)
     }
 }
-
-// --- [CHANGES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]

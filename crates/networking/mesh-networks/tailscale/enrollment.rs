@@ -47,12 +47,6 @@ struct Account {
     network_profile: NetworkProfile,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct NetworkProfile {
-    domain_name: String,
-}
-
 impl Account {
     async fn partition(machine: &Machine, requests: &BTreeSet<Uuid>) -> Result<(Vec<Self>, Vec<Self>), MeshError> {
         match Tailnet::CLIENT.report::<IgnoredAny>(machine).await {
@@ -65,9 +59,15 @@ impl Account {
         Ok(accounts.into_iter().partition(|account| account.request().is_some_and(|request| requests.contains(&request))))
     }
 
-    async fn delete(&self, machine: &Machine) -> Result<(), MachineError> { local_api(machine, "DELETE", &self.id).await.map(drop) }
-
     fn request(&self) -> Option<Uuid> { self.name.parse().ok() }
+
+    async fn delete(&self, machine: &Machine) -> Result<(), MachineError> { local_api(machine, "DELETE", &self.id).await.map(drop) }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct NetworkProfile {
+    domain_name: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -82,6 +82,7 @@ impl ControlPlane for Tailnet {
         state: "/var/lib/tailscale",
         remains: &[],
     };
+
     const RANGES: &'static [IpNet] = &[IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10)), IpNet::V6(Ipv6Net::new_assert(Ipv6Addr::new(0xFD7A, 0x115C, 0xA1E0, 0, 0, 0, 0, 0), 48))];
 
     async fn missing(&self) -> Result<BTreeSet<Prerequisite>, ProviderError> {

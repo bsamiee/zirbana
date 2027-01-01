@@ -71,19 +71,20 @@ struct Clusters<'plan> {
 }
 
 impl Clusters<'_> {
-    async fn image(&self, contents: &Contents, on: &ComputeTarget) -> Result<(Option<PinnedImage>, Option<ImageConfig>), DeploymentError> {
-        let serving = self.state.record(&Address::from(&contents.app.id).child(Segment::Release)).and_then(|record| ReleaseVersion::read(record.current.as_ref()?));
-        let image = match &contents.app.source {
-            Source::Image(image) => Some(pinned(&image.reference)),
-            Source::Base(_) | Source::Files(_) | Source::Dockerfile(_) => serving.and_then(|serving| serving.published(on)),
-        };
-        let registry = self.assignment.registry()?;
-        let published = OptionFuture::from(image.as_ref().map(async |image| Runnable::published(&registry, &image.reference).await)).await.and_then(Result::ok);
-        let awaited = || {
-            let digest = format!("sha256:{:064x}", 0).parse::<Digest>().ok()?;
-            Some(PinnedImage::new(contents.repository.as_deref()?.as_ref(), digest))
-        };
-        Ok((image.or_else(awaited), published.map(|published| published.config)))
+    async fn answer(&self, subject: Address, on: &Cluster, object: Object<'_>) -> Findings {
+        let mut findings = Findings::default();
+        let (answers, is_published) = findings.settle(subject.clone(), self.findings(on, &object).await).unwrap_or_default();
+        let answers = answers.into_iter().filter(|answer| !matches!(answer, Finding::Absent(_)) && (is_published || !matches!(answer, Finding::Unreadable(_))));
+        let (refused, told): (Vec<_>, Vec<_>) = answers.partition_map(|answer| match answer {
+            Finding::Refused(refusal) if is_published => Either::Left(DeploymentError::from(refusal).at(subject.clone())),
+            answer => Either::Right(answer.to_string()),
+        });
+        let guarantees = if let Object::Program(start) = &object { start.guarantees() } else { BTreeSet::new() };
+        let cluster = Address::from(&on.id);
+        let scheduled = (!guarantees.is_empty()).then(|| Note::Scheduled { process: subject.clone(), cluster: cluster.clone(), guarantees });
+        findings.extend(refused);
+        findings.extend(scheduled.into_iter().chain((!told.is_empty()).then_some(Note::ClusterFindings { subject, cluster, findings: told })));
+        findings
     }
 
     async fn findings(&self, cluster: &Cluster, object: &Object<'_>) -> Result<(Vec<Finding>, bool), DeploymentError> {
@@ -109,20 +110,19 @@ impl Clusters<'_> {
         Ok((version.propose(&workload, u16::try_from(*copies).unwrap_or(u16::MAX)).await?, is_published))
     }
 
-    async fn answer(&self, subject: Address, on: &Cluster, object: Object<'_>) -> Findings {
-        let mut findings = Findings::default();
-        let (answers, is_published) = findings.settle(subject.clone(), self.findings(on, &object).await).unwrap_or_default();
-        let answers = answers.into_iter().filter(|answer| !matches!(answer, Finding::Absent(_)) && (is_published || !matches!(answer, Finding::Unreadable(_))));
-        let (refused, told): (Vec<_>, Vec<_>) = answers.partition_map(|answer| match answer {
-            Finding::Refused(refusal) if is_published => Either::Left(DeploymentError::from(refusal).at(subject.clone())),
-            answer => Either::Right(answer.to_string()),
-        });
-        let guarantees = if let Object::Program(start) = &object { start.guarantees() } else { BTreeSet::new() };
-        let cluster = Address::from(&on.id);
-        let scheduled = (!guarantees.is_empty()).then(|| Note::Scheduled { process: subject.clone(), cluster: cluster.clone(), guarantees });
-        findings.extend(refused);
-        findings.extend(scheduled.into_iter().chain((!told.is_empty()).then_some(Note::ClusterFindings { subject, cluster, findings: told })));
-        findings
+    async fn image(&self, contents: &Contents, on: &ComputeTarget) -> Result<(Option<PinnedImage>, Option<ImageConfig>), DeploymentError> {
+        let serving = self.state.record(&Address::from(&contents.app.id).child(Segment::Release)).and_then(|record| ReleaseVersion::read(record.current.as_ref()?));
+        let image = match &contents.app.source {
+            Source::Image(image) => Some(pinned(&image.reference)),
+            Source::Base(_) | Source::Files(_) | Source::Dockerfile(_) => serving.and_then(|serving| serving.published(on)),
+        };
+        let registry = self.assignment.registry()?;
+        let published = OptionFuture::from(image.as_ref().map(async |image| Runnable::published(&registry, &image.reference).await)).await.and_then(Result::ok);
+        let awaited = || {
+            let digest = format!("sha256:{:064x}", 0).parse::<Digest>().ok()?;
+            Some(PinnedImage::new(contents.repository.as_deref()?.as_ref(), digest))
+        };
+        Ok((image.or_else(awaited), published.map(|published| published.config)))
     }
 }
 

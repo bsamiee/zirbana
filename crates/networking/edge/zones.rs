@@ -13,8 +13,6 @@ use zirbana_certificates::{Domain, InvalidName, SubjectName};
 
 pub(crate) const EVERY: &str = "*";
 
-const PHASE: &str = "http_request_cache_settings";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -22,22 +20,6 @@ pub struct Zone {
     pub account: Account,
     pub id: String,
     pub apex: String,
-}
-
-// --- [CERTIFICATES]
-
-#[derive(Deserialize)]
-struct Certificate {
-    hosts: Vec<SubjectName>,
-    status: Status,
-}
-
-#[derive(PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Status {
-    Active,
-    #[serde(other)]
-    Inactive,
 }
 
 impl Zone {
@@ -54,33 +36,7 @@ impl Zone {
         let is_covered = stream::iter(universal).chain(active).try_any(|own| ready(own.covers(&name))).await?;
         is_covered.ok_or_else(|| PROVIDER.refuse(host, Refusal::Unsupported("no active certificate of its zone covers it, and visitors get a TLS error")))
     }
-}
 
-// --- [CACHE_RULES]
-
-#[derive(Deserialize)]
-struct Ruleset {
-    id: String,
-    rules: Option<Vec<Rule>>,
-}
-
-#[derive(PartialEq, Eq, Deserialize, Serialize)]
-#[serde(tag = "action", rename = "set_cache_settings")]
-struct Rule {
-    #[serde(skip_serializing)]
-    id: String,
-    #[serde(rename = "ref")]
-    reference: String,
-    description: Option<String>,
-    expression: String,
-    #[serde(default)]
-    action_parameters: Value,
-    enabled: bool,
-    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
-    position: Option<Value>,
-}
-
-impl Zone {
     pub async fn respect_origin(&self, host: &str, owner: Uuid) -> Result<(), ProviderError> {
         let settings = json!({
             "cache": true,
@@ -94,6 +50,7 @@ impl Zone {
     pub async fn withdraw(&self, host: &str, owner: Uuid) -> Result<(), ProviderError> { self.reconcile(host, owner, None).await }
 
     async fn reconcile(&self, host: &str, owner: Uuid, settings: Option<&Value>) -> Result<(), ProviderError> {
+        const PHASE: &str = "http_request_cache_settings";
         let host = hostname(host)?;
         let reference = Uuid::new_v5(&owner, host.as_bytes()).to_string();
         let write = async || {
@@ -128,9 +85,47 @@ impl Zone {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [CERTIFICATES]
 
-fn domain(name: &str) -> Result<Domain, ProviderError> { name.parse().map_err(|_: InvalidName| PROVIDER.refuse(name, "a hostname is a domain name, with `*` as its first label alone")) }
+#[derive(Deserialize)]
+struct Certificate {
+    hosts: Vec<SubjectName>,
+    status: Status,
+}
+
+#[derive(PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Active,
+    #[serde(other)]
+    Inactive,
+}
+
+// --- [CACHE_RULES]
+
+#[derive(Deserialize)]
+struct Ruleset {
+    id: String,
+    rules: Option<Vec<Rule>>,
+}
+
+#[derive(PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "action", rename = "set_cache_settings")]
+struct Rule {
+    #[serde(skip_serializing)]
+    id: String,
+    #[serde(rename = "ref")]
+    reference: String,
+    description: Option<String>,
+    expression: String,
+    #[serde(default)]
+    action_parameters: Value,
+    enabled: bool,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    position: Option<Value>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn hostname(name: &str) -> Result<String, ProviderError> {
     match name {
@@ -138,3 +133,5 @@ pub(crate) fn hostname(name: &str) -> Result<String, ProviderError> {
         name => domain(name).map(|domain| domain.to_string()),
     }
 }
+
+fn domain(name: &str) -> Result<Domain, ProviderError> { name.parse().map_err(|_: InvalidName| PROVIDER.refuse(name, "a hostname is a domain name, with `*` as its first label alone")) }

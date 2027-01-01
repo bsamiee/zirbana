@@ -11,7 +11,7 @@ mod downloads;
 mod locks;
 mod replacement;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn folder_in_memory() -> io::Result<TempDir> {
     cfg_select! {

@@ -29,8 +29,6 @@ impl PackageManager {
         uncontested(folder, present.collect::<io::Result<Vec<_>>>().map_err(EcosystemError::malformed(folder.display().to_string()))?)
     }
 
-    // --- [INSTALLS]
-
     pub const fn frozen_install(self) -> &'static [&'static str] {
         match self {
             Self::Pnpm | Self::Bun => &["install", "--frozen-lockfile"],
@@ -53,8 +51,6 @@ impl PackageManager {
         locks.cartesian_product(folders).map(|(name, folder)| folder.join(name)).collect()
     }
 }
-
-// --- [COMMANDS]
 
 pub(super) struct Commands {
     pub(super) package: &'static str,

@@ -146,8 +146,6 @@ pub struct ProviderScope<'declared> {
 }
 
 impl ProviderScope<'_> {
-    pub const fn without_placement(self) -> Self { Self { placement: None, ..self } }
-
     pub fn shares_place(self, other: Self) -> bool { self.shares_region(other) && self.zone.zip(other.zone).is_none_or(|(zone, other)| zone == other) && self.placement == other.placement }
 
     pub fn shares_region(self, other: Self) -> bool {
@@ -159,6 +157,8 @@ impl ProviderScope<'_> {
         };
         is_one_account && self.credential == other.credential && self.region.zip(other.region).is_none_or(|(region, other)| region == other)
     }
+
+    pub const fn without_placement(self) -> Self { Self { placement: None, ..self } }
 }
 
 #[expect(clippy::module_name_repetitions, reason = "`Account` alone is the client of a supplier where readers import both")]
@@ -222,9 +222,7 @@ pub enum Store {
 
 impl Store {
     pub fn supports_conditional_writes(&self) -> bool { self.place().service != Some(Service::Backblaze) }
-
     pub fn name(&self) -> &str { self.place().name }
-
     pub fn credential_scope(&self) -> Option<&VariableName> { self.place().credential }
 
     pub fn shares_bucket(&self, other: &Self) -> bool {

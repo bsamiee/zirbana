@@ -28,13 +28,12 @@ pub(crate) mod interfaces;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const IMAGES: ResourceType = ResourceType { name: "images", ..VIRTUAL_MACHINES };
-const IMAGE_DEFINITIONS: ResourceType = ResourceType { name: "galleries/images", version: "2025-12-03", ..VIRTUAL_MACHINES };
-const IMAGE_VERSIONS: ResourceType = ResourceType { name: "galleries/images/versions", ..IMAGE_DEFINITIONS };
-
 pub(crate) const DISKS: ResourceType = ResourceType { name: "disks", version: "2026-03-02", ..VIRTUAL_MACHINES };
+pub(crate) const IMAGES: ResourceType = ResourceType { name: "images", ..VIRTUAL_MACHINES };
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [REQUESTS]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
@@ -76,6 +75,8 @@ impl Image {
     }
 
     async fn parts(&self, subscription: &Subscription) -> Result<Vec<ImageProperties>, ProviderError> {
+        const IMAGE_DEFINITIONS: ResourceType = ResourceType { name: "galleries/images", version: "2025-12-03", ..VIRTUAL_MACHINES };
+        const IMAGE_VERSIONS: ResourceType = ResourceType { name: "galleries/images/versions", ..IMAGE_DEFINITIONS };
         let client = &subscription.client;
         let parts = match self {
             Self::Id(id) => {
@@ -431,19 +432,6 @@ impl Kind<Subscription> for Machine {
     }
 }
 
-async fn with_disks(subscription: &Subscription, machine: &Observation<Machine>) -> Result<VirtualMachine, ProviderError> {
-    let live = Machine::current(subscription, machine).await?.properties;
-    live.disks().eq(machine.observed.disks.iter().cloned()).ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::State("the machine's disks changed")))?;
-    Ok(live)
-}
-
-fn queried<'text>(mut url: Url, query: impl IntoIterator<Item = (&'text str, &'text str)>) -> Url {
-    url.query_pairs_mut().extend_pairs(query);
-    url
-}
-
-// --- [ACCOUNTS]
-
 #[async_trait]
 impl Compute for Subscription {
     fn suppliers(&self) -> Suppliers<'_> { Suppliers { disks: Some(self), snapshots: Some(self), images: Some(self), addresses: Some(self) } }
@@ -468,4 +456,15 @@ impl Compute for Subscription {
         let degraded = (state.as_deref() == Some("Degraded")).then(|| Event { kind: EventKind::Degradation, description: summary.clone(), starts: since, .. });
         Ok(Report { host, guest, events: Some(planned.into_iter().chain(degraded).collect()), .. })
     }
+}
+
+async fn with_disks(subscription: &Subscription, machine: &Observation<Machine>) -> Result<VirtualMachine, ProviderError> {
+    let live = Machine::current(subscription, machine).await?.properties;
+    live.disks().eq(machine.observed.disks.iter().cloned()).ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::State("the machine's disks changed")))?;
+    Ok(live)
+}
+
+fn queried<'text>(mut url: Url, query: impl IntoIterator<Item = (&'text str, &'text str)>) -> Url {
+    url.query_pairs_mut().extend_pairs(query);
+    url
 }

@@ -20,6 +20,18 @@ use crate::state::{Basis, claimed};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Rebuilt {
+    databases: BTreeMap<String, OutdatedIndexes>,
+}
+
+impl fmt::Display for Rebuilt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.databases.is_empty().then(|| writeln!(f, "Every index is newer than the last update of its extension")).transpose()?;
+        self.databases.iter().try_for_each(|(database, indexes)| writeln!(f, "{database} rebuilt {indexes}"))
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub(crate) struct OutdatedIndexes {
     indexes: Vec<OutdatedIndex>,
     uncovered: Vec<Cow<'static, str>>,
@@ -41,18 +53,6 @@ impl fmt::Display for OutdatedIndexes {
         let size = bytesize::ByteSize(self.indexes.iter().map(|index| index.bytes).sum());
         let names = self.indexes.iter().map(|index| &index.name);
         write!(f, "{} ({size}), built before an update of {}. This leaves {}", names.format(", "), extensions.format(", "), self.uncovered.iter().format(", and "))
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Rebuilt {
-    databases: BTreeMap<String, OutdatedIndexes>,
-}
-
-impl fmt::Display for Rebuilt {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.databases.is_empty().then(|| writeln!(f, "Every index is newer than the last update of its extension")).transpose()?;
-        self.databases.iter().try_for_each(|(database, indexes)| writeln!(f, "{database} rebuilt {indexes}"))
     }
 }
 

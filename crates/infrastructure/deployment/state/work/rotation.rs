@@ -84,11 +84,23 @@ pub(crate) struct KeyLogin {
     pub private: Option<Secret>,
 }
 
-zirbana::Rewrite! { Infrastructure: AccountKey }
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+zirbana::Rewrite! { Infrastructure: AccountKey }
+
 impl Snapshot {
+    pub fn valid_logins<'state>(&'state self, instance: &'state Name) -> Result<ValidLogins<'state>, DeploymentError> {
+        let (stored, (roles, clients)) = (self.services.stored(instance)?, self.valid_clients(instance)?);
+        let (former, members) = (stored.instance.administrator.as_ref().and_then(|login| login.other()?.try_as_password_ref()), stored.instance.member_logins.as_ref());
+        Ok(ValidLogins {
+            administrator: stored.administrator()?.into(),
+            former_administrator: former.map(roles::Login::from),
+            roles,
+            clients,
+            services: members.iter().flat_map(|members| members.services()).collect(),
+        })
+    }
+
     pub(crate) fn is_changing_account_key(&self) -> bool {
         let open = self.open(&environment_address());
         let is_retiring = open.and_then(|request| request.receipt_of::<Rotation>()).is_some_and(|progress| progress.phase == Phase::Retiring);
@@ -114,18 +126,6 @@ impl Snapshot {
         });
 
         Ok((roles, clients.into_iter().chain(lent).collect()))
-    }
-
-    pub fn valid_logins<'state>(&'state self, instance: &'state Name) -> Result<ValidLogins<'state>, DeploymentError> {
-        let (stored, (roles, clients)) = (self.services.stored(instance)?, self.valid_clients(instance)?);
-        let (former, members) = (stored.instance.administrator.as_ref().and_then(|login| login.other()?.try_as_password_ref()), stored.instance.member_logins.as_ref());
-        Ok(ValidLogins {
-            administrator: stored.administrator()?.into(),
-            former_administrator: former.map(roles::Login::from),
-            roles,
-            clients,
-            services: members.iter().flat_map(|members| members.services()).collect(),
-        })
     }
 
     pub(crate) fn replace_credentials(&mut self, ReplacedCredentials { machines, .. }: &ReplacedCredentials, phase: Phase) {

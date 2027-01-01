@@ -40,12 +40,34 @@ pub(crate) struct Calls {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl<Address> From<ProviderError> for Failure<Address, ProviderError> {
-    fn from(error: ProviderError) -> Self { Self::Effect(error) }
-}
+// --- [EXECUTION]
 
 impl<R: Resources, E> Step<'_, R, E> {
-    // --- [OBJECTS]
+    pub fn has_created<T: Resource>(&self) -> bool { self.request.orders.iter().any(|order| order.act == Act::Create && order.kind == T::KIND && order.sent().is_some()) }
+
+    fn has_adopted(&self, object: &ObjectReference) -> bool { self.record.abandoned.iter().any(|request| request.action == Action::Adopt && Some(request.id) == object.owner) }
+    fn has_ordered(&self) -> bool { self.request.state.try_as_open_ref().is_none_or(|open| open.has_ordered) }
+
+    fn require_ended(&self) -> Result<(), ChangeError<R::Address>> {
+        let is_open = self.request.orders.iter().any(|order| Some(order.id) == self.calls.begun && order.is_open());
+        (!is_open).ok_or_else(|| self.unfinished(Pending::Underway { until: None }))
+    }
+
+    fn require_fit<'object>(&self, identified: Uuid, object: &'object str) -> Result<&'object str, ChangeError<R::Address>> {
+        let nameless = self.request.orders.iter().filter(|order| order.is_open() && order.act == Act::Create && order.native_id().is_none());
+        let refusal = match nameless.collect_vec().as_slice() {
+            [only] if only.id == identified => return Ok(object),
+            [] => format!("{object} fits none of its orders, as each creation has its object already"),
+            several => format!("{object} can be the object of {}", several.iter().format_with(" and ", |order, out| out(&format_args!("{} {}", order.kind, order.id)))),
+        };
+        Err(self.refused(Fault::Invalid(refusal)))
+    }
+
+    fn require_reviewed<T: Resource>(&self, found: Option<&Observation<T>>) -> Result<(), ChangeError<R::Address>> {
+        let Some((reviewed, live)) = self.change.observed.as_ref().filter(|_| !self.has_ordered()).zip(found) else { return Ok(()) };
+        let compared = R::native_fields(reviewed).and_then(|reviewed| Ok(matches_reviewed_fields(&reviewed, &serde_json::to_value(&live.observed)?)));
+        compared.map_err(|source| self.refused(Fault::Incomparable(source.into())))?.ok_or_else(|| self.refused(Fault::Stale))
+    }
 
     pub async fn obtain<T: Resource>(
         &mut self,
@@ -61,6 +83,62 @@ impl<R: Resources, E> Step<'_, R, E> {
             Some(taken) => Ok(taken),
             None => create(self).await,
         }
+    }
+
+    pub async fn abandoned<T: Resource>(&mut self, supplier: &dyn Supplier<T>) -> Result<Vec<(ObjectReference, Observation<T>)>, Failure<R::Address, ProviderError>> {
+        let left = self.record.abandoned.iter().flat_map(|request| &request.orders).filter_map(|order| Some((order.failure(), order.object().filter(|object| object.is_of::<T>())?)));
+        let observations = left.map(async |(failure, object)| {
+            let found = match supplier.recorded(object).await {
+                Err(error) if matches!(error.refusal(), Some(Refusal::Replaced | Refusal::Foreign)) => None,
+                found => found?,
+            };
+            Ok::<_, Failure<R::Address, ProviderError>>(found.map(|found| match failure {
+                Some(reason) if matches!(found.condition, Condition::Ready | Condition::Pending) => (object.clone(), Observation { condition: Condition::Failed(reason.to_owned()), ..found }),
+                Some(_) | None => (object.clone(), found),
+            }))
+        });
+        let reading = stream::iter(observations).buffered(supplier.limits().concurrency.get()).try_filter_map(async |found| Ok(found)).try_collect::<Vec<_>>();
+        let found = self.bounded(reading).await??;
+        self.record.abandoned.retain(|request| request.object().is_some_and(|object| !object.is_of::<T>()) || found.iter().any(|(object, _)| object.owner == Some(request.id)));
+        Ok(found)
+    }
+
+    pub async fn create<T: Resource>(&mut self, supplier: &dyn Supplier<T>, request: T::Request<'_>) -> Result<(ObjectReference, Observation<T>), Failure<R::Address, ProviderError>> {
+        self.acquire(supplier, Intent::Create(&request)).await
+    }
+
+    pub async fn adopt<T: Resource>(&mut self, supplier: &dyn Supplier<T>, id: &str, lost: Option<Uuid>) -> Result<(ObjectReference, Observation<T>), Failure<R::Address, ProviderError>> {
+        self.acquire(supplier, Intent::Adopt { id, lost }).await
+    }
+
+    pub async fn change<'input, T: Resource>(
+        &mut self,
+        supplier: &dyn Supplier<T>,
+        object: &ObjectReference,
+        change: T::Change<'input>,
+        forced: Option<T::Change<'input>>,
+    ) -> Result<Observation<T>, Failure<R::Address, ProviderError>> {
+        let (_, found) = self.settle(supplier, Intent::Change { object, change: &change, forced: forced.as_ref() }).await?;
+        found.ok_or_else(|| self.refused(Fault::Stale).into())
+    }
+
+    pub async fn release<T: Resource>(&mut self, supplier: &dyn Supplier<T>, object: &ObjectReference) -> Result<(), Failure<R::Address, ProviderError>> {
+        self.settle(supplier, Intent::Release(object)).await.map(drop)
+    }
+
+    pub async fn remove<T: Resource>(&mut self, supplier: &dyn Supplier<T>, object: &ObjectReference) -> Result<(), Failure<R::Address, ProviderError>> {
+        let intent = if self.has_adopted(object) { Intent::Release(object) } else { Intent::Remove(object) };
+        self.settle(supplier, intent).await.map(drop)
+    }
+
+    pub(crate) fn begin_orders(&mut self) { self.calls = Calls::default(); }
+
+    pub(crate) fn conclude_orders(&mut self) -> Result<(), ChangeError<R::Address>> {
+        self.require_ended()?;
+        let is_forgotten = |order: &Order| order.is_open() && matches!(order.act, Act::Create | Act::Adopt);
+        (!self.request.orders.iter().any(is_forgotten)).ok_or_else(|| self.unfinished(Pending::Unobserved))?;
+        self.request.orders.retain(|order| !order.is_open());
+        Ok(())
     }
 
     async fn take<T: Resource>(
@@ -123,61 +201,9 @@ impl<R: Resources, E> Step<'_, R, E> {
         }
     }
 
-    pub async fn abandoned<T: Resource>(&mut self, supplier: &dyn Supplier<T>) -> Result<Vec<(ObjectReference, Observation<T>)>, Failure<R::Address, ProviderError>> {
-        let left = self.record.abandoned.iter().flat_map(|request| &request.orders).filter_map(|order| Some((order.failure(), order.object().filter(|object| object.is_of::<T>())?)));
-        let observations = left.map(async |(failure, object)| {
-            let found = match supplier.recorded(object).await {
-                Err(error) if matches!(error.refusal(), Some(Refusal::Replaced | Refusal::Foreign)) => None,
-                found => found?,
-            };
-            Ok::<_, Failure<R::Address, ProviderError>>(found.map(|found| match failure {
-                Some(reason) if matches!(found.condition, Condition::Ready | Condition::Pending) => (object.clone(), Observation { condition: Condition::Failed(reason.to_owned()), ..found }),
-                Some(_) | None => (object.clone(), found),
-            }))
-        });
-        let reading = stream::iter(observations).buffered(supplier.limits().concurrency.get()).try_filter_map(async |found| Ok(found)).try_collect::<Vec<_>>();
-        let found = self.bounded(reading).await??;
-        self.record.abandoned.retain(|request| request.object().is_some_and(|object| !object.is_of::<T>()) || found.iter().any(|(object, _)| object.owner == Some(request.id)));
-        Ok(found)
-    }
-
-    pub fn has_created<T: Resource>(&self) -> bool { self.request.orders.iter().any(|order| order.act == Act::Create && order.kind == T::KIND && order.sent().is_some()) }
-
-    fn has_adopted(&self, object: &ObjectReference) -> bool { self.record.abandoned.iter().any(|request| request.action == Action::Adopt && Some(request.id) == object.owner) }
-
-    // --- [CALLS]
-
-    pub async fn create<T: Resource>(&mut self, supplier: &dyn Supplier<T>, request: T::Request<'_>) -> Result<(ObjectReference, Observation<T>), Failure<R::Address, ProviderError>> {
-        self.acquire(supplier, Intent::Create(&request)).await
-    }
-
-    pub async fn adopt<T: Resource>(&mut self, supplier: &dyn Supplier<T>, id: &str, lost: Option<Uuid>) -> Result<(ObjectReference, Observation<T>), Failure<R::Address, ProviderError>> {
-        self.acquire(supplier, Intent::Adopt { id, lost }).await
-    }
-
     async fn acquire<T: Resource>(&mut self, supplier: &dyn Supplier<T>, intent: Intent<'_, '_, T>) -> Result<(ObjectReference, Observation<T>), Failure<R::Address, ProviderError>> {
         let (object, found) = self.settle(supplier, intent).await?;
         object.zip(found).ok_or_else(|| self.refused(Fault::Stale).into())
-    }
-
-    pub async fn change<'input, T: Resource>(
-        &mut self,
-        supplier: &dyn Supplier<T>,
-        object: &ObjectReference,
-        change: T::Change<'input>,
-        forced: Option<T::Change<'input>>,
-    ) -> Result<Observation<T>, Failure<R::Address, ProviderError>> {
-        let (_, found) = self.settle(supplier, Intent::Change { object, change: &change, forced: forced.as_ref() }).await?;
-        found.ok_or_else(|| self.refused(Fault::Stale).into())
-    }
-
-    pub async fn release<T: Resource>(&mut self, supplier: &dyn Supplier<T>, object: &ObjectReference) -> Result<(), Failure<R::Address, ProviderError>> {
-        self.settle(supplier, Intent::Release(object)).await.map(drop)
-    }
-
-    pub async fn remove<T: Resource>(&mut self, supplier: &dyn Supplier<T>, object: &ObjectReference) -> Result<(), Failure<R::Address, ProviderError>> {
-        let intent = if self.has_adopted(object) { Intent::Release(object) } else { Intent::Remove(object) };
-        self.settle(supplier, intent).await.map(drop)
     }
 
     fn settle<'call, T: Resource>(
@@ -226,8 +252,6 @@ impl<R: Resources, E> Step<'_, R, E> {
         })
     }
 
-    // --- [ORDERS]
-
     fn begin<T: Resource>(&mut self, intent: Intent<'_, '_, T>) -> Result<Order, ChangeError<R::Address>> {
         let (request, acquires) = (&self.request, matches!(intent, Intent::Create(_) | Intent::Adopt { .. }));
         (request.is_open() || matches!(intent, Intent::Change { .. })).ok_or_else(|| self.refused(Fault::Stale))?;
@@ -239,21 +263,6 @@ impl<R: Resources, E> Step<'_, R, E> {
         let order = known.unwrap_or(order);
         self.calls.begun = Some(order.id);
         Ok(order)
-    }
-
-    fn require_ended(&self) -> Result<(), ChangeError<R::Address>> {
-        let is_open = self.request.orders.iter().any(|order| Some(order.id) == self.calls.begun && order.is_open());
-        (!is_open).ok_or_else(|| self.unfinished(Pending::Underway { until: None }))
-    }
-
-    fn require_fit<'object>(&self, identified: Uuid, object: &'object str) -> Result<&'object str, ChangeError<R::Address>> {
-        let nameless = self.request.orders.iter().filter(|order| order.is_open() && order.act == Act::Create && order.native_id().is_none());
-        let refusal = match nameless.collect_vec().as_slice() {
-            [only] if only.id == identified => return Ok(object),
-            [] => format!("{object} fits none of its orders, as each creation has its object already"),
-            several => format!("{object} can be the object of {}", several.iter().format_with(" and ", |order, out| out(&format_args!("{} {}", order.kind, order.id)))),
-        };
-        Err(self.refused(Fault::Invalid(refusal)))
     }
 
     async fn refuse_order(&mut self, order: Order, reason: String) -> Result<(), ChangeError<R::Address>> {
@@ -268,33 +277,13 @@ impl<R: Resources, E> Step<'_, R, E> {
             }
         }
     }
-
-    pub(crate) fn begin_orders(&mut self) { self.calls = Calls::default(); }
-
-    pub(crate) fn conclude_orders(&mut self) -> Result<(), ChangeError<R::Address>> {
-        self.require_ended()?;
-        let is_forgotten = |order: &Order| order.is_open() && matches!(order.act, Act::Create | Act::Adopt);
-        (!self.request.orders.iter().any(is_forgotten)).ok_or_else(|| self.unfinished(Pending::Unobserved))?;
-        self.request.orders.retain(|order| !order.is_open());
-        Ok(())
-    }
-
-    fn require_reviewed<T: Resource>(&self, found: Option<&Observation<T>>) -> Result<(), ChangeError<R::Address>> {
-        let Some((reviewed, live)) = self.change.observed.as_ref().filter(|_| !self.has_ordered()).zip(found) else { return Ok(()) };
-        let compared = R::native_fields(reviewed).and_then(|reviewed| Ok(matches_reviewed_fields(&reviewed, &serde_json::to_value(&live.observed)?)));
-        compared.map_err(|source| self.refused(Fault::Incomparable(source.into())))?.ok_or_else(|| self.refused(Fault::Stale))
-    }
-
-    fn has_ordered(&self) -> bool { self.request.state.try_as_open_ref().is_none_or(|open| open.has_ordered) }
 }
 
 impl<R: Resources, E, T: Resource> Journal<T> for Step<'_, R, E> {
     type Error = ChangeError<R::Address>;
 
     async fn read<O>(&self, work: impl Future<Output = O>) -> Result<O, Self::Error> { self.bounded(work).await }
-
     async fn sleep(&mut self, pause: Duration, reason: &str) -> Result<(), Self::Error> { self.pause(pause, reason).await }
-
     fn time_left(&self) -> Duration { self.time_to_answer().unwrap_or_default() }
 
     async fn intend(&mut self, order: &Order, found: Option<&Observation<T>>) -> Result<(), Self::Error> {
@@ -322,6 +311,10 @@ impl<R: Resources, E, T: Resource> Journal<T> for Step<'_, R, E> {
     }
 }
 
+impl<Address> From<ProviderError> for Failure<Address, ProviderError> {
+    fn from(error: ProviderError) -> Self { Self::Effect(error) }
+}
+
 fn matches_reviewed_fields(reviewed: &Value, live: &Value) -> bool {
     match (reviewed, live) {
         (Value::Object(reviewed), Value::Object(live)) => reviewed.iter().all(|(name, reviewed)| live.get(name).is_some_and(|live| matches_reviewed_fields(reviewed, live))),
@@ -331,20 +324,9 @@ fn matches_reviewed_fields(reviewed: &Value, live: &Value) -> bool {
 
 // --- [RECORDS]
 
-impl From<&Awaiting> for Waiting {
-    fn from(Awaiting { since, step }: &Awaiting) -> Self { Self { since: *since, reason: step.clone(), awaited: Awaited::Action } }
-}
-
 impl<R: Resources> Request<R> {
     pub fn object(&self) -> Option<&ObjectReference> { self.orders.iter().filter(|_| self.rejection().is_some()).find_map(Order::object) }
-
     pub fn claims_supplier<T>(&self, provider: Provider, account: Option<&str>, found: &Observation<T>) -> bool { self.orders.iter().any(|order| order.claims(provider, account, found)) }
-
-    fn note(&mut self, order: Order) -> usize {
-        let index = self.orders.iter().position(|known| known.id == order.id).unwrap_or(self.orders.len());
-        drop(self.orders.splice(index..self.orders.len().min(index + 1), [order]));
-        index
-    }
 
     pub(crate) fn left(&self, order: Order) -> Option<Self> {
         order.object()?;
@@ -352,4 +334,14 @@ impl<R: Resources> Request<R> {
         let action = if order.act == Act::Adopt { Action::Adopt } else { Action::Create };
         Some(Self { id: order.id, action, receipt: None, orders: vec![order], state: State::Rejected { at: Timestamp::now(), reason }, ..self.clone() })
     }
+
+    fn note(&mut self, order: Order) -> usize {
+        let index = self.orders.iter().position(|known| known.id == order.id).unwrap_or(self.orders.len());
+        drop(self.orders.splice(index..self.orders.len().min(index + 1), [order]));
+        index
+    }
+}
+
+impl From<&Awaiting> for Waiting {
+    fn from(Awaiting { since, step }: &Awaiting) -> Self { Self { since: *since, reason: step.clone(), awaited: Awaited::Action } }
 }

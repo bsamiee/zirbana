@@ -29,6 +29,24 @@ pub mod storage;
 #[schemars(with = "Reading<T>")]
 pub struct Fact<T>(pub Result<T, Arc<MachineError>>);
 
+impl<T> Fact<T> {
+    fn failure(&self) -> Option<&Arc<MachineError>> { self.0.as_ref().err() }
+
+    fn and_then<U>(&self, read: impl FnOnce(&T) -> Result<U, MachineError>) -> Fact<U> { Fact(self.0.as_ref().map_err(Arc::clone).and_then(|value| read(value).map_err(Arc::new))) }
+
+    fn describe(&self, subject: &str, show: impl FnOnce(&T) -> Option<String>) -> Option<String> {
+        self.0.as_ref().map_or_else(|error| Some(format!("{subject} unknown ({})", Report::new(error))), show)
+    }
+}
+
+impl<T> From<Result<T, MachineError>> for Fact<T> {
+    fn from(result: Result<T, MachineError>) -> Self { Self(result.map_err(Arc::new)) }
+}
+
+impl<T: Serialize> Serialize for Fact<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { outcome(&self.0, serializer) }
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 #[schemars(inline)]
@@ -40,24 +58,6 @@ pub enum Reading<T> {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct UnavailableReading {
     pub error: String,
-}
-
-impl<T> Fact<T> {
-    fn failure(&self) -> Option<&Arc<MachineError>> { self.0.as_ref().err() }
-
-    fn describe(&self, subject: &str, show: impl FnOnce(&T) -> Option<String>) -> Option<String> {
-        self.0.as_ref().map_or_else(|error| Some(format!("{subject} unknown ({})", Report::new(error))), show)
-    }
-
-    fn and_then<U>(&self, read: impl FnOnce(&T) -> Result<U, MachineError>) -> Fact<U> { Fact(self.0.as_ref().map_err(Arc::clone).and_then(|value| read(value).map_err(Arc::new))) }
-}
-
-impl<T> From<Result<T, MachineError>> for Fact<T> {
-    fn from(result: Result<T, MachineError>) -> Self { Self(result.map_err(Arc::new)) }
-}
-
-impl<T: Serialize> Serialize for Fact<T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { outcome(&self.0, serializer) }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -76,6 +76,33 @@ pub struct Host {
     pub disks: Fact<BTreeMap<String, DiskActivity>>,
     pub interfaces: Fact<BTreeMap<String, InterfaceActivity>>,
     pub filesystems: Fact<Vec<Filesystem>>,
+}
+
+impl Host {
+    pub async fn observe(machine: &Machine) -> Result<Self, MachineError> {
+        #[cfg(target_os = "macos")]
+        if machine.is_local() {
+            return macos::observe(machine).await;
+        }
+        linux::observe(machine).await
+    }
+
+    pub fn failures(&self) -> impl Iterator<Item = &Arc<MachineError>> {
+        let Self { platform: _, distribution, boot_id, cpus, memory, load, pressure, uptime_seconds, cpu_seconds, disks, interfaces, filesystems } = self;
+        let facts = [
+            distribution.failure(),
+            boot_id.failure(),
+            cpus.failure(),
+            memory.failure(),
+            load.failure(),
+            uptime_seconds.failure(),
+            cpu_seconds.failure(),
+            disks.failure(),
+            interfaces.failure(),
+            filesystems.failure(),
+        ];
+        facts.into_iter().chain(pressure.values().map(Fact::failure)).flatten()
+    }
 }
 
 impl fmt::Display for Host {
@@ -133,6 +160,8 @@ impl Distribution {
         Self::parse(release).map_err(|source| machine.malformed("`os-release` file", Some(source.into())))
     }
 
+    pub fn is_like(&self, id: &str) -> bool { iter::chain([&self.id], &self.like).any(|name| name == id) }
+
     fn parse(release: &[u8]) -> io::Result<Self> {
         let mut variables = assignments(release)?;
         let mut value = |name: &str| variables.remove(name).filter(|value| !value.is_empty());
@@ -144,8 +173,6 @@ impl Distribution {
             name: value("PRETTY_NAME").unwrap_or_else(|| "Linux".to_owned()),
         })
     }
-
-    pub fn is_like(&self, id: &str) -> bool { iter::chain([&self.id], &self.like).any(|name| name == id) }
 }
 
 impl fmt::Display for Distribution {
@@ -206,33 +233,6 @@ pub struct InterfaceActivity {
     pub receive_errors: u64,
     pub sent_bytes: u64,
     pub send_errors: u64,
-}
-
-impl Host {
-    pub async fn observe(machine: &Machine) -> Result<Self, MachineError> {
-        #[cfg(target_os = "macos")]
-        if machine.is_local() {
-            return macos::observe(machine).await;
-        }
-        linux::observe(machine).await
-    }
-
-    pub fn failures(&self) -> impl Iterator<Item = &Arc<MachineError>> {
-        let Self { platform: _, distribution, boot_id, cpus, memory, load, pressure, uptime_seconds, cpu_seconds, disks, interfaces, filesystems } = self;
-        let facts = [
-            distribution.failure(),
-            boot_id.failure(),
-            cpus.failure(),
-            memory.failure(),
-            load.failure(),
-            uptime_seconds.failure(),
-            cpu_seconds.failure(),
-            disks.failure(),
-            interfaces.failure(),
-            filesystems.failure(),
-        ];
-        facts.into_iter().chain(pressure.values().map(Fact::failure)).flatten()
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -27,21 +27,14 @@ impl<'app> ResourceRequest<'app> {
     pub(crate) fn all(app: &'app App) -> impl Iterator<Item = Self> { app.resources.iter().map(move |(key, request)| Self { app, key, request }) }
 
     pub(crate) fn address(self) -> Address { self.request.address(&self.app.id, self.key) }
-
     pub(crate) fn message(self) -> Option<Address> { (!self.request.capabilities().is_empty()).then(|| self.address()) }
-
     pub(crate) fn sends(self) -> bool { self.request.capabilities() == [Capability::Sender] }
-
-    fn is_queue(self) -> bool { ServiceKind::from(self.request) == ServiceKind::Queue }
-
     pub(crate) fn source(self) -> Address { self.database().filter(|_| self.sends()).unwrap_or_else(|| self.address()) }
-
     pub(crate) fn principal(self) -> Address { self.database().filter(|_| self.is_queue()).unwrap_or_else(|| self.owner()) }
 
+    fn is_queue(self) -> bool { ServiceKind::from(self.request) == ServiceKind::Queue }
     fn owner(self) -> Address { if self.is_queue() { Address::from(&self.app.id).child(Segment::Queue(self.key.into())) } else { self.address() } }
-
     fn database(self) -> Option<Address> { self.app.address(self.app.publishing_database(self.key)?) }
-
     fn publishes(self) -> bool { self.sends() || matches!(self.request, Request::Stream(_)) && self.database().is_some() }
 
     fn delivery(self, senders: impl FnOnce() -> BTreeMap<Address, DirectSender>) -> Option<Delivery> {
@@ -65,6 +58,13 @@ impl<'app> ResourceRequest<'app> {
             Request::Process(_) => None,
         }
     }
+}
+
+pub(super) struct RequestedShare {
+    pub(super) category: ServiceKind,
+    pub(super) address: Address,
+    pub(super) apps: Vec<Address>,
+    pub(super) share: Share,
 }
 
 struct ResolvedRequest<'app> {
@@ -92,26 +92,7 @@ impl ResolvedRequest<'_> {
     }
 }
 
-pub(super) struct RequestedShare {
-    pub(super) category: ServiceKind,
-    pub(super) address: Address,
-    pub(super) apps: Vec<Address>,
-    pub(super) share: Share,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn clients<'document>(program: &Program<'document>, copies: impl Fn(&Name, &Name) -> usize) -> impl Iterator<Item = (Address, [Either<&'document Name, usize>; 1])> {
-    let (client, requested) = match program.kind {
-        ProgramKind::Process(App { source: Source::Files(_), .. }, ..) | ProgramKind::Command(_) | ProgramKind::Build(_) => (None, None),
-        ProgramKind::Process(app, _, process) if process.run.is_preparation() => (Some(Either::Left(app.id.name())), Some(app)),
-        ProgramKind::Process(app, name, _) => (Some(Either::Right(copies(app.id.name(), name))), Some(app)),
-        ProgramKind::Container(_) | ProgramKind::Daemon(_) => (Some(Either::Right(1)), None),
-    };
-    let read = program.connections().filter_map(|(app, key)| Some(ResourceRequest { app, key, request: app.resources.get(key)? }));
-    let logins = requested.into_iter().flat_map(ResourceRequest::all).chain(read).map(ResourceRequest::principal).unique().collect_vec();
-    client.into_iter().cartesian_product(logins).map(|(client, login)| (login, [client]))
-}
 
 pub(super) fn requested(view: &View<'_>, native: &NativeNames, copies: impl Fn(&Name, &Name) -> usize) -> Vec<RequestedShare> {
     let programs = view.programs();
@@ -140,4 +121,16 @@ pub(super) fn requested(view: &View<'_>, native: &NativeNames, copies: impl Fn(&
         Some(RequestedShare { category, address: resource.address(), apps, share: Share { owner, native_name, origin, kind, replicas } })
     });
     shares.collect()
+}
+
+fn clients<'document>(program: &Program<'document>, copies: impl Fn(&Name, &Name) -> usize) -> impl Iterator<Item = (Address, [Either<&'document Name, usize>; 1])> {
+    let (client, requested) = match program.kind {
+        ProgramKind::Process(App { source: Source::Files(_), .. }, ..) | ProgramKind::Command(_) | ProgramKind::Build(_) => (None, None),
+        ProgramKind::Process(app, _, process) if process.run.is_preparation() => (Some(Either::Left(app.id.name())), Some(app)),
+        ProgramKind::Process(app, name, _) => (Some(Either::Right(copies(app.id.name(), name))), Some(app)),
+        ProgramKind::Container(_) | ProgramKind::Daemon(_) => (Some(Either::Right(1)), None),
+    };
+    let read = program.connections().filter_map(|(app, key)| Some(ResourceRequest { app, key, request: app.resources.get(key)? }));
+    let logins = requested.into_iter().flat_map(ResourceRequest::all).chain(read).map(ResourceRequest::principal).unique().collect_vec();
+    client.into_iter().cartesian_product(logins).map(|(client, login)| (login, [client]))
 }

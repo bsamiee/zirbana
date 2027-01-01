@@ -10,11 +10,11 @@ use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::{ApexTtls, Content, Zone};
 use zirbana_dns::{DnsError, RecordChange, ZoneClient};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
-const NAME: &str = r"my\040printer._ipp._tcp.example.com.";
-const TEXT: &str = r"gr\303\274n";
 const SERVERS: [&str; 2] = ["ns-1.awsdns-01.com", "ns-2.awsdns-02.net"];
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn record_set(name: &str, kind: &str, parts: &str) -> String { format!("<ResourceRecordSet><Name>{name}</Name><Type>{kind}</Type>{parts}</ResourceRecordSet>") }
 
@@ -23,6 +23,8 @@ fn simple_set(name: &str, kind: &str, ttl: u32, value: &str) -> String {
 }
 
 fn answer(request: &Request<Bytes>) -> Option<Value> {
+    const NAME: &str = r"my\040printer._ipp._tcp.example.com.";
+    const TEXT: &str = r"gr\303\274n";
     let body = str::from_utf8(request.body()).ok()?;
     let zone = |id: &str| format!("<HostedZone><Id>/hostedzone/{id}</Id><Name>example.com.</Name><CallerReference>0f0f2c5e-6f0b-4d0c-9d3a-6c5a1c0e7a11</CallerReference></HostedZone>");
     let (operation, answered) = match (request.method().as_str(), request.uri().path().trim_start_matches("/2013-04-01/")) {

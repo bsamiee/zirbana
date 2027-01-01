@@ -41,8 +41,6 @@ impl Repository {
 
     pub fn key(&self, subject: &Subject, id: Uuid) -> String { self.keys.address(subject, &id) }
 
-    pub async fn finished(&self) { self.store.finished().await }
-
     // --- [DISCOVERY]
 
     pub async fn subjects(&self, versions: Versions) -> Result<BTreeSet<Subject>, RepositoryError> {
@@ -57,12 +55,17 @@ impl Repository {
         self.describe(self.archives(&prefix, versions).await?).await
     }
 
-    async fn archives(&self, prefix: &str, versions: Versions) -> Result<Vec<(Subject, ArchiveId)>, ProviderError> {
-        let archives = self.store.list(prefix, versions).await?.into_iter().filter_map(|ObjectVersion { key, version, .. }| match self.keys.parse(&key)? {
-            (subject, Item::Archive(uuid)) => Some((subject, ArchiveId { uuid, version })),
-            (_, Item::Entry(_)) => None,
-        });
-        Ok(archives.collect())
+    pub async fn find(&self, subject: &Subject, selection: &Selection) -> Result<Option<Archive>, RepositoryError> {
+        match selection {
+            Selection::Latest => self.list(Some(subject), Versions::Current).await?.latest(|archive| !matches!(archive.expiry, Expiry::At(_))),
+            Selection::Exact(id) => self.read(subject, id).await,
+        }
+    }
+
+    pub async fn refresh(&self, archive: &Archive) -> Result<Archive, RepositoryError> {
+        let Archive { subject, id, .. } = archive;
+        let current = self.read(subject, id).await?.ok_or_else(|| Problem::Missing.of(subject, id.uuid))?;
+        current.is_same_copy(archive).then_some(current).ok_or_else(|| Problem::Conflict.of(subject, id.uuid))
     }
 
     pub(crate) async fn describe(&self, archives: impl IntoIterator<Item = (Subject, ArchiveId)>) -> Result<Listing, RepositoryError> {
@@ -76,13 +79,6 @@ impl Repository {
         Ok(reading.buffered(self.concurrency.get()).try_filter_map(async |object| Ok::<_, RepositoryError>(object)).try_collect::<Vec<_>>().await?.into_iter().collect())
     }
 
-    pub async fn find(&self, subject: &Subject, selection: &Selection) -> Result<Option<Archive>, RepositoryError> {
-        match selection {
-            Selection::Latest => self.list(Some(subject), Versions::Current).await?.latest(|archive| !matches!(archive.expiry, Expiry::At(_))),
-            Selection::Exact(id) => self.read(subject, id).await,
-        }
-    }
-
     pub(crate) async fn read(&self, subject: &Subject, id: &ArchiveId) -> Result<Option<Archive>, RepositoryError> {
         match self.store.find(&self.key(subject, id.uuid), id.version.as_deref()).await {
             Err(refusal) if refusal.status().is_final() || refusal.status() == Status::Unreadable => {
@@ -94,10 +90,12 @@ impl Repository {
         }
     }
 
-    pub async fn refresh(&self, archive: &Archive) -> Result<Archive, RepositoryError> {
-        let Archive { subject, id, .. } = archive;
-        let current = self.read(subject, id).await?.ok_or_else(|| Problem::Missing.of(subject, id.uuid))?;
-        current.is_same_copy(archive).then_some(current).ok_or_else(|| Problem::Conflict.of(subject, id.uuid))
+    async fn archives(&self, prefix: &str, versions: Versions) -> Result<Vec<(Subject, ArchiveId)>, ProviderError> {
+        let archives = self.store.list(prefix, versions).await?.into_iter().filter_map(|ObjectVersion { key, version, .. }| match self.keys.parse(&key)? {
+            (subject, Item::Archive(uuid)) => Some((subject, ArchiveId { uuid, version })),
+            (_, Item::Entry(_)) => None,
+        });
+        Ok(archives.collect())
     }
 
     // --- [TRANSFER]
@@ -131,6 +129,18 @@ impl Repository {
         Ok(saved)
     }
 
+    pub async fn download(&self, archive: &Archive, file: NamedTempFile) -> Result<Download, RepositoryError> {
+        let (began, Archive { subject, id, bytes, sha256, .. }) = (Instant::now(), archive);
+        let mut contents = file.as_file();
+        contents.set_len(0).and_then(|()| contents.rewind())?;
+        self.store.download(&self.key(subject, id.uuid), id.version.as_deref(), file.reopen()?).await?.ok_or_else(|| Problem::Missing.of(subject, id.uuid))?;
+        match digest(file.reopen()?).await? {
+            (_, actual) if actual != *sha256 => Err(Problem::Damaged { actual }.of(subject, id.uuid)),
+            (length, _) if length != *bytes => Err(Problem::Conflict.of(subject, id.uuid)),
+            _ => Ok(Download { file, archive: archive.clone(), took: elapsed(began) }),
+        }
+    }
+
     async fn adopt(&self, archive: Archive, failure: ProviderError) -> Result<Archive, RepositoryError> {
         let stored = match self.read(&archive.subject, &archive.id).await {
             Ok(Some(stored)) => stored,
@@ -143,18 +153,6 @@ impl Repository {
         match expected.hold {
             Some(Hold::Until(until)) => self.extend(stored, until).await,
             Some(Hold::Indefinite) | None => Ok(stored),
-        }
-    }
-
-    pub async fn download(&self, archive: &Archive, file: NamedTempFile) -> Result<Download, RepositoryError> {
-        let (began, Archive { subject, id, bytes, sha256, .. }) = (Instant::now(), archive);
-        let mut contents = file.as_file();
-        contents.set_len(0).and_then(|()| contents.rewind())?;
-        self.store.download(&self.key(subject, id.uuid), id.version.as_deref(), file.reopen()?).await?.ok_or_else(|| Problem::Missing.of(subject, id.uuid))?;
-        match digest(file.reopen()?).await? {
-            (_, actual) if actual != *sha256 => Err(Problem::Damaged { actual }.of(subject, id.uuid)),
-            (length, _) if length != *bytes => Err(Problem::Conflict.of(subject, id.uuid)),
-            _ => Ok(Download { file, archive: archive.clone(), took: elapsed(began) }),
         }
     }
 
@@ -203,6 +201,10 @@ impl Repository {
     pub(crate) async fn erase(&self, subject: &Subject, entries: &[Entry]) -> Result<(), ProviderError> {
         stream::iter(entries).then(async |entry| self.store.remove(&self.keys.address(subject, entry), None).await).try_collect().await
     }
+
+    // --- [CLEANUP]
+
+    pub async fn finished(&self) { self.store.finished().await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

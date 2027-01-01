@@ -182,7 +182,6 @@ fn parse_mounts(table: &[u8]) -> ProcResult<Vec<MountInfo>> {
 }
 
 fn by_path(mounts: Vec<MountInfo>) -> BTreeMap<PathBuf, MountInfo> { mounts.into_iter().map(|mount| (mount.mount_point.clone(), mount)).collect() }
-
 fn is_read_only(MountInfo { mount_options, super_options, .. }: &MountInfo) -> bool { [mount_options, super_options].iter().any(|options| options.contains_key("ro")) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

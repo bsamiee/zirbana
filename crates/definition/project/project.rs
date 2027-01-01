@@ -15,12 +15,16 @@ use crate::delivery::Delivery;
 use crate::environment::Environment;
 use crate::errors::InvalidValue;
 use crate::hosting::HostedService;
+use crate::local::{Configuration, Local};
+use crate::names::Name;
+use crate::network::Mesh;
+use crate::provider::Store;
+use crate::quantities::Duration;
 use crate::reference::ProcessReference;
 use crate::registry::{Connection, ImageRepository, RegistryHost};
 use crate::schema::{Annotation, builder, exemplify_described, omit_null, record};
 use crate::secrets::Sources;
 use crate::telemetry::Telemetry;
-use crate::{local::Configuration, local::Local, names::Name, network::Mesh, provider::Store, quantities::Duration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -91,8 +95,17 @@ pub struct Document {
 
 impl Document {
     pub fn new(backend: Name) -> Self { Self { schema: Version(Cow::Borrowed(Version::VERSION)), backend, local: Local::default(), .. } }
+    pub fn decode(bytes: &[u8]) -> Result<Self, serde_path_to_error::Error<serde_json::Error>> { read(bytes) }
+
+    pub fn schema() -> schemars::Schema {
+        let settings = SchemaSettings::draft2020_12().with(|settings| settings.untagged_enum_variant_titles = true);
+        settings.with_transform(RecursiveTransform(omit_null)).with_transform(RecursiveTransform(exemplify_described)).into_generator().into_root_schema_for::<Self>()
+    }
 
     pub fn built_apps<'document>(&'document self, app: &'document App) -> Vec<&'document App> { self.with_contexts(Vec::new(), app) }
+    pub fn process(&self, reference: &ProcessReference) -> Option<&Process> { self.apps.find(&reference.app)?.process(&reference.process) }
+    pub fn callers(&self, process: &ProcessReference) -> impl Iterator<Item = &App> { self.apps.iter().filter(move |app| app.calls(process)) }
+    pub fn write_json(&self, destination: impl std::io::Write) -> serde_json::Result<()> { serde_json::to_writer(destination, self) }
 
     fn with_contexts<'document>(&'document self, built: Vec<&'document App>, app: &'document App) -> Vec<&'document App> {
         if built.iter().any(|known| known.id == app.id) {
@@ -100,18 +113,5 @@ impl Document {
         }
         let used = app.source.context_apps().filter_map(|(_, used)| self.apps.find(used));
         used.fold([built, vec![app]].concat(), |built, used| self.with_contexts(built, used))
-    }
-
-    pub fn process(&self, reference: &ProcessReference) -> Option<&Process> { self.apps.find(&reference.app)?.process(&reference.process) }
-
-    pub fn callers(&self, process: &ProcessReference) -> impl Iterator<Item = &App> { self.apps.iter().filter(move |app| app.calls(process)) }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, serde_path_to_error::Error<serde_json::Error>> { read(bytes) }
-
-    pub fn write_json(&self, destination: impl std::io::Write) -> serde_json::Result<()> { serde_json::to_writer(destination, self) }
-
-    pub fn schema() -> schemars::Schema {
-        let settings = SchemaSettings::draft2020_12().with(|settings| settings.untagged_enum_variant_titles = true);
-        settings.with_transform(RecursiveTransform(omit_null)).with_transform(RecursiveTransform(exemplify_described)).into_generator().into_root_schema_for::<Self>()
     }
 }

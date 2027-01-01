@@ -16,14 +16,9 @@ use crate::{keeps_head_and_checkpoint, values};
 
 const ADDRESSES: [&str; 5] = ["", "app", "app/web", "app/website", "db"];
 
-const PRECISION_LIMIT: u64 = 1 << f64::MANTISSA_DIGITS;
-
-const ACCEPTED: u64 = PRECISION_LIMIT + 2;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 type State = BTreeMap<&'static str, u64>;
-
 type Changes = BTreeMap<&'static str, Option<u64>>;
 
 #[derive(Debug, Clone, Copy)]
@@ -33,43 +28,6 @@ pub(crate) enum End {
     Crash,
     TakeOver,
 }
-
-// --- [RIGHTS]
-
-#[derive(Debug, Clone)]
-struct Rights {
-    scope: Scope,
-    writes: BTreeSet<&'static str>,
-    covers: BTreeSet<&'static str>,
-}
-
-impl Rights {
-    fn new(write: &'static str, read: &[&'static str], except: &[&'static str]) -> Self {
-        let within = |parents: &[&str]| ADDRESSES.into_iter().filter(|address| parents.iter().any(|parent| is_within(parent, address))).collect::<BTreeSet<_>>();
-        let (written, excepted) = (within(&[write]), within(except));
-        Self { scope: Scope::write([write]).reading(read).except(except), writes: &written - &excepted, covers: &(&written | &within(read)) - &excepted }
-    }
-
-    fn are_everything(&self) -> bool { self.writes.len() == ADDRESSES.len() }
-
-    fn conflict(&self, other: &Self) -> bool { self.are_everything() || other.are_everything() || !self.writes.is_disjoint(&other.covers) || !self.covers.is_disjoint(&other.writes) }
-
-    fn visible(&self, state: &State) -> State { state.iter().filter(|(address, _)| self.covers.contains(*address)).map(|(&address, &value)| (address, value)).collect() }
-
-    async fn write(&self, claim: &Claim<String, u64>, state: &mut State, changes: &Changes) {
-        let visible = self.visible(state);
-        let is_admitted = changes.iter().all(|(address, value)| self.writes.contains(address) || value.as_ref() == visible.get(address));
-        let answer = claim.update(|state| changes.iter().for_each(|(address, value)| state.set((*address).to_owned(), *value))).await;
-        assert_matches!((&answer, is_admitted), (Ok(()), true) | (Err(StateFailure::Conflict { .. }), false), "{changes:?} by {self:?}");
-        for (address, value) in changes.iter().filter(|(address, _)| is_admitted && self.writes.contains(*address)) {
-            state.remove(address);
-            state.extend(value.map(|value| (*address, value)));
-        }
-        assert_eq!(values(&claim.state()), self.visible(state), "what {self:?} show after {changes:?}");
-    }
-}
-
-// --- [RIVALS]
 
 #[derive(Debug, Clone)]
 pub(crate) struct Rivals {
@@ -82,8 +40,11 @@ pub(crate) struct Rivals {
 }
 
 impl Rivals {
+    const PRECISION_LIMIT: u64 = 1 << f64::MANTISSA_DIGITS;
+    const ACCEPTED: u64 = Self::PRECISION_LIMIT + 2;
+
     pub(crate) fn ending(ends: &'static [End]) -> impl Strategy<Value = Self> {
-        let (at, value) = (select(&ADDRESSES[..]), PRECISION_LIMIT..PRECISION_LIMIT + 3);
+        let (at, value) = (select(&ADDRESSES[..]), Self::PRECISION_LIMIT..Self::PRECISION_LIMIT + 3);
         let some = vec(at.clone(), 0..3);
         let rights = (at.clone(), some.clone(), some).prop_map(|(write, read, except)| Rights::new(write, &read, &except));
         let changes = btree_map(at.clone(), option::weighted(0.8, value.clone()), 1..3);
@@ -102,11 +63,11 @@ impl Rivals {
         let first = claiming(&rights.scope, "ann").await?;
         let planned = first.state();
         rights.write(&first, &mut state, early).await;
-        let named = match first.require_basis(&planned.basis()?, |_, value| *value == ACCEPTED).await {
+        let named = match first.require_basis(&planned.basis()?, |_, value| *value == Self::ACCEPTED).await {
             Err(StateFailure::Changed { address, .. }) => Some(address),
             unchanged => unchanged.map(|()| None)?,
         };
-        let has_changed = |address: &&&str| values(&planned).get(**address) != state.get(**address) && state.get(**address) != Some(&ACCEPTED);
+        let has_changed = |address: &&&str| values(&planned).get(**address) != state.get(**address) && state.get(**address) != Some(&Self::ACCEPTED);
         assert_eq!(named.as_deref(), rights.covers.iter().find(has_changed).copied(), "the first address of {rights:?} that {early:?} changed");
         let is_within = narrower.writes.is_subset(&rights.writes) && narrower.covers.is_subset(&rights.covers);
         assert_matches!((first.narrow(narrower.scope.clone()).await, is_within), (Ok(()), true) | (Err(StateFailure::Conflict { .. }), false), "{narrower:?} within {rights:?}");
@@ -143,7 +104,7 @@ impl Rivals {
                     }
                 };
                 for (ended, address) in ended.iter().flat_map(|ended| ADDRESSES.map(|address| (ended, address))) {
-                    assert_matches!(ended.set(address.to_owned(), Some(ACCEPTED)).await, Err(StateFailure::Ended { .. } | StateFailure::Conflict { .. }), "{address} after {end:?}");
+                    assert_matches!(ended.set(address.to_owned(), Some(Self::ACCEPTED)).await, Err(StateFailure::Ended { .. } | StateFailure::Conflict { .. }), "{address} after {end:?}");
                 }
                 assert_eq!(values(&environment.read(&Scope::everything()).await?), state, "what {end:?} leaves");
                 let second = claiming(&others.scope, "bob").await?;
@@ -161,6 +122,37 @@ impl Rivals {
         let left = environment.inspect::<String, u64>().await?;
         assert_eq!((values(&left.state), left.claims), (state, Vec::new()), "what both leave");
         keeps_head_and_checkpoint(environment).await
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Rights {
+    scope: Scope,
+    writes: BTreeSet<&'static str>,
+    covers: BTreeSet<&'static str>,
+}
+
+impl Rights {
+    fn new(write: &'static str, read: &[&'static str], except: &[&'static str]) -> Self {
+        let within = |parents: &[&str]| ADDRESSES.into_iter().filter(|address| parents.iter().any(|parent| is_within(parent, address))).collect::<BTreeSet<_>>();
+        let (written, excepted) = (within(&[write]), within(except));
+        Self { scope: Scope::write([write]).reading(read).except(except), writes: &written - &excepted, covers: &(&written | &within(read)) - &excepted }
+    }
+
+    fn are_everything(&self) -> bool { self.writes.len() == ADDRESSES.len() }
+    fn conflict(&self, other: &Self) -> bool { self.are_everything() || other.are_everything() || !self.writes.is_disjoint(&other.covers) || !self.covers.is_disjoint(&other.writes) }
+    fn visible(&self, state: &State) -> State { state.iter().filter(|(address, _)| self.covers.contains(*address)).map(|(&address, &value)| (address, value)).collect() }
+
+    async fn write(&self, claim: &Claim<String, u64>, state: &mut State, changes: &Changes) {
+        let visible = self.visible(state);
+        let is_admitted = changes.iter().all(|(address, value)| self.writes.contains(address) || value.as_ref() == visible.get(address));
+        let answer = claim.update(|state| changes.iter().for_each(|(address, value)| state.set((*address).to_owned(), *value))).await;
+        assert_matches!((&answer, is_admitted), (Ok(()), true) | (Err(StateFailure::Conflict { .. }), false), "{changes:?} by {self:?}");
+        for (address, value) in changes.iter().filter(|(address, _)| is_admitted && self.writes.contains(*address)) {
+            state.remove(address);
+            state.extend(value.map(|value| (*address, value)));
+        }
+        assert_eq!(values(&claim.state()), self.visible(state), "what {self:?} show after {changes:?}");
     }
 }
 

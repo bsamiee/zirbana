@@ -56,6 +56,14 @@ pub struct Declaration<'run, M> {
 }
 
 impl<M> Declaration<'_, M> {
+    pub async fn open(&self, state: &Snapshot, mounted: Option<(Origin, &Mount)>) -> Result<StoredVolume, DeploymentError> {
+        match (&self.volume.storage, self.on, mounted) {
+            (None, ..) => while_locked(self.machine, self.home, self.open_in_docker(state)).await,
+            (Some(storage), Some(on), Some((origin, mount))) => self.open_on(state, on, storage, mount, origin).await,
+            (Some(storage), ..) => Err(self.refuse(format!("needs {storage}, which is not mounted"))),
+        }
+    }
+
     pub(crate) async fn provide(&self, claim: &Claim) -> Result<(), DeploymentError>
     where M: Clone {
         let (state, owner) = (claim.state(), Address::from(&self.volume.id));
@@ -63,14 +71,6 @@ impl<M> Declaration<'_, M> {
         let mounted = self.volume.storage.as_ref().zip(self.on).map(|(storage, on)| state.mounted(storage, on.name())).transpose()?;
         let opened = self.open(&state, mounted).await.map_err(|error| error.at(owner))?;
         claim.record_volume(&self.volume.id, opened).await
-    }
-
-    pub async fn open(&self, state: &Snapshot, mounted: Option<(Origin, &Mount)>) -> Result<StoredVolume, DeploymentError> {
-        match (&self.volume.storage, self.on, mounted) {
-            (None, ..) => while_locked(self.machine, self.home, self.open_in_docker(state)).await,
-            (Some(storage), Some(on), Some((origin, mount))) => self.open_on(state, on, storage, mount, origin).await,
-            (Some(storage), ..) => Err(self.refuse(format!("needs {storage}, which is not mounted"))),
-        }
     }
 
     fn refuse(&self, reason: impl Display) -> DeploymentError { refused(&(&self.volume.id).into(), reason) }
@@ -167,15 +167,16 @@ impl<M> Declaration<'_, M> {
 
 // --- [NAMES]
 
+pub(crate) fn name(project: &Project, volumes: &Volumes, id: &Id<{ Kind::Volume }>) -> String {
+    volumes.declared(id).map_or_else(|| available(&prefix(project), id.name(), volumes, &[]), |recorded| recorded.volume.clone())
+}
+
 fn prefix(project: &Project) -> String { project.container_name(format_args!("{}.", Kind::Volume)) }
+fn request(project: &Project, volume: &str) -> Option<Uuid> { allocation(&prefix(project), volume)?.1.parse().ok() }
 
 fn allocation<'name>(prefix: &str, volume: &'name str) -> Option<(&'name str, &'name str)> {
     let name = volume.strip_prefix(prefix)?;
     Some(name.split_once('.').unwrap_or((name, "0")))
-}
-
-pub(crate) fn name(project: &Project, volumes: &Volumes, id: &Id<{ Kind::Volume }>) -> String {
-    volumes.declared(id).map_or_else(|| available(&prefix(project), id.name(), volumes, &[]), |recorded| recorded.volume.clone())
 }
 
 fn available(prefix: &str, name: &Name, recorded: &Volumes, observed: &[bollard::models::Volume]) -> String {
@@ -187,8 +188,6 @@ fn available(prefix: &str, name: &Name, recorded: &Volumes, observed: &[bollard:
         next => format!("{prefix}{name}.{next}"),
     }
 }
-
-fn request(project: &Project, volume: &str) -> Option<Uuid> { allocation(&prefix(project), volume)?.1.parse().ok() }
 
 fn matches(project: &Project, volume: &bollard::models::Volume, directory: Option<&Path>) -> bool {
     let is_mounted = directory.map(volumes::directory).transpose().is_ok_and(|driver| project.owns_volume(volume, driver.as_ref()));
@@ -207,16 +206,10 @@ pub(crate) fn mounts(project: &Project, volumes: &Volumes, paths: &BTreeMap<Moun
     paths.iter().map(|(target, volume)| source(project, volumes, volume).mount(target.to_string())).collect()
 }
 
-async fn holding(docker: &ProjectClient, mount: bollard::models::Mount) -> Result<temporary::Container, DockerError> {
-    temporary::Container::with_curl(docker, HostConfig { mounts: Some(vec![mount]), network_mode: Some("none".to_owned()), ..HostConfig::default() }).await
-}
-
 pub(crate) async fn filesystem(docker: &Docker, volume: &bollard::models::Volume) -> Result<facts::storage::Filesystem, DeploymentError> {
     let path = device(volume).unwrap_or_else(|| Path::new(&volume.mountpoint));
     Ok(facts::storage::Filesystem::observe(&docker.host().machine.root(), path).await?)
 }
-
-fn device(volume: &bollard::models::Volume) -> Option<&Path> { volume.options.get("device").map(Path::new) }
 
 pub(crate) fn overlaps(paths: &[PathBuf], source: &Path) -> bool {
     let is_indirect = source.components().any(|part| part == Component::ParentDir);
@@ -230,6 +223,12 @@ impl Inventory {
         self.volumes.iter().filter(move |volume| volume.name != name && device(volume).is_some_and(|source| overlaps(paths, source)))
     }
 }
+
+async fn holding(docker: &ProjectClient, mount: bollard::models::Mount) -> Result<temporary::Container, DockerError> {
+    temporary::Container::with_curl(docker, HostConfig { mounts: Some(vec![mount]), network_mode: Some("none".to_owned()), ..HostConfig::default() }).await
+}
+
+fn device(volume: &bollard::models::Volume) -> Option<&Path> { volume.options.get("device").map(Path::new) }
 
 // --- [RECONCILIATION]
 

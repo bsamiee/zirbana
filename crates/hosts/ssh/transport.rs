@@ -39,8 +39,6 @@ impl Transport {
 
     pub(crate) fn host_key(&self) -> Result<PublicKey, SshError> { Ok(self.host_key.get().cloned().ok_or(russh::Error::UnknownKey)?) }
 
-    // --- [FAILURES]
-
     pub(crate) fn handshake_failure(&self, error: SshError) -> SshError {
         match (error, self.cause.get()) {
             (SshError::Ssh(_), Some(_)) => self.disconnection(),
@@ -164,8 +162,6 @@ impl<S: AsyncRead> AsyncRead for CancellableStream<S> {
 
 impl<S: AsyncWrite> AsyncWrite for CancellableStream<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buffer: &[u8]) -> Poll<io::Result<usize>> { self.active(cx)?.poll_write(cx, buffer) }
-
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.active(cx)?.poll_flush(cx) }
-
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.active(cx).map_or(Poll::Ready(Ok(())), |stream| stream.poll_shutdown(cx)) }
 }

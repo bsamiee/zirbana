@@ -32,15 +32,10 @@ pub trait Listed {
     const KIND: Kind;
 
     fn name(&self) -> &Name;
-
     fn own_address(&self) -> Address;
-
     fn origin(&self) -> &Origin { &Origin::Create }
-
     fn options(&self) -> &ResourceOptions { UNSTATED }
-
     fn owner(&self) -> Option<Address> { None }
-
     fn names(&self) -> impl Iterator<Item = &Name> { iter::chain([self.name()], self.options().aliases.iter().filter_map(|former| former.identity(Self::KIND))) }
 }
 
@@ -48,32 +43,9 @@ pub trait Identifies<T: ?Sized>: fmt::Display {
     fn declared_name(&self) -> Option<&Name>;
 }
 
-impl<T: Listed> Identifies<T> for Name {
-    fn declared_name(&self) -> Option<&Name> { Some(self) }
-}
-
-impl<T: Listed> Identifies<T> for Address {
-    fn declared_name(&self) -> Option<&Name> { self.identity(T::KIND) }
-}
-
 pub trait Lookup<T> {
     fn find(&self, id: &(impl Identifies<T> + ?Sized)) -> Option<&T>;
-
     fn require(&self, id: &(impl Identifies<T> + ?Sized)) -> Result<&T, Undeclared>;
-}
-
-impl<T: Listed> Lookup<T> for [T] {
-    fn find(&self, id: &(impl Identifies<T> + ?Sized)) -> Option<&T> {
-        let name = id.declared_name()?;
-        self.iter().find(|row| row.name() == name)
-    }
-
-    fn require(&self, id: &(impl Identifies<T> + ?Sized)) -> Result<&T, Undeclared> {
-        self.find(id).ok_or_else(|| {
-            let missing = id.declared_name().map_or_else(|| id.to_string(), |name| format!("{}:{name}", T::KIND));
-            Undeclared { within: Subject::Backend, kind: T::KIND, missing, declared: self.iter().map(|row| row.name().clone()).collect() }
-        })
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -89,14 +61,16 @@ impl From<Undeclared> for String {
     fn from(value: Undeclared) -> Self { value.to_string() }
 }
 
-fn beside(kind: Kind, missing: &str, declared: &[Name]) -> impl fmt::Display {
-    fmt::from_fn(move |out| {
-        let mut names = iter::chain(kind.reserved(), declared.iter().map(AsRef::<str>::as_ref)).filter(|name| format!("{kind}:{name}") != missing).peekable();
-        if names.peek().is_some() { write!(out, " beside {}", names.format_with(", ", |name, write| write(&format_args!("`{name}`")))) } else { Ok(()) }
-    })
+// --- [DECLARATIONS]
+
+pub trait Declared: Listed + Sized + 'static {
+    fn list<'document>(view: &View<'document>) -> &'document [Self];
+    fn site(view: &View<'_>) -> Site;
 }
 
-// --- [DECLARATIONS]
+pub(crate) trait Check {
+    fn check(&self, at: &Site, view: &View<'_>) -> Vec<Refusal>;
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declaration<'document> {
@@ -108,7 +82,6 @@ pub struct Declaration<'document> {
 
 impl<'document> Declaration<'document> {
     pub(crate) const fn new(address: Address, at: Site) -> Self { Self { address, at, options: UNSTATED, origin: &Origin::Create } }
-
     pub(crate) fn managed(self, origin: &'document Origin, options: &'document ResourceOptions) -> Self { Self { options, origin, ..self } }
 }
 
@@ -116,14 +89,56 @@ impl<'document, T: Listed> From<(Site, &'document T)> for Declaration<'document>
     fn from((at, row): (Site, &'document T)) -> Self { Self { address: row.own_address(), at, options: row.options(), origin: row.origin() } }
 }
 
-pub trait Declared: Listed + Sized + 'static {
-    fn list<'document>(view: &View<'document>) -> &'document [Self];
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-    fn site(view: &View<'_>) -> Site;
+impl<'document> View<'document> {
+    pub fn list<T: Declared>(&self) -> &'document [T] { T::list(self) }
+    pub fn find<T: Declared>(&self, id: &(impl Identifies<T> + ?Sized)) -> Option<&'document T> { self.list::<T>().find(id) }
+
+    pub fn require<T: Declared>(&self, id: &(impl Identifies<T> + ?Sized)) -> Result<&'document T, Undeclared> {
+        self.list::<T>().require(id).map_err(|undeclared| Undeclared { within: T::site(self).subject, ..undeclared })
+    }
+
+    pub fn declarations(&self) -> Vec<Declaration<'document>> {
+        let is_run = |held: &Declaration<'_>| self.find::<App>(&held.address).is_none_or(|app| self.runs(app));
+        let here = Declaration::from((Site::from(Subject::Backend).key(LOCAL), &self.document.local.environment));
+        let parts = iter::chain(self.apps().flat_map(App::declarations), self.environment.parts());
+        iter::once(here).chain(self.listed().filter(is_run)).chain(parts).collect()
+    }
+
+    pub fn renames(&self) -> Renames { renamed(&self.declarations()).0 }
+
+    pub(crate) fn rows<T: Declared>(&self) -> impl Iterator<Item = (Site, &'document T)> + Clone + use<'document, T> {
+        let site = T::site(self);
+        self.list::<T>().iter().enumerate().map(move |(index, row)| (row.owner().map_or_else(|| site.index(index), Site::from), row))
+    }
+
+    pub(crate) fn usable<T: Declared>(&self, id: &(impl Identifies<T> + ?Sized)) -> Result<&'document T, String> {
+        let row = self.require::<T>(id)?;
+        row.owner().map_or(Ok(row), |owner| Err(format!("`{owner}` orders and retires `{}` by itself", row.own_address())))
+    }
 }
 
-pub(crate) trait Check {
-    fn check(&self, at: &Site, view: &View<'_>) -> Vec<Refusal>;
+impl<T: Listed> Identifies<T> for Name {
+    fn declared_name(&self) -> Option<&Name> { Some(self) }
+}
+
+impl<T: Listed> Identifies<T> for Address {
+    fn declared_name(&self) -> Option<&Name> { self.identity(T::KIND) }
+}
+
+impl<T: Listed> Lookup<T> for [T] {
+    fn find(&self, id: &(impl Identifies<T> + ?Sized)) -> Option<&T> {
+        let name = id.declared_name()?;
+        self.iter().find(|row| row.name() == name)
+    }
+
+    fn require(&self, id: &(impl Identifies<T> + ?Sized)) -> Result<&T, Undeclared> {
+        self.find(id).ok_or_else(|| {
+            let missing = id.declared_name().map_or_else(|| id.to_string(), |name| format!("{}:{name}", T::KIND));
+            Undeclared { within: Subject::Backend, kind: T::KIND, missing, declared: self.iter().map(|row| row.name().clone()).collect() }
+        })
+    }
 }
 
 macro_rules! declared {
@@ -141,11 +156,8 @@ macro_rules! declared {
                 const KIND: Kind = Kind::$kind;
 
                 fn name(&self) -> &Name { self.id.name() }
-
                 fn own_address(&self) -> Address { Address::from(&self.id) }
-
                 $(declared! { @fact $fact })*
-
                 $($($own)*)?
             }
 
@@ -155,15 +167,14 @@ macro_rules! declared {
 
             impl Declared for $type {
                 fn list<'document>(view: &View<'document>) -> &'document [Self] { declared!(@list $holder view $list) }
-
                 fn site(view: &View<'_>) -> Site { declared!(@root $holder)(view).key(&AsLowerCamelCase(stringify!($list)).to_string()) }
             }
         )+)+
 
         impl<'document> View<'document> {
-            fn listed(&self) -> impl Iterator<Item = Declaration<'document>> { iter::empty()$($(.chain(self.rows::<$type>().map(Declaration::from)))+)+ }
-
             pub(crate) fn check_rows(&self) -> impl Iterator<Item = Refusal> { iter::empty()$($(.chain(declared!(@check $holder self $type)))+)+ }
+
+            fn listed(&self) -> impl Iterator<Item = Declaration<'document>> { iter::empty()$($(.chain(self.rows::<$type>().map(Declaration::from)))+)+ }
         }
     };
 }
@@ -192,39 +203,6 @@ declared! {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn backend(_: &View<'_>) -> Site { Site::from(Subject::Backend) }
-
-impl<'document> View<'document> {
-    pub fn list<T: Declared>(&self) -> &'document [T] { T::list(self) }
-
-    pub(crate) fn rows<T: Declared>(&self) -> impl Iterator<Item = (Site, &'document T)> + Clone + use<'document, T> {
-        let site = T::site(self);
-        self.list::<T>().iter().enumerate().map(move |(index, row)| (row.owner().map_or_else(|| site.index(index), Site::from), row))
-    }
-
-    pub fn find<T: Declared>(&self, id: &(impl Identifies<T> + ?Sized)) -> Option<&'document T> { self.list::<T>().find(id) }
-
-    pub fn require<T: Declared>(&self, id: &(impl Identifies<T> + ?Sized)) -> Result<&'document T, Undeclared> {
-        self.list::<T>().require(id).map_err(|undeclared| Undeclared { within: T::site(self).subject, ..undeclared })
-    }
-
-    pub(crate) fn usable<T: Declared>(&self, id: &(impl Identifies<T> + ?Sized)) -> Result<&'document T, String> {
-        let row = self.require::<T>(id)?;
-        row.owner().map_or(Ok(row), |owner| Err(format!("`{owner}` orders and retires `{}` by itself", row.own_address())))
-    }
-
-    pub fn declarations(&self) -> Vec<Declaration<'document>> {
-        let is_run = |held: &Declaration<'_>| self.find::<App>(&held.address).is_none_or(|app| self.runs(app));
-        let here = Declaration::from((Site::from(Subject::Backend).key(LOCAL), &self.document.local.environment));
-        let parts = iter::chain(self.apps().flat_map(App::declarations), self.environment.parts());
-        iter::once(here).chain(self.listed().filter(is_run)).chain(parts).collect()
-    }
-
-    pub fn renames(&self) -> Renames { renamed(&self.declarations()).0 }
-}
-
 pub(crate) fn renamed(declarations: &[Declaration<'_>]) -> (Renames, Vec<Refusal>) {
     let declared = declarations.iter().rev().map(|declaration| (&declaration.address, &declaration.at)).collect::<BTreeMap<_, _>>();
     let aliases = declarations.iter().flat_map(|Declaration { address, at, options, .. }| at.rows("aliases", &options.aliases).map(move |(at, former)| (address, former, at)));
@@ -251,4 +229,13 @@ pub(crate) fn renamed(declarations: &[Declaration<'_>]) -> (Renames, Vec<Refusal
         }
     }
     (renames, refusals)
+}
+
+fn backend(_: &View<'_>) -> Site { Site::from(Subject::Backend) }
+
+fn beside(kind: Kind, missing: &str, declared: &[Name]) -> impl fmt::Display {
+    fmt::from_fn(move |out| {
+        let mut names = iter::chain(kind.reserved(), declared.iter().map(AsRef::<str>::as_ref)).filter(|name| format!("{kind}:{name}") != missing).peekable();
+        if names.peek().is_some() { write!(out, " beside {}", names.format_with(", ", |name, write| write(&format_args!("`{name}`")))) } else { Ok(()) }
+    })
 }

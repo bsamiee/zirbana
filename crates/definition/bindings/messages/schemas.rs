@@ -18,8 +18,6 @@ pub(super) struct Alternatives {
 }
 
 impl Alternatives {
-    pub(super) fn annotation<Name>(&self, value: Type<Name>) -> Type<Name> { if self.is_nullable { value.nullable() } else { value } }
-
     pub(super) fn is_json(&self, reference: &Reference) -> bool {
         let has = |form: &dyn Fn(&Form) -> bool| self.schemas.iter().any(|schema| form(&schema.form));
         let is_whole = |part: &Subschema| part.form == Form::Any || part.reference() == Some(reference);
@@ -28,6 +26,8 @@ impl Alternatives {
             && has(&|form| matches!(form, Form::Array { items, .. } if is_whole(items)))
             && has(&|form| matches!(form, Form::Object(object) if object.properties.is_empty() && is_whole(&object.others)))
     }
+
+    pub(super) fn annotation<Name>(&self, value: Type<Name>) -> Type<Name> { if self.is_nullable { value.nullable() } else { value } }
 }
 
 #[derive(Default)]
@@ -37,31 +37,13 @@ pub(super) struct Facts {
     is_closed: bool,
 }
 
-struct Property {
-    types: JsonTypeSet,
-    constants: Option<Vec<Value>>,
-    is_required: bool,
-}
-
 impl Facts {
     pub(super) fn new(types: impl Into<JsonTypeSet>) -> Self {
         let types: JsonTypeSet = types.into();
         Self { types: types.remove(JsonType::Null), ..Self::default() }
     }
 
-    fn or(self, other: Self) -> Self {
-        let both = self.properties.into_iter().merge_join_by(other.properties, |(key, _), (name, _)| key.cmp(name)).filter_map(EitherOrBoth::both);
-        let properties = both.map(|((key, one), (_, other))| {
-            let constants = one.constants.zip(other.constants).map(|constants| <[Vec<Value>; 2]>::from(constants).concat());
-            (key, Property { types: one.types.union(other.types), constants, is_required: one.is_required && other.is_required })
-        });
-        Self { types: self.types.union(other.types), properties: properties.collect(), is_closed: self.is_closed && other.is_closed }
-    }
-
     pub(super) fn required(&self) -> impl Iterator<Item = &String> { self.properties.iter().filter(|(_, property)| property.is_required).map(|(key, _)| key) }
-
-    fn is_object(&self) -> bool { self.types == JsonType::Object.into() }
-
     pub(super) fn is_wrapper(&self) -> bool { self.is_closed && self.properties.values().exactly_one().is_ok_and(|property| property.is_required) }
 
     pub(super) fn label(&self, mark: Option<&Mark>) -> Option<String> {
@@ -74,9 +56,30 @@ impl Facts {
             None => words(),
         }
     }
+
+    fn is_object(&self) -> bool { self.types == JsonType::Object.into() }
+
+    fn or(self, other: Self) -> Self {
+        let both = self.properties.into_iter().merge_join_by(other.properties, |(key, _), (name, _)| key.cmp(name)).filter_map(EitherOrBoth::both);
+        let properties = both.map(|((key, one), (_, other))| {
+            let constants = one.constants.zip(other.constants).map(|constants| <[Vec<Value>; 2]>::from(constants).concat());
+            (key, Property { types: one.types.union(other.types), constants, is_required: one.is_required && other.is_required })
+        });
+        Self { types: self.types.union(other.types), properties: properties.collect(), is_closed: self.is_closed && other.is_closed }
+    }
 }
 
+struct Property {
+    types: JsonTypeSet,
+    constants: Option<Vec<Value>>,
+    is_required: bool,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 impl Contract<'_> {
+    pub fn forms(self, schema: &Subschema) -> Vec<Subschema> { self.followed(schema, &[]) }
+
     pub(super) fn alternatives(self, schema: &Subschema) -> Alternatives {
         let schema = self.normal(schema, &[]);
         match schema.form {
@@ -105,8 +108,6 @@ impl Contract<'_> {
         own.schemas.iter().all(|schema| matches!(schema.form, Form::Scalar(_))).then_some(own)
     }
 
-    pub fn forms(self, schema: &Subschema) -> Vec<Subschema> { self.followed(schema, &[]) }
-
     fn followed(self, schema: &Subschema, passed: &[Reference]) -> Vec<Subschema> {
         let forms = self.alternatives(schema).schemas.into_iter().flat_map(|form| {
             let forms = match form.reference().and_then(|reference| self.schemas.get_key_value(reference)) {
@@ -118,6 +119,8 @@ impl Contract<'_> {
         });
         forms.map(|form| form.annotated_by(schema.clone())).collect()
     }
+
+    // --- [FACTS]
 
     pub(super) fn facts(self, schema: &Subschema, tag: Option<&str>) -> Facts {
         let facts = self.forms(schema).into_iter().map(|schema| match schema.form {
@@ -134,6 +137,11 @@ impl Contract<'_> {
         facts.reduce(Facts::or).unwrap_or_default()
     }
 
+    pub(super) fn words(self, schema: &Subschema) -> Option<Vec<String>> {
+        let values = self.constants(schema)?.into_iter();
+        values.map(|value| if let Value::String(word) = value { Some(word) } else { None }).collect()
+    }
+
     fn constants(self, schema: &Subschema) -> Option<Vec<Value>> {
         let is_compared = |value: &Value| matches!(json_type(value), JsonType::Boolean | JsonType::Integer | JsonType::String);
         if let Form::Constants(values) = self.resolved(schema, &[]) { Some(values).filter(|values| values.iter().all(is_compared)) } else { None }
@@ -142,11 +150,6 @@ impl Contract<'_> {
     fn kinds(self, schema: &Subschema) -> JsonTypeSet {
         let types = self.resolved(schema, &[]).types();
         if types.contains(JsonType::Integer) { types.insert(JsonType::Number) } else { types }
-    }
-
-    pub(super) fn words(self, schema: &Subschema) -> Option<Vec<String>> {
-        let values = self.constants(schema)?.into_iter();
-        values.map(|value| if let Value::String(word) = value { Some(word) } else { None }).collect()
     }
 
     // --- [INTERSECTIONS]
@@ -196,8 +199,6 @@ impl Contract<'_> {
         Subschema { form, ..left.clone().annotated_by(right.clone()) }
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn marks(facts: &[Facts], tag: Option<&str>) -> Vec<Option<Mark>> {
     let objects = facts.iter().filter(|facts| facts.types.contains(JsonType::Object)).collect_vec();

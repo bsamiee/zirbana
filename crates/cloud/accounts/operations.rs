@@ -55,15 +55,9 @@ impl Progress {
     }
 }
 
-// --- [MUTATIONS]
-
 #[derive(derive_more::Debug)]
 #[must_use = "nothing is sent before the `await`"]
 pub struct Mutations<'work>(#[debug(skip)] BoxFuture<'work, Result<Option<Operation>, ProviderError>>);
-
-impl Default for Mutations<'_> {
-    fn default() -> Self { Self(ready(Ok(None)).boxed()) }
-}
 
 impl<'work> Mutations<'work> {
     pub fn new() -> Self { Self::default() }
@@ -81,9 +75,12 @@ impl<'work> Mutations<'work> {
     }
 }
 
+impl Default for Mutations<'_> {
+    fn default() -> Self { Self(ready(Ok(None)).boxed()) }
+}
+
 impl<'work> IntoFuture for Mutations<'work> {
     type Output = Result<Operation, ProviderError>;
-
     type IntoFuture = BoxFuture<'work, Self::Output>;
 
     fn into_future(self) -> Self::IntoFuture { self.0.map_ok(Option::unwrap_or_default).boxed() }

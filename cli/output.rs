@@ -1,4 +1,4 @@
-use core::fmt::Display;
+use core::fmt::{self, Display};
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::AsFd;
@@ -12,10 +12,11 @@ use zirbana_deployment::host::Run;
 use zirbana_deployment::host::progress::{Activity, Progress, Session};
 use zirbana_deployment::requests::{Kind, Surface};
 use zirbana_deployment::{DeploymentError, during};
+use zirbana_terminal::process::ignore_closed;
 use zirbana_terminal::program::log;
 use zirbana_terminal::status_lines::{LineWriter, Status, StatusLines};
 
-use crate::arguments::{ProgressFormat, print_result};
+use crate::arguments::ProgressFormat;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -111,5 +112,10 @@ impl Surface for Printer {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn print_result(result: fmt::Arguments<'_>) -> Result<(), DeploymentError> {
+    let mut out = io::stdout().lock();
+    ignore_closed(out.write_fmt(result).and_then(|()| out.flush())).map_err(during("print the result"))
+}
 
 pub(crate) fn write_event(prefix: &str, event: &Progress) { serde_json::to_string(event).into_iter().for_each(|event| drop(writeln!(io::stderr().lock(), "{prefix}{event}"))); }

@@ -11,7 +11,7 @@ use zirbana_telemetry::{Histogram, Spacing};
 
 use crate::fixtures::{Failure, at, attributes};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 enum Layout {
@@ -47,11 +47,7 @@ impl Layout {
     }
 }
 
-fn layouts() -> impl Strategy<Value = Layout> {
-    prop_oneof![subsequence(vec![0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0], 0..=8).prop_map(Layout::Explicit), select(vec![-2, 0, 1, 3, 5, 8]).prop_map(Layout::Exponential)]
-}
-
-fn values() -> impl Strategy<Value = Vec<f64>> { vec(prop_oneof![1 => select(vec![0.0, 0.5, 1.0]), 9 => 0.001..30.0, 1 => -4.0..-0.01], 1..30) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn count_within(values: &[f64], bound: f64) -> u64 { values.iter().filter(|value| **value <= bound).count() as u64 }
 
@@ -65,6 +61,14 @@ fn totals(histogram: &Histogram) -> Vec<(f64, u64)> {
     });
     totals.collect()
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn layouts() -> impl Strategy<Value = Layout> {
+    prop_oneof![subsequence(vec![0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0], 0..=8).prop_map(Layout::Explicit), select(vec![-2, 0, 1, 3, 5, 8]).prop_map(Layout::Exponential)]
+}
+
+fn values() -> impl Strategy<Value = Vec<f64>> { vec(prop_oneof![1 => select(vec![0.0, 0.5, 1.0]), 9 => 0.001..30.0, 1 => -4.0..-0.01], 1..30) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

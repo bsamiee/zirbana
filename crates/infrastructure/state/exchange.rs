@@ -37,11 +37,8 @@ pub trait Exchange: Clone + Debug + PartialEq + Send + Sync + 'static {
     type Credential: Clone + PartialEq + Value;
 
     fn draw(server: &Self::Server, terms: &Self::Terms, generation: Uuid) -> Self::Credential;
-
     fn fingerprint(supply: &Self::Supply) -> Result<Fingerprint, serde_json::Error> { Fingerprint::of(supply) }
 }
-
-// --- [LENDING]
 
 #[derive(Debug, Clone)]
 pub struct Offer<E: Exchange> {
@@ -63,8 +60,6 @@ pub struct Lending<E: Exchange> {
     pub homes: BTreeMap<E::Address, Home<E>>,
 }
 
-// --- [BORROWING]
-
 #[derive(Debug, Clone)]
 pub struct Borrowing<E: Exchange> {
     pub scope: Scope,
@@ -73,11 +68,8 @@ pub struct Borrowing<E: Exchange> {
 
 impl<E: Exchange> Borrowing<E> {
     fn owned(&self) -> impl Iterator<Item = (&(E::Address, ContractId<E::Environment>), &Use<E>)> { self.uses.iter().filter(|((program, _), _)| self.scope.writes(program)) }
-
     fn producers(&self) -> BTreeSet<E::Environment> { self.owned().map(|((_, contract), _)| contract.producer.clone()).collect() }
 }
-
-// --- [PARTICIPANTS]
 
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 #[derive(Clone)]
@@ -89,16 +81,7 @@ pub struct Participant<E: Exchange> {
     pub renames: Option<Arc<dyn Fn(&E::Address) -> E::Address + Send + Sync>> = None,
 }
 
-impl<E: Exchange> Debug for Participant<E> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { environment, readers, exchange, hosts, .. } = self;
-        out.debug_struct("Participant").field("environment", environment).field("readers", readers).field("exchange", exchange).field("hosts", hosts).finish_non_exhaustive()
-    }
-}
-
 impl<E: Exchange> Participant<E> {
-    // --- [READING]
-
     pub async fn read(&self, others: impl IntoIterator<Item = E::Environment>) -> Reading<E> {
         let own = self.answer(&self.environment).await;
         self.reading(own, others.into_iter().collect()).await
@@ -125,7 +108,6 @@ impl<E: Exchange> Participant<E> {
     // --- [PUBLISHING]
 
     pub async fn publish(&self, borrowing: &Borrowing<E>) -> Result<(), StateFailure> { self.revise(&borrowing.scope, |former| Ok(former.using(borrowing))).await.map(drop) }
-
     pub async fn share(&self) -> Result<(), StateFailure> { self.revise(&Scope::default(), Ok).await.map(drop) }
 
     pub async fn resupply(&self, supply: impl Fn(&E::Address, &E::Supply) -> Option<E::Supply>) -> Result<(), StateFailure> {
@@ -163,11 +145,6 @@ impl<E: Exchange> Participant<E> {
 
     // --- [LENDING]
 
-    pub async fn observe(&self, ledger: Ledger<E>, lending: &Lending<E>) -> Result<Ledger<E>, StateFailure> {
-        let reading = self.read(ledger.consumers(lending)).await;
-        ledger.observe(&reading, lending)
-    }
-
     pub async fn is_reconciled(&self, ledger: &Ledger<E>, lending: &Lending<E>) -> Result<bool, StateFailure> {
         let reading = self.read(ledger.consumers(lending)).await;
         let observed = ledger.clone().observe(&reading, lending)?;
@@ -178,6 +155,11 @@ impl<E: Exchange> Participant<E> {
             Err(_) => next(None)?.is_empty(),
         };
         Ok(is_published && observed == *ledger && observed.tasks(&lending.scope).is_empty())
+    }
+
+    pub async fn observe(&self, ledger: Ledger<E>, lending: &Lending<E>) -> Result<Ledger<E>, StateFailure> {
+        let reading = self.read(ledger.consumers(lending)).await;
+        ledger.observe(&reading, lending)
     }
 
     pub async fn reconcile<F: From<StateFailure>>(
@@ -214,6 +196,13 @@ impl<E: Exchange> Participant<E> {
                 break Ok(reading);
             }
         }
+    }
+}
+
+impl<E: Exchange> Debug for Participant<E> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { environment, readers, exchange, hosts, .. } = self;
+        out.debug_struct("Participant").field("environment", environment).field("readers", readers).field("exchange", exchange).field("hosts", hosts).finish_non_exhaustive()
     }
 }
 

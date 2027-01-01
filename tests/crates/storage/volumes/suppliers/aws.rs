@@ -11,9 +11,11 @@ use zirbana_volumes::{Host, Locality, Transport, Tunnel};
 
 use super::{EFS, ordered};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const REGION: &str = "eu-central-1";
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) fn filesystems(objects: &mut Objects) {
     for (subnet, zone, id) in [("subnet-a", "eu-central-1a", "euc1-az2"), ("subnet-b", "eu-central-1b", "euc1-az3")] {

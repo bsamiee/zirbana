@@ -69,20 +69,6 @@ impl Running {
     pub(crate) fn signal_worker(&self, signal: Signal) -> io::Result<()> { signal_worker(self.client.id(), signal) }
 }
 
-fn signal_worker(client: Option<u32>, signal: Signal) -> io::Result<()> {
-    let parent = client.ok_or_else(|| io::Error::other("the client exited before its worker"))?;
-    let children = cfg_select! {
-        target_os = "linux" => fs_err::read_to_string(format!("/proc/{parent}/task/{parent}/children"))?,
-        _ => String::from_utf8(std::process::Command::new("pgrep").args(["-P", &parent.to_string(), "."]).output()?.stdout).map_err(io::Error::other)?,
-    };
-    let worker = children.trim().parse().ok().and_then(Pid::from_raw).ok_or_else(|| io::Error::other(format!("expected one worker of {parent}, found {children:?}")))?;
-    match signal {
-        Signal::KILL => kill_process_group(worker, signal),
-        _ => kill_process(worker, signal),
-    }
-    .map_err(Into::into)
-}
-
 pub(crate) async fn interrupt_worker(point: &Failpoint, command: &mut Command, signal: Signal) -> Outcome<bool> {
     let running = command.start()?;
     let client = running.client.id();
@@ -96,4 +82,18 @@ pub(crate) async fn interrupt_worker(point: &Failpoint, command: &mut Command, s
         (true, Ok(ExitCode::TempFail)) => Ok(true),
         _ => Err(format!("{point}, intercepted {}, {signal:?} sent {is_sent}, {output:?}", point.is_reached()).into()),
     }
+}
+
+fn signal_worker(client: Option<u32>, signal: Signal) -> io::Result<()> {
+    let parent = client.ok_or_else(|| io::Error::other("the client exited before its worker"))?;
+    let children = cfg_select! {
+        target_os = "linux" => fs_err::read_to_string(format!("/proc/{parent}/task/{parent}/children"))?,
+        _ => String::from_utf8(std::process::Command::new("pgrep").args(["-P", &parent.to_string(), "."]).output()?.stdout).map_err(io::Error::other)?,
+    };
+    let worker = children.trim().parse().ok().and_then(Pid::from_raw).ok_or_else(|| io::Error::other(format!("expected one worker of {parent}, found {children:?}")))?;
+    match signal {
+        Signal::KILL => kill_process_group(worker, signal),
+        _ => kill_process(worker, signal),
+    }
+    .map_err(Into::into)
 }

@@ -6,10 +6,6 @@ use serde_json::{Map, Value, json};
 
 use super::{Answered, Call, Objects, array, at, found, merged, page, text};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const RECORD_SETS: usize = 100;
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Objects {
@@ -57,6 +53,7 @@ fn resolve_zones(objects: &Objects, path: &[&str]) -> Vec<String> {
 }
 
 fn read(objects: &Objects, call: &Call, path: &[&str], place: &str) -> Option<Value> {
+    const RECORD_SETS: usize = 100;
     match path {
         ["compute", "v1", "projects", project, "aggregated", collection] => {
             let (prefix, collection) = (format!("compute/v1/projects/{project}/"), format!("/{collection}/"));

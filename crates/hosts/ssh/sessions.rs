@@ -111,7 +111,6 @@ impl Session {
 
 impl Client {
     pub async fn run(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, input: impl AsyncRead) -> Result<CommandOutput, SshError> { self.process(command).await?.output(input).await }
-
     pub async fn exec(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, input: impl AsyncRead) -> Result<Vec<u8>, SshError> { self.process(command).await?.success(input).await }
 
     pub async fn process(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Process<SshError>, SshError> {
@@ -147,6 +146,24 @@ impl Client {
         };
         console.interact(write.make_writer(), async |console| session.relay(console).await?.map_err(|reason| session.failure(&program, reason, &[])), resize).await
     }
+
+    async fn session(&self) -> Result<DropGuard<Session, fn(Session)>, SshError> {
+        match self.0.transport.ended.run_until_cancelled(self.0.session_slots.clone().acquire_owned()).await {
+            Some(Ok(slot)) => self.open_session(slot).await,
+            Some(Err(_)) | None => Err(self.0.transport.disconnected().await),
+        }
+    }
+
+    async fn open_session(&self, slot: OwnedSemaphorePermit) -> Result<DropGuard<Session, fn(Session)>, SshError> {
+        let client = self.clone();
+        let opening = self.0.session_cleanup.spawn(async move {
+            let (read, write) = client.open_channel(None).await?.split();
+            let session = Session { read, write: Arc::new(write), is_running: false, client, runtime: Handle::current(), _slot: slot };
+            let cleanup: fn(Session) = Session::spawn_cleanup;
+            Ok::<_, SshError>(DropGuard::new(session, cleanup))
+        });
+        opening.await.map_err(io::Error::from)?
+    }
 }
 
 async fn launch(mut session: DropGuard<Session, fn(Session)>, program: Program) -> Result<Process<SshError>, SshError> {
@@ -162,14 +179,6 @@ async fn launch(mut session: DropGuard<Session, fn(Session)>, program: Program) 
         }
     };
     Ok(Process::new(command, input, output, ending, move |source| SshError::Command { host: transport.host.to_string(), source }))
-}
-
-fn signalled(signal: Sig) -> Result<ExitStatus, NoExitStatus> {
-    let name = match signal {
-        Sig::Custom(name) => name,
-        named => format!("{named:?}"),
-    };
-    format!("SIG{name}").parse::<Signal>().map(|native| ExitStatus::Signalled(native as i32)).map_err(|_| NoExitStatus::Signal(name))
 }
 
 // --- [TERMINALS]
@@ -218,22 +227,10 @@ pub(crate) async fn relay(read: &mut ChannelReadHalf, console: &mut Console<'_>)
     }
 }
 
-impl Client {
-    async fn session(&self) -> Result<DropGuard<Session, fn(Session)>, SshError> {
-        match self.0.transport.ended.run_until_cancelled(self.0.session_slots.clone().acquire_owned()).await {
-            Some(Ok(slot)) => self.open_session(slot).await,
-            Some(Err(_)) | None => Err(self.0.transport.disconnected().await),
-        }
-    }
-
-    async fn open_session(&self, slot: OwnedSemaphorePermit) -> Result<DropGuard<Session, fn(Session)>, SshError> {
-        let client = self.clone();
-        let opening = self.0.session_cleanup.spawn(async move {
-            let (read, write) = client.open_channel(None).await?.split();
-            let session = Session { read, write: Arc::new(write), is_running: false, client, runtime: Handle::current(), _slot: slot };
-            let cleanup: fn(Session) = Session::spawn_cleanup;
-            Ok::<_, SshError>(DropGuard::new(session, cleanup))
-        });
-        opening.await.map_err(io::Error::from)?
-    }
+fn signalled(signal: Sig) -> Result<ExitStatus, NoExitStatus> {
+    let name = match signal {
+        Sig::Custom(name) => name,
+        named => format!("{named:?}"),
+    };
+    format!("SIG{name}").parse::<Signal>().map(|native| ExitStatus::Signalled(native as i32)).map_err(|_| NoExitStatus::Signal(name))
 }

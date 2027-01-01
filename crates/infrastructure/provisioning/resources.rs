@@ -39,7 +39,6 @@ pub trait Resources: Clone + Debug + PartialEq + Send + Sync + 'static {
     }
 
     fn conflict(_: &Self::Address, _: Action, _: &Self::Work) -> Conflict { Conflict::Refuse }
-
     fn within(_: &Self::Address) -> Option<Duration> { None }
 }
 
@@ -52,15 +51,11 @@ pub trait Resource<R: Resources>: Into<R::Work> + 'static {
     fn work(work: &R::Work) -> Option<&Self>;
 
     fn receipt(_: &R::Receipt) -> Option<&Self::Receipt> { None }
-
     fn outputs(_: &R::Outputs) -> Option<&Self::Outputs> { None }
-
     fn secrets(_: &R::Secrets) -> Option<&Self::Secrets> { None }
 
     fn into_receipt(_: Self::Receipt) -> Option<R::Receipt> { None }
-
     fn into_outputs(_: Self::Outputs) -> R::Outputs { R::Outputs::default() }
-
     fn into_secrets(_: Self::Secrets) -> R::Secrets { R::Secrets::default() }
 }
 

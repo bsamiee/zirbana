@@ -23,7 +23,6 @@ const TIME_STEP: Duration = Duration::from_secs(30);
 const LONGEST_WAIT: u32 = 5;
 const ATTEMPTS: NonZero<u32> = NonZero::new(2).unwrap();
 const BACKOFF: Duration = Duration::from_mins(1);
-const CHARGE: &str = "charge";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,6 +30,19 @@ const CHARGE: &str = "charge";
 
 #[derive(Debug, Clone)]
 pub(crate) struct History(Vec<Command>);
+
+impl History {
+    pub(crate) fn drawn() -> impl Strategy<Value = Self> { select(vec![1_u32, 12, 24]).prop_flat_map(|workflow| vec(command(workflow), 1..100)).prop_map(Self) }
+
+    pub(crate) async fn ends_each_job_once(&self, store: &impl Store) -> TestCaseResult {
+        let workers = [(); 2].map(|()| store.worker(worker_config()));
+        let mut run = Run { store, workers, now: Duration::ZERO, turn: 0, jobs: Vec::new(), held: Vec::new(), signals: BTreeMap::new(), charges: RefCell::default() };
+        for command in &self.0 {
+            run.apply(command).await?;
+        }
+        run.finish().await
+    }
+}
 
 #[derive(Debug, Clone)]
 enum Command {
@@ -59,19 +71,6 @@ enum Operation {
     Wait(&'static str),
 }
 
-impl History {
-    pub(crate) fn drawn() -> impl Strategy<Value = Self> { select(vec![1_u32, 12, 24]).prop_flat_map(|workflow| vec(command(workflow), 1..100)).prop_map(Self) }
-
-    pub(crate) async fn ends_each_job_once(&self, store: &impl Store) -> TestCaseResult {
-        let workers = [(); 2].map(|()| store.worker(worker_config()));
-        let mut run = Run { store, workers, now: Duration::ZERO, turn: 0, jobs: Vec::new(), held: Vec::new(), signals: BTreeMap::new(), charges: RefCell::default() };
-        for command in &self.0 {
-            run.apply(command).await?;
-        }
-        run.finish().await
-    }
-}
-
 // --- [JOBS]
 
 #[derive(Debug)]
@@ -89,32 +88,13 @@ struct Job {
     ended_at: Duration = Duration::ZERO,
 }
 
-#[derive(Debug)]
-struct Step {
-    turn: u32,
-    until: Duration,
-    answer: Option<Answer>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Answer {
-    Elapsed,
-    Value(u32),
-}
-
 impl Job {
     fn holds(&self, delivery: Uuid) -> bool { self.end.is_none() && self.holder == Some(delivery) }
-
     fn is_leased(&self, now: Duration) -> bool { self.holder.is_some() && self.due > now }
-
     fn is_late(&self, now: Duration) -> bool { self.deadline.is_some_and(|deadline| deadline <= now) }
-
     fn is_spent(&self, now: Duration) -> bool { self.attempt == ATTEMPTS.get() && !self.is_leased(now) }
-
     fn claims(&self, key: Option<&str>, now: Duration) -> bool { key.is_some() && self.key == key && (self.end.is_none() || self.ended_at + self.key_retention > now) }
-
     fn open_charges(&self) -> impl Iterator<Item = u32> { self.steps.iter().filter(|((_, operation), step)| *operation == Operation::Charge && step.answer.is_none()).map(|(_, step)| step.turn) }
-
     fn is_letter(&self) -> bool { self.open_charges().next().is_some() || self.end.is_some_and(|end| end.is_err_and(|cause| cause != DeadLetterCause::Cancelled)) }
 
     fn finish(&mut self, end: Result<(), DeadLetterCause>, now: Duration) { (self.end, self.ended_at) = (Some(end), now); }
@@ -156,6 +136,19 @@ impl Job {
     }
 }
 
+#[derive(Debug)]
+struct Step {
+    turn: u32,
+    until: Duration,
+    answer: Option<Answer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Elapsed,
+    Value(u32),
+}
+
 // --- [RUNS]
 
 struct Held {
@@ -176,6 +169,8 @@ struct Run<'store, S> {
 }
 
 impl<S: Store> Run<'_, S> {
+    const CHARGE: &str = "charge";
+
     async fn apply(&mut self, command: &Command) -> TestCaseResult {
         self.turn += 1;
         match command {
@@ -192,8 +187,6 @@ impl<S: Store> Run<'_, S> {
         }
         self.observe().await
     }
-
-    // --- [JOBS]
 
     async fn send(&mut self, key: Option<Key>, delay: u32, deadline: Option<u32>) -> TestCaseResult {
         let (now, number, is_stream) = (self.now, self.jobs.len(), self.store.window().is_some());
@@ -279,8 +272,6 @@ impl<S: Store> Run<'_, S> {
         Ok(())
     }
 
-    // --- [DELIVERIES]
-
     async fn settle(&mut self, held: Option<usize>, outcome: &Outcome) -> TestCaseResult {
         let Some(Held { delivery, read, .. }) = held.map(|at| self.held.swap_remove(at)) else { return Ok(()) };
         let (now, lease) = (self.now, delivery.envelope().lease);
@@ -318,7 +309,7 @@ impl<S: Store> Run<'_, S> {
                     charges.borrow_mut().insert(key, turn);
                     Ok(EffectOutcome::Unknown { receipt: Some(turn.to_string()) })
                 };
-                let charged = delivery.step_external(CHARGE, lookup, dispatch).await;
+                let charged = delivery.step_external(Self::CHARGE, lookup, dispatch).await;
                 match charged.map_err(JobsError::from) {
                     Ok(value) => Ok(Some((delivery, Answer::Value(value)))),
                     Err(unknown @ JobsError::ExternalUnknown { .. }) => delivery.complete(unknown.into()).await.map(|()| None),
@@ -369,8 +360,6 @@ impl<S: Store> Run<'_, S> {
         Ok(())
     }
 
-    // --- [OBSERVATIONS]
-
     async fn pass(&mut self, time: Duration) -> TestCaseResult {
         self.now += time + TICK;
         Ok(self.store.pass(time).await?)
@@ -418,7 +407,7 @@ impl<S: Store> Run<'_, S> {
         let charges = self.charges.borrow();
         let expected = self.jobs.iter().filter(|job| job.is_letter()).map(|job| {
             let open = charges.iter().filter(|(_, charge)| job.open_charges().any(|sent| sent == **charge));
-            let open = open.map(|(&key, charge)| PendingEffect { key, name: CHARGE.to_owned(), parent: None, receipt: Some(charge.to_string()) });
+            let open = open.map(|(&key, charge)| PendingEffect { key, name: Self::CHARGE.to_owned(), parent: None, receipt: Some(charge.to_string()) });
             (job.id, (job.end.and_then(Result::err), job.attempt, open.collect::<Vec<_>>()))
         });
         prop_assert_eq!(letters.collect::<BTreeMap<_, _>>(), expected.collect::<BTreeMap<_, _>>(), "the cause, the attempts and the open charges of each dead letter");
@@ -438,8 +427,9 @@ pub(crate) const fn ended(status: Option<&JobStatus>) -> Option<Result<(), DeadL
 }
 
 fn pick(index: Index, count: usize) -> Option<usize> { (count > 0).then(|| index.index(count)) }
-
 fn positive(length: Duration) -> PositiveDuration { PositiveDuration::new(length).unwrap_or(PositiveDuration::MAX) }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn worker_config() -> WorkerConfig {
     let retry = RetryPolicy { attempts: ATTEMPTS, initial: positive(BACKOFF), ..RetryPolicy::default() };

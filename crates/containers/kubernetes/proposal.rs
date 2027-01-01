@@ -41,8 +41,6 @@ pub enum Finding {
     Unknown(KubernetesError),
 }
 
-fn words(value: Option<&Value>) -> &dyn Display { value.map_or(&"not stated" as &dyn Display, |value| value) }
-
 impl Finding {
     pub const fn prevents_start(&self) -> bool {
         match self {
@@ -55,19 +53,19 @@ impl Finding {
         join_all(rehearsals).await.into_iter().flatten().map(Self::of).collect()
     }
 
-    fn judge<T>(answer: Result<T, KubernetesError>, conclude: impl FnOnce(T) -> Result<Vec<Self>, KubernetesError>) -> Result<Vec<Self>, KubernetesError> {
-        match answer {
-            Ok(answer) => conclude(answer),
-            Err(failure) => failure.denied().map(|failure| vec![Self::Unknown(failure)]),
-        }
-    }
-
     pub(crate) fn of(failure: KubernetesError) -> Result<Self, KubernetesError> {
         match (failure.status().map(|status| status.code), failure.kind(), failure) {
             (_, _, KubernetesError::Absent { object }) => Ok(Self::Absent(object)),
             (Some(400), _, failure) => Ok(Self::Unknown(failure)),
             (_, ErrorKind::AlreadyExists | ErrorKind::InvalidInput | ErrorKind::NotFound | ErrorKind::PermissionDenied, failure) => Ok(Self::Refused(failure)),
             (.., failure) => Err(failure),
+        }
+    }
+
+    fn judge<T>(answer: Result<T, KubernetesError>, conclude: impl FnOnce(T) -> Result<Vec<Self>, KubernetesError>) -> Result<Vec<Self>, KubernetesError> {
+        match answer {
+            Ok(answer) => conclude(answer),
+            Err(failure) => failure.denied().map(|failure| vec![Self::Unknown(failure)]),
         }
     }
 }
@@ -197,6 +195,8 @@ fn unreadable(pod: &PodSpec) -> impl Iterator<Item = Finding> {
     let mounts = program(pod).and_then(|program| program.volume_mounts.as_deref()).unwrap_or_default();
     private.filter_map(move |file| mounts.iter().find(|mount| mount.name == Program::FILES && mount.sub_path.as_ref() == Some(&file.path))).map(|mount| Finding::Unreadable(mount.mount_path.clone()))
 }
+
+fn words(value: Option<&Value>) -> &dyn Display { value.map_or(&"not stated" as &dyn Display, |value| value) }
 
 // --- [CAPACITY]
 

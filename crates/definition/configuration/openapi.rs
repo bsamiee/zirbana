@@ -81,6 +81,18 @@ impl Operation {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{at} {reason}{}", operation.as_ref().map_or_default(|operation| format!(". The client lacks `{operation}`")))]
+pub struct Omission {
+    pub at: Place,
+    pub operation: Option<String>,
+    pub reason: String,
+}
+
+impl Omission {
+    fn without(self, operation: &str) -> Self { Self { operation: Some(operation.to_owned()), ..self } }
+}
+
 // --- [VALUES]
 
 #[derive(Debug, Clone, PartialEq, Eq, strum::IntoStaticStr)]
@@ -196,8 +208,6 @@ pub(crate) struct Case {
 }
 
 impl Case {
-    fn kind(&self) -> &'static str { self.content.as_ref().map_or("none", Content::into_str) }
-
     pub(crate) fn name(&self) -> String {
         match &self.key {
             Key::Status(status) => status.name(),
@@ -206,6 +216,8 @@ impl Case {
             Key::UnrecognizedEvent => "Unrecognized".to_owned(),
         }
     }
+
+    fn kind(&self) -> &'static str { self.content.as_ref().map_or("none", Content::into_str) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,16 +254,6 @@ impl Status {
         }
     }
 
-    fn has_content(self) -> bool { !matches!(self, Self::Code(StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED)) }
-
-    const fn class(self) -> Option<u16> {
-        match self {
-            Self::Code(code) => Some(code.as_u16() / 100),
-            Self::Class(class) => Some(class),
-            Self::Default => None,
-        }
-    }
-
     pub(crate) fn name(self) -> String {
         match self {
             Self::Code(code) => code.canonical_reason().map_or_else(|| format!("Status{}", code.as_str()), |reason| AsUpperCamelCase(reason).to_string()),
@@ -259,6 +261,16 @@ impl Status {
             Self::Class(5) => "ServerError".to_owned(),
             Self::Class(class) => format!("Status{class}xx"),
             Self::Default => "Default".to_owned(),
+        }
+    }
+
+    fn has_content(self) -> bool { !matches!(self, Self::Code(StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED)) }
+
+    const fn class(self) -> Option<u16> {
+        match self {
+            Self::Code(code) => Some(code.as_u16() / 100),
+            Self::Class(class) => Some(class),
+            Self::Default => None,
         }
     }
 }
@@ -271,20 +283,6 @@ impl fmt::Display for Status {
             Self::Default => out.write_str("default"),
         }
     }
-}
-
-// --- [OMISSIONS]
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{at} {reason}{}", operation.as_ref().map_or_default(|operation| format!(". The client lacks `{operation}`")))]
-pub struct Omission {
-    pub at: Place,
-    pub operation: Option<String>,
-    pub reason: String,
-}
-
-impl Omission {
-    fn without(self, operation: &str) -> Self { Self { operation: Some(operation.to_owned()), ..self } }
 }
 
 // --- [CLIENTS]
@@ -326,8 +324,6 @@ impl Client {
         Self { requests, answers, taken, types }
     }
 
-    pub(crate) fn name(&mut self, name: &str) -> String { unique_name(&mut self.taken, name) }
-
     pub(crate) fn annotation(&self, Schema { direction, reference }: &Schema) -> &Type {
         let annotations = match direction {
             Direction::Sent => &self.requests,
@@ -343,7 +339,7 @@ impl Client {
         }
     }
 
-    // --- [ARGUMENTS]
+    pub(crate) fn name(&mut self, name: &str) -> String { unique_name(&mut self.taken, name) }
 
     pub(crate) fn arguments<'api>(&mut self, operation: &'api Operation, spelling: &Spelling) -> Vec<Argument<'api>> {
         let sent = operation.body.as_ref().map_or_default(|body| self.sent(&operation.name, body, spelling));

@@ -42,16 +42,6 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    async fn install(&self, machine: &Machine, within: Duration) -> Result<(), MeshError> {
-        match self.report::<IgnoredAny>(machine).await {
-            Ok(_) => return Ok(()),
-            Err(MeshError::Detached { reason: Detachment::Absent, .. }) => self.software.install(machine, self.repository, within).await?,
-            Err(MeshError::Detached { .. }) => (),
-            Err(error) => return Err(error),
-        }
-        Ok(machine.root().exec(["systemctl", "enable", "--now", "--", self.unit]).await.map(drop)?)
-    }
-
     pub(crate) async fn report<Report: DeserializeOwned>(&self, machine: &Machine) -> Result<Report, MeshError> {
         const STATUS: &str = r#"
             unit=$1 state=$2
@@ -71,7 +61,17 @@ impl Client {
         Ok(machine.root().open(shell(r#"cat | "$@""#).args(command)).await?.success(key.expose_secret().as_bytes()).await.map(drop)?)
     }
 
-    pub(crate) async fn clear(&self, machine: &Machine) -> Result<(), MeshError> {
+    async fn install(&self, machine: &Machine, within: Duration) -> Result<(), MeshError> {
+        match self.report::<IgnoredAny>(machine).await {
+            Ok(_) => return Ok(()),
+            Err(MeshError::Detached { reason: Detachment::Absent, .. }) => self.software.install(machine, self.repository, within).await?,
+            Err(MeshError::Detached { .. }) => (),
+            Err(error) => return Err(error),
+        }
+        Ok(machine.root().exec(["systemctl", "enable", "--now", "--", self.unit]).await.map(drop)?)
+    }
+
+    async fn clear(&self, machine: &Machine) -> Result<(), MeshError> {
         const DISABLE: &str = r#"
             systemctl cat -- "$1" >/dev/null 2>&1 || exit 0
             exec systemctl disable --now -- "$1""#;
@@ -81,6 +81,14 @@ impl Client {
 }
 
 // --- [ACCESS]
+
+#[async_trait]
+pub(crate) trait Policies: Supplier<Peer> {
+    type Document: Send + Sync;
+
+    async fn access(&self) -> Result<Access<Self::Document>, ProviderError>;
+    async fn write(&self, access: &Access<Self::Document>, difference: Difference<'_>, rules: Rules) -> Result<Revision<'_>, ProviderError>;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 #[display("{from} to {to} on {protocol}")]
@@ -110,13 +118,6 @@ pub(crate) struct Access<Document> {
     pub(crate) peers: BTreeMap<String, BTreeSet<IpAddr>>,
     pub(crate) rules: Vec<Rule>,
     pub(crate) document: Document,
-}
-
-pub(crate) struct Difference<'access> {
-    pub(crate) owner: Uuid,
-    pub(crate) declared: BTreeSet<Way<'access>>,
-    pub(crate) missing: BTreeSet<Way<'access>>,
-    pub(crate) obsolete: Vec<&'access Rule>,
 }
 
 impl<Document> Access<Document> {
@@ -151,13 +152,11 @@ impl<Document> Access<Document> {
     }
 }
 
-#[async_trait]
-pub(crate) trait Policies: Supplier<Peer> {
-    type Document: Send + Sync;
-
-    async fn access(&self) -> Result<Access<Self::Document>, ProviderError>;
-
-    async fn write(&self, access: &Access<Self::Document>, difference: Difference<'_>, rules: Rules) -> Result<Revision<'_>, ProviderError>;
+pub(crate) struct Difference<'access> {
+    pub(crate) owner: Uuid,
+    pub(crate) declared: BTreeSet<Way<'access>>,
+    pub(crate) missing: BTreeSet<Way<'access>>,
+    pub(crate) obsolete: Vec<&'access Rule>,
 }
 
 // --- [NETWORKS]
@@ -168,17 +167,11 @@ pub(crate) trait ControlPlane: Policies {
     const RANGES: &'static [IpNet] = &[];
 
     async fn missing(&self) -> Result<BTreeSet<Prerequisite>, ProviderError>;
-
     async fn identify(&self, machine: &Machine) -> Result<Observation<Peer>, MeshError>;
-
     async fn log_in(&self, machine: &Machine, enrollment: &Enrollment<'_>) -> Result<(), MeshError>;
-
     async fn configure(&self, machine: &Machine, enrollment: &Enrollment<'_>, member: &Identity) -> Result<(), MeshError>;
-
     async fn take_over(&self, machine: &Machine, owner: Uuid, request: Uuid) -> Result<(), MeshError>;
-
     async fn log_out(&self, machine: &Machine, requests: &BTreeSet<Uuid>, is_member: bool) -> Result<bool, MeshError>;
-
     async fn discard(&self, request: Uuid) -> Result<(), ProviderError>;
 }
 

@@ -193,9 +193,9 @@ fn packings(sizes: RangeInclusive<usize>, programs: RangeInclusive<usize>, most:
     })
 }
 
-fn site(name: &str) -> FailureDomain { FailureDomain::Site(literal!(Name, name)) }
-
 fn drawn() -> impl Strategy<Value = Packing> { prop_oneof![2 => packings(1..=3, 1..=3, 3), 1 => packings(4..=4, 4..=5, 1)] }
+
+fn site(name: &str) -> FailureDomain { FailureDomain::Site(literal!(Name, name)) }
 
 fn of_shop<const COUNT: usize>(production: zirbana_declarations::Environment, processes: [(&str, Process); COUNT]) -> Backend {
     studio(production).apps(processes.into_iter().fold(app("shop", node("shop")), |app, (name, process)| app.processes(name, process)))

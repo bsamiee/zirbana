@@ -11,17 +11,21 @@ use zirbana_machine::Machine;
 
 use super::{Outcome, PORT, Shop, echoed, on, published, refusal, shell};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const HOUR: SignedDuration = SignedDuration::from_hours(1);
 
-fn expiring(shop: &Shop, name: &str, renews: bool, deadline: Timestamp) -> ContainerSpec {
-    shop.echoing(name).expiring(&shop.project.namespace, Lifetime { time: HOUR, renews_on_activity: renews }, deadline)
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn names(shop: &Shop) -> Outcome<BTreeSet<String>> {
     let observed = shop.observe().await?;
     Ok(observed.containers.iter().map(|held| held.name.as_str()).filter_map(|name| name.rsplit('.').next().map(str::to_owned)).collect())
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn expiring(shop: &Shop, name: &str, renews: bool, deadline: Timestamp) -> ContainerSpec {
+    shop.echoing(name).expiring(&shop.project.namespace, Lifetime { time: HOUR, renews_on_activity: renews }, deadline)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

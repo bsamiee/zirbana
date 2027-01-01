@@ -59,36 +59,12 @@ mod relations;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [PROPOSALS]
-
 #[derive(Debug)]
 pub(crate) struct Proposed {
     pub graph: Graph<Infrastructure>,
     pub scope: Scope,
     pub refusals: Refusals,
     pub awaiting_restore: BTreeMap<Address, BTreeMap<Producer, Wait>>,
-}
-
-impl Refusals {
-    pub(crate) fn of(&self, address: &Address) -> Option<&DeploymentError> { self.get(address).or_else(|| self.get(&whole(address))) }
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("a change of {machine} also writes {}", missing.iter().format(", "))]
-struct Unclaimed {
-    machine: Id<{ Kind::Machine }>,
-    missing: BTreeSet<Address>,
-    source: Pending,
-}
-
-impl Cut<'_> {
-    fn require_claimed(&self, written: &BTreeSet<Address>) -> Result<(), DeploymentError> {
-        let missing = written.iter().filter(|address| !self.scope.writes(*address)).cloned().collect::<BTreeSet<_>>();
-        missing.is_empty().ok_or_else(|| {
-            let source = Pending::Awaiting("it claims them next".to_owned());
-            DeploymentError::reported(FailureClass::Retry, Unclaimed { machine: self.machine.clone(), missing, source })
-        })
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,8 +75,6 @@ pub(crate) enum Readiness<'plan> {
     Excluded,
     Ready,
 }
-
-// --- [PLANNING]
 
 #[derive(derive_more::Deref)]
 pub(crate) struct Assignment<'project> {
@@ -158,8 +132,6 @@ impl<'plan> Planning<'plan> {
             running: OnceLock::new(),
         }
     }
-
-    // --- [PROPOSAL]
 
     pub(crate) fn proposed(&self) -> Result<Proposed, DeploymentError> {
         let obsolete = Obsolete::of(self);
@@ -281,6 +253,11 @@ impl<'plan> Planning<'plan> {
 
     // --- [SELECTION]
 
+    pub(crate) fn prepares(&self, address: &Address) -> bool {
+        let machines = self.machines_of(address);
+        machines.is_empty() || machines.iter().any(|on| self.prepared.contains(on.name()) || self.find::<Machine>(on).is_none())
+    }
+
     fn selects(&self, address: &Address, serving: &BTreeSet<&Name>) -> bool {
         match (self.review.extent, StepKind::of(address)) {
             (Extent::Machine(cut), kind) => self.stands_on(cut, address, kind),
@@ -316,11 +293,6 @@ impl<'plan> Planning<'plan> {
             Some(StepKind::Volume(_)) => self.placement.on(address).machines().cloned().collect(),
             _ => address.segments().iter().find_map(Segment::try_as_machine_ref).map(|name| name.clone().into()).into_iter().collect(),
         }
-    }
-
-    pub(crate) fn prepares(&self, address: &Address) -> bool {
-        let machines = self.machines_of(address);
-        machines.is_empty() || machines.iter().any(|on| self.prepared.contains(on.name()) || self.find::<Machine>(on).is_none())
     }
 
     fn is_unordered(&self, address: &Address) -> bool {
@@ -373,29 +345,6 @@ impl<'plan> Planning<'plan> {
 
     // --- [CLAIMS]
 
-    fn written(&self, change: &Change<Infrastructure>, relations: &Relations<'_>) -> Vec<Address> {
-        let beside = match (StepKind::of(&change.address), &change.work) {
-            (Some(StepKind::Attachment(asset @ Segment::Disk(_)) | StepKind::AttachmentRelease(asset @ Segment::Disk(_))), _) => {
-                let places = relations.attachments.get(asset).into_iter().flat_map(|attachment| iter::chain(attachment.place.on(), attachment.place.left()));
-                places.map(|host| StepKind::Machine(host).into()).collect()
-            }
-            (Some(StepKind::Membership(_, mesh)), _) => vec![StepKind::Mesh(mesh).into()],
-            (_, Work::Export(export)) => vec![Address::from(&export.on)],
-            (_, Work::Mesh(MeshConfiguration::Wireguard(network))) if change.action.is_change() =>
-                network.members.keys().filter(|member| self.state.host_rules(member.name()).host.is_some()).map(Address::from).collect(),
-            _ => Vec::new(),
-        };
-        let extends = match &change.reason {
-            Reason::Missing | Reason::Unrecorded | Reason::Unfinished | Reason::Adopted(_) => true,
-            Reason::Declared(_) => change.work.extends(self.state.work(&change.address)),
-            Reason::Drifted(_) | Reason::Undeclared | Reason::Required(_) | Reason::Stopped | Reason::Requested | Reason::Standing => false,
-        };
-        let extended = change.part_of.iter().filter(|whole| extends && change.action.is_change() && whole.kind() == Kind::Instance).cloned();
-        let moving = change.observed.as_ref().and_then(Observed::try_as_queue_ref).into_iter().flat_map(QueueMove::participants);
-        let exchanging = moving.map(|database| self.state.services.address(&database.instance));
-        beside.into_iter().chain(extended).chain(exchanging).chain([claimed(&change.address)]).collect()
-    }
-
     fn scope(&self, graph: &Graph<Infrastructure>, relations: &Relations<'_>) -> Result<Scope, DeploymentError> {
         let is_enrolled = |machine: &Name| self.state.hosts.get(machine).is_some_and(|known| self.presented(machine).is_none_or(|presented| presented == *known));
         let enrolling = graph.iter().filter_map(|change| match StepKind::of(&change.address) {
@@ -423,9 +372,33 @@ impl<'plan> Planning<'plan> {
         Ok(Scope::write(written).writing(selected.chain(restated)).reading(graph.iter().map(|change| change.address.clone()).chain(shared)))
     }
 
+    fn written(&self, change: &Change<Infrastructure>, relations: &Relations<'_>) -> Vec<Address> {
+        let beside = match (StepKind::of(&change.address), &change.work) {
+            (Some(StepKind::Attachment(asset @ Segment::Disk(_)) | StepKind::AttachmentRelease(asset @ Segment::Disk(_))), _) => {
+                let places = relations.attachments.get(asset).into_iter().flat_map(|attachment| iter::chain(attachment.place.on(), attachment.place.left()));
+                places.map(|host| StepKind::Machine(host).into()).collect()
+            }
+            (Some(StepKind::Membership(_, mesh)), _) => vec![StepKind::Mesh(mesh).into()],
+            (_, Work::Export(export)) => vec![Address::from(&export.on)],
+            (_, Work::Mesh(MeshConfiguration::Wireguard(network))) if change.action.is_change() =>
+                network.members.keys().filter(|member| self.state.host_rules(member.name()).host.is_some()).map(Address::from).collect(),
+            _ => Vec::new(),
+        };
+        let extends = match &change.reason {
+            Reason::Missing | Reason::Unrecorded | Reason::Unfinished | Reason::Adopted(_) => true,
+            Reason::Declared(_) => change.work.extends(self.state.work(&change.address)),
+            Reason::Drifted(_) | Reason::Undeclared | Reason::Required(_) | Reason::Stopped | Reason::Requested | Reason::Standing => false,
+        };
+        let extended = change.part_of.iter().filter(|whole| extends && change.action.is_change() && whole.kind() == Kind::Instance).cloned();
+        let moving = change.observed.as_ref().and_then(Observed::try_as_queue_ref).into_iter().flat_map(QueueMove::participants);
+        let exchanging = moving.map(|database| self.state.services.address(&database.instance));
+        beside.into_iter().chain(extended).chain(exchanging).chain([claimed(&change.address)]).collect()
+    }
+
     // --- [READINESS]
 
     pub(crate) fn includes(&self, address: &Address) -> bool { self.planner.includes(&self.placement.selection, address) }
+    pub(crate) fn is_complete(&self) -> bool { self.is_whole() && self.waiting.is_empty() && self.placement.refused.is_empty() && !self.inventory.is_partial() }
 
     pub(crate) fn readiness(&self, address: &Address) -> Readiness<'_> {
         let whole = whole(address);
@@ -454,19 +427,11 @@ impl<'plan> Planning<'plan> {
 
     fn covers(&self, address: &Address) -> bool { address.ancestors().any(|above| self.includes(&above)) }
 
-    pub(crate) fn is_complete(&self) -> bool { self.is_whole() && self.waiting.is_empty() && self.placement.refused.is_empty() && !self.inventory.is_partial() }
-
     // --- [MACHINES]
-
-    fn hosts(&self) -> impl Iterator<Item = &'plan Name> { self.prepared.iter().copied() }
 
     pub(crate) fn way<'host>(&'host self, host: &'host Name) -> impl Iterator<Item = &'host Name> {
         iter::successors(Some(host), move |host| self.find::<Machine>(*host)?.connection.jump.as_ref().map(Id::name))
     }
-
-    fn presented(&self, machine: &Name) -> Option<String> { self.inventory.host(machine)?.host_key.clone() }
-
-    fn observed(&self, machine: &Name) -> Option<&'plan Observation> { self.assignment.connections.engine(machine).map(|engine| &*engine.observed) }
 
     pub(crate) fn is_known(&self, name: &Name) -> bool { self.inventory.machines.get(name).is_some_and(|machine| machine.provision.is_none() && machine.host.is_some()) }
 
@@ -479,9 +444,17 @@ impl<'plan> Planning<'plan> {
         self.hosts().filter(|name| !is_entered(name) && (recorded.contains(*name) || serves(name))).cloned().collect()
     }
 
+    fn hosts(&self) -> impl Iterator<Item = &'plan Name> { self.prepared.iter().copied() }
+    fn presented(&self, machine: &Name) -> Option<String> { self.inventory.host(machine)?.host_key.clone() }
+    fn observed(&self, machine: &Name) -> Option<&'plan Observation> { self.assignment.connections.engine(machine).map(|engine| &*engine.observed) }
+
     // --- [WORKLOADS]
 
     pub(crate) fn routes_container(&self, owner: &Address) -> bool { self.placement.is_routed(owner) || self.state.publication(owner).is_some() }
+    pub(crate) fn keeps(&self, address: &Address) -> bool { !self.placement.dependencies.declares(address) && self.state.protection(address).is_some() }
+    pub(crate) fn kept_units(&self) -> &BTreeSet<String> { self.kept.get_or_init(|| self.units_beside(&self.inventory.exchange.awaited())) }
+    pub(crate) fn units_beside(&self, awaited: &BTreeSet<Name>) -> BTreeSet<String> { self.state.kept_units(&self.project, awaited, |address| self.placement.dependencies.declares(address)) }
+    pub(crate) fn deployed(&self) -> impl Iterator<Item = &'plan App> { self.assignment.planner.deployed(&self.assignment.placement) }
 
     pub(crate) fn unclaimed(&self, machine: &Name) -> BTreeMap<&str, Storage<'_>> {
         let is_ours = |container: &&Container| {
@@ -493,17 +466,6 @@ impl<'plan> Planning<'plan> {
         let ours = self.observed(machine).into_iter().flat_map(|observed| observed.containers.iter().filter(is_ours).map(move |container| (container.name.as_str(), observed.storage(container))));
         ours.filter(|(name, _)| !needed.contains(*name)).collect()
     }
-
-    fn leaves(&self, address: &Address) -> bool {
-        let is_moved = self.works.contains_key(address) || self.placement.dependencies.declares(address);
-        !is_moved && !self.keeps(address) && (self.includes(address) || address.segments().len() > 1 && self.is_whole())
-    }
-
-    pub(crate) fn keeps(&self, address: &Address) -> bool { !self.placement.dependencies.declares(address) && self.state.protection(address).is_some() }
-
-    pub(crate) fn kept_units(&self) -> &BTreeSet<String> { self.kept.get_or_init(|| self.units_beside(&self.inventory.exchange.awaited())) }
-
-    pub(crate) fn units_beside(&self, awaited: &BTreeSet<Name>) -> BTreeSet<String> { self.state.kept_units(&self.project, awaited, |address| self.placement.dependencies.declares(address)) }
 
     pub(crate) fn running_apps(&self) -> &BTreeMap<Name, BTreeSet<Name>> {
         self.running.get_or_init(|| {
@@ -527,31 +489,26 @@ impl<'plan> Planning<'plan> {
         self.running_apps().keys().cloned().chain(recorded).filter(|name| !(deployed.contains(name) || self.is_kept(&Segment::App(name.clone()).into()))).collect()
     }
 
+    fn leaves(&self, address: &Address) -> bool {
+        let is_moved = self.works.contains_key(address) || self.placement.dependencies.declares(address);
+        !is_moved && !self.keeps(address) && (self.includes(address) || address.segments().len() > 1 && self.is_whole())
+    }
+
     fn is_kept(&self, owner: &Address) -> bool {
         let release = (owner.kind() == Kind::App).then(|| owner.child(Segment::Release));
         self.left_alone.contains(owner) || self.state.protection(release.as_ref().unwrap_or(owner)).is_some()
     }
+}
 
-    pub(crate) fn deployed(&self) -> impl Iterator<Item = &'plan App> { self.assignment.planner.deployed(&self.assignment.placement) }
+#[derive(Debug, thiserror::Error)]
+#[error("a change of {machine} also writes {}", missing.iter().format(", "))]
+struct Unclaimed {
+    machine: Id<{ Kind::Machine }>,
+    missing: BTreeSet<Address>,
+    source: Pending,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn whole(address: &Address) -> Address {
-    let is_shared = matches!(StepKind::of(address), Some(StepKind::Share(_) | StepKind::Queue(_)));
-    match address.root() {
-        root @ (Segment::App(_) | Segment::Container(_) | Segment::Instance(_)) if !is_shared => root.clone().into(),
-        _ => address.clone(),
-    }
-}
-
-const fn retires(change: &Change<Infrastructure>) -> bool {
-    match change.action {
-        Action::Remove => true,
-        Action::Update | Action::Replace => matches!(change.work, Work::Release(_) | Work::Container(_) | Work::Server(_)),
-        Action::Create | Action::Adopt | Action::Read | Action::Run | Action::Keep | Action::Check => false,
-    }
-}
 
 impl Operator<'_> {
     pub(crate) async fn claimed_as_planned<T>(&self, scope: Scope, command: impl Display, mut work: impl AsyncFnMut(&Claimed<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -596,5 +553,35 @@ impl Planner<'_> {
         self.serves(placement, machine)
             || placement.entrances.contains(machine) && routed.clone().any(|target| is_selected(&target))
             || daemons.chain(containers).chain(processes).chain(routed).any(|program| is_selected(&program) && runs_here(&program))
+    }
+}
+
+impl Refusals {
+    pub(crate) fn of(&self, address: &Address) -> Option<&DeploymentError> { self.get(address).or_else(|| self.get(&whole(address))) }
+}
+
+impl Cut<'_> {
+    fn require_claimed(&self, written: &BTreeSet<Address>) -> Result<(), DeploymentError> {
+        let missing = written.iter().filter(|address| !self.scope.writes(*address)).cloned().collect::<BTreeSet<_>>();
+        missing.is_empty().ok_or_else(|| {
+            let source = Pending::Awaiting("it claims them next".to_owned());
+            DeploymentError::reported(FailureClass::Retry, Unclaimed { machine: self.machine.clone(), missing, source })
+        })
+    }
+}
+
+fn whole(address: &Address) -> Address {
+    let is_shared = matches!(StepKind::of(address), Some(StepKind::Share(_) | StepKind::Queue(_)));
+    match address.root() {
+        root @ (Segment::App(_) | Segment::Container(_) | Segment::Instance(_)) if !is_shared => root.clone().into(),
+        _ => address.clone(),
+    }
+}
+
+const fn retires(change: &Change<Infrastructure>) -> bool {
+    match change.action {
+        Action::Remove => true,
+        Action::Update | Action::Replace => matches!(change.work, Work::Release(_) | Work::Container(_) | Work::Server(_)),
+        Action::Create | Action::Adopt | Action::Read | Action::Run | Action::Keep | Action::Check => false,
     }
 }

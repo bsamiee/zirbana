@@ -16,11 +16,6 @@ use crate::python::LAYOUT;
 use crate::reachability::reachable;
 use crate::reader::{Language, Reader};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const REQUIREMENTS: &str = "requirements.txt";
-const LOCKFILES: [&str; 4] = ["uv.lock", "poetry.lock", "pylock.toml", REQUIREMENTS];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 macro_rules! tables {
@@ -142,6 +137,8 @@ fn module_folder(file: &Path, folder: &Path, project: &Pyproject) -> Result<Path
 }
 
 fn distributions(project: &Pyproject, folder: &Path, root: &Path) -> Result<BTreeSet<String>, ProjectError> {
+    const REQUIREMENTS: &str = "requirements.txt";
+    const LOCKFILES: [&str; 4] = ["uv.lock", "poetry.lock", "pylock.toml", REQUIREMENTS];
     let (lock, pinned) = match nearest(folder, root, &LOCKFILES)? {
         Some((file, text)) if file.ends_with(REQUIREMENTS) => (Lock::default(), text),
         Some((file, text)) => (decode::<Lock>(&file, &text)?, String::new()),
@@ -153,8 +150,6 @@ fn distributions(project: &Pyproject, folder: &Path, root: &Path) -> Result<BTre
     let brought = reachable(declared.iter().chain(&lock.packages.certain), |name| packages.get(name).into_iter().flatten().copied());
     Ok(brought.into_iter().cloned().collect())
 }
-
-// --- [DEPENDENCIES]
 
 fn texts(value: &Value) -> Vec<&str> { value.as_array().map_or_else(|| value.as_str().into_iter().collect(), |items| items.iter().filter_map(Value::as_str).collect()) }
 

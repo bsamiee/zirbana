@@ -15,22 +15,25 @@ use zirbana_filesystem::locks::{Access, LockFile};
 
 use super::{Invocation, ProcessFifo, Project, WITHIN, hurried, unread};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const SECRET: &str = "ZIRBANA_APP_WEB__STRIPE_KEY";
 
-fn web() -> App { app("web", node("./web")).settings("logLevel", "info").settings("stripeKey", secret(Unnamed)) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn variable<'printed>(printed: &'printed [u8], name: &str) -> Option<&'printed OsStr> {
+    printed.split(|&byte| byte == b'\n').find_map(|line| line.strip_prefix(name.as_bytes())?.strip_prefix(b"=")).map(OsStr::from_bytes)
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn web() -> App { app("web", node("./web")).settings("logLevel", "info").settings("stripeKey", secret(Unnamed)) }
 fn beside_a_worker(web: App) -> Backend { backend("tools").apps([web, app("worker", node("./worker"))]) }
 
 fn shell(project: &Project, script: &str) -> Command {
     let mut command = project.engine(&["exec", "app:web", "--", "sh", "-c", script]);
     command.env(SECRET, "sk-1");
     command
-}
-
-fn variable<'printed>(printed: &'printed [u8], name: &str) -> Option<&'printed OsStr> {
-    printed.split(|&byte| byte == b'\n').find_map(|line| line.strip_prefix(name.as_bytes())?.strip_prefix(b"=")).map(OsStr::from_bytes)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

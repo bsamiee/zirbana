@@ -72,6 +72,8 @@ impl fmt::Display for Transfer {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [MOVES]
+
 pub(crate) fn due(placement: &Placement, state: &Snapshot) -> impl Iterator<Item = Note> {
     placement.resources.volumes.iter().filter_map(|volume| {
         let (current, to) = (in_place(&state.volumes, volume), volume.shared_filesystem()?);

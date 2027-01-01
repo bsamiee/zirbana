@@ -15,8 +15,6 @@ use super::{Host, Proxy, RouteError, poll_until, rendered};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [STATE]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteState<K: Ord, R = Routes> {
@@ -25,13 +23,8 @@ pub struct RouteState<K: Ord, R = Routes> {
     pub former: BTreeMap<K, R>,
 }
 
-impl<K: Ord, R> Default for RouteState<K, R> {
-    fn default() -> Self { Self { serving: BTreeMap::new(), next: BTreeMap::new(), former: BTreeMap::new() } }
-}
-
 impl<K: Ord, R> RouteState<K, R> {
     pub const fn is_switching(&self) -> bool { !self.next.is_empty() }
-
     pub const fn is_returnable(&self) -> bool { !self.former.is_empty() }
 
     pub fn completed(self) -> Self {
@@ -45,7 +38,6 @@ impl<K: Ord, R> RouteState<K, R> {
     }
 
     pub fn abandoned(self) -> Self { Self { next: BTreeMap::new(), ..self } }
-
     pub fn settled(self) -> Self { Self { former: BTreeMap::new(), ..self } }
 
     pub fn filter(self, is_member: impl Fn(&K) -> bool) -> Self {
@@ -54,12 +46,9 @@ impl<K: Ord, R> RouteState<K, R> {
     }
 }
 
-fn replaced<K: Ord, R>(serving: BTreeMap<K, R>, next: BTreeMap<K, R>) -> (BTreeMap<K, R>, BTreeMap<K, R>) {
-    let (former, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = serving.into_iter().partition(|(proxy, _)| next.contains_key(proxy));
-    (kept.into_iter().chain(next).collect(), former)
+impl<K: Ord, R> Default for RouteState<K, R> {
+    fn default() -> Self { Self { serving: BTreeMap::new(), next: BTreeMap::new(), former: BTreeMap::new() } }
 }
-
-// --- [ERRORS]
 
 #[derive(Debug, thiserror::Error)]
 pub enum Failure<K> {
@@ -114,8 +103,6 @@ impl<K> SwitchError<K> {
     }
 }
 
-// --- [PROXIES]
-
 #[derive(Debug)]
 #[expect(unevaluated_default_field_value, reason = "Both defaults are empty for every type of name and host")]
 pub struct Proxies<'group, K, H> {
@@ -125,11 +112,7 @@ pub struct Proxies<'group, K, H> {
     pub loaded: BTreeMap<K, LoadedConfiguration> = BTreeMap::new(),
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl<K: Clone + Ord, H: Host> Proxies<'_, K, H> {
-    // --- [OBSERVATION]
-
     pub async fn answering(&self, within: Duration) -> (BTreeMap<K, LoadedConfiguration>, BTreeMap<K, RouteError>) { self.each(async |_, proxy| proxy.answering(within).await).await }
 
     pub async fn each<'group, T>(&'group self, work: impl AsyncFn(&'group K, &'group Proxy<H>) -> Result<T, RouteError>) -> (BTreeMap<K, T>, BTreeMap<K, RouteError>) {
@@ -139,8 +122,6 @@ impl<K: Clone + Ord, H: Host> Proxies<'_, K, H> {
             Err(error) => Either::Right((name, error)),
         })
     }
-
-    // --- [SWITCHING]
 
     pub async fn switch(
         &self,
@@ -236,7 +217,15 @@ impl<K: Clone + Ord, H: Host> Proxies<'_, K, H> {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 impl<H: Host> Proxy<H> {
+    pub async fn resume<'files>(&self, files: impl IntoIterator<Item = (&'files str, &'files Routes)>, within: Duration) -> Result<(), RouteError> {
+        let (started, files) = (Instant::now(), files.into_iter().collect::<Vec<_>>());
+        self.install(files.iter().copied(), within).await?;
+        self.wait_healthy(&files.iter().map(|(_, routes)| *routes).collect::<Vec<_>>(), within.saturating_sub(started.elapsed())).await
+    }
+
     async fn prepare<'state>(
         &self,
         files: &BTreeSet<&str>,
@@ -273,12 +262,11 @@ impl<H: Host> Proxy<H> {
         }
         self.load(&rendered(files.iter().map(|(file, [_, next])| (*file, *next))), within.saturating_sub(started.elapsed())).await
     }
+}
 
-    pub async fn resume<'files>(&self, files: impl IntoIterator<Item = (&'files str, &'files Routes)>, within: Duration) -> Result<(), RouteError> {
-        let (started, files) = (Instant::now(), files.into_iter().collect::<Vec<_>>());
-        self.install(files.iter().copied(), within).await?;
-        self.wait_healthy(&files.iter().map(|(_, routes)| *routes).collect::<Vec<_>>(), within.saturating_sub(started.elapsed())).await
-    }
+fn replaced<K: Ord, R>(serving: BTreeMap<K, R>, next: BTreeMap<K, R>) -> (BTreeMap<K, R>, BTreeMap<K, R>) {
+    let (former, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = serving.into_iter().partition(|(proxy, _)| next.contains_key(proxy));
+    (kept.into_iter().chain(next).collect(), former)
 }
 
 fn changes_at<'state, K: Ord>(states: &'state BTreeMap<String, RouteState<K>>, proxy: &K) -> impl Iterator<Item = (&'state str, [&'state Routes; 2])> {

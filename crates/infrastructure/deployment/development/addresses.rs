@@ -27,8 +27,6 @@ use crate::{DeploymentError, FailureClass, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [LISTENERS]
-
 #[derive(Debug)]
 pub(super) struct Listener {
     pub(super) port: NonZero<u16>,
@@ -54,56 +52,13 @@ impl Listener {
     }
 }
 
-// --- [PORTS]
-
-pub(super) async fn draw(home: EngineHome<'_>, workloads: BTreeSet<Address>) -> Result<BTreeMap<Address, NonZero<u16>>, DeploymentError> {
-    let (Records { ports: elsewhere, .. }, _) = Records::read(home).await?;
-    let mut candidates = ports::lasting(&elsewhere);
-    let drawing = workloads.into_iter().map(|workload| {
-        let reserved = ports::reserve(&mut candidates)?.ok_or_else(|| io::Error::from(io::ErrorKind::AddrInUse))?;
-        Ok::<_, DeploymentError>((workload, reserved.port))
-    });
-    drawing.collect()
-}
-
-// --- [ROUTES]
-
-#[derive(Debug, Clone, Copy)]
-struct Program {
-    port: Option<NonZero<u16>>,
-    upstream: Upstream,
-}
-
-#[derive(Debug)]
-struct Route {
-    container: Upstream,
-    program: Option<Program>,
-    upstream: watch::Sender<Upstream>,
-}
-
-impl Default for Route {
-    fn default() -> Self { Self { container: Upstream::Gone, program: None, upstream: watch::Sender::new(Upstream::Gone) } }
-}
-
-impl Route {
-    fn publish(&self) { self.upstream.send_replace(self.program.map_or(self.container, |program| program.upstream)); }
-}
-
 #[derive(Debug, Default, Clone)]
 pub(super) struct Routes(Arc<nonpoison::Mutex<BTreeMap<ComponentKey, Route>>>);
 
 impl Routes {
-    fn change<T>(&self, workload: &ComponentKey, change: impl FnOnce(&mut Route) -> T) -> T {
-        let mut routes = self.0.lock();
-        let route = routes.entry(workload.clone()).or_default();
-        let changed = change(route);
-        route.publish();
-        changed
-    }
-
     pub(super) fn follow(&self, workload: &ComponentKey) -> watch::Receiver<Upstream> { self.change(workload, |route| route.upstream.subscribe()) }
-
     pub(super) fn direct(&self, workload: &ComponentKey, container: Upstream) { self.change(workload, |route| route.container = container); }
+    pub(super) fn restore(&self, workload: &ComponentKey) { self.change(workload, |route| route.program = None); }
 
     pub(super) fn reserve(&self, process: &ComponentKey, declared: Option<NonZero<u16>>, elsewhere: BTreeSet<NonZero<u16>>) -> Result<Option<Reservation>, DeploymentError> {
         let mut routes = self.0.lock();
@@ -153,7 +108,13 @@ impl Routes {
         });
     }
 
-    pub(super) fn restore(&self, workload: &ComponentKey) { self.change(workload, |route| route.program = None); }
+    fn change<T>(&self, workload: &ComponentKey, change: impl FnOnce(&mut Route) -> T) -> T {
+        let mut routes = self.0.lock();
+        let route = routes.entry(workload.clone()).or_default();
+        let changed = change(route);
+        route.publish();
+        changed
+    }
 }
 
 impl Shared for Routes {
@@ -162,13 +123,44 @@ impl Shared for Routes {
     type Error = DeploymentError;
 }
 
-// --- [LEASES]
-
 #[derive(Debug, Clone)]
 pub(super) struct Led {
     container: String,
     target: SocketAddr,
     published: Published,
+}
+
+#[derive(Debug)]
+struct Route {
+    container: Upstream,
+    program: Option<Program>,
+    upstream: watch::Sender<Upstream>,
+}
+
+impl Route {
+    fn publish(&self) { self.upstream.send_replace(self.program.map_or(self.container, |program| program.upstream)); }
+}
+
+impl Default for Route {
+    fn default() -> Self { Self { container: Upstream::Gone, program: None, upstream: watch::Sender::new(Upstream::Gone) } }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Program {
+    port: Option<NonZero<u16>>,
+    upstream: Upstream,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) async fn draw(home: EngineHome<'_>, workloads: BTreeSet<Address>) -> Result<BTreeMap<Address, NonZero<u16>>, DeploymentError> {
+    let (Records { ports: elsewhere, .. }, _) = Records::read(home).await?;
+    let mut candidates = ports::lasting(&elsewhere);
+    let drawing = workloads.into_iter().map(|workload| {
+        let reserved = ports::reserve(&mut candidates)?.ok_or_else(|| io::Error::from(io::ErrorKind::AddrInUse))?;
+        Ok::<_, DeploymentError>((workload, reserved.port))
+    });
+    drawing.collect()
 }
 
 impl Lease {

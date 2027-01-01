@@ -1,5 +1,4 @@
-use core::num::NonZero;
-use core::{future::ready, iter};
+use core::{future::ready, iter, num::NonZero};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -199,8 +198,6 @@ async fn counted<T>(account: &Account, (service, name): (&str, &str), rows: impl
     limits?.count(name, None, Some(used?), Some(1))
 }
 
-// --- [MACHINES]
-
 async fn on_demand(account: &Account, size: &str, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
     let (limits, spec) = join(account.service_limits("ec2", at), instance_type(account, account.region()?, size)).await;
     let (limits, spec) = (limits?, spec?);
@@ -277,8 +274,6 @@ async fn reservations(account: &Account, machine: &MachineOrder, observed: Times
 }
 
 fn is_revocable(row: &CapacityReservation) -> bool { row.interruptible() == Some(true) || row.reservation_type() == Some(&CapacityReservationType::CapacityBlock) }
-
-// --- [DISKS]
 
 async fn block_storage(account: &Account, client: Client, disk: &DiskOrder<'_>, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
     let ((kind, ..), [iops, _]) = (performance(disk.kind.as_ref()), disk.rates());

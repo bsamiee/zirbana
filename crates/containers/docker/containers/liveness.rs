@@ -2,8 +2,9 @@ use core::error::Error;
 use core::mem::DropGuard;
 use core::num::NonZero;
 use core::time::Duration;
+use std::error::Report;
+use std::io;
 use std::path::Path;
-use std::{error::Report, io};
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::models::{ExecInspectResponse, RestartPolicyNameEnum};
@@ -26,15 +27,6 @@ use crate::errors::{DockerError, decode};
 use crate::ownership::{Label, Namespace, Project};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-impl Container {
-    pub fn probes(&self, namespace: &Namespace) -> Result<Option<Probes>, DockerError> {
-        let recorded = |label| namespace.value(self.labels(), label).map(str::as_bytes);
-        let Some(liveness) = recorded(Label::Liveness) else { return Ok(None) };
-        let readiness = recorded(Label::Readiness).map(|readiness| decode::<health::Probe>("recorded probe", readiness)).transpose()?.unwrap_or_default();
-        Ok(Some(Probes { liveness: decode("recorded liveness probe", liveness)?, readiness: readiness.check, starts_within: readiness.within }))
-    }
-}
 
 #[derive(derive_more::Debug)]
 pub struct Containers<Hold> {
@@ -139,6 +131,15 @@ impl<Hold: AsyncFn(&Path, LocalBoxFuture<'_, Result<(), DockerError>>) -> Result
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Container {
+    pub fn probes(&self, namespace: &Namespace) -> Result<Option<Probes>, DockerError> {
+        let recorded = |label| namespace.value(self.labels(), label).map(str::as_bytes);
+        let Some(liveness) = recorded(Label::Liveness) else { return Ok(None) };
+        let readiness = recorded(Label::Readiness).map(|readiness| decode::<health::Probe>("recorded probe", readiness)).transpose()?.unwrap_or_default();
+        Ok(Some(Probes { liveness: decode("recorded liveness probe", liveness)?, readiness: readiness.check, starts_within: readiness.within }))
+    }
+}
 
 impl Docker {
     async fn replaced(&self, former: &Container) -> Result<(), DockerError> {

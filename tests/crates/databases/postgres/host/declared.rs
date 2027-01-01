@@ -16,22 +16,17 @@ use zirbana_terminal::process::CommandError;
 
 use super::{App, Folder, hazards, planned, renames, same, unapproved};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const SCHEMAS: &str = "public|old";
-
-const ORDERS: &str = "
-CREATE TABLE orders (id bigint PRIMARY KEY, total int, code text);
-CREATE VIEW recent AS SELECT id FROM orders;
-CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
-";
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [CHANGES]
 
 #[tokio::test]
 async fn a_comparison_states_what_each_change_blocks_and_how_long() -> Result<(), Box<dyn Error>> {
+    const ORDERS: &str = "
+CREATE TABLE orders (id bigint PRIMARY KEY, total int, code text);
+CREATE VIEW recent AS SELECT id FROM orders;
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+";
     let app = App::declaring(&Folder::new(ORDERS)).await?;
     let effect = |relation: &str, blocks, work| changes::Effect { relation: relation.to_owned(), blocks, work, .. };
     let orders = |blocks, work| effect("public.orders", blocks, work);
@@ -98,6 +93,7 @@ async fn a_change_cut_at_each_statement_names_its_losses_keeps_its_rows_and_ends
     #[case(default(&[]))] losses: &[(HazardKind, &str)],
     #[case(default(&[]))] renamed: &[(&str, Renamed)],
 ) -> Result<(), Box<dyn Error>> {
+    const SCHEMAS: &str = "public|old";
     let app = App::new("tests")?;
     let alone = app.beside("tests");
     let (losses, second) = (hazards(losses), edits.iter().fold(first.to_owned(), |sql, (former, next)| sql.replace(former, next)));

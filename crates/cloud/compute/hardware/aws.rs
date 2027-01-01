@@ -11,6 +11,8 @@ use super::{Hardware, architecture, unlisted};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [MACHINES]
+
 pub(crate) async fn instance_type(account: &Account, region: &str, name: &str) -> Result<InstanceTypeInfo, ProviderError> {
     let read = async || {
         let client = Client::new(&account.at(&Location { region: Some(region.to_owned()), zone: None }));

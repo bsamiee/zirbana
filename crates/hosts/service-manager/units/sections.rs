@@ -18,69 +18,6 @@ pub(super) trait Setting {
     fn encode(&self) -> Result<Vec<String>, String>;
 }
 
-macro_rules! displayed {
-    ($($value:ty),+ $(,)?) => { $(
-        impl Setting for $value {
-            fn encode(&self) -> Result<Vec<String>, String> { Ok(vec![self.to_string()]) }
-        }
-    )+ };
-}
-
-impl<T: Setting> Setting for Option<T> {
-    fn encode(&self) -> Result<Vec<String>, String> { self.iter().map(T::encode).flatten_ok().collect() }
-}
-
-impl<T: Setting> Setting for Vec<T> {
-    fn encode(&self) -> Result<Vec<String>, String> { self.iter().map(T::encode).flatten_ok().collect() }
-}
-
-impl Setting for BTreeSet<UnitName> {
-    fn encode(&self) -> Result<Vec<String>, String> { self.iter().map(UnitName::checked).collect() }
-}
-
-impl Setting for BTreeSet<PathBuf> {
-    fn encode(&self) -> Result<Vec<String>, String> { self.iter().map(|path| absolute(path).map(quoted)).collect() }
-}
-
-impl Setting for String {
-    fn encode(&self) -> Result<Vec<String>, String> { text(self).map(|value| vec![value]) }
-}
-
-impl Setting for PathBuf {
-    fn encode(&self) -> Result<Vec<String>, String> { text(absolute(self)?).map(|value| vec![value]) }
-}
-
-impl Setting for Duration {
-    fn encode(&self) -> Result<Vec<String>, String> {
-        let microseconds = u64::try_from(self.as_micros()).unwrap_or(u64::MAX).min(u64::MAX >> 1);
-        Ok(vec![duration(Self::from_micros(microseconds))])
-    }
-}
-
-impl Setting for UnitName {
-    fn encode(&self) -> Result<Vec<String>, String> { self.checked().map(|name| vec![name]) }
-}
-
-impl Setting for Signal {
-    fn encode(&self) -> Result<Vec<String>, String> { Ok(vec![format!("SIG{self}")]) }
-}
-
-impl Setting for Restart {
-    fn encode(&self) -> Result<Vec<String>, String> {
-        Ok(vec![match self {
-            Self::Never => "no".to_owned(),
-            Self::OnFailure | Self::Always => self.to_string(),
-        }])
-    }
-}
-
-impl Setting for BTreeMap<String, String> {
-    fn encode(&self) -> Result<Vec<String>, String> {
-        let assignment = |(name, value): (&String, &String)| (!value.contains('\0')).ok_or_else(|| format!("{name}, whose value holds NUL")).map(|()| quoted(&format!("{name}={value}")));
-        self.iter().map(assignment).collect()
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limit<T> {
     At(T),
@@ -166,7 +103,15 @@ pub enum FileProtection {
     Strict,
 }
 
-displayed!(bool, i8, FileProtection, IoSchedulingClass, KillMode, NonZero<u32>, NonZero<u64>, NotifyAccess, Percent, ServiceType, StandardOutput, u64);
+macro_rules! displayed {
+    ($($value:ty),+ $(,)?) => { $(
+        impl Setting for $value {
+            fn encode(&self) -> Result<Vec<String>, String> { Ok(vec![self.to_string()]) }
+        }
+    )+ };
+}
+
+displayed!(FileProtection, IoSchedulingClass, KillMode, NotifyAccess, Percent, ServiceType, StandardOutput);
 
 // --- [SECTIONS]
 
@@ -295,12 +240,68 @@ sections! {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl<T: Setting> Setting for Option<T> {
+    fn encode(&self) -> Result<Vec<String>, String> { self.iter().map(T::encode).flatten_ok().collect() }
+}
+
+impl<T: Setting> Setting for Vec<T> {
+    fn encode(&self) -> Result<Vec<String>, String> { self.iter().map(T::encode).flatten_ok().collect() }
+}
+
+impl Setting for BTreeSet<UnitName> {
+    fn encode(&self) -> Result<Vec<String>, String> { self.iter().map(UnitName::checked).collect() }
+}
+
+impl Setting for BTreeSet<PathBuf> {
+    fn encode(&self) -> Result<Vec<String>, String> { self.iter().map(|path| absolute(path).map(quoted)).collect() }
+}
+
+impl Setting for String {
+    fn encode(&self) -> Result<Vec<String>, String> { text(self).map(|value| vec![value]) }
+}
+
+impl Setting for PathBuf {
+    fn encode(&self) -> Result<Vec<String>, String> { text(absolute(self)?).map(|value| vec![value]) }
+}
+
+impl Setting for Duration {
+    fn encode(&self) -> Result<Vec<String>, String> {
+        let microseconds = u64::try_from(self.as_micros()).unwrap_or(u64::MAX).min(u64::MAX >> 1);
+        Ok(vec![duration(Self::from_micros(microseconds))])
+    }
+}
+
+impl Setting for UnitName {
+    fn encode(&self) -> Result<Vec<String>, String> { self.checked().map(|name| vec![name]) }
+}
+
+impl Setting for Signal {
+    fn encode(&self) -> Result<Vec<String>, String> { Ok(vec![format!("SIG{self}")]) }
+}
+
+impl Setting for Restart {
+    fn encode(&self) -> Result<Vec<String>, String> {
+        Ok(vec![match self {
+            Self::Never => "no".to_owned(),
+            Self::OnFailure | Self::Always => self.to_string(),
+        }])
+    }
+}
+
+impl Setting for BTreeMap<String, String> {
+    fn encode(&self) -> Result<Vec<String>, String> {
+        let assignment = |(name, value): (&String, &String)| (!value.contains('\0')).ok_or_else(|| format!("{name}, whose value holds NUL")).map(|()| quoted(&format!("{name}={value}")));
+        self.iter().map(assignment).collect()
+    }
+}
+
+displayed!(bool, i8, NonZero<u32>, NonZero<u64>, u64);
+
 fn tolerated(is_failure_ignored: bool, value: &str) -> String { is_failure_ignored.then_some("-").into_iter().chain([value]).collect() }
+fn absolute(path: &Path) -> Result<&str, String> { path.to_str().filter(|_| path.is_absolute()).ok_or_else(|| path.display().to_string()) }
 
 fn text(value: &str) -> Result<String, String> {
     let is_continued = !value.bytes().rev().take_while(|&byte| byte == b'\\').count().is_multiple_of(2);
     let is_whole = !value.is_empty() && value.trim_ascii() == value && !value.contains(['\n', '\r', '\0']) && !is_continued;
     is_whole.ok_or_else(|| value.to_owned()).map(|()| value.replace('%', "%%"))
 }
-
-fn absolute(path: &Path) -> Result<&str, String> { path.to_str().filter(|_| path.is_absolute()).ok_or_else(|| path.display().to_string()) }

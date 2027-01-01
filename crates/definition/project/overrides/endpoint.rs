@@ -82,21 +82,6 @@ pub(crate) struct EndpointField<'document> {
     pub(crate) authority: Option<Box<EndpointAuthority<'document>>>,
 }
 
-#[derive(Debug, Clone)]
-pub struct EndpointAuthority<'document> {
-    pub app: &'document App,
-    pub key: &'document Key,
-    pub certificate: Content<'document>,
-}
-
-impl<'document> EndpointAuthority<'document> {
-    pub fn text<E: From<Refusal>>(&self, read: &impl Fn(&Site, &Source<'document>) -> Result<Option<String>, E>) -> Result<Option<String>, E> {
-        let text = self.certificate.text(read)?;
-        let refused = text.as_deref().and_then(uncertified).map(|reason| self.certificate.at.clone().refuse(reason));
-        refused.map_or(Ok(text), |refusal| Err(refusal.into()))
-    }
-}
-
 impl<'document> EndpointField<'document> {
     pub(crate) fn text<E: From<Refusal>>(&self, read: &impl Fn(&Site, &Source<'document>) -> Result<Option<String>, E>) -> Result<Option<String>, E> {
         let trusted = self.authority.as_ref().map(|authority| match authority.text(read)? {
@@ -136,6 +121,21 @@ impl fmt::Display for EndpointField<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { property, from, value, .. } = self;
         if property == from { write!(out, "{value}") } else { write!(out, "`{}` of {value}", property.member()) }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EndpointAuthority<'document> {
+    pub app: &'document App,
+    pub key: &'document Key,
+    pub certificate: Content<'document>,
+}
+
+impl<'document> EndpointAuthority<'document> {
+    pub fn text<E: From<Refusal>>(&self, read: &impl Fn(&Site, &Source<'document>) -> Result<Option<String>, E>) -> Result<Option<String>, E> {
+        let text = self.certificate.text(read)?;
+        let refused = text.as_deref().and_then(uncertified).map(|reason| self.certificate.at.clone().refuse(reason));
+        refused.map_or(Ok(text), |refusal| Err(refusal.into()))
     }
 }
 

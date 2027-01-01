@@ -1,10 +1,11 @@
 use core::num::NonZero;
 
 use crate::machine::Machine;
-use crate::provider::{AssetOption, ProviderScope};
+use crate::names::VariableName;
+use crate::provider::{AssetOption, ProviderName, ProviderScope};
+use crate::quantities::Size;
 use crate::reference::{Address, Id, Kind, Origin};
 use crate::schema::{builder, record, words};
-use crate::{names::VariableName, provider::ProviderName, quantities::Size};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,18 +25,17 @@ pub enum Asset<'environment> {
     Image(&'environment Image),
 }
 
-pub(crate) struct AssetReferences<'environment> {
-    address: Address,
-    origin: &'environment Origin,
-    pub(crate) credential: Option<&'environment VariableName> = None,
-    pub(crate) on: Option<(&'static str, &'environment Id<{ Kind::Machine }>)> = None,
-    pub(crate) source: Option<(&'static str, Address)> = None,
-    pub(crate) placement: Option<&'environment str> = None,
-    pub(crate) options: [Option<(&'static str, AssetOption)>; 3] = [None; 3],
-    attached: bool = false,
-}
-
 impl<'environment> Asset<'environment> {
+    pub fn address(self) -> Address { self.references().address }
+    pub fn origin(self) -> &'environment Origin { self.references().origin }
+    pub fn machine(self) -> Option<&'environment Id<{ Kind::Machine }>> { self.references().on.map(|(_, machine)| machine) }
+    pub fn dependency(self) -> Option<Address> { self.references().source.map(|(_, source)| source) }
+
+    pub fn attachment(self) -> Option<&'environment Id<{ Kind::Machine }>> {
+        let AssetReferences { on, attached, .. } = self.references();
+        on.filter(|_| attached).map(|(_, machine)| machine)
+    }
+
     pub(crate) fn references(self) -> AssetReferences<'environment> {
         match self {
             Self::Disk(Disk { id, on, snapshot, detached, slot, placement, kind, credential, origin, .. }) => {
@@ -82,19 +82,17 @@ impl<'environment> Asset<'environment> {
             Self::Image(Image { id, machine, origin, .. }) => AssetReferences { address: id.into(), origin, on: Some(("machine", machine)), .. },
         }
     }
+}
 
-    pub fn address(self) -> Address { self.references().address }
-
-    pub fn origin(self) -> &'environment Origin { self.references().origin }
-
-    pub fn machine(self) -> Option<&'environment Id<{ Kind::Machine }>> { self.references().on.map(|(_, machine)| machine) }
-
-    pub fn attachment(self) -> Option<&'environment Id<{ Kind::Machine }>> {
-        let AssetReferences { on, attached, .. } = self.references();
-        on.filter(|_| attached).map(|(_, machine)| machine)
-    }
-
-    pub fn dependency(self) -> Option<Address> { self.references().source.map(|(_, source)| source) }
+pub(crate) struct AssetReferences<'environment> {
+    address: Address,
+    origin: &'environment Origin,
+    pub(crate) credential: Option<&'environment VariableName> = None,
+    pub(crate) on: Option<(&'static str, &'environment Id<{ Kind::Machine }>)> = None,
+    pub(crate) source: Option<(&'static str, Address)> = None,
+    pub(crate) placement: Option<&'environment str> = None,
+    pub(crate) options: [Option<(&'static str, AssetOption)>; 3] = [None; 3],
+    attached: bool = false,
 }
 
 // --- [DISKS]

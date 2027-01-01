@@ -18,8 +18,6 @@ pub const JSON: &str = "JsonElement";
 
 const UNRECOGNIZED: &str = "Unrecognized";
 
-const CONTEXT_MEMBERS: [&str; 8] = ["Boolean", "Default", "Double", "Int32", "Int64", "Options", "String", "UInt64"];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -38,44 +36,6 @@ impl fmt::Display for Annotation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}{}", self.name, if self.is_nullable { "?" } else { "" }) }
 }
 
-// --- [DIALECTS]
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Dialect {
-    words: [&'static str; 4],
-    union: fn(Spelling<'_>, Head<'_>, &Union) -> csharp::Tokens,
-    derives: fn(&Reading) -> Option<&[String]>,
-    optional: fn(&Annotation, &Field) -> (Option<&'static str>, String),
-    contracts: fn(Spelling<'_>) -> Vec<Annotation>,
-}
-
-const NESTED: Dialect = Dialect {
-    words: ["abstract", "Words.Converter", "", include_str!("csharp/Words.cs")],
-    union: |spelling, head, union| spelling.converted(head, union),
-    derives: |_| Some(&[]),
-    optional: |value, _| (Some("WhenWritingNull"), format!("{}?", value.name)),
-    contracts: |spelling| spelling.every_contract(),
-};
-
-pub(crate) const UNIONS: Dialect = Dialect {
-    words: ["closed", "WordConverter<Words>", ": IWord<Words>", ""],
-    union: |spelling, head, union| spelling.classified(head, union),
-    derives: |reading| if let Reading::Tag(key) = reading { Some(slice::from_ref(key)) } else { None },
-    optional: |value, field| if is_told_apart(field) { (Some("WhenWritingDefault"), format!("Optional<{value}>")) } else { (None, format!("{}?", value.name)) },
-    contracts: |spelling| spelling.unseen_contracts(),
-};
-
-#[derive(Debug, Clone, Copy)]
-struct Head<'name> {
-    access: &'static str,
-    name: &'name str,
-    is_generic: bool,
-}
-
-impl fmt::Display for Head<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}{}", self.name, if self.is_generic { "<T>" } else { "" }) }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct Spelling<'types> {
     pub types: &'types Types,
@@ -85,7 +45,7 @@ pub struct Spelling<'types> {
 }
 
 impl<'types> Spelling<'types> {
-    pub const fn new(types: &'types Types, context: &'types str) -> Self { Self { types, context, formats: &[], dialect: NESTED } }
+    pub const fn new(types: &'types Types, context: &'types str) -> Self { Self { types, context, formats: &[], dialect: Dialect::NESTED } }
 
     // --- [ANNOTATIONS]
 
@@ -111,6 +71,16 @@ impl<'types> Spelling<'types> {
 
     // --- [CONTRACTS]
 
+    pub fn contexts(self, stated: impl IntoIterator<Item = String>) -> csharp::Tokens {
+        const CONTEXT_MEMBERS: [&str; 8] = ["Boolean", "Default", "Double", "Int32", "Int64", "Options", "String", "UInt64"];
+        let contracts = (self.dialect.contracts)(self).iter().map(Annotation::contract).chain(stated).collect::<BTreeSet<_>>();
+        let contracts = contracts.iter().map(|contract| {
+            let property = if CONTEXT_MEMBERS.contains(&contract.as_str()) { format!(", TypeInfoPropertyName = \"{contract}_\"") } else { String::new() };
+            format!("[JsonSerializable(typeof({contract}){property})]")
+        });
+        quote!($(for contract in contracts => $contract$['\r']))
+    }
+
     fn every_contract(self) -> Vec<Annotation> {
         let declared = self.types.declarations.keys().map(|name| self.named(name.clone()));
         self.types.annotations().map(|annotation| self.annotation(annotation)).chain(declared).collect()
@@ -121,15 +91,6 @@ impl<'types> Spelling<'types> {
         let read = self.types.declarations.values().filter_map(|declaration| if let Body::Record { fields, others } = &declaration.body { Some((fields, others)) } else { None });
         let read = read.flat_map(|(fields, others)| fields.iter().filter(|field| is_told_apart(field)).map(|field| &field.annotation).chain(others.typed()));
         items.chain(read).map(|annotation| self.annotation(annotation)).collect()
-    }
-
-    pub fn contexts(self, stated: impl IntoIterator<Item = String>) -> csharp::Tokens {
-        let contracts = (self.dialect.contracts)(self).iter().map(Annotation::contract).chain(stated).collect::<BTreeSet<_>>();
-        let contracts = contracts.iter().map(|contract| {
-            let property = if CONTEXT_MEMBERS.contains(&contract.as_str()) { format!(", TypeInfoPropertyName = \"{contract}_\"") } else { String::new() };
-            format!("[JsonSerializable(typeof({contract}){property})]")
-        });
-        quote!($(for contract in contracts => $contract$['\r']))
     }
 
     // --- [DECLARATIONS]
@@ -314,6 +275,44 @@ impl<'types> Spelling<'types> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Dialect {
+    words: [&'static str; 4],
+    union: fn(Spelling<'_>, Head<'_>, &Union) -> csharp::Tokens,
+    derives: fn(&Reading) -> Option<&[String]>,
+    optional: fn(&Annotation, &Field) -> (Option<&'static str>, String),
+    contracts: fn(Spelling<'_>) -> Vec<Annotation>,
+}
+
+impl Dialect {
+    pub(crate) const UNIONS: Self = Self {
+        words: ["closed", "WordConverter<Words>", ": IWord<Words>", ""],
+        union: |spelling, head, union| spelling.classified(head, union),
+        derives: |reading| if let Reading::Tag(key) = reading { Some(slice::from_ref(key)) } else { None },
+        optional: |value, field| if is_told_apart(field) { (Some("WhenWritingDefault"), format!("Optional<{value}>")) } else { (None, format!("{}?", value.name)) },
+        contracts: |spelling| spelling.unseen_contracts(),
+    };
+
+    const NESTED: Self = Self {
+        words: ["abstract", "Words.Converter", "", include_str!("csharp/Words.cs")],
+        union: |spelling, head, union| spelling.converted(head, union),
+        derives: |_| Some(&[]),
+        optional: |value, _| (Some("WhenWritingNull"), format!("{}?", value.name)),
+        contracts: |spelling| spelling.every_contract(),
+    };
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Head<'name> {
+    access: &'static str,
+    name: &'name str,
+    is_generic: bool,
+}
+
+impl fmt::Display for Head<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}{}", self.name, if self.is_generic { "<T>" } else { "" }) }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [ANNOTATIONS]
@@ -365,23 +364,6 @@ const fn is_told_apart(field: &Field) -> bool { !field.is_required && field.has_
 
 // --- [DECLARATIONS]
 
-fn converter(name: &str, reading: &csharp::Tokens, writing: &csharp::Tokens) -> csharp::Tokens {
-    let reading = quote!($JSON value = $JSON.ParseValue(ref reader);$['\r']$reading);
-    let read = block(&quote!(public override $name Read(ref Utf8JsonReader reader, System.Type type, JsonSerializerOptions options)), [reading]);
-    let write = block(&quote!(public override void Write(Utf8JsonWriter writer, $name value, JsonSerializerOptions options)), [writing.clone()]);
-    block(&quote!(internal sealed class Converter : JsonConverter<$name>), [read, write])
-}
-
-fn switch(subject: &str, arms: impl IntoIterator<Item = String>, other: &str) -> csharp::Tokens {
-    quote! {
-        $subject switch
-        {
-            $(for arm in arms => $arm,$['\r'])
-            _ => $other,
-        }
-    }
-}
-
 pub(crate) fn block(head: &csharp::Tokens, members: impl IntoIterator<Item = csharp::Tokens>) -> csharp::Tokens {
     quote! {
         $head
@@ -402,6 +384,23 @@ pub(crate) fn enumeration(access: &str, name: &str, words: &[Word]) -> csharp::T
         $access enum $name
         {
             $(for (word, member) in iter::zip(words, members) join ($['\r']) => $(described(word.description.as_deref(), format!("[JsonStringEnumMemberName({})] {member},", literal(&word.text)))))
+        }
+    }
+}
+
+fn converter(name: &str, reading: &csharp::Tokens, writing: &csharp::Tokens) -> csharp::Tokens {
+    let reading = quote!($JSON value = $JSON.ParseValue(ref reader);$['\r']$reading);
+    let read = block(&quote!(public override $name Read(ref Utf8JsonReader reader, System.Type type, JsonSerializerOptions options)), [reading]);
+    let write = block(&quote!(public override void Write(Utf8JsonWriter writer, $name value, JsonSerializerOptions options)), [writing.clone()]);
+    block(&quote!(internal sealed class Converter : JsonConverter<$name>), [read, write])
+}
+
+fn switch(subject: &str, arms: impl IntoIterator<Item = String>, other: &str) -> csharp::Tokens {
+    quote! {
+        $subject switch
+        {
+            $(for arm in arms => $arm,$['\r'])
+            _ => $other,
         }
     }
 }
@@ -464,15 +463,15 @@ pub fn identifier(name: String) -> String {
 
 pub fn literal(text: &str) -> String { format!("\"{}\"", escaped(text)) }
 
-fn escaped(text: &str) -> String {
-    let quoted = Value::from(text).to_string();
-    let content = quoted.strip_prefix('"').and_then(|content| content.strip_suffix('"')).unwrap_or_default();
-    ['\u{85}', '\u{2028}', '\u{2029}'].into_iter().fold(content.to_owned(), |content, separator| content.replace(separator, &format!("\\u{:04x}", u32::from(separator))))
-}
-
 pub fn documentation(tag: &str, text: &str) -> String {
     let text = text.split_whitespace().join(" ").replace('&', "&amp;").replace('<', "&lt;");
     let parts = iter::zip(text.split('`'), [false, true].into_iter().cycle()).filter(|(part, _)| !part.is_empty());
     let text = parts.map(|(part, is_code)| if is_code { format!("<c>{part}</c>") } else { part.to_owned() }).collect::<String>();
     format!("/// <{tag}>{text}</{}>", tag.split(' ').next().unwrap_or(tag))
+}
+
+fn escaped(text: &str) -> String {
+    let quoted = Value::from(text).to_string();
+    let content = quoted.strip_prefix('"').and_then(|content| content.strip_suffix('"')).unwrap_or_default();
+    ['\u{85}', '\u{2028}', '\u{2029}'].into_iter().fold(content.to_owned(), |content, separator| content.replace(separator, &format!("\\u{:04x}", u32::from(separator))))
 }

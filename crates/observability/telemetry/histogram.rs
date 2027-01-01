@@ -4,10 +4,6 @@ use core::{convert::identity, mem, time::Duration};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const RESOLUTION: i32 = 5;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -47,21 +43,6 @@ pub struct Histogram {
     totals: Vec<(f64, u64)>,
 }
 
-impl<'de> Deserialize<'de> for Histogram {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let Self { count, sum, spacing, totals } = Self::deserialize(deserializer)?;
-        Self::new(count, sum, spacing, totals).ok_or_else(|| D::Error::custom("the buckets of a histogram contradict each other or its count"))
-    }
-}
-
-impl Serialize for Histogram {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { Self::serialize(self, serializer) }
-}
-
-impl Default for Histogram {
-    fn default() -> Self { Self { count: 0, sum: Some(0.0), spacing: Spacing::Logarithmic, totals: Vec::new() } }
-}
-
 impl Histogram {
     pub fn new(count: u64, sum: Option<f64>, spacing: Spacing, totals: impl IntoIterator<Item = (f64, u64)>) -> Option<Self> {
         let mut totals = totals.into_iter().chain([(f64::INFINITY, count)]).collect::<Vec<_>>();
@@ -94,6 +75,8 @@ impl Histogram {
         (least == most).then_some(least)
     }
 
+    pub fn growth(&self, earlier: &Self) -> Self { self.combined(earlier, u64::checked_sub, Sub::sub).unwrap_or_else(|| self.clone()) }
+
     fn combined(&self, other: &Self, count: impl Fn(u64, u64) -> Option<u64>, sum: impl FnOnce(f64, f64) -> f64) -> Option<Self> {
         let mut bounds = iter::chain(&self.totals, &other.totals).map(|(bound, _)| *bound).collect::<Vec<_>>();
         bounds.sort_by(f64::total_cmp);
@@ -104,14 +87,7 @@ impl Histogram {
         Self::new(count(self.count, other.count)?, sum, self.spacing.min(other.spacing), totals)
     }
 
-    pub fn growth(&self, earlier: &Self) -> Self { self.combined(earlier, u64::checked_sub, Sub::sub).unwrap_or_else(|| self.clone()) }
-
     // --- [ESTIMATES]
-
-    fn bucket(&self, position: usize) -> [(f64, u64); 2] {
-        let lower = position.checked_sub(1).and_then(|prior| self.totals.get(prior)).copied().unwrap_or((f64::NEG_INFINITY, 0));
-        [lower, self.totals.get(position).copied().unwrap_or((f64::INFINITY, self.count))]
-    }
 
     #[expect(clippy::cast_precision_loss, reason = "A rank inside a bucket is an estimate")]
     pub fn quantile(&self, share: f64) -> Option<Estimate> {
@@ -138,40 +114,12 @@ impl Histogram {
             Estimate { value, low: Some(low), high: Some(high) }
         })
     }
-}
 
-impl Add for Histogram {
-    type Output = Self;
-
-    fn add(self, other: Self) -> Self { self.combined(&other, |own, others| Some(own.saturating_add(others)), Add::add).unwrap_or(self) }
-}
-
-impl Sum for Histogram {
-    fn sum<I: Iterator<Item = Self>>(histograms: I) -> Self { histograms.reduce(Add::add).unwrap_or_default() }
-}
-
-impl FromIterator<Duration> for Histogram {
-    #[expect(clippy::cast_possible_truncation, reason = "A logarithm of a duration lies far inside the range, and that of zero saturates")]
-    fn from_iter<I: IntoIterator<Item = Duration>>(durations: I) -> Self {
-        let seconds = durations.into_iter().map(|duration| duration.as_secs_f64()).collect::<Vec<_>>();
-        let buckets = seconds.iter().flat_map(|value| {
-            let index = ((value.log2() * f64::from(RESOLUTION).exp2()).ceil() as i64).saturating_sub(1);
-            [(boundary(index, RESOLUTION), 0), (boundary(index + 1, RESOLUTION), 1)]
-        });
-        Self { count: seconds.len() as u64, sum: Some(seconds.iter().sum()), spacing: Spacing::Logarithmic, totals: cumulative(buckets) }
+    fn bucket(&self, position: usize) -> [(f64, u64); 2] {
+        let lower = position.checked_sub(1).and_then(|prior| self.totals.get(prior)).copied().unwrap_or((f64::NEG_INFINITY, 0));
+        [lower, self.totals.get(position).copied().unwrap_or((f64::INFINITY, self.count))]
     }
 }
-
-impl FromIterator<(Duration, u64)> for Histogram {
-    fn from_iter<I: IntoIterator<Item = (Duration, u64)>>(buckets: I) -> Self {
-        let mut totals = cumulative(buckets.into_iter().map(|(bound, count)| (if bound == Duration::MAX { f64::INFINITY } else { bound.as_secs_f64() }, count)));
-        let count = totals.last().map_or(0, |(_, total)| *total);
-        totals.pop_if(|(bound, _)| bound.is_infinite());
-        Self { count, sum: None, spacing: Spacing::Linear, totals }
-    }
-}
-
-// --- [POINTS]
 
 #[cfg(feature = "signals")]
 impl Histogram {
@@ -203,6 +151,53 @@ impl Histogram {
             }
             histogram
         })
+    }
+}
+
+impl Default for Histogram {
+    fn default() -> Self { Self { count: 0, sum: Some(0.0), spacing: Spacing::Logarithmic, totals: Vec::new() } }
+}
+
+impl Add for Histogram {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self { self.combined(&other, |own, others| Some(own.saturating_add(others)), Add::add).unwrap_or(self) }
+}
+
+impl Sum for Histogram {
+    fn sum<I: Iterator<Item = Self>>(histograms: I) -> Self { histograms.reduce(Add::add).unwrap_or_default() }
+}
+
+impl FromIterator<Duration> for Histogram {
+    #[expect(clippy::cast_possible_truncation, reason = "A logarithm of a duration lies far inside the range, and that of zero saturates")]
+    fn from_iter<I: IntoIterator<Item = Duration>>(durations: I) -> Self {
+        const RESOLUTION: i32 = 5;
+        let seconds = durations.into_iter().map(|duration| duration.as_secs_f64()).collect::<Vec<_>>();
+        let buckets = seconds.iter().flat_map(|value| {
+            let index = ((value.log2() * f64::from(RESOLUTION).exp2()).ceil() as i64).saturating_sub(1);
+            [(boundary(index, RESOLUTION), 0), (boundary(index + 1, RESOLUTION), 1)]
+        });
+        Self { count: seconds.len() as u64, sum: Some(seconds.iter().sum()), spacing: Spacing::Logarithmic, totals: cumulative(buckets) }
+    }
+}
+
+impl FromIterator<(Duration, u64)> for Histogram {
+    fn from_iter<I: IntoIterator<Item = (Duration, u64)>>(buckets: I) -> Self {
+        let mut totals = cumulative(buckets.into_iter().map(|(bound, count)| (if bound == Duration::MAX { f64::INFINITY } else { bound.as_secs_f64() }, count)));
+        let count = totals.last().map_or(0, |(_, total)| *total);
+        totals.pop_if(|(bound, _)| bound.is_infinite());
+        Self { count, sum: None, spacing: Spacing::Linear, totals }
+    }
+}
+
+impl Serialize for Histogram {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { Self::serialize(self, serializer) }
+}
+
+impl<'de> Deserialize<'de> for Histogram {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Self { count, sum, spacing, totals } = Self::deserialize(deserializer)?;
+        Self::new(count, sum, spacing, totals).ok_or_else(|| D::Error::custom("the buckets of a histogram contradict each other or its count"))
     }
 }
 

@@ -59,17 +59,17 @@ impl<'spec> DatabaseSpec<'spec> {
         }
     }
 
-    const fn owned(&self) -> Option<&Contents<'spec>> {
-        match &self.acquisition {
-            Acquisition::Create(contents) | Acquisition::Adopt(contents) => Some(contents),
-            Acquisition::Contents(_) | Acquisition::Read | Acquisition::Retain { .. } => None,
-        }
-    }
-
     pub(crate) const fn app(&self) -> Option<&'spec RoleNames> {
         match self.acquisition {
             Acquisition::Create(_) | Acquisition::Adopt(_) | Acquisition::Read | Acquisition::Retain { .. } => Some(self.roles),
             Acquisition::Contents(_) => None,
+        }
+    }
+
+    const fn owned(&self) -> Option<&Contents<'spec>> {
+        match &self.acquisition {
+            Acquisition::Create(contents) | Acquisition::Adopt(contents) => Some(contents),
+            Acquisition::Contents(_) | Acquisition::Read | Acquisition::Retain { .. } => None,
         }
     }
 }
@@ -168,9 +168,7 @@ impl<'spec> Tenancy<'spec> {
     }
 
     fn users(&self, role: &str) -> BTreeSet<&'spec str> { self.roles.get(role).cloned().unwrap_or_default() }
-
     fn settles(&self, database: &str) -> bool { self.databases.get(database).is_none_or(|tenants| tenants.is_settled) }
-
     fn manager(&self, database: &str) -> Option<&'spec DatabaseSpec<'spec>> { self.databases.get(database)?.manager }
 }
 

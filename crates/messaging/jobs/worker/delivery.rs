@@ -20,21 +20,9 @@ use crate::schedule::PositiveDuration;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DELIVERIES]
-
 #[derive(Debug)]
 #[must_use = "a delivery dropped without an outcome ends its attempt"]
 pub struct Delivery<'lease>(Steps, PhantomData<&'lease ()>);
-
-impl Deref for Delivery<'_> {
-    type Target = Steps;
-
-    fn deref(&self) -> &Steps { &self.0 }
-}
-
-impl DerefMut for Delivery<'_> {
-    fn deref_mut(&mut self) -> &mut Steps { &mut self.0 }
-}
 
 impl Delivery<'_> {
     pub(super) fn new(envelope: Envelope, revocation: watch::Receiver<Option<Revocation>>, link: Arc<Link>) -> Self {
@@ -42,9 +30,10 @@ impl Delivery<'_> {
         Self(Steps { guard: Arc::new(guard), within: None, .. }, PhantomData)
     }
 
-    // --- [HANDLER]
-
     pub async fn handle<R: IntoOutcome>(self, process: impl AsyncFnOnce(Delivery<'_>) -> R) -> Result<(), JobsError> { self.run(process).await.await }
+    pub fn complete(self, outcome: Outcome) -> impl Future<Output = Result<(), JobsError>> + Send { self.0.guard.complete(outcome) }
+    pub async fn sleep(self, duration: Duration) -> Result<Self, JobsError> { self.suspend(Operation::Sleep { duration }).await.map(|(resumed, IgnoredAny)| resumed) }
+    pub async fn wait(self, name: &str, timeout: PositiveDuration) -> Result<(Self, SignalResult), JobsError> { self.suspend(Operation::Wait { name: name.to_owned(), timeout: timeout.get() }).await }
 
     pub(super) async fn run<R: IntoOutcome>(self, process: impl AsyncFnOnce(Delivery<'_>) -> R) -> impl Future<Output = Result<(), JobsError>> + Send {
         let guard = Arc::clone(&self.0.guard);
@@ -77,20 +66,22 @@ impl Delivery<'_> {
         guard.complete(outcome)
     }
 
-    pub fn complete(self, outcome: Outcome) -> impl Future<Output = Result<(), JobsError>> + Send { self.0.guard.complete(outcome) }
-
-    // --- [SUSPENSION]
-
-    pub async fn sleep(self, duration: Duration) -> Result<Self, JobsError> { self.suspend(Operation::Sleep { duration }).await.map(|(resumed, IgnoredAny)| resumed) }
-
-    pub async fn wait(self, name: &str, timeout: PositiveDuration) -> Result<(Self, SignalResult), JobsError> { self.suspend(Operation::Wait { name: name.to_owned(), timeout: timeout.get() }).await }
-
     async fn suspend<R: DeserializeOwned>(mut self, operation: Operation) -> Result<(Self, R), JobsError> {
         let call = self.0.call();
         let read = call.ask(Action::Open { within: None, branch: String::new(), operation }).await.and_then(|answer| call.read(answer));
         let result = call.end(read.map_err(StepError::<JobsError>::Worker))?;
         Ok((self, result))
     }
+}
+
+impl Deref for Delivery<'_> {
+    type Target = Steps;
+
+    fn deref(&self) -> &Steps { &self.0 }
+}
+
+impl DerefMut for Delivery<'_> {
+    fn deref_mut(&mut self) -> &mut Steps { &mut self.0 }
 }
 
 // --- [STEPS]
@@ -157,6 +148,19 @@ impl Steps {
         recorded.await
     }
 
+    pub async fn join<A, B>(&mut self, first: impl AsyncFnOnce(&mut Self) -> A, second: impl AsyncFnOnce(&mut Self) -> B) -> (A, B) {
+        let [mut left, mut right] = [self.branch(), self.branch()];
+        future::join(first(&mut left), second(&mut right)).await
+    }
+
+    pub async fn join_all<T>(&mut self, branches: impl IntoIterator<Item = impl AsyncFnOnce(&mut Self) -> T>) -> Vec<T> {
+        let running = branches.into_iter().map(|branch| {
+            let mut steps = self.branch();
+            async move { branch(&mut steps).await }
+        });
+        future::join_all(running).await
+    }
+
     pub(crate) async fn perform<R: DeserializeOwned, E>(
         &mut self,
         operation: Operation,
@@ -179,28 +183,11 @@ impl Steps {
         OpenCall { steps: self, request, failure: Some(Failure::default()) }
     }
 
-    // --- [BRANCHES]
-
-    pub async fn join<A, B>(&mut self, first: impl AsyncFnOnce(&mut Self) -> A, second: impl AsyncFnOnce(&mut Self) -> B) -> (A, B) {
-        let [mut left, mut right] = [self.branch(), self.branch()];
-        future::join(first(&mut left), second(&mut right)).await
-    }
-
-    pub async fn join_all<T>(&mut self, branches: impl IntoIterator<Item = impl AsyncFnOnce(&mut Self) -> T>) -> Vec<T> {
-        let running = branches.into_iter().map(|branch| {
-            let mut steps = self.branch();
-            async move { branch(&mut steps).await }
-        });
-        future::join_all(running).await
-    }
-
     fn branch(&mut self) -> Self {
         self.branches += 1;
         Self { guard: Arc::clone(&self.guard), within: self.within, branch: format!("{}{}/", self.branch, self.branches), .. }
     }
 }
-
-// --- [CANCELLATION]
 
 #[derive(Debug, Clone)]
 pub struct Cancellation(watch::Receiver<Option<Revocation>>);
@@ -232,6 +219,14 @@ impl LeaseGuard {
         self.revocation.clone()
     }
 
+    pub(crate) fn ask(&self, request: u32, action: Action) -> impl Future<Output = Result<Answer, JobsError>> + Send + use<> {
+        let (reply, answer) = oneshot::channel();
+        self.tell(Call::Ask { request, action, reply });
+        self.answer(answer)
+    }
+
+    pub(crate) fn end(&self, request: u32, failure: Option<Failure>) { self.tell(Call::End { request, failure }); }
+
     async fn over(&self) -> CancellationReason {
         let ends = |told: Revocation| told.is_final || told.reason != CancellationReason::Shutdown && !self.is_observed.load(Ordering::Relaxed);
         Revocation::reached(self.revocation.clone(), ends).await
@@ -245,16 +240,6 @@ impl LeaseGuard {
         });
         completing.clone()
     }
-
-    // --- [CALLS]
-
-    pub(crate) fn ask(&self, request: u32, action: Action) -> impl Future<Output = Result<Answer, JobsError>> + Send + use<> {
-        let (reply, answer) = oneshot::channel();
-        self.tell(Call::Ask { request, action, reply });
-        self.answer(answer)
-    }
-
-    pub(crate) fn end(&self, request: u32, failure: Option<Failure>) { self.tell(Call::End { request, failure }); }
 
     fn tell(&self, call: Call) { self.link.tell(self.envelope.lease.delivery, call); }
 
@@ -286,21 +271,19 @@ pub(crate) struct OpenCall<'steps> {
 
 impl OpenCall<'_> {
     pub(crate) fn guard(&self) -> &LeaseGuard { &self.steps.guard }
-
     pub(crate) fn ask(&self, action: Action) -> impl Future<Output = Result<Answer, JobsError>> + Send + use<> { self.guard().ask(self.request, action) }
-
     pub(crate) fn steps(&self) -> Steps { Steps { guard: Arc::clone(&self.steps.guard), within: Some(self.request), .. } }
+
+    pub(crate) fn end<T, E>(mut self, result: Result<T, StepError<E>>) -> Result<T, StepError<E>> {
+        self.failure = result.as_ref().err().map(Failure::from);
+        result
+    }
 
     fn read<R: DeserializeOwned>(&self, answer: Answer) -> Result<R, JobsError> {
         match answer {
             Answer::Recorded(result) => Ok(serde_path_to_error::deserialize(result.as_ref())?),
             Answer::Opened(_) => Err(JobsError::InvalidStep { request: self.request }),
         }
-    }
-
-    pub(crate) fn end<T, E>(mut self, result: Result<T, StepError<E>>) -> Result<T, StepError<E>> {
-        self.failure = result.as_ref().err().map(Failure::from);
-        result
     }
 }
 

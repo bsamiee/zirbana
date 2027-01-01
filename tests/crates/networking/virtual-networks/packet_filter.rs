@@ -14,10 +14,6 @@ use zirbana_virtual_networks::resources::{Firewall, IngressRule, InternetAccess,
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const SOURCES: [IpNet; 5] = [range([0, 0, 0, 0], 0), range([10, 0, 0, 0], 8), range([10, 0, 0, 0], 9), range([10, 128, 0, 0], 9), range([10, 1, 0, 0], 16)];
-
-const CALLERS: [IpNet; 4] = [range([9, 9, 9, 9], 32), range([10, 0, 0, 1], 32), range([10, 1, 0, 1], 32), range([10, 200, 0, 1], 32)];
-
 const LAST_PORT: u16 = 9;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -33,6 +29,7 @@ fn protocols() -> impl Strategy<Value = Protocol> {
 }
 
 fn native_rules() -> impl Strategy<Value = NativeRule> {
+    const SOURCES: [IpNet; 5] = [range([0, 0, 0, 0], 0), range([10, 0, 0, 0], 8), range([10, 0, 0, 0], 9), range([10, 128, 0, 0], 9), range([10, 1, 0, 0], 16)];
     let traffic = (protocols(), select(SOURCES.to_vec())).prop_map(|(protocol, source)| Some(BTreeSet::from([IngressRule { protocol, source }])));
     (select(vec![Verdict::Allow, Verdict::Deny, Verdict::Next]), traffic).prop_map(|(verdict, traffic)| NativeRule { verdict, traffic, text: String::new(), .. })
 }
@@ -94,6 +91,7 @@ fn a_network_admits_what_every_part_of_it_admits() -> Result<(), Box<dyn Error>>
 
 #[property_test]
 fn traffic_goes_as_the_first_rule_decides_that_meets_it(#[strategy = vec(vec(native_rules(), 0..5), 1..4)] lists: Vec<Vec<NativeRule>>) {
+    const CALLERS: [IpNet; 4] = [range([9, 9, 9, 9], 32), range([10, 0, 0, 1], 32), range([10, 1, 0, 1], 32), range([10, 200, 0, 1], 32)];
     let evaluated = NativeRule::evaluated(lists.clone()).collect::<Vec<_>>();
     let packets = (0..=LAST_PORT).map(|port| Protocol::Tcp(port.into())).chain([Protocol::Icmp]).flat_map(|protocol| CALLERS.map(|source| IngressRule { protocol, source }));
     for packet in packets {

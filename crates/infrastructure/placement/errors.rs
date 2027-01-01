@@ -39,11 +39,12 @@ pub enum PlanError {
     Solver(#[from] microlp::Error),
 }
 
-impl From<InvalidValue> for PlanError {
-    fn from(value: InvalidValue) -> Self { Self::Refused(NEVec::new(value.into())) }
-}
-
 impl PlanError {
+    pub fn unissued(producer: Address, value: IssuedValue) -> Self { Self::Unissued { producer, values: BTreeSet::from([value]) } }
+    pub fn unrecorded(instance: &Name) -> Self { Self::unconnected(Segment::Instance(instance.clone()).into(), UnconnectedReason::Unrecorded) }
+
+    pub(crate) fn unconnected(subject: Subject, reason: UnconnectedReason) -> Self { Self::Unconnected { subject: Box::new(subject), reason } }
+
     pub const fn kind(&self) -> ErrorKind {
         match self {
             Self::Refused(_) | Self::Unbound { .. } | Self::Unconnected { .. } | Self::Conflicts(_) => ErrorKind::InvalidInput,
@@ -52,12 +53,10 @@ impl PlanError {
             Self::Solver(_) => ErrorKind::Other,
         }
     }
+}
 
-    pub(crate) fn unconnected(subject: Subject, reason: UnconnectedReason) -> Self { Self::Unconnected { subject: Box::new(subject), reason } }
-
-    pub fn unissued(producer: Address, value: IssuedValue) -> Self { Self::Unissued { producer, values: BTreeSet::from([value]) } }
-
-    pub fn unrecorded(instance: &Name) -> Self { Self::unconnected(Segment::Instance(instance.clone()).into(), UnconnectedReason::Unrecorded) }
+impl From<InvalidValue> for PlanError {
+    fn from(value: InvalidValue) -> Self { Self::Refused(NEVec::new(value.into())) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema, zirbana::Rewrite)]

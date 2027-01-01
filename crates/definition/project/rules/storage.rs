@@ -45,6 +45,8 @@ impl<'document> View<'document> {
         self.undeclared(processes.flat_map(|program| program.mounts()))
     }
 
+    pub(super) fn is_copied(&self) -> bool { self.apps().flat_map(App::copied).next().is_some() }
+
     fn undeclared(&self, mounts: impl Iterator<Item = (Site, &'document Id<{ Kind::Volume }>)>) -> impl Iterator<Item = Refusal> {
         mounts.filter_map(move |(at, volume)| Some(at.refuse(self.usable::<Volume>(volume).err()?)))
     }
@@ -182,8 +184,4 @@ impl Backups {
         ]);
         faults.chain(nested).chain(shared).chain(branches.as_ref().map_or_default(|offering| offering.check(&at.key("branches")))).collect()
     }
-}
-
-impl View<'_> {
-    pub(super) fn is_copied(&self) -> bool { self.apps().flat_map(App::copied).next().is_some() }
 }

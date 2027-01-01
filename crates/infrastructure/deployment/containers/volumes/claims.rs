@@ -19,10 +19,6 @@ use crate::operator::{Claimed, Operator};
 use crate::state::volumes::{Place, StoredVolume, Volumes};
 use crate::state::{Claim, Snapshot};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PATIENCE: Duration = Duration::from_mins(5);
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -33,9 +29,21 @@ pub(crate) struct ClaimedVolume {
     namespace: Namespace,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+impl ClaimedVolume {
+    const PATIENCE: Duration = Duration::from_mins(5);
 
-// --- [CLAIMS]
+    pub(crate) async fn opened<T>(&self, work: impl AsyncFnOnce(&OpenClaim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let ImageDigest { reference, digest } = file_tools();
+        let tools = Program { image: PinnedImage::new(reference, digest.clone()), .. };
+        let files = self.namespace.open_claim(&self.claim, &self.uid, &tools, Instant::now() + Self::PATIENCE).await?;
+        DeploymentError::cleaned(work(&files).await, files.close(Instant::now() + Self::PATIENCE).await.map_err(DeploymentError::from))
+    }
+
+    pub(crate) async fn exchange(&self, name: &Folder) -> Result<(), DeploymentError> { self.opened(async |files| Ok(files.exchange(name, Instant::now() + Self::PATIENCE).await?)).await }
+    pub(crate) async fn discard(&self, name: &Folder) -> Result<bool, DeploymentError> { self.opened(async |files| Ok(files.discard(name).await?)).await }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn requested<M>(volume: &Volume<M>) -> Result<claims::Storage, DeploymentError> {
     let refuse = |reason: String| Err(refused(&(&volume.id).into(), reason));
@@ -76,25 +84,10 @@ impl Claimed<'_> {
     }
 }
 
-// --- [FILES]
-
 impl Operator<'_> {
     pub(crate) async fn claimed_volume(&self, state: &Snapshot, id: &Id<{ Kind::Volume }>, claim: Option<&Claim>) -> Result<Option<ClaimedVolume>, DeploymentError> {
         let Some((stored, (cluster, uid))) = state.volumes.declared(id).and_then(|stored| Some((stored, stored.claim()?))) else { return Ok(None) };
         let namespace = self.namespace_behind(claim, cluster, state).await?;
         Ok(Some(ClaimedVolume { cluster: cluster.clone(), uid: uid.to_owned(), claim: stored.volume.clone(), namespace }))
     }
-}
-
-impl ClaimedVolume {
-    pub(crate) async fn opened<T>(&self, work: impl AsyncFnOnce(&OpenClaim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let ImageDigest { reference, digest } = file_tools();
-        let tools = Program { image: PinnedImage::new(reference, digest.clone()), .. };
-        let files = self.namespace.open_claim(&self.claim, &self.uid, &tools, Instant::now() + PATIENCE).await?;
-        DeploymentError::cleaned(work(&files).await, files.close(Instant::now() + PATIENCE).await.map_err(DeploymentError::from))
-    }
-
-    pub(crate) async fn exchange(&self, name: &Folder) -> Result<(), DeploymentError> { self.opened(async |files| Ok(files.exchange(name, Instant::now() + PATIENCE).await?)).await }
-
-    pub(crate) async fn discard(&self, name: &Folder) -> Result<bool, DeploymentError> { self.opened(async |files| Ok(files.discard(name).await?)).await }
 }

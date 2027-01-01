@@ -25,25 +25,9 @@ use zirbana_ssh::{Client, ClientConfig, host_keys::HostKeys};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const OLDER: Version = Version { major: 1, minor: 36, patch: 8, revision: 1 };
-
 pub const NEWER: Version = Version { major: 1, minor: 37, patch: 4, revision: 1 };
 
-const DOWNLOADS: &str = "file:///srv/releases";
-
 pub const MODULES: &str = r#"for module in br_netfilter wireguard; do test -d "/sys/module/$module" || ip link show "$module" 2>/dev/null || :; done"#;
-
-const RELEASES: &str = r#"
-images=/var/lib/rancher/k3s/agent/images
-mkdir -p "$images"
-touch "$images/.cache.json"
-for release; do
-    folder=/srv/releases/$release
-    mkdir -p "$folder"
-    cd "$folder"
-    ln -sf "$(find "/srv/clusters/$release" -name 'k3s*' ! -name '*images*')" .
-    ln -sf "/srv/clusters/$release/"*images* "$images/$release.tar.zst"
-    sha256sum k3s* >"sha256sum-$(dpkg --print-architecture).txt"
-done"#;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -81,6 +65,23 @@ impl Hosts {
         self.add([name]).await
     }
 
+    pub fn provide_releases(&self, name: &str) -> io::Result<()> {
+        const RELEASES: &str = r#"
+images=/var/lib/rancher/k3s/agent/images
+mkdir -p "$images"
+touch "$images/.cache.json"
+for release; do
+    folder=/srv/releases/$release
+    mkdir -p "$folder"
+    cd "$folder"
+    ln -sf "$(find "/srv/clusters/$release" -name 'k3s*' ! -name '*images*')" .
+    ln -sf "/srv/clusters/$release/"*images* "$images/$release.tar.zst"
+    sha256sum k3s* >"sha256sum-$(dpkg --print-architecture).txt"
+done"#;
+        let releases = self.releases.iter().map(ToString::to_string).collect::<Vec<_>>();
+        self.system(name)?.exec(&["bash", "-ec", RELEASES, "bash"].into_iter().chain(releases.iter().map(String::as_str)).collect::<Vec<_>>(), "").map(drop)
+    }
+
     async fn connect(&self, system: &SystemContainer) -> Result<Machine, Box<dyn Error + Send + Sync>> {
         let host_key = system.exec(&["cut", "-d ", "-f1,2", "/etc/ssh/ssh_host_ed25519_key.pub"], "")?;
         let trust = HostKeys { keys: vec![public_key(&host_key)?], .. };
@@ -88,17 +89,10 @@ impl Hosts {
         Ok(Client::open(ClientConfig { host: system.address.to_string().into(), user: "root".into(), auth: self.login.clone().into(), trust, timeout, keepalive, .. }).await?.into())
     }
 
-    pub fn provide_releases(&self, name: &str) -> io::Result<()> {
-        let releases = self.releases.iter().map(ToString::to_string).collect::<Vec<_>>();
-        self.system(name)?.exec(&["bash", "-ec", RELEASES, "bash"].into_iter().chain(releases.iter().map(String::as_str)).collect::<Vec<_>>(), "").map(drop)
-    }
-
     // --- [ACCESS]
 
     pub fn system(&self, name: &str) -> io::Result<&SystemContainer> { self.systems.get(&NodeName::from(name)).ok_or_else(|| io::Error::other(format!("no host `{name}`"))) }
-
     pub fn machine(&self, name: &str) -> io::Result<&Machine> { self.machines.get(&NodeName::from(name)).ok_or_else(|| io::Error::other(format!("no host `{name}`"))) }
-
     pub fn sh(&self, name: &str, script: &str) -> io::Result<String> { self.system(name)?.exec(&["bash", "-ec", script], "") }
 
     pub fn busybox(&self, name: &str) -> Result<PinnedImage, Box<dyn Error + Send + Sync>> {
@@ -119,6 +113,7 @@ impl Hosts {
     }
 
     fn topology_without(&self, components: &[&str], servers: &[&str], version: Version, snapshots: Option<&ObjectStorage>) -> Result<Topology, Box<dyn Error + Send + Sync>> {
+        const DOWNLOADS: &str = "file:///srv/releases";
         let nodes = servers.iter().map(|&name| Ok(Node { name: name.into(), addresses: nev![self.system(name)?.address.into()], .. })).collect::<io::Result<Vec<_>>>()?;
         let settings = [("disable".to_owned(), json!(components)), ("kube-controller-manager-arg".to_owned(), json!(["node-monitor-grace-period=15s", "node-monitor-period=2s"]))];
         let cluster = Cluster { pods: nev!["10.42.0.0/16".parse()?], services: nev!["10.43.0.0/16".parse()?], snapshots: snapshots.cloned(), settings: settings.into(), .. };

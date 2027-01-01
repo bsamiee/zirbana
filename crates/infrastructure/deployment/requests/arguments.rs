@@ -52,58 +52,6 @@ impl<Name: FromStr<Err: Display>, Value: FromStr<Err: Display>> FromStr for Assi
     }
 }
 
-// --- [CHOICES]
-
-macro_rules! choice {
-    ($choice:ident { $($case:ident { $($(#[$($rule:tt)+])* $argument:ident: $type:ty),* $(,)? } => $value:expr),+ $(,)? }) => {
-        const _: () = {
-            $(
-                #[derive(clap::Args)]
-                #[group(skip)]
-                struct $case { $($(#[$($rule)+])* $argument: $type,)* }
-            )+
-
-            const CASES: &[&str] = &[$(concat!(stringify!($choice), ".", stringify!($case))),+];
-
-            impl clap::Args for $choice {
-                fn augment_args(command: clap::Command) -> clap::Command {
-                    $crate::requests::exclusive(command, CASES, &[$(<$case as clap::Args>::augment_args_for_update),+])
-                }
-
-                fn augment_args_for_update(command: clap::Command) -> clap::Command { Self::augment_args(command) }
-            }
-
-            impl clap::FromArgMatches for $choice {
-                fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
-                    let cases: [fn(&clap::ArgMatches) -> Result<Self, clap::Error>; _] = [$(|matches| {
-                        let $case { $($argument),* } = clap::FromArgMatches::from_arg_matches(matches)?;
-                        $(_ = &$argument;)*
-                        Ok($value)
-                    }),+];
-                    let [.., last] = cases;
-                    core::iter::zip(CASES, cases).find(|(case, _)| matches.contains_id(case)).map_or(last, |(_, stated)| stated)(matches)
-                }
-
-                fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> { Self::from_arg_matches(matches).map(|chosen| *self = chosen) }
-            }
-        };
-    };
-}
-
-pub(crate) use choice;
-
-pub(crate) fn exclusive(command: clap::Command, cases: &'static [&'static str], words: &[fn(clap::Command) -> clap::Command]) -> clap::Command {
-    iter::zip(cases, words).fold(command, |command, (case, words)| {
-        let own = words(clap::Command::default());
-        let group = ArgGroup::new(case).args(own.get_arguments().map(clap::Arg::get_id)).multiple(true);
-        words(command).group(group.conflicts_with_all(cases.iter().filter(|other| *other != case)))
-    })
-}
-
-impl From<DeploymentError> for clap::Error {
-    fn from(refused: DeploymentError) -> Self { Self::raw(ErrorKind::ValueValidation, format_args!("{refused}\n")) }
-}
-
 // --- [CALLS]
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -175,11 +123,49 @@ pub struct Call<Input> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn decode<T: DeserializeOwned>(value: &impl Serialize) -> Result<T, DeploymentError> {
-    decoding::read(&serde_json::to_vec(value)?).map_err(|source| DeploymentError::reported(FailureClass::Refused, source).during("decode the operation arguments"))
+macro_rules! choice {
+    ($choice:ident { $($case:ident { $($(#[$($rule:tt)+])* $argument:ident: $type:ty),* $(,)? } => $value:expr),+ $(,)? }) => {
+        const _: () = {
+            $(
+                #[derive(clap::Args)]
+                #[group(skip)]
+                struct $case { $($(#[$($rule)+])* $argument: $type,)* }
+            )+
+
+            const CASES: &[&str] = &[$(concat!(stringify!($choice), ".", stringify!($case))),+];
+
+            impl clap::Args for $choice {
+                fn augment_args(command: clap::Command) -> clap::Command {
+                    $crate::requests::exclusive(command, CASES, &[$(<$case as clap::Args>::augment_args_for_update),+])
+                }
+
+                fn augment_args_for_update(command: clap::Command) -> clap::Command { Self::augment_args(command) }
+            }
+
+            impl clap::FromArgMatches for $choice {
+                fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+                    let cases: [fn(&clap::ArgMatches) -> Result<Self, clap::Error>; _] = [$(|matches| {
+                        let $case { $($argument),* } = clap::FromArgMatches::from_arg_matches(matches)?;
+                        $(_ = &$argument;)*
+                        Ok($value)
+                    }),+];
+                    let [.., last] = cases;
+                    core::iter::zip(CASES, cases).find(|(case, _)| matches.contains_id(case)).map_or(last, |(_, stated)| stated)(matches)
+                }
+
+                fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> { Self::from_arg_matches(matches).map(|chosen| *self = chosen) }
+            }
+        };
+    };
 }
 
-// --- [DESCRIPTIONS]
+pub(crate) fn exclusive(command: clap::Command, cases: &'static [&'static str], words: &[fn(clap::Command) -> clap::Command]) -> clap::Command {
+    iter::zip(cases, words).fold(command, |command, (case, words)| {
+        let own = words(clap::Command::default());
+        let group = ArgGroup::new(case).args(own.get_arguments().map(clap::Arg::get_id)).multiple(true);
+        words(command).group(group.conflicts_with_all(cases.iter().filter(|other| *other != case)))
+    })
+}
 
 pub(crate) fn describe<Input: clap::Args>(schema: &mut Schema) {
     let command = Input::augment_args(clap::Command::default());
@@ -195,6 +181,10 @@ pub(crate) fn describe<Input: clap::Args>(schema: &mut Schema) {
     let optional = optional.collect::<BTreeSet<_>>();
     let required = schema.get_mut("required").and_then(Value::as_array_mut);
     required.into_iter().for_each(|required| required.retain(|name| name.as_str().is_none_or(|name| !optional.contains(name))));
+}
+
+fn decode<T: DeserializeOwned>(value: &impl Serialize) -> Result<T, DeploymentError> {
+    decoding::read(&serde_json::to_vec(value)?).map_err(|source| DeploymentError::reported(FailureClass::Refused, source).during("decode the operation arguments"))
 }
 
 fn alternatives(command: &clap::Command, property: &Map<String, Value>) -> Option<String> {
@@ -213,3 +203,11 @@ fn default_value(argument: &clap::Arg) -> Option<Value> {
         _ => None,
     }
 }
+
+impl From<DeploymentError> for clap::Error {
+    fn from(refused: DeploymentError) -> Self { Self::raw(ErrorKind::ValueValidation, format_args!("{refused}\n")) }
+}
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub(crate) use choice;

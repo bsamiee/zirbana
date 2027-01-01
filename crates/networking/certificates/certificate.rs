@@ -20,8 +20,6 @@ use crate::names::SubjectName;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [KEYS]
-
 #[derive(Debug, Clone, DeserializeFromStr)]
 pub struct PrivateKey(SecretString);
 
@@ -29,7 +27,6 @@ impl PrivateKey {
     pub fn generate() -> Result<Self, CertificateError> { Self::generate_for(&PKCS_ECDSA_P384_SHA384) }
 
     pub(crate) fn generate_for(algorithm: &'static SignatureAlgorithm) -> Result<Self, CertificateError> { Ok(Self(KeyPair::generate_for(algorithm)?.serialize_pem().into())) }
-
     pub(crate) fn pair(&self) -> Result<KeyPair, CertificateError> { Ok(KeyPair::from_pem(self.expose_secret())?) }
 }
 
@@ -69,8 +66,6 @@ pub struct ExternalAccountKey {
     pub key: SecretString,
 }
 
-// --- [CERTIFICATES]
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Certificate {
     pub mut(self) chain: String,
@@ -82,7 +77,6 @@ pub struct Certificate {
 
 impl Certificate {
     pub fn answers_for(&self, name: &SubjectName) -> bool { self.names.iter().any(|own| own.covers(name)) }
-
     pub fn fingerprint(&self) -> String { hex::encode(Sha256::digest(&self.leaf)) }
 
     pub fn renew_at(&self) -> Timestamp {
@@ -125,8 +119,6 @@ impl Serialize for Certificate {
 impl<'de> Deserialize<'de> for Certificate {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> { SecretString::deserialize(deserializer)?.expose_secret().parse().map_err(de::Error::custom) }
 }
-
-// --- [FAILURES]
 
 #[derive(Debug, thiserror::Error)]
 pub enum CertificateError {

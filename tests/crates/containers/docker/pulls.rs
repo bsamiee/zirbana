@@ -19,10 +19,9 @@ use crate::client::daemon;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const LIMITED: &str =
-    "failed to resolve reference \"docker.io/library/web\": unexpected status from HEAD request to https://registry-1.docker.io/v2/library/web/manifests/latest: 429 Too Many Requests";
-
 fn web() -> String { format!("ghcr.io/acme/web@sha256:{}", "0".repeat(64)) }
+fn lines(reports: impl IntoIterator<Item = Value>) -> String { reports.into_iter().format_with("", |report, write| write(&format_args!("{report}\r\n"))).to_string() }
+fn refused(message: &str) -> Value { json!({ "errorDetail": { "message": message }, "error": message }) }
 
 fn registry(answer: impl Fn(usize, &str) -> String + Clone + Send + Sync + 'static, needed: usize) -> Router {
     let pulls = Arc::new(AtomicUsize::new(0));
@@ -36,14 +35,12 @@ fn registry(answer: impl Fn(usize, &str) -> String + Clone + Send + Sync + 'stat
     Router::new().route("/{version}/images/{name}/json", get(inspect)).route("/{version}/images/create", post(create))
 }
 
-fn lines(reports: impl IntoIterator<Item = Value>) -> String { reports.into_iter().format_with("", |report, write| write(&format_args!("{report}\r\n"))).to_string() }
-
-fn refused(message: &str) -> Value { json!({ "errorDetail": { "message": message }, "error": message }) }
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
 async fn a_pull_outlasts_a_rate_limit_that_ends_within_a_minute() -> Result<(), Box<dyn Error>> {
+    const LIMITED: &str =
+        "failed to resolve reference \"docker.io/library/web\": unexpected status from HEAD request to https://registry-1.docker.io/v2/library/web/manifests/latest: 429 Too Many Requests";
     const REFUSALS: usize = 5;
     let answer = |pull, _: &str| lines((pull < REFUSALS).then(|| refused(LIMITED)));
     let served = daemon(registry(answer, REFUSALS + 1))?;

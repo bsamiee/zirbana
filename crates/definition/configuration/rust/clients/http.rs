@@ -11,8 +11,6 @@ use super::{Answer, CallError, Cause, Process, Result, authority};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CONNECTIONS]
-
 #[derive(Clone)]
 pub struct Connection {
     http: reqwest::Client,
@@ -58,8 +56,6 @@ impl fmt::Debug for Connection {
     }
 }
 
-// --- [ENCODING]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
     Delimited,
@@ -67,8 +63,6 @@ pub enum Style {
     Verbatim,
     Json,
 }
-
-// --- [REQUESTS]
 
 #[must_use = "`send` makes the call"]
 pub struct Request<'call> {
@@ -80,12 +74,6 @@ pub struct Request<'call> {
 }
 
 impl Request<'_> {
-    pub(super) fn with(self, write: impl FnOnce(RequestBuilder) -> RequestBuilder) -> Self {
-        Self { message: write(self.message), ..self }
-    }
-
-    // --- [PARAMETERS]
-
     pub fn path(
         self,
         name: &str,
@@ -212,9 +200,11 @@ impl Request<'_> {
             Err(error) => Err(CallError::Transport(error)),
         }
     }
-}
 
-// --- [ANSWERS]
+    pub(super) fn with(self, write: impl FnOnce(RequestBuilder) -> RequestBuilder) -> Self {
+        Self { message: write(self.message), ..self }
+    }
+}
 
 pub struct Reply<F> {
     pub response: Response,
@@ -222,15 +212,6 @@ pub struct Reply<F> {
 }
 
 impl<F> Reply<F> {
-    async fn stating(self, is_expected: impl FnOnce(&str) -> bool) -> Result<Self, F> {
-        let stated = self.response.headers().get(CONTENT_TYPE).map(|stated| stated.as_bytes());
-        if is_expected(&essence(&String::from_utf8_lossy(stated.unwrap_or_default()))) {
-            Ok(self)
-        } else {
-            Err(self.unexpected().await)
-        }
-    }
-
     pub async fn streamed(self, media_type: &str) -> Result<Response, F> {
         let reply = self.stating(|stated| stated == essence(media_type)).await?;
         Ok(reply.response)
@@ -256,6 +237,15 @@ impl<F> Reply<F> {
         match self.whole().await {
             Ok(answer) => CallError::Unexpected { answer: Box::new(answer), source: None },
             Err(error) => error,
+        }
+    }
+
+    async fn stating(self, is_expected: impl FnOnce(&str) -> bool) -> Result<Self, F> {
+        let stated = self.response.headers().get(CONTENT_TYPE).map(|stated| stated.as_bytes());
+        if is_expected(&essence(&String::from_utf8_lossy(stated.unwrap_or_default()))) {
+            Ok(self)
+        } else {
+            Err(self.unexpected().await)
         }
     }
 

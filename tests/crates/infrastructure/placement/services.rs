@@ -24,21 +24,13 @@ use crate::{Failure, Fleet, on, production, program, range, refusals, server, st
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn storing() -> App { app("shop", node("shop")).resources("db", postgres()) }
-
 fn uploading() -> App { app("shop", node("shop")).resources("files", bucket(Unnamed)) }
-
 fn rds() -> zirbana_declarations::aws::Rds { zirbana_declarations::aws::rds("eu-west-1", "db.t4g.medium") }
-
 fn managed() -> zirbana_declarations::digitalocean::Postgres { zirbana_declarations::digitalocean::postgres("fra1", "db-s-1vcpu-1gb") }
-
 fn databases() -> zirbana_declarations::Instance { instance(ResourceKind::Postgres, "main") }
-
 fn here(engine: ServiceEngine) -> Hosting { Hosting::Machines { engine, on: NEBTreeSet::new(literal!(Id<Machine>, "web")) } }
-
 fn scheduling(production: Environment) -> Backend { studio(production).apps(app("shop", node("shop")).resources("db", postgres().extensions("pg_cron"))) }
-
 fn left() -> Address { Address::from(&literal!(Id<Instance>, "blog")) }
-
 fn running_server() -> Address { Address::from(&literal!(Id<Instance>, "main-app-shop-db")) }
 
 // --- [TESTS] ---------------------------------------------------------------------------

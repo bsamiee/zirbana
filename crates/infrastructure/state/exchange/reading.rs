@@ -12,8 +12,6 @@ use crate::records::Fingerprint;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ABSENCE]
-
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum Absence {
     #[error("its owner does not offer it to this environment")]
@@ -38,8 +36,6 @@ impl From<StateFailure> for Absence {
     fn from(value: StateFailure) -> Self { Self::Unread(Arc::new(value)) }
 }
 
-// --- [CONNECTIONS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
@@ -55,8 +51,6 @@ pub struct Connection<E: Exchange> {
     pub mut(self) receipt: Receipt,
 }
 
-// --- [READINGS]
-
 #[derive(Debug, Clone)]
 pub struct Reading<E: Exchange> {
     pub mut(in crate::exchange) participant: Participant<E>,
@@ -66,9 +60,7 @@ pub struct Reading<E: Exchange> {
 
 impl<E: Exchange> Reading<E> {
     pub fn hosts(&self, of: &E::Environment) -> Result<&BTreeMap<E::Target, E::Host>, Absence> { self.publication(of).map(|publication| &publication.hosts) }
-
     pub(super) fn publication(&self, of: &E::Environment) -> Result<&Publication<E>, Absence> { self.publications.get(of).ok_or(Absence::Ungranted)?.as_deref().map_err(Absence::clone) }
-
     fn published(&self) -> Option<&Publication<E>> { self.publication(&self.participant.environment).ok() }
 
     // --- [PRODUCER]
@@ -172,4 +164,3 @@ impl<E: Exchange> Reading<E> {
         })
     }
 }
-

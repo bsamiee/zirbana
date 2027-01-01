@@ -13,21 +13,22 @@ use zirbana_registry::{Client, RegistryError, platforms::parse};
 
 use crate::{capture, shell, unasked};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const SOURCE: &str = r#"echo '{"packageManager":"pnpm@12.23.0","scripts":{"build":"true"}}' > package.json
-echo "{lockfileVersion: '9.0', importers: {.: {}}}" > pnpm-lock.yaml
-echo 'serve()' > server.js"#;
+// --- [TYPES] ---------------------------------------------------------------------------
 
 type Change = fn(Application) -> Image;
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 fn platform(name: &str) -> Platform { parse(name).unwrap_or_default() }
-
 fn one<K: FromStr + Ord>(name: &str, value: &str) -> BTreeMap<K, String> { name.parse().into_iter().map(|name| (name, value.to_owned())).collect() }
-
 const fn image(application: Application) -> Image { Image { content: Content::Application(application), .. } }
+fn dockerfile(contexts: BTreeMap<String, BuildContext>) -> Image { Image { content: Content::Dockerfile(Dockerfile { path: "Dockerfile".into(), contexts, .. }), .. } }
+fn site() -> Content { Content::Files("site".into()) }
 
 async fn source(folder: &Path, committed: &str) -> io::Result<()> {
+    const SOURCE: &str = r#"echo '{"packageManager":"pnpm@12.23.0","scripts":{"build":"true"}}' > package.json
+echo "{lockfileVersion: '9.0', importers: {.: {}}}" > pnpm-lock.yaml
+echo 'serve()' > server.js"#;
     fs_err::create_dir_all(folder)?;
     shell(folder, &[SOURCE, committed].join("\n"), &[]).await.map(drop)
 }
@@ -39,11 +40,9 @@ async fn captured(folder: &Path, change: impl Fn(Application) -> Image) -> Resul
 
 async fn digest(folder: &Path, change: Change) -> Result<Digest, BuildError> { Ok(captured(folder, change).await?.digest()) }
 
-fn dockerfile(contexts: BTreeMap<String, BuildContext>) -> Image { Image { content: Content::Dockerfile(Dockerfile { path: "Dockerfile".into(), contexts, .. }), .. } }
-
-fn site() -> Content { Content::Files("site".into()) }
-
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [CAPTURES]
 
 #[tokio::test]
 async fn equal_inputs_name_one_build_in_every_checkout_and_parent_folder() -> Result<(), Box<dyn Error>> {

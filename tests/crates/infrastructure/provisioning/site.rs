@@ -20,17 +20,7 @@ use crate::procedures::{Command, Replacement, Stage};
 use crate::run;
 use crate::servers::{PROVIDER, Server, Servers, Update};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(super) const CREATE: Call = Call::Obtain(Origin::Create);
-
-pub(super) const HOUR: Duration = Duration::from_hours(1);
-
-pub(super) const MINUTE: Duration = Duration::from_mins(1);
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [MACHINES]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Machines;
@@ -45,7 +35,6 @@ impl Resources for Machines {
     type Supplied = String;
 
     fn supplied(outputs: &Outputs<Self>) -> Option<String> { outputs.values.as_ref().map(|object| object.identity.id.clone()) }
-
     fn object(outputs: &Outputs<Self>) -> Option<&ObjectReference> { outputs.values.as_ref() }
 
     fn conflict(_: &String, _: Action, work: &Work) -> Conflict {
@@ -79,8 +68,6 @@ pub(super) enum Call {
     Remove,
     Clear,
 }
-
-// --- [OUTCOMES]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Outcome {
@@ -117,8 +104,6 @@ impl From<Failure<String, ProviderError>> for Outcome {
         }
     }
 }
-
-// --- [SITE]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Signal {
@@ -172,7 +157,24 @@ impl Site {
 
     pub(super) fn environment(&self) -> Partition { over(self.memory.clone()) }
 
-    // --- [CHANGES]
+    pub(super) async fn record(&self) -> Result<Record<Machines>, StateFailure> {
+        Ok(self.environment().inspect::<String, Record<Machines>>().await?.state.get(&address()).cloned().unwrap_or_default())
+    }
+
+    pub(super) async fn settled(&self) -> Result<Result<Vec<Server>, Record<Machines>>, StateFailure> {
+        let record = self.record().await?;
+        let is_settled = record.open().is_none() && record.abandoned.is_empty() && self.unrecorded(&record).is_empty();
+        Ok(is_settled.ok_or(record).map(|()| self.servers.observed()))
+    }
+
+    pub(super) fn unrecorded(&self, record: &Record<Machines>) -> Vec<Observation<Server>> {
+        let stage = record.stage::<Stage>();
+        let known = [stage.as_ref().and_then(Stage::server), record.outputs().and_then(Machines::object)];
+        let is_known = |found: &Observation<Server>| {
+            found.owner.is_none() || known.into_iter().flatten().any(|object| object.identity == found.identity) || record.live().any(|request| request.claims_supplier(PROVIDER, None, found))
+        };
+        self.servers.objects().into_iter().filter(|found| !is_known(found)).collect()
+    }
 
     pub(super) async fn change(&self, work: impl Into<Work>) -> Result<Change<Machines>, StateFailure> {
         let work = work.into();
@@ -181,6 +183,7 @@ impl Site {
     }
 
     pub(super) async fn apply(&self, work: impl Into<Work>) -> Result<Outcome, StateFailure> { self.perform(&self.change(work).await?).await }
+    pub(super) async fn settle(&self, change: &Change<Machines>, finding: Option<Finding>) -> Result<Outcome, StateFailure> { Self { settles: finding, ..self.clone() }.perform(change).await }
 
     pub(super) async fn perform(&self, change: &Change<Machines>) -> Result<Outcome, StateFailure> {
         let performing = self.run(change, async |step| match &step.change.work {
@@ -189,8 +192,6 @@ impl Site {
         });
         performing.await
     }
-
-    pub(super) async fn settle(&self, change: &Change<Machines>, finding: Option<Finding>) -> Result<Outcome, StateFailure> { Self { settles: finding, ..self.clone() }.perform(change).await }
 
     pub(super) async fn run(
         &self,
@@ -264,8 +265,6 @@ impl Site {
         Ok(())
     }
 
-    // --- [INTERRUPTIONS]
-
     pub(super) async fn interrupted(&self, change: &Change<Machines>, signal: Option<Signal>, point: &Arc<Failpoint>) -> Result<usize, StateFailure> {
         let worker = self.behind(point);
         let signalling = async {
@@ -298,28 +297,13 @@ impl Site {
         self.settle(change, finding.clone()).await?;
         Ok((self.perform(change).await?, finding))
     }
-
-    // --- [RECORDS]
-
-    pub(super) async fn record(&self) -> Result<Record<Machines>, StateFailure> {
-        Ok(self.environment().inspect::<String, Record<Machines>>().await?.state.get(&address()).cloned().unwrap_or_default())
-    }
-
-    pub(super) async fn settled(&self) -> Result<Result<Vec<Server>, Record<Machines>>, StateFailure> {
-        let record = self.record().await?;
-        let is_settled = record.open().is_none() && record.abandoned.is_empty() && self.unrecorded(&record).is_empty();
-        Ok(is_settled.ok_or(record).map(|()| self.servers.observed()))
-    }
-
-    pub(super) fn unrecorded(&self, record: &Record<Machines>) -> Vec<Observation<Server>> {
-        let stage = record.stage::<Stage>();
-        let known = [stage.as_ref().and_then(Stage::server), record.outputs().and_then(Machines::object)];
-        let is_known = |found: &Observation<Server>| {
-            found.owner.is_none() || known.into_iter().flatten().any(|object| object.identity == found.identity) || record.live().any(|request| request.claims_supplier(PROVIDER, None, found))
-        };
-        self.servers.objects().into_iter().filter(|found| !is_known(found)).collect()
-    }
 }
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(super) const CREATE: Call = Call::Obtain(Origin::Create);
+pub(super) const HOUR: Duration = Duration::from_hours(1);
+pub(super) const MINUTE: Duration = Duration::from_mins(1);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

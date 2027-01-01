@@ -28,6 +28,13 @@ impl Challenge {
         offered.filter_map(|challenge| Self::new(&challenge)).max()
     }
 
+    pub(super) fn joined(self, earlier: Option<&Self>) -> Self {
+        match (self, earlier) {
+            (Self::Bearer { realm, service, scopes }, Some(Self::Bearer { scopes: earlier, .. })) => Self::Bearer { realm, service, scopes: &scopes | earlier },
+            (offered, _) => offered,
+        }
+    }
+
     fn new(challenge: &ChallengeRef<'_>) -> Option<Self> {
         let parameter = |name: &str| challenge.params.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.to_unescaped());
         match challenge.scheme.to_ascii_lowercase().as_str() {
@@ -39,16 +46,15 @@ impl Challenge {
             _ => None,
         }
     }
-
-    pub(super) fn joined(self, earlier: Option<&Self>) -> Self {
-        match (self, earlier) {
-            (Self::Bearer { realm, service, scopes }, Some(Self::Bearer { scopes: earlier, .. })) => Self::Bearer { realm, service, scopes: &scopes | earlier },
-            (offered, _) => offered,
-        }
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn sensitive(scheme: &str, secret: &str) -> Result<HeaderValue, InvalidHeaderValue> {
+    let mut header = HeaderValue::try_from(format!("{scheme} {secret}"))?;
+    header.set_sensitive(true);
+    Ok(header)
+}
 
 impl Registry {
     pub(super) async fn authorization(&self, Session { login, challenge, .. }: &Session) -> Result<Option<HeaderValue>, BoxError> {
@@ -81,10 +87,4 @@ impl Registry {
             status => Err(RegistryError::TokenService { host: self.host.clone(), realm: Box::new(realm.clone()), status }.into()),
         }
     }
-}
-
-pub(super) fn sensitive(scheme: &str, secret: &str) -> Result<HeaderValue, InvalidHeaderValue> {
-    let mut header = HeaderValue::try_from(format!("{scheme} {secret}"))?;
-    header.set_sensitive(true);
-    Ok(header)
 }

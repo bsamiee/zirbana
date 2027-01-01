@@ -1,5 +1,6 @@
+use core::convert::identity;
 use core::fmt::{self, Display};
-use core::{convert::identity, time::Duration};
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
@@ -162,14 +163,8 @@ pub struct Change<R: Resources> {
 
 impl<R: Resources> Change<R> {
     pub fn work_of<K: Resource<R>>(&self) -> Option<&K> { K::work(&self.work) }
-
-    pub(crate) fn required(&self) -> impl Iterator<Item = &R::Address> { self.dependencies.keys().chain(&self.inputs) }
-
-    fn prerequisites(&self) -> impl Iterator<Item = &R::Address> { self.required().chain(&self.part_of) }
-
     pub fn needs(&self) -> BTreeSet<&R::Address> { self.prerequisites().collect() }
-
-    pub(crate) fn earlier(&self) -> impl DoubleEndedIterator<Item = &R::Address> { self.needs().into_iter().chain(&self.after) }
+    pub fn refused(&self, request: Option<Uuid>, fault: Fault) -> ChangeError<R::Address> { ChangeError { address: self.address.clone(), request, fault } }
 
     pub fn waits(&self) -> BTreeMap<&R::Address, Wait> {
         let needed = self.dependencies.iter().map(|(address, names)| match self.action {
@@ -181,11 +176,12 @@ impl<R: Resources> Change<R> {
         merged(self.after.iter().map(|address| (address, Wait::End)).chain(needed).chain(read))
     }
 
+    pub(crate) fn required(&self) -> impl Iterator<Item = &R::Address> { self.dependencies.keys().chain(&self.inputs) }
+    pub(crate) fn earlier(&self) -> impl DoubleEndedIterator<Item = &R::Address> { self.needs().into_iter().chain(&self.after) }
+
+    fn prerequisites(&self) -> impl Iterator<Item = &R::Address> { self.required().chain(&self.part_of) }
     fn uses(&self, address: &R::Address) -> bool { self.references.contains(address) || self.prerequisites().any(|needed| needed == address) }
-
     fn fixed(&self) -> Option<Vec<Cost>> { self.cost.as_ref()?.iter().filter_map(|price| price.cost().transpose()).collect::<Result<_, _>>().ok() }
-
-    pub fn refused(&self, request: Option<Uuid>, fault: Fault) -> ChangeError<R::Address> { ChangeError { address: self.address.clone(), request, fault } }
 }
 
 impl<R: Resources> Display for Change<R> {
@@ -215,23 +211,7 @@ impl<R: Resources> Display for Change<R> {
 #[schemars(rename = "Graph", bound = "R: schemars::JsonSchema, R::Address: schemars::JsonSchema, R::Scope: schemars::JsonSchema, R::Work: schemars::JsonSchema, R::Observed: schemars::JsonSchema")]
 pub struct Graph<R: Resources>(#[deref(forward)] pub(crate) Vec<Change<R>>);
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub enum Invalid<Address> {
-    #[error("{0} is changed twice")]
-    Repeated(Address),
-    #[error("{0} is protected. Apply a change that clears its protection before replacing or removing it")]
-    Protected(Address),
-    #[error("{change} needs {needs}, which is not in the graph")]
-    Missing { change: Address, needs: Address },
-    #[error("{removed} cannot be removed while {consumer} {hold} it")]
-    Stranded { removed: Address, consumer: Address, hold: Hold },
-    #[error("changes wait on each other: {}", _0.iter().map(|members| members.iter().join(", ")).join("; "))]
-    Cycles(Vec<BTreeSet<Address>>),
-}
-
 impl<R: Resources> Graph<R> {
-    // --- [CONSTRUCTION]
-
     pub fn new<'record>(changes: impl IntoIterator<Item = Change<R>>, records: impl IntoIterator<Item = (&'record R::Address, &'record Record<R>)>) -> Result<Self, Invalid<R::Address>> {
         let mut changes = changes.into_iter().map(|change| Change::<R> { basis: change.basis.filter(|_| change.recorded), ..change });
         let mut by_address = changes.try_fold(BTreeMap::<R::Address, Change<R>>::new(), |mut by_address, change| match by_address.try_insert(change.address.clone(), change) {
@@ -272,31 +252,9 @@ impl<R: Resources> Graph<R> {
         Ok(Self(order.iter().filter_map(|address| changes.remove(address)).collect()))
     }
 
-    pub fn map<S: Resources<Address = R::Address, Scope = R::Scope>>(self, work: impl Fn(&R::Address, R::Work) -> S::Work, observed: impl Fn(R::Observed) -> S::Observed) -> Graph<S> {
-        Graph(self.0.into_iter().map(|change| Change { work: work(&change.address, change.work), observed: change.observed.map(&observed), ..change }).collect())
-    }
-
-    pub fn select(mut self, chosen: impl Fn(&Change<R>) -> bool) -> (Self, BTreeSet<R::Address>) {
-        let mut included = BTreeSet::new();
-        self.iter().rev().for_each(|change| {
-            let selected = chosen(change) || included.contains(&change.address);
-            included.extend(selected.then(|| change.prerequisites().chain([&change.address]).cloned()).into_iter().flatten());
-        });
-        let mut affected = BTreeSet::new();
-        self.0.retain(|change| {
-            let selected = included.contains(&change.address);
-            let reached = !selected && change.prerequisites().any(|needed| included.contains(needed) || affected.contains(needed));
-            affected.extend(reached.then(|| change.address.clone()));
-            selected
-        });
-        (self, affected)
-    }
-
-    // --- [QUESTIONS]
-
     pub fn changes(&self) -> impl DoubleEndedIterator<Item = &Change<R>> { self.iter().filter(|change| change.action.is_change()) }
-
     pub fn find(&self, address: &R::Address) -> Option<&Change<R>> { self.iter().find(|change| change.address == *address) }
+    pub fn cost(&self) -> Option<Vec<Cost>> { self.changes().map(Change::fixed).collect::<Option<Vec<_>>>().map(|costs| Cost::totals(costs.concat())) }
 
     pub fn waits(&self) -> BTreeMap<&R::Address, BTreeMap<&R::Address, Wait>> {
         let changing = self.changes().map(|change| &change.address).collect::<BTreeSet<_>>();
@@ -315,11 +273,29 @@ impl<R: Resources> Graph<R> {
         planned.zip(record.last()).is_some_and(|(planned, last)| last.release == planned.release && last.has_work_of(&planned) && last.has_edges_of(&planned))
     }
 
-    pub fn cost(&self) -> Option<Vec<Cost>> { self.changes().map(Change::fixed).collect::<Option<Vec<_>>>().map(|costs| Cost::totals(costs.concat())) }
-
     pub fn metered(&self) -> impl Iterator<Item = &Price> {
         let metered = self.changes().flat_map(|change| &change.cost).flatten().filter(|price| matches!(price.charge, Charge::Metered { .. }));
         metered.sorted_by_key(|price| &price.product).dedup()
+    }
+
+    pub fn map<S: Resources<Address = R::Address, Scope = R::Scope>>(self, work: impl Fn(&R::Address, R::Work) -> S::Work, observed: impl Fn(R::Observed) -> S::Observed) -> Graph<S> {
+        Graph(self.0.into_iter().map(|change| Change { work: work(&change.address, change.work), observed: change.observed.map(&observed), ..change }).collect())
+    }
+
+    pub fn select(mut self, chosen: impl Fn(&Change<R>) -> bool) -> (Self, BTreeSet<R::Address>) {
+        let mut included = BTreeSet::new();
+        self.iter().rev().for_each(|change| {
+            let selected = chosen(change) || included.contains(&change.address);
+            included.extend(selected.then(|| change.prerequisites().chain([&change.address]).cloned()).into_iter().flatten());
+        });
+        let mut affected = BTreeSet::new();
+        self.0.retain(|change| {
+            let selected = included.contains(&change.address);
+            let reached = !selected && change.prerequisites().any(|needed| included.contains(needed) || affected.contains(needed));
+            affected.extend(reached.then(|| change.address.clone()));
+            selected
+        });
+        (self, affected)
     }
 }
 
@@ -352,7 +328,32 @@ impl<R: Resources> Display for Graph<R> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Invalid<Address> {
+    #[error("{0} is changed twice")]
+    Repeated(Address),
+    #[error("{0} is protected. Apply a change that clears its protection before replacing or removing it")]
+    Protected(Address),
+    #[error("{change} needs {needs}, which is not in the graph")]
+    Missing { change: Address, needs: Address },
+    #[error("{removed} cannot be removed while {consumer} {hold} it")]
+    Stranded { removed: Address, consumer: Address, hold: Hold },
+    #[error("changes wait on each other: {}", _0.iter().map(|members| members.iter().join(", ")).join("; "))]
+    Cycles(Vec<BTreeSet<Address>>),
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn waiting<Address: Display>(needs: &BTreeMap<Address, Wait>) -> impl Display {
+    fmt::from_fn(move |out| write!(out, "waits for {}", needs.iter().format_with(", ", |(address, wait), text| text(&wait.on(address)))))
+}
+
+pub(crate) fn issued<'graph, Address: Ord>(needs: impl IntoIterator<Item = (&'graph Address, Wait)>, whole: impl Fn(&Address) -> Option<&'graph Address>) -> BTreeMap<&'graph Address, Wait> {
+    merged(needs.into_iter().map(|(address, wait)| match wait {
+        Wait::Values(_) => (whole(address).unwrap_or(address), wait),
+        Wait::End | Wait::Success | Wait::Release | Wait::Restore => (address, wait),
+    }))
+}
 
 fn await_release<R: Resources>(changes: &mut BTreeMap<R::Address, Change<R>>, releases: Vec<(R::Address, R::Address)>) {
     releases.into_iter().for_each(|(removed, consumer)| _ = changes.get_mut(&removed).map(|change| change.dependencies.entry(consumer).or_default()));
@@ -365,17 +366,6 @@ fn components<'graph, R: Resources>(changes: &'graph BTreeMap<R::Address, Change
     let edges = ordered.chain(releases.iter().map(|(removed, consumer)| (consumer, removed)));
     edges.filter_map(|(earlier, later)| nodes.get(earlier).copied().zip(nodes.get(later).copied())).for_each(|(earlier, later)| _ = graph.add_edge(earlier, later, ()));
     kosaraju_scc(&graph).into_iter().rev().map(|members| members.into_iter().map(|node| graph[node]).collect()).collect()
-}
-
-pub fn waiting<Address: Display>(needs: &BTreeMap<Address, Wait>) -> impl Display {
-    fmt::from_fn(move |out| write!(out, "waits for {}", needs.iter().format_with(", ", |(address, wait), text| text(&wait.on(address)))))
-}
-
-pub(crate) fn issued<'graph, Address: Ord>(needs: impl IntoIterator<Item = (&'graph Address, Wait)>, whole: impl Fn(&Address) -> Option<&'graph Address>) -> BTreeMap<&'graph Address, Wait> {
-    merged(needs.into_iter().map(|(address, wait)| match wait {
-        Wait::Values(_) => (whole(address).unwrap_or(address), wait),
-        Wait::End | Wait::Success | Wait::Release | Wait::Restore => (address, wait),
-    }))
 }
 
 fn merged<Address: Ord>(waits: impl IntoIterator<Item = (Address, Wait)>) -> BTreeMap<Address, Wait> {

@@ -14,7 +14,7 @@ use zirbana_postgres_tests::{Database, PASSWORD, SharedServer, both, sqlstate, u
 
 use super::App;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const EVENTS: &str = "
     CREATE TABLE event (id bigint GENERATED ALWAYS AS IDENTITY, at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
@@ -26,26 +26,11 @@ const EVENTS: &str = "
     CREATE MATERIALIZED VIEW total AS SELECT count(*) AS events FROM event;";
 
 const VISITS: &str = "CREATE TABLE visit (at timestamptz) PARTITION BY RANGE (at); CREATE TABLE visit_old PARTITION OF visit FOR VALUES FROM ('2020-01-01') TO ('2020-02-01');";
-
 const SINCE_2020: &str = "CREATE TABLE sample_old PARTITION OF sample FOR VALUES FROM ('2020-01-01 00:00+00') TO ('2020-02-01 00:00+00')";
-
 const YEARS_APART: &str = "('2020-06-01'), ('2025-06-01'), (now() - interval '1 day'), (now() + interval '47 hours')";
-
 const TWO_MONTHS_KEPT: &str = r#"{ "every": "1 month", "keep": "2 months" }"#;
 
-fn table(name: &str) -> QualifiedName { QualifiedName { schema: "public".to_owned(), name: name.to_owned() } }
-
-fn step(action: Action, relation: &str) -> Step { Step { action, relation: table(relation) } }
-
-fn retirement() -> [Step; 4] { [step(Action::Detach, "event_old"), step(Action::Refresh, "yearly"), step(Action::Refresh, "doubled"), step(Action::Drop, "event_old")] }
-
-fn decoded(text: &str) -> Result<Partitioning, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text)) }
-
-fn steps(report: &Report) -> Vec<Step> { report.done.iter().filter(|step| step.action != Action::Analyze).cloned().collect() }
-
-fn failures(report: &Report) -> Vec<(&Step, Option<&str>)> {
-    report.left.iter().filter_map(|remainder| if let Remainder::Failed { step, source } = remainder { Some((step, source.code())) } else { None }).collect()
-}
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Maintained {
     database: Database,
@@ -61,11 +46,9 @@ impl Maintained {
     }
 
     fn server(&self) -> Server<'_> { *self.database.server.server("tests") }
-
     const fn policy(&self) -> Policy<'_> { Policy { partitions: &self.partitions, .. } }
 
     async fn maintain(&self, policy: &Policy<'_>) -> Result<Report, PostgresError> { self.server().maintain(&self.database.name, policy, async |_, _| true).await }
-
     async fn step(&self) -> Result<Report, PostgresError> { self.server().maintain(&self.database.name, &self.policy(), async |_, report| report.done.is_empty()).await }
 
     async fn settle(&self) -> Result<Report, PostgresError> {
@@ -74,6 +57,21 @@ impl Maintained {
         Ok(report)
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn decoded(text: &str) -> Result<Partitioning, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text)) }
+fn steps(report: &Report) -> Vec<Step> { report.done.iter().filter(|step| step.action != Action::Analyze).cloned().collect() }
+
+fn failures(report: &Report) -> Vec<(&Step, Option<&str>)> {
+    report.left.iter().filter_map(|remainder| if let Remainder::Failed { step, source } = remainder { Some((step, source.code())) } else { None }).collect()
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn table(name: &str) -> QualifiedName { QualifiedName { schema: "public".to_owned(), name: name.to_owned() } }
+fn step(action: Action, relation: &str) -> Step { Step { action, relation: table(relation) } }
+fn retirement() -> [Step; 4] { [step(Action::Detach, "event_old"), step(Action::Refresh, "yearly"), step(Action::Refresh, "doubled"), step(Action::Drop, "event_old")] }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

@@ -23,6 +23,43 @@ use zirbana_service_manager::supervision::{Reload, Signal};
 
 use super::{BOUND, ENDING, Outcome, Shop, archive, at_each_write, check, on, refusal, restarting, shell};
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct Program {
+    serve: &'static str = "cp /etc/key /tmp/loaded; exec sleep 600",
+    reload: &'static str = "cp /etc/key /tmp/loaded; ! grep -q broken /tmp/loaded",
+    restart: RestartPolicyNameEnum = RestartPolicyNameEnum::NO,
+}
+
+impl Program {
+    const TOLERANT: Self = Self { .. };
+
+    const STRICT: Self = Self {
+        serve: "load() { ! grep -q broken /etc/key || exit 1; cp /etc/key /tmp/loaded; }; trap load HUP; load; while :; do sleep 1 & wait; done",
+        reload: "until cmp -s /etc/key /tmp/loaded; do kill -HUP 1; sleep 0.1; done",
+        ..
+    };
+
+    fn spec(self, shop: &Shop, revision: &Revision, text: &str) -> ContainerSpec {
+        let reload = Reload::Command(nev!["sh".to_owned(), "-c".to_owned(), self.reload.to_owned()]);
+        let probe = Probe { check: Some(check("cmp -s /etc/key /tmp/loaded")), within: ENDING, .. };
+        let web = shop.program("web", self.serve, HostConfig { restart_policy: Some(restarting(self.restart)), ..HostConfig::default() });
+        ContainerSpec { revision: Some(revision.clone()), uploads: vec![key(text)], reload, probe, keeps_predecessor: true, ..web }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn whole((revision, text, cache): (&Revision, &str, &str)) -> String { format!("{text}{text}{text}\n{cache}\nmain\nonly-{text}\nwritable\n{}", revision.digest) }
+async fn runs(docker: &ProjectClient, container: &str) -> Result<Option<bool>, DockerError> { Ok(docker.container(container).await?.map(|held| held.is_running())) }
+
+async fn held(shop: &Shop, id: &str) -> Outcome<String> {
+    let files = shop.commands(id).exec(shell("cat /app/main /etc/key /tmp/loaded; echo; ls -Ap /app; test -w /app/main && echo writable")).await?;
+    let revision = shop.observe().await?.contents.get(id).and_then(Contents::revision).cloned();
+    Ok(format!("{}{}", String::from_utf8(files)?, revision.map_or_else(String::new, |digest| digest.to_string())))
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn key(text: &str) -> Upload { Upload { path: "/etc/key".to_owned(), bytes: text.as_bytes().to_vec().into(), on_change: UploadChange::Reload, .. } }
@@ -39,39 +76,6 @@ async fn revisions() -> Outcome<(TempDir, [Revision; 2])> {
     let second = Revision { update: Some((first.digest.clone(), files)), ..second };
     Ok((home, [first, second]))
 }
-
-#[derive(Debug, Clone, Copy)]
-struct Program {
-    serve: &'static str = "cp /etc/key /tmp/loaded; exec sleep 600",
-    reload: &'static str = "cp /etc/key /tmp/loaded; ! grep -q broken /tmp/loaded",
-    restart: RestartPolicyNameEnum = RestartPolicyNameEnum::NO,
-}
-
-impl Program {
-    const TOLERANT: Self = Self { .. };
-    const STRICT: Self = Self {
-        serve: "load() { ! grep -q broken /etc/key || exit 1; cp /etc/key /tmp/loaded; }; trap load HUP; load; while :; do sleep 1 & wait; done",
-        reload: "until cmp -s /etc/key /tmp/loaded; do kill -HUP 1; sleep 0.1; done",
-        ..
-    };
-
-    fn spec(self, shop: &Shop, revision: &Revision, text: &str) -> ContainerSpec {
-        let reload = Reload::Command(nev!["sh".to_owned(), "-c".to_owned(), self.reload.to_owned()]);
-        let probe = Probe { check: Some(check("cmp -s /etc/key /tmp/loaded")), within: ENDING, .. };
-        let web = shop.program("web", self.serve, HostConfig { restart_policy: Some(restarting(self.restart)), ..HostConfig::default() });
-        ContainerSpec { revision: Some(revision.clone()), uploads: vec![key(text)], reload, probe, keeps_predecessor: true, ..web }
-    }
-}
-
-async fn held(shop: &Shop, id: &str) -> Outcome<String> {
-    let files = shop.commands(id).exec(shell("cat /app/main /etc/key /tmp/loaded; echo; ls -Ap /app; test -w /app/main && echo writable")).await?;
-    let revision = shop.observe().await?.contents.get(id).and_then(Contents::revision).cloned();
-    Ok(format!("{}{}", String::from_utf8(files)?, revision.map_or_else(String::new, |digest| digest.to_string())))
-}
-
-fn whole((revision, text, cache): (&Revision, &str, &str)) -> String { format!("{text}{text}{text}\n{cache}\nmain\nonly-{text}\nwritable\n{}", revision.digest) }
-
-async fn runs(docker: &ProjectClient, container: &str) -> Result<Option<bool>, DockerError> { Ok(docker.container(container).await?.map(|held| held.is_running())) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

@@ -37,19 +37,6 @@ enum Force {
     Taken(Option<ProviderError>),
 }
 
-impl Reply {
-    fn after(self, progress: &Progress, now: Timestamp) -> Option<Self> {
-        let Self::Accepted { submission: Submission { id, operation }, awaiting } = self else { return Some(self) };
-        let awaiting = match progress {
-            Progress::Awaiting(step) => Some(awaiting.filter(|told| told.step == *step).unwrap_or_else(|| Awaiting { since: now, step: step.clone() })),
-            Progress::Expired if id.is_none() => return None,
-            Progress::Finished | Progress::Expired | Progress::Ending => return Some(Self::Accepted { submission: Submission { id, operation: Operation::default() }, awaiting: None }),
-            Progress::Pending { .. } | Progress::Failed { .. } => None,
-        };
-        Some(Self::Accepted { submission: Submission { id, operation }, awaiting })
-    }
-}
-
 struct Reconciliation<'call, 'input, T: Resource> {
     supplier: &'call dyn Supplier<T>,
     intent: Intent<'call, 'input, T>,
@@ -332,11 +319,8 @@ impl<'call, 'input, T: Resource> Reconciliation<'call, 'input, T> {
     }
 
     fn hear(&mut self, now: Timestamp) { (self.heard, self.reason) = (Some(now), None); }
-
     const fn is_forced(&self) -> bool { matches!(self.force, Force::Taken(_)) }
-
     const fn intent(&self) -> Intent<'call, 'input, T> { if self.is_forced() { self.intent.forced() } else { self.intent } }
-
     fn operation(&self) -> Option<&Operation> { self.order.operation().filter(|_| self.order.is_forced() == self.is_forced()) }
 
     // --- [FAILURES]
@@ -421,5 +405,18 @@ impl<T: Resource> dyn Supplier<T> + '_ {
             }
             Err(_) => Err(reconciliation.overdue()),
         }
+    }
+}
+
+impl Reply {
+    fn after(self, progress: &Progress, now: Timestamp) -> Option<Self> {
+        let Self::Accepted { submission: Submission { id, operation }, awaiting } = self else { return Some(self) };
+        let awaiting = match progress {
+            Progress::Awaiting(step) => Some(awaiting.filter(|told| told.step == *step).unwrap_or_else(|| Awaiting { since: now, step: step.clone() })),
+            Progress::Expired if id.is_none() => return None,
+            Progress::Finished | Progress::Expired | Progress::Ending => return Some(Self::Accepted { submission: Submission { id, operation: Operation::default() }, awaiting: None }),
+            Progress::Pending { .. } | Progress::Failed { .. } => None,
+        };
+        Some(Self::Accepted { submission: Submission { id, operation }, awaiting })
     }
 }

@@ -32,25 +32,9 @@ use super::{interrupted, planned};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PATIENCE: Duration = Duration::from_mins(1);
-
 const SESSIONS: &str = "SELECT count(*) FROM pg_stat_activity WHERE usename LIKE 'shop%'";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn to(database: &str, host: &str) -> Routes { Routes::fixed([database], &Host::Domain(host.to_owned()), PORT) }
-
-async fn served(server: &Server<'_>, roles: &RoleNames, settings: &[(&str, &str)]) -> Result<BTreeMap<String, SecretString>, PostgresError> {
-    let settings = stated(settings);
-    let acquisition = Acquisition::Create(Contents { settings: &settings, .. });
-    let databases = vec![DatabaseSpec { name: &roles.writer, roles, acquisition, demand: Demand { reserved_connections: 5, .. }, .. }];
-    server.reconcile(&ServerSpec { databases, credentials: roles.iter().map(|role| (role, server.administrator.password)).collect(), .. }).await?;
-    server.login_secrets(&roles.runtime()).await
-}
-
-fn configured(logins: BTreeMap<String, SecretString>, connections: u64, routes: Routes) -> PoolerConfiguration {
-    let users = logins.keys().map(|login| (login.clone(), UserLimits { pool_size: connections, connections, clients: 100 })).collect();
-    PoolerConfiguration { logins, limits: PoolerLimits { clients: 1_000, users }, routes, .. }
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn trading<T>(port: NonZero<u16>, (user, password): (&str, &SecretString), change: impl Future<Output = Result<T, Box<dyn Error>>>) -> Result<T, Box<dyn Error>> {
     const PAUSE: Duration = Duration::from_millis(500);
@@ -102,6 +86,23 @@ async fn withhold_challenge(listener: TcpListener, port: NonZero<u16>, meeting: 
     meeting.wait().await;
     client.write_all(&answer).await?;
     copy_bidirectional(&mut client, &mut pooler).await.map(drop)
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn to(database: &str, host: &str) -> Routes { Routes::fixed([database], &Host::Domain(host.to_owned()), PORT) }
+
+async fn served(server: &Server<'_>, roles: &RoleNames, settings: &[(&str, &str)]) -> Result<BTreeMap<String, SecretString>, PostgresError> {
+    let settings = stated(settings);
+    let acquisition = Acquisition::Create(Contents { settings: &settings, .. });
+    let databases = vec![DatabaseSpec { name: &roles.writer, roles, acquisition, demand: Demand { reserved_connections: 5, .. }, .. }];
+    server.reconcile(&ServerSpec { databases, credentials: roles.iter().map(|role| (role, server.administrator.password)).collect(), .. }).await?;
+    server.login_secrets(&roles.runtime()).await
+}
+
+fn configured(logins: BTreeMap<String, SecretString>, connections: u64, routes: Routes) -> PoolerConfiguration {
+    let users = logins.keys().map(|login| (login.clone(), UserLimits { pool_size: connections, connections, clients: 100 })).collect();
+    PoolerConfiguration { logins, limits: PoolerLimits { clients: 1_000, users }, routes, .. }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

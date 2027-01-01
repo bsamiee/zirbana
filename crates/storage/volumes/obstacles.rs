@@ -13,7 +13,6 @@ use zirbana_machine::{Machine, MachineError};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const SYSTEMD: &str = "test -d /run/systemd/system";
-
 pub(crate) const PRIVILEGES: &str = r#"read -r _ outside _ </proc/self/uid_map && test "$outside" = 0 && unshare --mount true"#;
 
 // --- [TYPES] ---------------------------------------------------------------------------

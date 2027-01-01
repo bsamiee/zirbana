@@ -6,7 +6,7 @@ use zirbana_postgres::PostgresError;
 use zirbana_postgres::schema::installation::{IdentityColumn, Privileges, SchemaChange, SchemaObjects};
 use zirbana_postgres_tests::{Database, SharedServer, both};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const DECLARATION: &str = "
 CREATE TABLE library.installation (one boolean PRIMARY KEY DEFAULT true CHECK (one), origin uuid NOT NULL DEFAULT gen_random_uuid());
@@ -15,15 +15,15 @@ CREATE INDEX by_title ON library.item (title);
 CREATE FUNCTION library.held() RETURNS bigint LANGUAGE sql STABLE BEGIN ATOMIC SELECT count(*) FROM library.item; END;
 ";
 
-const NEXT: &str = "
-ALTER TABLE library.item ADD COLUMN returned_at timestamptz;
-CREATE INDEX by_return ON library.item (returned_at);
-DROP FUNCTION library.held;
-CREATE FUNCTION library.held() RETURNS numeric LANGUAGE sql STABLE BEGIN ATOMIC SELECT count(*) FROM library.item WHERE returned_at IS NULL; END;
-CREATE FUNCTION library.lend(lent bigint) RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE library.item SET returned_at = NULL WHERE id = lent; END;
-";
-
 const GRANTS: &str = "GRANT SELECT (title) ON library.item TO READER; GRANT EXECUTE ON FUNCTION library.held TO PUBLIC";
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn settle(database: &Database, objects: &SchemaObjects<'_>) -> Result<SchemaChange, PostgresError> { objects.reconcile(&mut *database.pool.acquire().await?).await }
+async fn installed(database: &Database, objects: &SchemaObjects<'_>) -> Result<bool, PostgresError> { objects.install(&mut *database.pool.acquire().await?).await }
+async fn is_held(database: &Database, objects: &SchemaObjects<'_>) -> Result<Option<bool>, PostgresError> { objects.is_current(&mut *database.pool.acquire().await?).await }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 const fn library(declaration: &str) -> SchemaObjects<'_> {
     let identity_column = Some(IdentityColumn { table: "installation", name: "origin", data_type: "uuid" });
@@ -40,16 +40,17 @@ fn taken(record: &str, identity: &str) -> String {
     )
 }
 
-async fn settle(database: &Database, objects: &SchemaObjects<'_>) -> Result<SchemaChange, PostgresError> { objects.reconcile(&mut *database.pool.acquire().await?).await }
-
-async fn installed(database: &Database, objects: &SchemaObjects<'_>) -> Result<bool, PostgresError> { objects.install(&mut *database.pool.acquire().await?).await }
-
-async fn is_held(database: &Database, objects: &SchemaObjects<'_>) -> Result<Option<bool>, PostgresError> { objects.is_current(&mut *database.pool.acquire().await?).await }
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn an_upgrade_cut_at_any_statement_leaves_the_former_schema_and_its_retry_equals_a_new_installation() -> Result<(), Box<dyn Error>> {
+    const NEXT: &str = "
+ALTER TABLE library.item ADD COLUMN returned_at timestamptz;
+CREATE INDEX by_return ON library.item (returned_at);
+DROP FUNCTION library.held;
+CREATE FUNCTION library.held() RETURNS numeric LANGUAGE sql STABLE BEGIN ATOMIC SELECT count(*) FROM library.item WHERE returned_at IS NULL; END;
+CREATE FUNCTION library.lend(lent bigint) RETURNS void LANGUAGE sql BEGIN ATOMIC UPDATE library.item SET returned_at = NULL WHERE id = lent; END;
+";
     let (server, next) = (SharedServer::of_this_run()?, format!("{DECLARATION}{NEXT}"));
     let (former, next) = (library(DECLARATION), library(&next));
     let (upgraded, by_hand) = both(server.database("upgraded"), server.database("by_hand")).await?;

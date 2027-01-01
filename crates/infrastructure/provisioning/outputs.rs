@@ -12,8 +12,6 @@ use crate::resources::{Resource, Resources};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [OUTPUTS]
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, bound = "")]
 #[schemars(rename = "Outputs", bound = "R: JsonSchema, R::Outputs: JsonSchema")]
@@ -24,29 +22,21 @@ pub struct Outputs<R: Resources> {
     pub secrets: R::Secrets,
 }
 
-impl<R: Resources> Default for Outputs<R> {
-    fn default() -> Self { Self::new(R::Outputs::default()) }
-}
-
 impl<R: Resources> Outputs<R> {
     pub fn new(values: impl Into<R::Outputs>) -> Self { Self { values: values.into(), secrets: R::Secrets::default() } }
-
-    pub fn with_secrets(self, secrets: impl Into<R::Secrets>) -> Self { Self { secrets: secrets.into(), ..self } }
-
-    pub fn redacted(self) -> Self { Self::new(self.values) }
-
-    // --- [KINDS]
-
     pub fn of<K: Resource<R>>(values: K::Outputs) -> Self { Self::new(K::into_outputs(values)) }
-
     pub fn confidential<K: Resource<R>>(values: K::Outputs, secrets: K::Secrets) -> Self { Self { secrets: K::into_secrets(secrets), ..Self::of::<K>(values) } }
 
     pub fn values_of<K: Resource<R>>(&self) -> Option<&K::Outputs> { K::outputs(&self.values) }
-
     pub fn secrets_of<K: Resource<R>>(&self) -> Option<&K::Secrets> { K::secrets(&self.secrets) }
+
+    pub fn with_secrets(self, secrets: impl Into<R::Secrets>) -> Self { Self { secrets: secrets.into(), ..self } }
+    pub fn redacted(self) -> Self { Self::new(self.values) }
 }
 
-// --- [SECRETS]
+impl<R: Resources> Default for Outputs<R> {
+    fn default() -> Self { Self::new(R::Outputs::default()) }
+}
 
 #[derive(Debug, Clone, derive_more::Deref, derive_more::From, Deserialize)]
 #[serde(transparent)]
@@ -68,8 +58,6 @@ pub struct Exposed;
 impl SerializeAs<SecretString> for Exposed {
     fn serialize_as<S: Serializer>(secret: &SecretString, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(secret.expose_secret()) }
 }
-
-// --- [READINGS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "state", content = "value", rename_all = "camelCase", bound(deserialize = "Address: Ord + Deserialize<'de>, T: Deserialize<'de>"))]

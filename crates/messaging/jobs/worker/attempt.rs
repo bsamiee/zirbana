@@ -26,39 +26,6 @@ pub(super) struct Attempt {
     refusals: u32 = 0,
 }
 
-#[derive(Debug)]
-enum Handler {
-    Unread(Envelope),
-    Running(Running),
-    Ended,
-}
-
-#[derive(Debug)]
-struct Running {
-    started: Instant,
-    limit: Option<(Instant, CancellationReason)>,
-    until: Option<Instant> = None,
-    revocation: watch::Sender<Option<Revocation>>,
-}
-
-impl Running {
-    fn cancel(&mut self, reason: CancellationReason, until: Instant) {
-        self.until = iter::chain(self.until, [until]).min();
-        self.revocation.send_if_modified(|told| {
-            let latest = (*told).max(Some(Revocation { is_final: false, reason }));
-            mem::replace(told, latest) != latest
-        });
-    }
-}
-
-#[derive(Debug)]
-enum Record {
-    Open(Workflow),
-    Settling { change: DeliveryChange, completion: Option<(Reply, Result<Answer, JobsError>)>, recording: usize },
-    Settled(DeliveryChange),
-    Revoked,
-}
-
 impl Attempt {
     pub(super) fn new(LeaseGrant { envelope, remaining }: LeaseGrant, renewal: Instant, now: Instant, config: &WorkerConfig) -> Self {
         let lease = envelope.lease;
@@ -76,11 +43,8 @@ impl Attempt {
     }
 
     pub(super) fn is_ready(&self, now: Instant) -> bool { matches!(self.handler, Handler::Unread(_)) && self.deadline.is_none_or(|at| at > now) }
-
     pub(super) const fn is_settling(&self) -> bool { matches!(self.record, Record::Settling { .. }) }
-
     pub(super) const fn is_over(&self) -> bool { matches!((&self.record, &self.handler), (Record::Settled(_) | Record::Revoked, Handler::Unread(_) | Handler::Ended)) }
-
     pub(super) const fn is_recorded(&self) -> bool { matches!(self.record, Record::Settled(DeliveryChange::Done | DeliveryChange::Retry { .. } | DeliveryChange::Dead { .. })) }
 
     // --- [HANDLER]
@@ -217,35 +181,7 @@ impl Attempt {
         completion.map(|(reply, _)| Command::Answer(reply, Err(refusal)))
     }
 
-    // --- [OUTCOMES]
-
-    fn conclude(&mut self, completion: Option<(Outcome, Reply)>, ended: Instant, config: &WorkerConfig) {
-        let Record::Open(workflow) = &self.record else { return };
-        let ending = self.ending();
-        let explanation = match ending {
-            Some(CancellationReason::Timeout) => config.timeout.map(|limit| format!("ran longer than {}", SpanPrinter::new().unsigned_duration_to_string(&limit.get()))),
-            Some(CancellationReason::Expired) => Some("ran past the deadline of its job".to_owned()),
-            Some(CancellationReason::Shutdown | CancellationReason::Lost | CancellationReason::Suspended) | None => None,
-        };
-        let (outcome, reply) = completion.unzip();
-        let is_released = outcome.is_none() && ending == Some(CancellationReason::Shutdown);
-        let (recording, (outcome, answer)) = (workflow.recording(), workflow.conclude(outcome, explanation));
-        let change = match outcome {
-            Outcome::Retry { .. } if is_released => DeliveryChange::Release,
-            Outcome::Retry { reason, .. } if self.deadline.is_some_and(|at| at <= ended) => DeliveryChange::Dead { cause: DeadLetterCause::Expired, reason },
-            Outcome::Retry { delay, reason } => config.retry.change(&self.lease, delay, reason, DeadLetterCause::Attempts),
-            Outcome::Failed { reason } => DeliveryChange::Dead { cause: DeadLetterCause::Failed, reason },
-            Outcome::Diverged => DeliveryChange::Dead { cause: DeadLetterCause::Diverged, reason: None },
-            Outcome::Completed => DeliveryChange::Done,
-        };
-        self.settle(change, reply.map(|reply| (reply, answer)), recording, ended);
-    }
-
     // --- [UPDATES]
-
-    fn settle(&mut self, change: DeliveryChange, completion: Option<(Reply, Result<Answer, JobsError>)>, recording: usize, now: Instant) {
-        (self.record, self.update_at, self.refusals) = (Record::Settling { change, completion, recording }, now, 0);
-    }
 
     pub(super) fn next_update(&self) -> Option<Instant> { matches!(self.record, Record::Open(_) | Record::Settling { .. }).then_some(self.update_at) }
 
@@ -290,4 +226,63 @@ impl Attempt {
             Record::Open(_) | Record::Settling { .. } | Record::Settled(_) | Record::Revoked => self.is_streamed.then_some(now),
         }
     }
+
+    fn conclude(&mut self, completion: Option<(Outcome, Reply)>, ended: Instant, config: &WorkerConfig) {
+        let Record::Open(workflow) = &self.record else { return };
+        let ending = self.ending();
+        let explanation = match ending {
+            Some(CancellationReason::Timeout) => config.timeout.map(|limit| format!("ran longer than {}", SpanPrinter::new().unsigned_duration_to_string(&limit.get()))),
+            Some(CancellationReason::Expired) => Some("ran past the deadline of its job".to_owned()),
+            Some(CancellationReason::Shutdown | CancellationReason::Lost | CancellationReason::Suspended) | None => None,
+        };
+        let (outcome, reply) = completion.unzip();
+        let is_released = outcome.is_none() && ending == Some(CancellationReason::Shutdown);
+        let (recording, (outcome, answer)) = (workflow.recording(), workflow.conclude(outcome, explanation));
+        let change = match outcome {
+            Outcome::Retry { .. } if is_released => DeliveryChange::Release,
+            Outcome::Retry { reason, .. } if self.deadline.is_some_and(|at| at <= ended) => DeliveryChange::Dead { cause: DeadLetterCause::Expired, reason },
+            Outcome::Retry { delay, reason } => config.retry.change(&self.lease, delay, reason, DeadLetterCause::Attempts),
+            Outcome::Failed { reason } => DeliveryChange::Dead { cause: DeadLetterCause::Failed, reason },
+            Outcome::Diverged => DeliveryChange::Dead { cause: DeadLetterCause::Diverged, reason: None },
+            Outcome::Completed => DeliveryChange::Done,
+        };
+        self.settle(change, reply.map(|reply| (reply, answer)), recording, ended);
+    }
+
+    fn settle(&mut self, change: DeliveryChange, completion: Option<(Reply, Result<Answer, JobsError>)>, recording: usize, now: Instant) {
+        (self.record, self.update_at, self.refusals) = (Record::Settling { change, completion, recording }, now, 0);
+    }
+}
+
+#[derive(Debug)]
+enum Handler {
+    Unread(Envelope),
+    Running(Running),
+    Ended,
+}
+
+#[derive(Debug)]
+struct Running {
+    started: Instant,
+    limit: Option<(Instant, CancellationReason)>,
+    until: Option<Instant> = None,
+    revocation: watch::Sender<Option<Revocation>>,
+}
+
+impl Running {
+    fn cancel(&mut self, reason: CancellationReason, until: Instant) {
+        self.until = iter::chain(self.until, [until]).min();
+        self.revocation.send_if_modified(|told| {
+            let latest = (*told).max(Some(Revocation { is_final: false, reason }));
+            mem::replace(told, latest) != latest
+        });
+    }
+}
+
+#[derive(Debug)]
+enum Record {
+    Open(Workflow),
+    Settling { change: DeliveryChange, completion: Option<(Reply, Result<Answer, JobsError>)>, recording: usize },
+    Settled(DeliveryChange),
+    Revoked,
 }

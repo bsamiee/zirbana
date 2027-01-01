@@ -31,6 +31,23 @@ pub struct Address {
     pub replaces: Option<String> = None,
 }
 
+impl Resource for Address {
+    type Request<'input> = Request<'input>;
+    type Change<'input> = Change<'input>;
+
+    const KIND: &'static str = "address";
+    const MANAGED: &'static [&'static str] = &["attached"];
+
+    fn compare(address: &Observation<Self>, change: &Change<'_>, (): ()) -> Comparison {
+        let Self { attached, replaces, .. } = &address.observed;
+        let comparison = change.compare(address, attached, |to| network_interface(&to).map(|interface| Placement { interface, ..to }));
+        let left = replaces.iter().filter(|_| matches!(change, Change::Attach { .. })).map(|former| Difference::new("replaces", (), former));
+        Comparison { differences: comparison.differences.into_iter().chain(left).collect(), ..comparison }
+    }
+
+    fn removal(address: &Observation<Self>) -> SyncStatus { removal(address, &address.observed.attached) }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressFamily<'input> {
     Ipv4,
@@ -63,23 +80,6 @@ impl Request<'_> {
             AddressFamily::Ipv6(Some(range)) => Err(provider.refuse(range.subnet, Refusal::Unsupported("a public IPv6 address belongs to a region and no subnet"))),
         }
     }
-}
-
-impl Resource for Address {
-    type Request<'input> = Request<'input>;
-    type Change<'input> = Change<'input>;
-
-    const KIND: &'static str = "address";
-    const MANAGED: &'static [&'static str] = &["attached"];
-
-    fn compare(address: &Observation<Self>, change: &Change<'_>, (): ()) -> Comparison {
-        let Self { attached, replaces, .. } = &address.observed;
-        let comparison = change.compare(address, attached, |to| network_interface(&to).map(|interface| Placement { interface, ..to }));
-        let left = replaces.iter().filter(|_| matches!(change, Change::Attach { .. })).map(|former| Difference::new("replaces", (), former));
-        Comparison { differences: comparison.differences.into_iter().chain(left).collect(), ..comparison }
-    }
-
-    fn removal(address: &Observation<Self>) -> SyncStatus { removal(address, &address.observed.attached) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

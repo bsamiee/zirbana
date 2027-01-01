@@ -28,31 +28,17 @@ use crate::{resource::Location, supplier::Scope};
 #[cfg(feature = "google-compute")]
 pub mod compute_engine;
 mod credentials;
+#[cfg(any(feature = "google-compute", feature = "google-filestore", feature = "google-sql"))]
+mod mutations;
+#[cfg(any(feature = "google-compute", feature = "google-dns", feature = "google-filestore", feature = "google-sql"))]
+mod operations;
 #[cfg(feature = "google-quotas")]
 mod quotas;
 mod retries;
 
-cfg_select! {
-    any(feature = "google-compute", feature = "google-filestore", feature = "google-sql") => {
-        mod mutations;
-        mod operations;
-
-        pub use mutations::Mutation;
-        pub use operations::Service;
-    }
-    feature = "google-dns" => {
-        mod operations;
-
-        pub use operations::Service;
-    }
-    _ => {}
-}
-
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const PROVIDER: Provider = Provider::Google;
-
-const HOST: &str = "googleapis.com";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -66,9 +52,8 @@ pub struct Client {
 }
 
 impl Client {
-    pub async fn token(&self) -> Result<String, ProviderError> { bearer(&self.credentials).await }
-
     pub fn credentials(&self) -> Credentials { self.credentials.clone().into() }
+    pub async fn token(&self) -> Result<String, ProviderError> { bearer(&self.credentials).await }
 
     #[cfg(feature = "google-secrets")]
     pub async fn secret(&self, name: &str, version: Option<&str>, endpoint: Option<&Url>) -> Result<Option<crate::SecretVersion<SecretSlice<u8>>>, ProviderError> {
@@ -102,6 +87,7 @@ impl Client {
         F: ClientFactory<Client = T, Credentials = Credentials>,
         T: Clone + Send + Sync + 'static,
     {
+        const HOST: &str = "googleapis.com";
         let host = Arc::<str>::from(endpoint.unwrap_or(HOST));
         [&host, &self.credential_key].into_iter().filter_map(|name| reachability(name)).collect::<Result<(), _>>()?;
         let builder = endpoint.into_iter().fold(builder.with_credentials(self.credentials()), ClientBuilder::with_endpoint);
@@ -127,9 +113,7 @@ impl Project {
 #[async_trait]
 impl Scope for Project {
     fn provider(&self) -> Provider { PROVIDER }
-
     fn location(&self) -> &Location { &self.location }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.id.clone())) }
 
     #[cfg(any(feature = "google-compute", feature = "google-dns", feature = "google-filestore", feature = "google-sql"))]
@@ -153,17 +137,17 @@ where Page: PageableResponse {
     stream::unfold(pages, async |mut held| held.next().await.map(|item| (item, held))).map_err(ProviderError::sdk(PROVIDER, completion::<Page>("Response")))
 }
 
-#[cfg(feature = "google-compute")]
-pub(crate) fn pages<Page>(pages: impl Paginator<Page, Error>) -> impl Stream<Item = Result<Page, ProviderError>> + Send
-where Page: PageableResponse + Send {
-    stream::unfold(pages, async |mut held| held.next().await.map(|page| (page, held))).map_err(ProviderError::sdk(PROVIDER, completion::<Page>("Response")))
-}
-
 pub fn write_error(operation: &'static str) -> impl Fn(Error) -> ProviderError {
     move |source| match (source.is_timeout(), ProviderError::sdk(PROVIDER, operation)(source)) {
         (true, failure) => failure.unconfirmed(),
         (false, failure) => failure.mutation(),
     }
+}
+
+#[cfg(feature = "google-compute")]
+pub(crate) fn pages<Page>(pages: impl Paginator<Page, Error>) -> impl Stream<Item = Result<Page, ProviderError>> + Send
+where Page: PageableResponse + Send {
+    stream::unfold(pages, async |mut held| held.next().await.map(|page| (page, held))).map_err(ProviderError::sdk(PROVIDER, completion::<Page>("Response")))
 }
 
 pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
@@ -213,5 +197,9 @@ const fn coded(code: Code) -> Status {
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use credentials::Credential;
+#[cfg(any(feature = "google-compute", feature = "google-filestore", feature = "google-sql"))]
+pub use mutations::Mutation;
+#[cfg(any(feature = "google-compute", feature = "google-dns", feature = "google-filestore", feature = "google-sql"))]
+pub use operations::Service;
 #[cfg(feature = "google-quotas")]
 pub use quotas::applicable_limit;

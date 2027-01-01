@@ -81,6 +81,8 @@ impl Executable {
         })
     }
 
+    pub(crate) fn review_basis(&self) -> Result<ReviewedRelease, DeploymentError> { Ok(ReviewedRelease { fingerprint: Fingerprint::of(self)?, scope: self.basis.scope.clone() }) }
+
     pub(super) fn files(&self, folder: &Path) -> Option<Arc<BTreeMap<PathBuf, Vec<u8>>>> { self.sql.get(folder).cloned() }
 
     pub(super) fn inputs_of(&self, app: &Name) -> Option<&BuildInputs> {
@@ -91,9 +93,24 @@ impl Executable {
         }
     }
 
-    pub(crate) fn review_basis(&self) -> Result<ReviewedRelease, DeploymentError> { Ok(ReviewedRelease { fingerprint: Fingerprint::of(self)?, scope: self.basis.scope.clone() }) }
+    pub(crate) fn opening(&self, scope: &BTreeSet<Address>, state: &Snapshot) -> Result<Basis, DeploymentError> {
+        let pending = !matches!(state.releases.progress(self.revision), Progress::Applied(_));
+        let reviewed = |address: &Address| pending && self.basis.scope.writes(address) && self.graph.find(address).is_some_and(|change| change.action == Action::Update);
+        scope.iter().find(|address| !reviewed(address)).map_or(Ok(()), |address| Err(self.stale(format_args!("{address} now needs to admit operators"))))?;
+        self.compare(None, state)
+    }
 
-    fn stale(&self, reason: impl core::fmt::Display) -> DeploymentError { DeploymentError::stale(&self.environment, reason) }
+    pub(crate) async fn record(&self, operator: &Operator<'_>) -> Result<(), DeploymentError> {
+        let saved = operator.host.claimant(format_args!("save a plan for {}", operator.name()));
+        let copied = self.graph.iter().filter_map(|change| match &change.work {
+            Work::Artifacts(Artifacts::Copy { from, inputs }) => Some((change.address.root().try_as_app_ref()?.clone(), PlannedImage::copied(from, inputs)?)),
+            _ => None,
+        });
+        let images = self.images.clone().into_iter().chain(copied).collect();
+        let releases = self.request.provenance.apps.values().filter_map(|change| change.to).collect();
+        let plan = SavedPlan { saved, revision: self.revision, fingerprint: self.review_basis()?.fingerprint, basis: self.basis.clone(), images, releases };
+        operator.run.bounded(async || Box::pin(plan.save(&operator.partition().await?, &operator.state().await?, operator.run.interrupted())).await).await
+    }
 
     pub(super) async fn admit(&self, operator: &Operator<'_>, state: &Snapshot) -> Result<(), DeploymentError> {
         let definition = state.key().or_else(|| self.key.clone()).map(|key| definition(&key, operator.document)).transpose()?;
@@ -182,13 +199,6 @@ impl Executable {
         })
     }
 
-    pub(crate) fn opening(&self, scope: &BTreeSet<Address>, state: &Snapshot) -> Result<Basis, DeploymentError> {
-        let pending = !matches!(state.releases.progress(self.revision), Progress::Applied(_));
-        let reviewed = |address: &Address| pending && self.basis.scope.writes(address) && self.graph.find(address).is_some_and(|change| change.action == Action::Update);
-        scope.iter().find(|address| !reviewed(address)).map_or(Ok(()), |address| Err(self.stale(format_args!("{address} now needs to admit operators"))))?;
-        self.compare(None, state)
-    }
-
     pub(super) fn bind_schemas(&self, graph: Option<&Graph<Infrastructure>>, schemas: &mut SchemaInputs) -> Result<(), DeploymentError> {
         let graph = graph.unwrap_or(&self.graph);
         schemas.review(|address| {
@@ -202,23 +212,11 @@ impl Executable {
             }
         })
     }
+
+    fn stale(&self, reason: impl core::fmt::Display) -> DeploymentError { DeploymentError::stale(&self.environment, reason) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Executable {
-    pub(crate) async fn record(&self, operator: &Operator<'_>) -> Result<(), DeploymentError> {
-        let saved = operator.host.claimant(format_args!("save a plan for {}", operator.name()));
-        let copied = self.graph.iter().filter_map(|change| match &change.work {
-            Work::Artifacts(Artifacts::Copy { from, inputs }) => Some((change.address.root().try_as_app_ref()?.clone(), PlannedImage::copied(from, inputs)?)),
-            _ => None,
-        });
-        let images = self.images.clone().into_iter().chain(copied).collect();
-        let releases = self.request.provenance.apps.values().filter_map(|change| change.to).collect();
-        let plan = SavedPlan { saved, revision: self.revision, fingerprint: self.review_basis()?.fingerprint, basis: self.basis.clone(), images, releases };
-        operator.run.bounded(async || Box::pin(plan.save(&operator.partition().await?, &operator.state().await?, operator.run.interrupted())).await).await
-    }
-}
 
 fn definition(key: &SecretString, document: &Document) -> Result<Fingerprint, serde_json::Error> {
     let mut intended = document.clone();

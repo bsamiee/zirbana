@@ -16,10 +16,6 @@ pub(crate) struct Identities<'step> {
     step: Option<&'step Step<'step, Infrastructure, DeploymentError>> = None,
 }
 
-impl<'step> From<&'step Snapshot> for Identities<'step> {
-    fn from(state: &'step Snapshot) -> Self { Self { state, .. } }
-}
-
 impl<'step> Identities<'step> {
     pub(crate) const fn of(state: &'step Snapshot, step: &'step Step<'step, Infrastructure, DeploymentError>) -> Self { Self { state, step: Some(step) } }
 
@@ -51,4 +47,8 @@ impl<'step> Identities<'step> {
             None => ControlFlow::Continue(()),
         }
     }
+}
+
+impl<'step> From<&'step Snapshot> for Identities<'step> {
+    fn from(state: &'step Snapshot) -> Self { Self { state, .. } }
 }

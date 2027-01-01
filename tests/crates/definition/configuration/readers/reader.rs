@@ -1,3 +1,10 @@
+// --- [VALUES] --------------------------------------------------------------------------
+
+const _: fn(server::Resources) -> (shared::RelationalDatabase, core::num::NonZero<u16>, bool, i64, shared::Secret) =
+    |found| (found.db, found.peer.port, found.sessions.tls, found.retries, found.login.client_secret);
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 fn print(app: &str, form: &str, name: &str, text: &str) {
     print!("{app}\x1F{form}\x1F{}\x1F{text}\x1E", name.replace("r#", ""));
 }
@@ -37,6 +44,3 @@ macro_rules! requests {
         print(stringify!($app), "fixture", request.key, &format!("[{:?},{},{}]", request.key, request.declaration, request.local.unwrap_or("null")));
     })*};
 }
-
-const _: fn(server::Resources) -> (shared::RelationalDatabase, core::num::NonZero<u16>, bool, i64, shared::Secret) =
-    |found| (found.db, found.peer.port, found.sessions.tls, found.retries, found.login.client_secret);

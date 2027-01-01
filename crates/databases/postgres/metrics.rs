@@ -15,28 +15,6 @@ use crate::statistics::{self, BackendStatus, DatabaseSample, Reading, ServerSamp
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [READINGS]
-
-impl From<statistics::Instrument> for Instrument {
-    fn from(instrument: statistics::Instrument) -> Self {
-        match instrument {
-            statistics::Instrument::Counter => Counter,
-            statistics::Instrument::UpDownCounter => UpDownCounter,
-            statistics::Instrument::Gauge => Gauge,
-        }
-    }
-}
-
-fn points(time: Timestamp, readings: &[Reading]) -> impl Iterator<Item = (Series, NumberDataPoint)> {
-    readings.iter().flat_map(move |Reading { name, unit, instrument, value, attributes, start }| {
-        let attributes = attributes.iter().map(|(key, value)| KeyValue::new(key.clone(), value.clone()));
-        let value = value.as_u64().map(number).or_else(|| value.as_f64().map(Value::AsDouble));
-        Observation { time, start: *start }.points(attributes, [(name.clone(), unit.clone(), (*instrument).into(), value)])
-    })
-}
-
-// --- [SERVER]
-
 impl ServerSample {
     pub fn metrics(&self) -> impl Iterator<Item = Metric> {
         let current = Observation { time: self.time, start: None };
@@ -69,8 +47,6 @@ impl ServerSample {
     fn known<'states>(&self, states: &'states [&'static str]) -> &'states [&'static str] { self.oldest.as_ref().map_or(&[], |_| states) }
 }
 
-// --- [DATABASES]
-
 impl DatabaseSample {
     pub fn metrics(&self) -> impl Iterator<Item = Metric> { metrics(points(self.time, &self.readings)).into_iter() }
 }
@@ -81,8 +57,6 @@ impl RecoveryPoint {
         metrics(Observation { time: self.time, start: None }.points([], [("postgresql.archiver.recovery_point.age", "s", Gauge, age)])).into_iter()
     }
 }
-
-// --- [POOLER]
 
 impl PoolerSample {
     pub fn metrics(&self) -> impl Iterator<Item = Metric> {
@@ -103,4 +77,22 @@ impl PoolerSample {
         let paused = current.points([], [("pgbouncer.database.paused", "{database}", UpDownCounter, Some(number(self.paused.len() as u64)))]);
         metrics(pools.chain(paused)).into_iter()
     }
+}
+
+impl From<statistics::Instrument> for Instrument {
+    fn from(instrument: statistics::Instrument) -> Self {
+        match instrument {
+            statistics::Instrument::Counter => Counter,
+            statistics::Instrument::UpDownCounter => UpDownCounter,
+            statistics::Instrument::Gauge => Gauge,
+        }
+    }
+}
+
+fn points(time: Timestamp, readings: &[Reading]) -> impl Iterator<Item = (Series, NumberDataPoint)> {
+    readings.iter().flat_map(move |Reading { name, unit, instrument, value, attributes, start }| {
+        let attributes = attributes.iter().map(|(key, value)| KeyValue::new(key.clone(), value.clone()));
+        let value = value.as_u64().map(number).or_else(|| value.as_f64().map(Value::AsDouble));
+        Observation { time, start: *start }.points(attributes, [(name.clone(), unit.clone(), (*instrument).into(), value)])
+    })
 }

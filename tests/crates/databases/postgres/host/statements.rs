@@ -12,9 +12,36 @@ use zirbana_postgres::installation::ADMINISTRATOR;
 use zirbana_postgres::statements::{BuiltIn, Descriptions, Digits, Position, Type, describe};
 use zirbana_postgres_tests::{Database, SharedServer};
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn described(connection: &mut PgConnection, statements: &[&str]) -> Result<Descriptions, PostgresError> {
+    describe(connection, statements.iter().map(|&sql| (sql.to_owned(), sql.to_owned()))).await
+}
+
+async fn required_and_filled(database: &Database, sql: &str) -> Result<[Vec<bool>; 2], PostgresError> {
+    let mut transaction = database.pool.begin().await?;
+    let Descriptions { statements, rejections } = described(&mut transaction, &[sql]).await?;
+    rejections.into_iter().next().map_or(Ok(()), Err)?;
+    let rows = sqlx::query(AssertSqlSafe(sql)).fetch_all(&mut *transaction).await?;
+    transaction.rollback().await?;
+    let columns = 0..rows.first().map_or(0, Row::len);
+    let filled = columns.map(|at| rows.iter().all(|row| row.try_get_raw(at).is_ok_and(|value| !value.is_null()))).collect();
+    Ok([statements.iter().flat_map(|statement| &statement.columns).map(|column| !column.is_nullable).collect(), filled])
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const TABLES: &str = "
+async fn holding(sql: &str) -> Result<Database, Box<dyn Error>> {
+    let database = SharedServer::of_this_run()?.database("statements").await?;
+    database.execute(sql).await?;
+    Ok(database)
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[test]
+fn a_column_is_called_required_exactly_where_no_row_can_hold_null() -> Result<(), Box<dyn Error>> {
+    const TABLES: &str = "
 CREATE TABLE sold (required text NOT NULL, optional text);
 CREATE TABLE unchecked (required text, optional text);
 CREATE TABLE parent (required text, optional text, CONSTRAINT own NOT NULL required NO INHERIT);
@@ -46,94 +73,58 @@ INSERT INTO stated (optional) VALUES (NULL), ('x');
 INSERT INTO descendant (optional) VALUES (NULL), ('x');
 ALTER TABLE unchecked ADD CONSTRAINT late NOT NULL required NOT VALID;
 ";
-
-const RELATIONS: &[&str] = &["sold", "unchecked", "parent", "family", "split", "derived", "ancestor", "remote", "shown"];
-const SUBQUERIES: &[&str] = &[
-    "(SELECT * FROM @ s ORDER BY optional DESC LIMIT 5)",
-    "(SELECT DISTINCT * FROM @ s)",
-    "(WITH w AS MATERIALIZED (SELECT * FROM @ s) SELECT * FROM w)",
-    "(WITH RECURSIVE w AS (SELECT *, 1 AS depth FROM @ s UNION ALL SELECT required, optional, depth + 1 FROM w WHERE depth < 3) SELECT required, optional FROM w)",
-    "(WITH RECURSIVE w AS (SELECT *, 1 AS depth FROM @ s UNION ALL SELECT optional, required, depth + 1 FROM w WHERE depth < 3) SELECT required, optional FROM w)",
-    "(WITH RECURSIVE w(a, b, c, d) AS (SELECT required, required, optional, 1 FROM @ s UNION ALL SELECT b, a, c, d + 1 FROM w WHERE d < 3) SELECT a AS required, c AS optional FROM w)",
-    "(SELECT * FROM @ s UNION ALL SELECT * FROM sold)",
-    "(SELECT * FROM @ s UNION ALL SELECT * FROM unchecked)",
-    "(SELECT * FROM @ s EXCEPT VALUES ('b', 'x'))",
-    "(SELECT * FROM @ s INTERSECT (SELECT * FROM @ t UNION ALL SELECT * FROM unchecked))",
-    "(SELECT required, max(optional) AS optional FROM @ s GROUP BY required)",
-    "(SELECT required, optional FROM @ s GROUP BY ROLLUP (required, optional))",
-    "(SELECT required, optional FROM @ s GROUP BY GROUPING SETS ((required), (required, optional)))",
-    "(SELECT s.required, t.optional FROM @ s JOIN sold t ON true)",
-    "(SELECT s.required, t.optional FROM @ s LEFT JOIN @ t ON s.required = t.optional)",
-    "(SELECT s.required, t.optional FROM @ s RIGHT JOIN @ t ON s.required = t.optional)",
-    "(SELECT s.required, t.optional FROM @ s FULL JOIN (VALUES ('z', NULL)) t(required, optional) USING (required))",
-    "(SELECT required, t.optional FROM @ s LEFT JOIN sold t USING (required))",
-    "(SELECT q.required, s.optional FROM @ s, LATERAL (SELECT s.required) q)",
-    "(SELECT (SELECT s.required WHERE s.optional IS NULL) AS required, optional FROM @ s)",
-    "(SELECT coalesce(required, 'none') AS required, optional FROM @ s)",
-    "(SELECT CASE WHEN optional IS NULL THEN required ELSE 'some' END AS required, optional FROM @ s)",
-];
-const STATEMENTS: &[&str] = &[
-    "INSERT INTO ruled VALUES ('c') RETURNING required",
-    "INSERT INTO sold VALUES ('b') RETURNING required",
-    "INSERT INTO sold VALUES ('b') RETURNING old.required",
-    "UPDATE sold SET optional = NULL RETURNING old.required",
-    "WITH gone AS (DELETE FROM sold RETURNING *) SELECT required FROM gone",
-    "MERGE INTO sold USING family f ON sold.required = f.required WHEN MATCHED THEN UPDATE SET optional = NULL WHEN NOT MATCHED THEN INSERT VALUES (f.required) RETURNING f.required",
-    "MERGE INTO sold USING family f ON sold.required = f.required WHEN MATCHED THEN DELETE RETURNING merge_action()",
-    "MERGE INTO sold USING sold s ON false WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING s.required",
-    "MERGE INTO sold USING sold s ON false WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING sold.required",
-    "SELECT count(*) FROM sold",
-    "SELECT row_number() OVER () FROM sold",
-    "SELECT lag(required) OVER () FROM sold",
-    "SELECT GROUPING(required) FROM sold GROUP BY ROLLUP (required)",
-    "SELECT EXISTS (SELECT FROM sold)",
-    "SELECT ARRAY[optional] FROM sold",
-    "SELECT ROW(optional) FROM sold",
-    "SELECT optional IS DISTINCT FROM 'a' FROM sold",
-    "SELECT optional = 'a' FROM sold",
-    "SELECT required COLLATE \"C\" FROM sold",
-    "SELECT required::label FROM sold",
-    "SELECT GREATEST(optional, required) FROM sold",
-    "SELECT CASE WHEN optional IS NULL THEN required END FROM sold",
-    "SELECT tableoid::text FROM sold",
-    "SELECT coalesce(required, 'none') FROM remote",
-    "SELECT coalesce(optional, 'none') FROM remote",
-];
-const NUMBERS: &[(&str, Option<(u16, i16)>)] = &[
-    ("price", Some((10, 2))),
-    ("price + 1", None),
-    ("(sum(price) OVER ())::numeric(12, 2)", Some((12, 2))),
-    ("1500::numeric(5, -2)", Some((5, -2))),
-    ("total", Some((8, 3))),
-    ("$1::paid", None),
-    ("plain", None),
-];
-
-async fn holding(sql: &str) -> Result<Database, Box<dyn Error>> {
-    let database = SharedServer::of_this_run()?.database("statements").await?;
-    database.execute(sql).await?;
-    Ok(database)
-}
-
-async fn described(connection: &mut PgConnection, statements: &[&str]) -> Result<Descriptions, PostgresError> {
-    describe(connection, statements.iter().map(|&sql| (sql.to_owned(), sql.to_owned()))).await
-}
-
-async fn required_and_filled(database: &Database, sql: &str) -> Result<[Vec<bool>; 2], PostgresError> {
-    let mut transaction = database.pool.begin().await?;
-    let Descriptions { statements, rejections } = described(&mut transaction, &[sql]).await?;
-    rejections.into_iter().next().map_or(Ok(()), Err)?;
-    let rows = sqlx::query(AssertSqlSafe(sql)).fetch_all(&mut *transaction).await?;
-    transaction.rollback().await?;
-    let columns = 0..rows.first().map_or(0, Row::len);
-    let filled = columns.map(|at| rows.iter().all(|row| row.try_get_raw(at).is_ok_and(|value| !value.is_null()))).collect();
-    Ok([statements.iter().flat_map(|statement| &statement.columns).map(|column| !column.is_nullable).collect(), filled])
-}
-
-// --- [TESTS] ---------------------------------------------------------------------------
-
-#[test]
-fn a_column_is_called_required_exactly_where_no_row_can_hold_null() -> Result<(), Box<dyn Error>> {
+    const RELATIONS: &[&str] = &["sold", "unchecked", "parent", "family", "split", "derived", "ancestor", "remote", "shown"];
+    const SUBQUERIES: &[&str] = &[
+        "(SELECT * FROM @ s ORDER BY optional DESC LIMIT 5)",
+        "(SELECT DISTINCT * FROM @ s)",
+        "(WITH w AS MATERIALIZED (SELECT * FROM @ s) SELECT * FROM w)",
+        "(WITH RECURSIVE w AS (SELECT *, 1 AS depth FROM @ s UNION ALL SELECT required, optional, depth + 1 FROM w WHERE depth < 3) SELECT required, optional FROM w)",
+        "(WITH RECURSIVE w AS (SELECT *, 1 AS depth FROM @ s UNION ALL SELECT optional, required, depth + 1 FROM w WHERE depth < 3) SELECT required, optional FROM w)",
+        "(WITH RECURSIVE w(a, b, c, d) AS (SELECT required, required, optional, 1 FROM @ s UNION ALL SELECT b, a, c, d + 1 FROM w WHERE d < 3) SELECT a AS required, c AS optional FROM w)",
+        "(SELECT * FROM @ s UNION ALL SELECT * FROM sold)",
+        "(SELECT * FROM @ s UNION ALL SELECT * FROM unchecked)",
+        "(SELECT * FROM @ s EXCEPT VALUES ('b', 'x'))",
+        "(SELECT * FROM @ s INTERSECT (SELECT * FROM @ t UNION ALL SELECT * FROM unchecked))",
+        "(SELECT required, max(optional) AS optional FROM @ s GROUP BY required)",
+        "(SELECT required, optional FROM @ s GROUP BY ROLLUP (required, optional))",
+        "(SELECT required, optional FROM @ s GROUP BY GROUPING SETS ((required), (required, optional)))",
+        "(SELECT s.required, t.optional FROM @ s JOIN sold t ON true)",
+        "(SELECT s.required, t.optional FROM @ s LEFT JOIN @ t ON s.required = t.optional)",
+        "(SELECT s.required, t.optional FROM @ s RIGHT JOIN @ t ON s.required = t.optional)",
+        "(SELECT s.required, t.optional FROM @ s FULL JOIN (VALUES ('z', NULL)) t(required, optional) USING (required))",
+        "(SELECT required, t.optional FROM @ s LEFT JOIN sold t USING (required))",
+        "(SELECT q.required, s.optional FROM @ s, LATERAL (SELECT s.required) q)",
+        "(SELECT (SELECT s.required WHERE s.optional IS NULL) AS required, optional FROM @ s)",
+        "(SELECT coalesce(required, 'none') AS required, optional FROM @ s)",
+        "(SELECT CASE WHEN optional IS NULL THEN required ELSE 'some' END AS required, optional FROM @ s)",
+    ];
+    const STATEMENTS: &[&str] = &[
+        "INSERT INTO ruled VALUES ('c') RETURNING required",
+        "INSERT INTO sold VALUES ('b') RETURNING required",
+        "INSERT INTO sold VALUES ('b') RETURNING old.required",
+        "UPDATE sold SET optional = NULL RETURNING old.required",
+        "WITH gone AS (DELETE FROM sold RETURNING *) SELECT required FROM gone",
+        "MERGE INTO sold USING family f ON sold.required = f.required WHEN MATCHED THEN UPDATE SET optional = NULL WHEN NOT MATCHED THEN INSERT VALUES (f.required) RETURNING f.required",
+        "MERGE INTO sold USING family f ON sold.required = f.required WHEN MATCHED THEN DELETE RETURNING merge_action()",
+        "MERGE INTO sold USING sold s ON false WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING s.required",
+        "MERGE INTO sold USING sold s ON false WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING sold.required",
+        "SELECT count(*) FROM sold",
+        "SELECT row_number() OVER () FROM sold",
+        "SELECT lag(required) OVER () FROM sold",
+        "SELECT GROUPING(required) FROM sold GROUP BY ROLLUP (required)",
+        "SELECT EXISTS (SELECT FROM sold)",
+        "SELECT ARRAY[optional] FROM sold",
+        "SELECT ROW(optional) FROM sold",
+        "SELECT optional IS DISTINCT FROM 'a' FROM sold",
+        "SELECT optional = 'a' FROM sold",
+        "SELECT required COLLATE \"C\" FROM sold",
+        "SELECT required::label FROM sold",
+        "SELECT GREATEST(optional, required) FROM sold",
+        "SELECT CASE WHEN optional IS NULL THEN required END FROM sold",
+        "SELECT tableoid::text FROM sold",
+        "SELECT coalesce(required, 'none') FROM remote",
+        "SELECT coalesce(optional, 'none') FROM remote",
+    ];
     let runtime = Builder::new_current_thread().enable_all().build()?;
     let database = runtime.block_on(holding(TABLES))?;
     let relations = iproduct!(RELATIONS, iter::once(&"@").chain(SUBQUERIES)).map(|(table, subquery)| format!("SELECT * FROM {} q", subquery.replace('@', table)));
@@ -157,6 +148,15 @@ fn a_column_is_called_required_exactly_where_no_row_can_hold_null() -> Result<()
 #[tokio::test]
 async fn a_number_has_the_precision_of_its_cast_column_or_domain() -> Result<(), Box<dyn Error>> {
     const SALES: &str = "CREATE DOMAIN cost AS numeric(8, 3) NOT NULL; CREATE DOMAIN paid AS cost; CREATE TABLE sale (price numeric(10, 2), total paid, plain numeric)";
+    const NUMBERS: &[(&str, Option<(u16, i16)>)] = &[
+        ("price", Some((10, 2))),
+        ("price + 1", None),
+        ("(sum(price) OVER ())::numeric(12, 2)", Some((12, 2))),
+        ("1500::numeric(5, -2)", Some((5, -2))),
+        ("total", Some((8, 3))),
+        ("$1::paid", None),
+        ("plain", None),
+    ];
     let (database, numeric) = (holding(SALES).await?, |digits: Option<(u16, i16)>| Type::BuiltIn(BuiltIn::Numeric(digits.map(|(precision, scale)| Digits { precision, scale }))));
     let mut session = database.pool.acquire().await?;
     let sql = format!("SELECT {} FROM sale", NUMBERS.iter().map(|(expression, _)| expression).format(", "));

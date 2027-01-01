@@ -50,17 +50,6 @@ pub struct InstalledService {
 // --- [SUPERVISORS]
 
 impl ServiceManager {
-    pub(crate) async fn connect(&self, scope: Scope, privilege: Privilege, login: Option<&str>) -> Result<Option<Box<dyn Supervisor + '_>>, ServiceError> {
-        match self.manager {
-            Manager::Launchd => Ok(Some(Box::new(Domain::connect(self, scope).await?))),
-            Manager::Systemd => Units::open(&self.machine, scope, privilege, &self.unit_folder(scope), login).await.map(|units| units.map::<Box<dyn Supervisor>, _>(|units| Box::new(units))),
-        }
-    }
-
-    pub(crate) async fn supervisor(&self, scope: Scope, privilege: Privilege) -> Result<Box<dyn Supervisor + '_>, ServiceError> {
-        self.connect(scope, privilege, None).await?.ok_or_else(|| self.offline(scope))
-    }
-
     pub async fn control(&self, id: &ServiceId, action: Control) -> Result<(), ServiceError> { self.control_with(id, action, async || Ok(())).await }
 
     pub async fn control_with<E: From<ServiceError>>(&self, ServiceId { name, scope }: &ServiceId, action: Control, before: impl AsyncFnOnce() -> Result<(), E>) -> Result<(), E> {
@@ -77,9 +66,7 @@ impl ServiceManager {
     }
 
     pub async fn stop(&self, ServiceId { name, scope }: &ServiceId) -> Result<ServiceStatus, ServiceError> { self.supervisor(*scope, (*scope).into()).await?.end(name, Ending::Stop).await }
-
     pub async fn processes(&self, ServiceId { name, scope }: &ServiceId) -> Result<BTreeSet<u32>, ServiceError> { self.supervisor(*scope, Privilege::User).await?.processes(name).await }
-
     pub async fn wait_until_ended(&self, ServiceId { name, scope }: &ServiceId) -> Result<ServiceStatus, ServiceError> { self.supervisor(*scope, Privilege::User).await?.wait_until_ended(name).await }
 
     pub async fn status(&self, ServiceId { name, scope }: &ServiceId) -> Result<Option<ServiceStatus>, ServiceError> {
@@ -100,6 +87,17 @@ impl ServiceManager {
             Ok::<_, ServiceError>(read.into_iter().map(move |(name, status)| (ServiceId::new(name, scope), status)))
         });
         join_all(reading).await.into_iter().flatten_ok().collect()
+    }
+
+    pub(crate) async fn connect(&self, scope: Scope, privilege: Privilege, login: Option<&str>) -> Result<Option<Box<dyn Supervisor + '_>>, ServiceError> {
+        match self.manager {
+            Manager::Launchd => Ok(Some(Box::new(Domain::connect(self, scope).await?))),
+            Manager::Systemd => Units::open(&self.machine, scope, privilege, &self.unit_folder(scope), login).await.map(|units| units.map::<Box<dyn Supervisor>, _>(|units| Box::new(units))),
+        }
+    }
+
+    pub(crate) async fn supervisor(&self, scope: Scope, privilege: Privilege) -> Result<Box<dyn Supervisor + '_>, ServiceError> {
+        self.connect(scope, privilege, None).await?.ok_or_else(|| self.offline(scope))
     }
 }
 

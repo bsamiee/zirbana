@@ -39,25 +39,18 @@ pub(crate) struct Occupancy<'container> {
     devices: Vec<String>,
 }
 
-struct Mounted<'container> {
-    source: Cow<'container, Path>,
-    is_read_only: bool,
-}
+impl Occupancy<'_> {
+    pub(crate) fn shares_address(&self, current: &Self) -> bool { !self.addresses.is_disjoint(&current.addresses) }
 
-impl<'container> Mounted<'container> {
-    fn new(source: &'container Path, is_read_only: bool, stated: Option<&'container Mount>) -> Self {
-        let subpath = stated.and_then(|mount| mount.volume_options.as_ref()?.subpath.as_deref());
-        let has_writable_submounts = stated.and_then(|mount| mount.bind_options.as_ref()?.read_only_non_recursive) == Some(true);
-        Self { source: subpath.map_or(Cow::Borrowed(source), |subpath| Cow::Owned(source.join(subpath))), is_read_only: is_read_only && !has_writable_submounts }
+    pub(crate) fn conflicts(&self, current: &Self) -> bool {
+        self.shares_address(current)
+            || iproduct!(&self.ports, &current.ports).any(|(next, published)| next.overlaps(published))
+            || iproduct!(&self.mounts, &current.mounts).any(|(next, mounted)| next.conflicts(mounted))
+            || iproduct!(&self.nodes, &current.nodes).any(|(next, mapped)| paths_overlap(next, mapped))
+            || iproduct!(&self.devices, &current.devices).any(|(next, requested)| !are_apart(next, requested))
+            || !self.nodes.is_empty() && !current.devices.is_empty()
+            || !self.devices.is_empty() && !current.nodes.is_empty()
     }
-
-    fn bind(text: &'container str) -> Option<Self> {
-        let (source, target) = text.split_once(':')?;
-        let options = target.split_once(':').map_or("", |(_, options)| options);
-        Some(Self::new(Path::new(source), options.split(',').any(|option| option == "ro"), None))
-    }
-
-    fn conflicts(&self, other: &Self) -> bool { !(self.is_read_only && other.is_read_only) && paths_overlap(&self.source, &other.source) }
 }
 
 impl<'container> From<&'container ContainerCreateBody> for Occupancy<'container> {
@@ -97,21 +90,31 @@ impl<'container> From<&'container Container> for Occupancy<'container> {
     }
 }
 
-impl Occupancy<'_> {
-    pub(crate) fn shares_address(&self, current: &Self) -> bool { !self.addresses.is_disjoint(&current.addresses) }
+struct Mounted<'container> {
+    source: Cow<'container, Path>,
+    is_read_only: bool,
+}
 
-    pub(crate) fn conflicts(&self, current: &Self) -> bool {
-        self.shares_address(current)
-            || iproduct!(&self.ports, &current.ports).any(|(next, published)| next.overlaps(published))
-            || iproduct!(&self.mounts, &current.mounts).any(|(next, mounted)| next.conflicts(mounted))
-            || iproduct!(&self.nodes, &current.nodes).any(|(next, mapped)| paths_overlap(next, mapped))
-            || iproduct!(&self.devices, &current.devices).any(|(next, requested)| !are_apart(next, requested))
-            || !self.nodes.is_empty() && !current.devices.is_empty()
-            || !self.devices.is_empty() && !current.nodes.is_empty()
+impl<'container> Mounted<'container> {
+    fn new(source: &'container Path, is_read_only: bool, stated: Option<&'container Mount>) -> Self {
+        let subpath = stated.and_then(|mount| mount.volume_options.as_ref()?.subpath.as_deref());
+        let has_writable_submounts = stated.and_then(|mount| mount.bind_options.as_ref()?.read_only_non_recursive) == Some(true);
+        Self { source: subpath.map_or(Cow::Borrowed(source), |subpath| Cow::Owned(source.join(subpath))), is_read_only: is_read_only && !has_writable_submounts }
     }
+
+    fn bind(text: &'container str) -> Option<Self> {
+        let (source, target) = text.split_once(':')?;
+        let options = target.split_once(':').map_or("", |(_, options)| options);
+        Some(Self::new(Path::new(source), options.split(',').any(|option| option == "ro"), None))
+    }
+
+    fn conflicts(&self, other: &Self) -> bool { !(self.is_read_only && other.is_read_only) && paths_overlap(&self.source, &other.source) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn paths_overlap(one: &Path, other: &Path) -> bool { one.starts_with(other) || other.starts_with(one) }
+pub(crate) fn is_same_storage(mount: &Mount, mounted: &MountPoint) -> bool { mount_source(mount).is_some_and(|source| mount_sources(mounted).any(|current| paths_overlap(source, current))) }
 
 fn addresses(networks: Option<&HashMap<String, EndpointSettings>>) -> BTreeSet<(&str, String)> {
     let normal = |address: &str| address.parse::<IpAddr>().map_or_else(|_| address.to_ascii_lowercase(), |address| address.to_canonical().to_string());
@@ -123,8 +126,6 @@ fn addresses(networks: Option<&HashMap<String, EndpointSettings>>) -> BTreeSet<(
     joined.filter(|(_, address)| !address.is_empty()).map(|(network, address)| (network, normal(address))).collect()
 }
 
-pub(crate) fn paths_overlap(one: &Path, other: &Path) -> bool { one.starts_with(other) || other.starts_with(one) }
-
 fn mount_source(mount: &Mount) -> Option<&Path> {
     let source = mount.source.as_deref().filter(|source| !source.is_empty())?;
     matches!(mount.typ, Some(MountType::VOLUME | MountType::BIND)).then(|| Path::new(source))
@@ -134,5 +135,3 @@ fn mount_sources(mounted: &MountPoint) -> impl Iterator<Item = &Path> {
     let is_shareable = mounted.typ.as_deref().is_none_or(|typ| matches!(typ, "bind" | "volume"));
     [&mounted.name, &mounted.source].into_iter().filter(move |_| is_shareable).flatten().filter(|source| !source.is_empty()).map(Path::new)
 }
-
-pub(crate) fn is_same_storage(mount: &Mount, mounted: &MountPoint) -> bool { mount_source(mount).is_some_and(|source| mount_sources(mounted).any(|current| paths_overlap(source, current))) }

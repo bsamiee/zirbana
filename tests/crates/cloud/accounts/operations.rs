@@ -13,15 +13,16 @@ use zirbana_accounts_tests::{Outcome, accounts, online};
 
 use crate::fixtures::in_turn;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const OURS: Uuid = Uuid::from_u128(1);
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 fn refusal(code: &str) -> Value { json!({ "error": { "code": code, "message": "It was refused." } }) }
-
 fn neon_operation(status: &str) -> Value { json!({ "id": Uuid::from_u128(7), "project_id": "quiet-sun-1", "action": "delete_timeline", "status": status, "error": "no capacity" }) }
-
 fn started() -> Value { json!({ "branch": {}, "operations": [neon_operation("running")] }) }
+fn action(status: &str) -> (u16, Value) { (200, json!({ "action": { "id": 1, "status": status } })) }
 
 fn overtaken_by(owner: Uuid) -> Vec<(u16, Value)> {
     let interface = |etag: &str, owner: Uuid| (200, json!({ "id": "web", "etag": etag, "tags": { "owning-request": owner }, "properties": {} }));
@@ -29,14 +30,9 @@ fn overtaken_by(owner: Uuid) -> Vec<(u16, Value)> {
 }
 
 async fn edit_an_interface() -> Outcome<Operation> { Ok(accounts::azure(Some("shop"), None)?.edit::<Value>(NETWORK_INTERFACES, "web", OURS, |_| Ok(())).await?) }
-
 async fn discard_an_interface() -> Outcome<Operation> { Ok(accounts::azure(Some("shop"), None)?.discard(NETWORK_INTERFACES, "web", None, OURS).await?) }
-
 async fn patch_a_server() -> Outcome<Operation> { Ok(SqlInstancesPatchRequest::new().set_instance("db").submit(&accounts::google("shop", Location { .. })?).await?) }
-
 async fn delete_a_branch() -> Outcome<Operation> { Ok(accounts::neon(None)?.client.delete(["projects", "quiet-sun-1", "branches", "br-1"]).await?) }
-
-fn action(status: &str) -> (u16, Value) { (200, json!({ "action": { "id": 1, "status": status } })) }
 
 async fn at_azure() -> Outcome<(Box<dyn Scope>, Operation)> {
     let operation = Operation::new("https://management.azure.com/subscriptions/prod/providers/Microsoft.Compute/locations/westus/operations/1");
@@ -44,7 +40,6 @@ async fn at_azure() -> Outcome<(Box<dyn Scope>, Operation)> {
 }
 
 async fn at_digitalocean() -> Outcome<(Box<dyn Scope>, Operation)> { Ok((Box::new(accounts::digitalocean(None)?), ["actions/1", "actions/2"].map(Operation::new).into_iter().collect())) }
-
 async fn at_neon() -> Outcome<(Box<dyn Scope>, Operation)> { Ok((Box::new(accounts::neon(None)?), delete_a_branch().await?)) }
 
 fn at_google(service: &Service, name: &str) -> Outcome<(Box<dyn Scope>, Operation)> {

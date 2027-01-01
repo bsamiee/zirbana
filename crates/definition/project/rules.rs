@@ -25,16 +25,12 @@ mod telemetry;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [PROJECT]
-
 #[derive(Debug)]
 pub struct Project(Document);
 
 impl Project {
     pub fn from_json(bytes: &[u8]) -> Result<Self, DocumentError> { Document::decode(bytes)?.compile() }
-
     pub const fn document(&self) -> &Document { &self.0 }
-
     pub fn into_document(self) -> Document { self.0 }
 }
 
@@ -99,8 +95,6 @@ fn check_backend(document: &Document) -> Vec<Refusal> {
     let defaults = hosting::check_offerings(&root, &document.hosted).into_iter().chain(document.builds.check(&root.key("builds"), &View::local(document)));
     unconditional.chain(targets.map(|(at, undeclared)| at.refuse(undeclared.to_string()))).chain(unsaved).chain(defaults).collect()
 }
-
-// --- [ADDRESSES]
 
 fn check_names(places: &[Place<'_>]) -> Vec<Refusal> {
     let is_single = |address: &Address| matches!(address.segments(), [only] if !matches!(only, Segment::Bucket(_) | Segment::Queue(_) | Segment::Route(_) | Segment::Zone(_)));

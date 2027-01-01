@@ -55,13 +55,12 @@ impl Client {
         Ok(Self { api, credential, storage_domain, login })
     }
 
+    pub fn credential(&self) -> Arc<dyn TokenCredential> { Arc::clone(&self.credential) }
+    pub fn blob_endpoint(&self, account: &str) -> String { format!("https://{account}.blob.{}", self.storage_domain) }
+
     pub async fn token(&self, scope: &str) -> Result<String, ProviderError> {
         self.credential.get_token(&[scope], None).await.map(|issued| issued.token.secret().to_owned()).map_err(ProviderError::sdk(PROVIDER, "issue an access token"))
     }
-
-    pub fn credential(&self) -> Arc<dyn TokenCredential> { Arc::clone(&self.credential) }
-
-    pub fn blob_endpoint(&self, account: &str) -> String { format!("https://{account}.blob.{}", self.storage_domain) }
 
     #[cfg(feature = "azure-key-vault")]
     pub async fn secret(&self, vault: &Url, name: &str, version: Option<&str>) -> Result<Option<crate::SecretVersion<SecretString>>, ProviderError> {
@@ -80,23 +79,15 @@ impl Client {
             .transpose()
     }
 
-    // --- [QUERIES]
-
-    async fn read(&self, link: &str) -> Result<Response, ProviderError> { self.api.send(self.api.to(Method::GET, link)?).await }
-
     pub async fn find<T: DeserializeOwned>(&self, url: &Url) -> Result<Option<T>, ProviderError> { present(self.read(url.as_str()).await.and_then(|answer| answer.decode())) }
+    pub async fn query(&self, link: &str, body: &impl Serialize) -> Result<Response, ProviderError> { self.api.query(self.api.to(Method::POST, link)?.json(body)).await }
+    pub fn rows<T: DeserializeOwned + Send + 'static>(&self, first: Url) -> BoxStream<'_, Result<T, ProviderError>> { self.api.follow(first) }
 
     pub async fn resource<P: DeserializeOwned>(&self, url: &Url) -> Result<Option<Resource<P>>, ProviderError> {
         let Some(response) = present(self.read(url.as_str()).await)? else { return Ok(None) };
         let header = response.headers.get(ETAG).and_then(|etag| etag.to_str().ok()).map(str::to_owned);
         response.decode::<Resource<P>>().map(|found| Some(Resource { etag: found.etag.or(header), ..found }))
     }
-
-    pub async fn query(&self, link: &str, body: &impl Serialize) -> Result<Response, ProviderError> { self.api.query(self.api.to(Method::POST, link)?.json(body)).await }
-
-    pub fn rows<T: DeserializeOwned + Send + 'static>(&self, first: Url) -> BoxStream<'_, Result<T, ProviderError>> { self.api.follow(first) }
-
-    // --- [CHANGES]
 
     pub async fn change(&self, method: Method, url: &Url, revision: Option<Revision<'_>>, attempt: Uuid, body: Option<&(impl Serialize + Sync)>) -> Result<Operation, ProviderError> {
         let request = self.api.to(method.clone(), url.as_str())?.header("x-ms-client-request-id", attempt.to_string());
@@ -108,11 +99,25 @@ impl Client {
         let changed = self.api.change(request, body).await.map(|answer| answer.operation);
         if method == Method::DELETE { gone(changed) } else { changed }
     }
+
+    async fn read(&self, link: &str) -> Result<Response, ProviderError> { self.api.send(self.api.to(Method::GET, link)?).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn location_name(region: &str) -> String { region.chars().filter(|character| *character != ' ').map(|character| character.to_ascii_lowercase()).collect() }
+
+pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
+    match cause.downcast_ref::<Error>()?.kind() {
+        ErrorKind::HttpResponse { status, raw_response, .. } => {
+            let after = http::retry_after(|name| raw_response.as_ref()?.headers().get_optional_str(&name.into()));
+            Some(Answer { status: StatusCode::from_u16(u16::from(*status)).ok()?.into(), after, .. })
+        }
+        ErrorKind::Credential => Some(Status::Unauthenticated.into()),
+        ErrorKind::Connection => Some(Status::Unsent.into()),
+        _ => None,
+    }
+}
 
 fn refusal(answer: &Response) -> Answer {
     let code = parse::<ErrorResponse>(&answer.body).ok().and_then(|refusal| refusal.error?.code);
@@ -139,8 +144,6 @@ fn open(answer: Response) -> Result<Response, ProviderError> {
         Ok(_) | Err(_) => Response { operation, ..answer },
     })
 }
-
-// --- [PROGRESS]
 
 fn started(response: &Response) -> Result<Operation, ProviderError> {
     let (request, method) = (&response.call.endpoint, &response.call.method);
@@ -174,20 +177,6 @@ fn progress(response: &Response) -> Result<Progress, ProviderError> {
 }
 
 fn provisioning(resource: &Value) -> Option<PollerStatus> { resource.pointer("/properties/provisioningState")?.as_str().map(PollerStatus::from) }
-
-// --- [ANSWERS]
-
-pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
-    match cause.downcast_ref::<Error>()?.kind() {
-        ErrorKind::HttpResponse { status, raw_response, .. } => {
-            let after = http::retry_after(|name| raw_response.as_ref()?.headers().get_optional_str(&name.into()));
-            Some(Answer { status: StatusCode::from_u16(u16::from(*status)).ok()?.into(), after, .. })
-        }
-        ErrorKind::Credential => Some(Status::Unauthenticated.into()),
-        ErrorKind::Connection => Some(Status::Unsent.into()),
-        _ => None,
-    }
-}
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

@@ -44,8 +44,6 @@ use super::{ENGINE, Invocation, Report, Running, WITHIN, home, link_sdk, own, un
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [WORKSPACES]
-
 pub(crate) struct Workspace {
     pub(crate) root: TempDir,
     pub(crate) home: Arc<TempDir>,
@@ -92,7 +90,6 @@ impl Workspace {
     }
 
     pub(crate) fn backend(&self) -> Backend { self.base.clone() }
-
     pub(crate) fn declare(&self, backend: &Backend) -> io::Result<()> { self.write("backend.ts", &module(&backend.document()?)) }
 
     // --- [COMMANDS]
@@ -134,8 +131,6 @@ impl Workspace {
         Ok(recorded.ok_or_else(|| format!("no port of {address} is recorded"))?)
     }
 }
-
-// --- [CHECKOUTS]
 
 #[derive(derive_more::Deref)]
 pub(crate) struct Checkout {
@@ -179,14 +174,11 @@ impl Checkout {
     // --- [COMMANDS]
 
     pub(crate) async fn apply(&self) -> Outcome<Report> { self.engine(&["apply"]).report().await }
-
     pub(crate) async fn converge(&self) -> Outcome { self.apply().await?.whole() }
-
     pub(crate) async fn up(&self) -> Outcome<Up> { Up::start(&mut self.engine(&["up"])).await }
+    pub(crate) fn proxy(&self) -> Outcome<Proxy> { Ok(Proxy::new(self.socket()?)?) }
 
     fn socket(&self) -> Outcome<&Path> { Ok(self.docker.host().local_socket().ok_or("the engine has no local socket")?) }
-
-    pub(crate) fn proxy(&self) -> Outcome<Proxy> { Ok(Proxy::new(self.socket()?)?) }
 
     // --- [SESSIONS]
 
@@ -206,7 +198,6 @@ impl Checkout {
     }
 
     pub(crate) fn fixtures(&self) -> io::Result<zirbana_fixtures::Engine> { engine_at(self.home.path(), self.root.path()) }
-
     pub(crate) async fn sessions(&self) -> Outcome<Endpoint> { Ok(SessionProcess::connect(self.home.path(), &Engine::read(ENGINE.into())?, &self.docker).await?.endpoint()) }
 
     pub(crate) async fn occupancy(&self, sessions: &Endpoint) -> Outcome<Option<Occupancy>> {
@@ -220,8 +211,6 @@ impl Checkout {
         settles(async || self.occupancy(&sessions).await, None::<Occupancy>, &format!("the session of {}", self.project)).await
     }
 }
-
-// --- [SESSIONS]
 
 pub(crate) struct Up {
     pub(crate) session: Session,
@@ -298,13 +287,6 @@ impl Up {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn resolving(resolver: &Path) -> Command {
-    const ENTER: &str = r#"mount --bind "$0" /etc/resolv.conf && exec "$@""#;
-    let mut command = Command::new("unshare");
-    command.args(["--user", "--map-root-user", "--mount", "sh", "-c", ENTER]).arg(resolver).arg(ENGINE);
-    command
-}
-
 pub(crate) fn whole(session: &Session) -> Outcome {
     let unfinished = session.components.iter().filter(|(_, component)| component.update.is_some()).collect::<Vec<_>>();
     (session.failure.is_none() && unfinished.is_empty()).ok_or_else(|| format!("the session is incomplete: {:?}, {unfinished:?}", session.failure).into())
@@ -341,11 +323,16 @@ pub(crate) async fn revise<T>(store: &ClaimStore, environment: &Name, change: im
     revised
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
 pub(crate) fn module(document: &Value) -> String { format!("export default {document};\n") }
 
 pub(crate) fn with(mut declared: Value, fields: &Value) -> Value {
     declared.as_object_mut().into_iter().for_each(|object| object.extend(fields.as_object().cloned().unwrap_or_default()));
     declared
+}
+
+fn resolving(resolver: &Path) -> Command {
+    const ENTER: &str = r#"mount --bind "$0" /etc/resolv.conf && exec "$@""#;
+    let mut command = Command::new("unshare");
+    command.args(["--user", "--map-root-user", "--mount", "sh", "-c", ENTER]).arg(resolver).arg(ENGINE);
+    command
 }

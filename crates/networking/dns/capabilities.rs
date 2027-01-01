@@ -7,8 +7,6 @@ use crate::records::{RecordKey, RecordSet, Ttl};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [REFUSALS]
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Unsupported {
     #[error("the provider holds no record of this type")]
@@ -33,8 +31,6 @@ pub enum Unsupported {
     Value(&'static str),
 }
 
-// --- [CAPABILITIES]
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Capabilities {
     pub types: Option<&'static [RecordType]> = None,
@@ -52,6 +48,8 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
+    pub(crate) fn names_owner(&self, kind: RecordType) -> bool { self.ownership == Ownership::Writable && (self.separate_records || kind != RecordType::TXT) }
+
     pub(crate) fn check(&self, apex: &Name, set: &RecordSet) -> Result<(), Unsupported> {
         let RecordKey { name, kind } = set.key();
         self.types.is_none_or(|types| types.contains(kind)).ok_or(Unsupported::Type)?;
@@ -78,8 +76,6 @@ impl Capabilities {
             Ttl::Seconds(seconds) => (lowest..=maximum).contains(&seconds).ok_or_else(|| self.ttl.refused(seconds)),
         }
     }
-
-    pub(crate) fn names_owner(&self, kind: RecordType) -> bool { self.ownership == Ownership::Writable && (self.separate_records || kind != RecordType::TXT) }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -101,8 +97,6 @@ pub struct RequestLimits {
     pub values: usize = usize::MAX,
     pub characters: usize = usize::MAX,
 }
-
-// --- [CAPACITY]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capacity {

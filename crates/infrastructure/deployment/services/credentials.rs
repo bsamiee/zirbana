@@ -121,6 +121,24 @@ impl Administration<'_> {
     }
 }
 
+impl Claimed<'_, Context<'_>> {
+    pub(crate) async fn end_former_logins<P>(&self, instance: &Instance<P>, exchange: &MessageExchange) -> Result<(), DeploymentError> {
+        let (name, state) = (instance.name(), self.state());
+        let ended = state.unheld_logins(name);
+        if ended.is_empty() {
+            return Ok(());
+        }
+        match &state.services.stored(name)?.ownership()?.engine {
+            Engine::Postgres(_) => {
+                let changing = async |server: Administration<'_>| server.change_logins(self, name, &ended, Change::End, Some((instance.shares.as_slice(), exchange))).await;
+                Box::pin(self.administer(self.claim.into(), name, changing)).await?;
+            }
+            Engine::KeyValue(_) | Engine::ObjectStorage(_) | Engine::ReverseProxy => self.serve(self.claim.into(), name, async |target| target.change_logins(self, &ended, Change::End).await).await?,
+        }
+        Ok(self.claim.settle_logins(name, &ended).await?)
+    }
+}
+
 impl Login {
     fn sides(&self, change: Change) -> Option<(&Credential, &Credential)> {
         self.toward(match change {
@@ -140,25 +158,5 @@ impl Login {
             (Change::End, Direction::Back) => (),
         }
         Ok(())
-    }
-}
-
-// --- [FORMER_LOGINS]
-
-impl Claimed<'_, Context<'_>> {
-    pub(crate) async fn end_former_logins<P>(&self, instance: &Instance<P>, exchange: &MessageExchange) -> Result<(), DeploymentError> {
-        let (name, state) = (instance.name(), self.state());
-        let ended = state.unheld_logins(name);
-        if ended.is_empty() {
-            return Ok(());
-        }
-        match &state.services.stored(name)?.ownership()?.engine {
-            Engine::Postgres(_) => {
-                let changing = async |server: Administration<'_>| server.change_logins(self, name, &ended, Change::End, Some((instance.shares.as_slice(), exchange))).await;
-                Box::pin(self.administer(self.claim.into(), name, changing)).await?;
-            }
-            Engine::KeyValue(_) | Engine::ObjectStorage(_) | Engine::ReverseProxy => self.serve(self.claim.into(), name, async |target| target.change_logins(self, &ended, Change::End).await).await?,
-        }
-        Ok(self.claim.settle_logins(name, &ended).await?)
     }
 }

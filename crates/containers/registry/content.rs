@@ -17,32 +17,14 @@ use crate::platforms;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum StandIn {
-    Mirror,
-    Copy,
-}
-
-impl StandIn {
-    const fn follows(self, refusal: ErrorKind) -> bool {
-        match self {
-            Self::Mirror => !matches!(refusal, ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::Unsupported),
-            Self::Copy => true,
-        }
-    }
-}
-
 pub(crate) type BlobStream = BoxStream<'static, Result<Bytes, RegistryError>>;
 
 pub(crate) trait Content: Sync {
     fn manifest(&self, id: &Digest) -> impl Future<Output = Result<Document, RegistryError>> + Send;
-
     fn referrers(&self, subject: &Digest) -> impl Future<Output = Result<Vec<Descriptor>, RegistryError>> + Send;
-
-    fn attachments(&self, _: &Digest) -> impl Future<Output = Result<Vec<(String, Digest)>, RegistryError>> + Send { core::future::ready(Ok(Vec::new())) }
-
     fn blob(&self, id: &Digest) -> impl Future<Output = Result<BlobStream, RegistryError>> + Send;
 
+    fn attachments(&self, _: &Digest) -> impl Future<Output = Result<Vec<(String, Digest)>, RegistryError>> + Send { core::future::ready(Ok(Vec::new())) }
     fn mount_source(&self, _: &Host) -> Option<&Reference> { None }
 
     fn bytes(&self, id: &Digest) -> impl Future<Output = Result<Bytes, RegistryError>> + Send {
@@ -68,6 +50,21 @@ pub(crate) trait Content: Sync {
             Ok(variants.into_iter().filter(|variant| platforms::is_known(&variant.platform)).collect())
         }
         .boxed()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StandIn {
+    Mirror,
+    Copy,
+}
+
+impl StandIn {
+    const fn follows(self, refusal: ErrorKind) -> bool {
+        match self {
+            Self::Mirror => !matches!(refusal, ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::Unsupported),
+            Self::Copy => true,
+        }
     }
 }
 

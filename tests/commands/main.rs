@@ -50,12 +50,9 @@ mod secrets;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const WITHIN: Duration = Duration::from_secs(15);
-
 const PROBE: ProbeIdentity<'static> = ProbeIdentity { namespace: "tools", environment: "production", name: "cart", location: "office" };
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [PROJECTS]
 
 struct Project {
     folder: TempDir,
@@ -82,16 +79,14 @@ impl Project {
     // --- [FILES]
 
     fn path(&self, name: &str) -> PathBuf { self.folder.path().join(name) }
+    fn evaluator(&self) -> PathBuf { self.home.path().join("bundle #1.ts") }
+    fn docker(&self) -> PathBuf { self.home.path().join("docker.sock") }
 
     fn write(&self, name: &str, text: &str) -> io::Result<()> {
         let path = self.path(name);
         fs_err::create_dir_all(path.with_file_name(""))?;
         fs_err::write(path, text.replace("<version>", env!("CARGO_PKG_VERSION")))
     }
-
-    fn evaluator(&self) -> PathBuf { self.home.path().join("bundle #1.ts") }
-
-    fn docker(&self) -> PathBuf { self.home.path().join("docker.sock") }
 
     // --- [COMMANDS]
 
@@ -137,8 +132,8 @@ impl Project {
     // --- [STATE]
 
     fn checkout(&self) -> io::Result<zirbana_docker::Project> { Ok(ownership::checkout(&literal!(Name, "tools"), &fs_err::canonicalize(&self.folder)?)) }
-
     fn place(&self, location: Location<'_>) -> PathBuf { EngineHome::User(self.home.path()).path(location) }
+    fn store(&self, environment: &str) -> io::Result<ClaimStore> { Ok(ClaimStore::new(Files::new(self.state_folder(environment)?), &literal!(Name, "tools"), None)) }
 
     fn state_folder(&self, environment: &str) -> io::Result<PathBuf> {
         Ok(match environment {
@@ -146,8 +141,6 @@ impl Project {
             _ => self.place(Location::Store),
         })
     }
-
-    fn store(&self, environment: &str) -> io::Result<ClaimStore> { Ok(ClaimStore::new(Files::new(self.state_folder(environment)?), &literal!(Name, "tools"), None)) }
 
     async fn claim(&self, environment: &str) -> Outcome<Claim> {
         let holder = Holder { user: "1000".to_owned(), host: "laptop".to_owned(), program: "zirbana".to_owned(), command: "up".to_owned(), started: Timestamp::now() };
@@ -160,8 +153,6 @@ impl Project {
         Ok(updated.and(claim.release().await)?)
     }
 }
-
-// --- [PROCESS_TREES]
 
 struct ProcessFifo {
     alive: PathBuf,
@@ -199,8 +190,6 @@ impl ProcessTree {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [COMMANDS]
-
 impl Running {
     async fn unanswered(self, status: ExitCode) -> Outcome<String> {
         let output = self.ended(WITHIN).await?;
@@ -222,11 +211,7 @@ async fn hurried<T>(command: &mut Command, event: impl AsyncFn() -> io::Result<T
     }
 }
 
-// --- [ANSWERS]
-
 fn failure<T: Debug>(answer: OperationResult<T>) -> Outcome<Box<Failure<T>>> { answer.into_result().map_or_else(Ok, |completed| Err(format!("a failure is expected: {completed:?}").into())) }
-
-// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn module(backend: &Backend) -> io::Result<String> { Ok(format!("export default {};\n", backend.document()?)) }
 

@@ -24,10 +24,6 @@ struct Stock {
     archive: Vec<u8>,
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn quoted(name: &str) -> String { format!("\"{}\"", name.replace('"', "\"\"")) }
-
 impl Stock {
     async fn new(title: &str) -> Result<Self, Box<dyn Error>> {
         let (server, tag) = (SharedServer::of_this_run()?, unique(""));
@@ -113,6 +109,10 @@ impl Stock {
         administrator.close().await
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn quoted(name: &str) -> String { format!("\"{}\"", name.replace('"', "\"\"")) }
 
 async fn archived(server: &Instance<'_>, database: &str) -> Result<Vec<u8>, PostgresError> {
     let mut archive = Vec::new();

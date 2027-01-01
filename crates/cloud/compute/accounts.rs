@@ -58,8 +58,6 @@ pub struct Suppliers<'account> {
     pub addresses: Option<&'account dyn Supplier<Address>> = None,
 }
 
-// --- [SUBSCRIPTIONS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Orphan {
     pub subscription: String,

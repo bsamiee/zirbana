@@ -25,15 +25,10 @@ pub(crate) const RECEIPT_RESOLUTION: Duration = Duration::from_secs(1);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn in_an_hour() -> String { (Timestamp::now() + Duration::from_hours(1)).to_string() }
-
 impl Workspace {
     pub(crate) async fn back_up(&self, data: &[&str]) -> Outcome<Vec<Archive>> { Ok(self.answer::<CreatedArchives>(&[&["backup", "create", "production"][..], data].concat()).await?.archives) }
-
     pub(crate) async fn backups(&self) -> Outcome<Backups> { self.answer(&["backup", "list", "production"]).await }
-
     pub(crate) async fn archives(&self) -> Outcome<Vec<Archive>> { Ok(self.backups().await?.archives().cloned().collect()) }
-
     pub(crate) fn restore(&self, data: &[&str]) -> Command { self.engine(&[&["backup", "restore", "production", "--apply", "--keep-until", &in_an_hour()][..], data].concat()) }
 
     pub(crate) async fn review_restore(&self, data: &[&str]) -> Outcome<Box<Restoration>> {
@@ -56,3 +51,5 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
         on.exec(&["sh", "-c", START, &self.unit(duty)]).map(drop)
     }
 }
+
+fn in_an_hour() -> String { (Timestamp::now() + Duration::from_hours(1)).to_string() }

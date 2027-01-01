@@ -46,10 +46,6 @@ pub mod ownership;
 pub mod paths;
 pub mod progress;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const STOPPING: [SignalKind; 2] = [SignalKind::interrupt(), SignalKind::terminate()];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(derive_more::Debug, Serialize, Deserialize)]
@@ -144,11 +140,9 @@ pub struct Run {
     pub(crate) cleanups: TaskTracker,
 }
 
-impl fmt::Debug for Run {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Run").field("command", &self.command).finish_non_exhaustive() }
-}
-
 impl Run {
+    const STOPPING: [SignalKind; 2] = [SignalKind::interrupt(), SignalKind::terminate()];
+
     pub fn new(command: &'static str, started: Timestamp) -> Self {
         let (now, elapsed) = (Instant::now(), Timestamp::now().duration_since(started).max(SignedDuration::ZERO).unsigned_abs());
         Self {
@@ -170,12 +164,24 @@ impl Run {
     }
 
     pub fn with_cancellation(self, cancellation: CancellationToken) -> Self { Self { cancellation, ..self } }
-
     pub fn with_directory(self, directory: Option<PathBuf>) -> Self { Self { directory, ..self } }
+    pub fn with_progress(self, progress: impl Fn(Progress) + Send + Sync + 'static) -> Self { Self { progress: Arc::new(progress), ..self } }
+    pub fn within(&self, timeout: Option<Duration>) -> Self { Self { timeout: self.timeout.into_iter().chain(timeout).min(), ..self.clone() } }
+
+    pub fn with_signals(self) -> Result<Self, DeploymentError> {
+        let received = Signals::listen(Self::STOPPING)?.map(|kind| match kind {
+            kind if kind == SignalKind::interrupt() => Signal::Int,
+            _ => Signal::Term,
+        });
+        Ok(Self { signals: received.boxed().shared(), ..self })
+    }
 
     pub(crate) fn with_attempt(self, attempt: Option<Attempt>) -> Self { Self { attempt, ..self } }
-
-    pub fn with_progress(self, progress: impl Fn(Progress) + Send + Sync + 'static) -> Self { Self { progress: Arc::new(progress), ..self } }
+    pub(crate) fn with_parallel(&self, limit: Option<NonZero<usize>>) -> Self { Self { parallel: limit.unwrap_or(self.parallel), ..self.clone() } }
+    pub(crate) fn over(&self, connections: &Pool<Server>) -> Self { Self { connections: connections.clone(), ..self.clone() } }
+    pub(crate) fn renewed(&self) -> Self { Self { began: Instant::now(), reads: Cache::default(), ..self.clone() } }
+    pub(crate) fn unlimited(&self) -> Self { Self { timeout: None, ..self.clone() } }
+    pub(crate) fn without_waiting(self) -> Self { Self { waits: false, ..self } }
 
     pub(crate) fn watched(&self, watch: impl Fn(&Progress) + Send + Sync + 'static) -> Self {
         let earlier = self.progress.clone();
@@ -185,19 +191,12 @@ impl Run {
         })
     }
 
-    pub(crate) fn with_parallel(&self, limit: Option<NonZero<usize>>) -> Self { Self { parallel: limit.unwrap_or(self.parallel), ..self.clone() } }
-
-    pub fn with_signals(self) -> Result<Self, DeploymentError> {
-        let received = Signals::listen(STOPPING)?.map(|kind| match kind {
-            kind if kind == SignalKind::interrupt() => Signal::Int,
-            _ => Signal::Term,
-        });
-        Ok(Self { signals: received.boxed().shared(), ..self })
-    }
-
-    pub fn within(&self, timeout: Option<Duration>) -> Self { Self { timeout: self.timeout.into_iter().chain(timeout).min(), ..self.clone() } }
-
     pub(crate) fn deadline(&self) -> Option<Instant> { self.began.checked_add(self.timeout?.into()) }
+    pub(crate) fn cancelled(&self) -> impl Future<Output = Cancel> { self.cancellation.cancelled().map(|()| Cancel::Requested) }
+    pub(crate) fn is_interrupted(&self) -> bool { self.interrupted().now_or_never().is_some() }
+
+    pub fn progressed(&self, event: Progress) { (self.progress)(event); }
+    pub fn ended(&self, cancel: Cancel) -> DeploymentError { Ended { command: self.command, cancel }.into() }
 
     pub async fn bounded<T, E>(&self, work: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
     where E: From<DeploymentError> {
@@ -206,14 +205,6 @@ impl Run {
             cancel = self.interrupted() => Err(self.ended(cancel).into()),
             done = boxed(move || work()) => done,
         }
-    }
-
-    pub(crate) async fn pause(&self, time: core::time::Duration) -> Result<(), DeploymentError> {
-        let sleeping = async || {
-            sleep(time).await;
-            Ok(())
-        };
-        self.bounded(sleeping).await
     }
 
     pub async fn connected<T>(&self, work: impl AsyncFnOnce(&Self) -> T) -> T {
@@ -226,6 +217,21 @@ impl Run {
         run.settling(boxed(|| work(&run)), leaving).await
     }
 
+    pub async fn serve(&self, work: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
+        match self.unlimited().bounded(work).await {
+            Err(error) if error.cancel().is_some() => Ok(()),
+            done => done,
+        }
+    }
+
+    pub(crate) async fn pause(&self, time: core::time::Duration) -> Result<(), DeploymentError> {
+        let sleeping = async || {
+            sleep(time).await;
+            Ok(())
+        };
+        self.bounded(sleeping).await
+    }
+
     pub(crate) async fn settling<T>(&self, work: impl Future<Output = T>, cleanup: impl Future<Output = ()>) -> T {
         let done = work.await;
         tokio::select! {
@@ -234,23 +240,6 @@ impl Run {
         }
         done
     }
-
-    pub(crate) fn over(&self, connections: &Pool<Server>) -> Self { Self { connections: connections.clone(), ..self.clone() } }
-
-    pub(crate) fn renewed(&self) -> Self { Self { began: Instant::now(), reads: Cache::default(), ..self.clone() } }
-
-    pub(crate) fn unlimited(&self) -> Self { Self { timeout: None, ..self.clone() } }
-
-    pub(crate) fn without_waiting(self) -> Self { Self { waits: false, ..self } }
-
-    pub async fn serve(&self, work: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
-        match self.unlimited().bounded(work).await {
-            Err(error) if error.cancel().is_some() => Ok(()),
-            done => done,
-        }
-    }
-
-    pub(crate) fn cancelled(&self) -> impl Future<Output = Cancel> { self.cancellation.cancelled().map(|()| Cancel::Requested) }
 
     pub(crate) async fn interrupted(&self) -> Cancel {
         let expired = OptionFuture::from(self.timeout.zip(self.deadline()).map(async |(stated, end)| {
@@ -265,19 +254,17 @@ impl Run {
         }
     }
 
-    pub(crate) fn is_interrupted(&self) -> bool { self.interrupted().now_or_never().is_some() }
-
-    pub fn progressed(&self, event: Progress) { (self.progress)(event); }
-
-    pub fn ended(&self, cancel: Cancel) -> DeploymentError { Ended { command: self.command, cancel }.into() }
-
     pub(crate) async fn signalled(&self) {
-        match self.signals.peek().map(|_| Signals::listen(STOPPING)) {
+        match self.signals.peek().map(|_| Signals::listen(Self::STOPPING)) {
             None => drop(self.signals.clone().await),
             Some(Ok(again)) => drop(again.await),
             Some(Err(_)) => pending().await,
         }
     }
+}
+
+impl fmt::Debug for Run {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Run").field("command", &self.command).finish_non_exhaustive() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

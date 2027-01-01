@@ -16,6 +16,10 @@ pub struct Builds {
     pub cache: Option<ImageRepository> = None,
 }
 
+impl Builds {
+    pub fn reserves(&self, machine: &Machine) -> bool { self.builders.iter().flatten().filter_map(Builder::try_as_machine_ref).any(|reference| reference.includes(machine)) }
+}
+
 #[record(strum::EnumTryAs)]
 #[schemars(description = "Builder of container images, chosen independently of the machines that run them.")]
 pub enum Builder {
@@ -44,8 +48,4 @@ pub struct BuildkitTls {
     pub authority: Option<RootCertificate> = None,
     #[schemars(description = "Prefix of the supplier secrets `<prefix>_CERTIFICATE` and `<prefix>_KEY`, with which the engine proves its identity. Omit when the server asks for none.")]
     pub credential: Option<VariableName> = None,
-}
-
-impl Builds {
-    pub fn reserves(&self, machine: &Machine) -> bool { self.builders.iter().flatten().filter_map(Builder::try_as_machine_ref).any(|reference| reference.includes(machine)) }
 }

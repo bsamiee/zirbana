@@ -45,11 +45,6 @@ fn definition(operation: op::Op, inputs: Vec<Input>, Definition { mut def, mut m
 
 // --- [DECODING]
 
-fn result(stage: &Definition) -> Result<Option<Input>, DecodeError> {
-    let last = stage.def.last().map(|last| Op::decode(last.as_slice())).transpose()?;
-    Ok(last.and_then(|last| last.inputs.into_iter().next()))
-}
-
 pub(super) fn sources(graph: &Definition) -> Result<Vec<(SourceOp, Option<pb::Platform>)>, DecodeError> {
     let read = |step: &Vec<u8>| match Op::decode(step.as_slice())? {
         Op { op: Some(op::Op::Source(source)), platform, .. } => Ok(Some((source, platform))),
@@ -70,6 +65,11 @@ pub(super) fn paths(graph: &Definition, context: &str) -> Result<BTreeSet<String
         _ => Vec::new(),
     });
     Ok(read.collect())
+}
+
+fn result(stage: &Definition) -> Result<Option<Input>, DecodeError> {
+    let last = stage.def.last().map(|last| Op::decode(last.as_slice())).transpose()?;
+    Ok(last.and_then(|last| last.inputs.into_iter().next()))
 }
 
 fn copied(action: &Action) -> Vec<String> {

@@ -14,12 +14,6 @@ pub struct Capture {
     written: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Contents {
-    Whole(Vec<u8>),
-    Ends { first: String, last: String, omitted: usize },
-}
-
 impl Capture {
     pub const fn new(limit: NonZero<usize>) -> Self { Self { limit, first: Vec::new(), last: VecDeque::new(), written: 0 } }
 
@@ -34,9 +28,6 @@ impl Capture {
         self.last.extend(tail);
         self.written = self.written.saturating_add(bytes.len());
     }
-
-    #[cfg(feature = "status-lines")]
-    pub(crate) const fn take(&mut self) -> Self { core::mem::replace(self, Self::new(self.limit)) }
 
     pub fn finish(self) -> Contents {
         let Self { mut first, mut last, written, .. } = self;
@@ -55,19 +46,13 @@ impl Capture {
             }
         }
     }
+
+    #[cfg(feature = "status-lines")]
+    pub(crate) const fn take(&mut self) -> Self { core::mem::replace(self, Self::new(self.limit)) }
 }
 
 impl Default for Capture {
     fn default() -> Self { Self::new(const { NonZero::new(1 << 19).unwrap() }) }
-}
-
-impl From<Contents> for Vec<u8> {
-    fn from(contents: Contents) -> Self {
-        match contents {
-            Contents::Whole(bytes) => bytes,
-            Contents::Ends { first, last, omitted } => format!("{first}\n[{omitted} bytes omitted]\n{last}").into_bytes(),
-        }
-    }
 }
 
 impl AsyncWrite for Capture {
@@ -77,6 +62,20 @@ impl AsyncWrite for Capture {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
-
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Contents {
+    Whole(Vec<u8>),
+    Ends { first: String, last: String, omitted: usize },
+}
+
+impl From<Contents> for Vec<u8> {
+    fn from(contents: Contents) -> Self {
+        match contents {
+            Contents::Whole(bytes) => bytes,
+            Contents::Ends { first, last, omitted } => format!("{first}\n[{omitted} bytes omitted]\n{last}").into_bytes(),
+        }
+    }
 }

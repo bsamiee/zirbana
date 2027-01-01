@@ -1,10 +1,3 @@
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod bun;
-mod npm;
-mod pnpm;
-mod yarn;
-
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -16,6 +9,13 @@ use serde_with::{As, FromInto, MapSkipError, PickFirst, Same};
 
 use super::package_manager::PackageManager;
 use crate::ecosystems::{EcosystemError, Marker, Project, closure, join, join_within};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod bun;
+mod npm;
+mod pnpm;
+mod yarn;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -79,7 +79,6 @@ pub(super) enum Package {
 
 impl Package {
     pub(super) fn member(&self) -> Option<&str> { if let Self::Member { folder, .. } = self { Some(folder) } else { None } }
-
     pub(super) fn name(&self) -> Option<&str> { if let Self::Member { name, .. } = self { name.as_deref() } else { None } }
 
     pub(super) fn folder(&self) -> Option<&str> {
@@ -128,10 +127,7 @@ impl Lockfile {
     }
 
     pub(super) fn members(&self) -> impl Iterator<Item = &str> { self.members.keys().map(String::as_str) }
-
     pub(super) fn name(&self, folder: &str) -> Option<&str> { self.entries.get(self.members.get(folder)?)?.package.name() }
-
-    // --- [CLOSURES]
 
     pub(super) fn reached(&self, groups: &[Group]) -> Vec<&Package> {
         let root = self.root.as_ref().and_then(|root| self.entries.get(self.members.get(root)?));

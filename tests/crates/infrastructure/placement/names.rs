@@ -18,10 +18,25 @@ use zirbana_service_manager::supervision::Manager;
 
 use crate::{Failure, Fleet, production, studio};
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn recorded(intent: &Intent, renames: &Renames) -> NativeNames {
+    let instances = &intent.resources.instances;
+    let shares = instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)));
+    let declared = instances.iter().filter_map(|instance| Some((Address::from(instance.declared.as_ref()?), instance.name.clone())));
+    let servers = shares.clone().map(|(instance, share)| (share.owner.clone(), instance.name.clone())).chain(declared);
+    let logins = shares.clone().flat_map(|(_, share)| iter::chain([(&share.owner, &share.native_name)], share.kind.senders().map(|(owner, sender)| (owner, &sender.role))));
+    let messages = shares.flat_map(|(_, share)| share.kind.messages()).map(|message| (&message.name, &message.native_name));
+    NativeNames {
+        instances: servers.map(|(owner, name)| (renames.current(&owner), name)).collect(),
+        resources: logins.chain(messages).map(|(owner, name)| (renames.current(owner), name.clone())).collect(),
+        ..NativeNames::default()
+    }
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn requesting(name: &str, key: &str, request: impl Into<AppResourcesValue>) -> App { app(name, node(name)).resources(key, request) }
-
 fn shared(kind: ResourceKind) -> Instance { instance(kind, "shared") }
 
 fn bound(kind: ResourceKind, request: fn() -> AppResourcesValue, bindings: [Binding; 2]) -> Backend {
@@ -40,20 +55,6 @@ fn drawn() -> impl Strategy<Value = Backend> {
         let apps = [("shop", shop), ("shop-api", api)].map(|(name, requests)| requests.into_iter().fold(app(name, node(name)), |app, (key, request)| app.resources(key, request)));
         backend("studio").apps(apps).local(local().instances(kind.map(shared)))
     })
-}
-
-fn recorded(intent: &Intent, renames: &Renames) -> NativeNames {
-    let instances = &intent.resources.instances;
-    let shares = instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)));
-    let declared = instances.iter().filter_map(|instance| Some((Address::from(instance.declared.as_ref()?), instance.name.clone())));
-    let servers = shares.clone().map(|(instance, share)| (share.owner.clone(), instance.name.clone())).chain(declared);
-    let logins = shares.clone().flat_map(|(_, share)| iter::chain([(&share.owner, &share.native_name)], share.kind.senders().map(|(owner, sender)| (owner, &sender.role))));
-    let messages = shares.flat_map(|(_, share)| share.kind.messages()).map(|message| (&message.name, &message.native_name));
-    NativeNames {
-        instances: servers.map(|(owner, name)| (renames.current(&owner), name)).collect(),
-        resources: logins.chain(messages).map(|(owner, name)| (renames.current(owner), name.clone())).collect(),
-        ..NativeNames::default()
-    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

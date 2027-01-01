@@ -85,6 +85,8 @@ impl<'run> Starting<'run> {
         Self { environment, claimed, inputs, engine: OnceLock::new(), observed: OnceLock::new(), exchange: tokio::sync::Mutex::default(), relays: Mutex::default() }
     }
 
+    pub(super) fn docker(&self) -> Option<&ProjectClient> { self.engine.get().map(|engine| &engine.docker) }
+
     pub(super) async fn perform(&self, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let (change, unread) = (step.change, &self.inputs.files.unread);
         unread.iter().for_each(|(owner, failure)| settle(step, owner, Err(failure.clone())));
@@ -125,12 +127,9 @@ impl<'run> Starting<'run> {
         performed.map(|()| Outputs::default())
     }
 
-    pub(super) fn docker(&self) -> Option<&ProjectClient> { self.engine.get().map(|engine| &engine.docker) }
-
     pub(super) fn into_relays(self) -> Option<Vec<OutboxRelay>> { self.relays.into_inner() }
 
     fn engine(&self) -> Result<(&Engine, &Observation), DeploymentError> { self.engine.get().zip(self.observed.get()).ok_or_else(|| DeploymentError::unresolved("a local Docker engine")) }
-
     fn report(&self, address: &Address, serving: Serving) { self.environment.run.progressed(Progress::Current { address: address.clone(), current: Current::Serving(serving) }); }
 
     // --- [ENGINE]

@@ -35,14 +35,9 @@ use crate::server::{Hosting, LOGIN_SETTINGS, SESSION_SETTINGS, Server, identifie
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DECLARATION_EFFECTS: &str = include_str!("schema/declaration_effects.sql");
-
-const REHEARSAL: &str = include_str!("schema/rehearsal.sql");
-
 const REHEARSAL_SCHEMA: &str = "schema rehearsal";
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [REQUESTS]
 
 #[derive(Debug, Clone, Copy)]
 pub struct Evaluation<'run> {
@@ -50,7 +45,25 @@ pub struct Evaluation<'run> {
     pub image: &'run PinnedImage,
 }
 
-// --- [OBSERVATIONS]
+impl Evaluation<'_> {
+    async fn compare<'spec>(
+        &self,
+        changed: Vec<(Comparison<'spec>, Observation)>,
+        settings: &BTreeMap<String, String>,
+        free_bytes: Option<u64>,
+    ) -> Vec<(&'spec str, Result<Option<Approved<'spec>>, PostgresError>)> {
+        let databases = changed.iter().map(|(comparison, _)| comparison.database.name).collect_vec();
+        let comparing = async {
+            let image = self.docker.acquire(self.image, None).await?.id.to_string();
+            let proposing = async |administrator: Session<'_>| {
+                let approved = stream::iter(changed).then(async |(comparison, observation)| (comparison.database.name, comparison.propose(administrator, observation, free_bytes).await.map(Some)));
+                Ok(approved.collect::<Vec<_>>().await)
+            };
+            Box::pin(TemporaryServer { image: &image, settings, storage: Storage::Memory }.with_server(self.docker, proposing)).await
+        };
+        comparing.await.unwrap_or_else(|failure| databases.into_iter().map(|database| (database, Err(unread(database, &failure)))).collect())
+    }
+}
 
 #[derive(Deserialize)]
 struct Relation {
@@ -107,22 +120,6 @@ struct ForbiddenStatement {
     effect: databases::Effect,
 }
 
-// --- [ENVIRONMENTS]
-
-impl Environment {
-    pub(crate) async fn observe(&self, connection: &mut PgConnection) -> Result<(State, String), PostgresError> { self.read(connection, false).await.map(|(state, _, basis)| (state, basis)) }
-
-    async fn read(&self, connection: &mut PgConnection, is_template: bool) -> Result<(State, Replica, String), PostgresError> {
-        let state = State::read_within(&mut *connection, self.scope.clone()).await?;
-        let replica = Replica::read(connection, manifest::Scope { is_template, .. }).await?;
-        let extensions = replica.extensions.iter().map(|extension| &extension.create).collect_vec();
-        let basis = digest([serde_json::json!([self.inputs, replica.create, replica.prepare, extensions]).to_string(), state.digest()]);
-        Ok((state, replica, basis))
-    }
-
-    fn reading(&self, query: &str) -> String { format!("BEGIN;\n{};\n{query};\nCOMMIT;\n", self.scope) }
-}
-
 struct Comparison<'spec> {
     database: &'spec DatabaseSpec<'spec>,
     declaration: Declaration<'spec>,
@@ -168,10 +165,7 @@ impl<'spec> Comparison<'spec> {
     const fn is_pending(&self) -> bool { !self.extensions.is_empty() || self.settings.is_some() }
 
     fn refused(&self, reason: impl Display) -> PostgresError { PostgresError::refused(format_args!("database `{}`", self.database.name), reason) }
-
     fn conflicting(&self, conflict: Conflict) -> PostgresError { PostgresError::Conflict { subject: format!("database `{}`", self.database.name), conflict: Box::new(conflict) } }
-
-    // --- [OBSERVATION]
 
     async fn observe(&self, connection: &mut PgConnection) -> Result<Either<Option<Approved<'spec>>, Observation>, PostgresError> {
         let Json(live) = sqlx::query_scalar::<_, Json<Live>>(include_str!("schema/observation.sql")).bind(SCHEMA.name).fetch_one(&mut *connection).await?;
@@ -196,8 +190,6 @@ impl<'spec> Comparison<'spec> {
             }
         }
     }
-
-    // --- [PROPOSAL]
 
     async fn propose(&self, administrator: Session<'_>, observation: Observation, free_bytes: Option<u64>) -> Result<Approved<'spec>, PostgresError> {
         let cluster = administrator.read::<Capabilities>(Capabilities::QUERY.as_bytes()).await?;
@@ -372,8 +364,6 @@ impl<'spec> Comparison<'spec> {
         chain!([table], self.declaration.renames.formers(table), returning).find_map(|path| relations.get(path))
     }
 
-    // --- [COPIES]
-
     async fn copy<'session>(
         &'session self,
         administrator: Session<'session>,
@@ -409,6 +399,8 @@ struct SchemaCopy<'run> {
 }
 
 impl SchemaCopy<'_> {
+    const fn owner(&self) -> Session<'_> { Session { user: self.comparison.login.user, settings: &[SESSION_SETTINGS, LOGIN_SETTINGS, RUN_SETTINGS], ..self.session } }
+
     async fn catalog(&self) -> Result<Catalog, PostgresError> { self.session.read(self.comparison.environment.reading(Catalog::QUERY).as_bytes()).await }
 
     async fn state(&self) -> Result<State, PostgresError> {
@@ -419,8 +411,6 @@ impl SchemaCopy<'_> {
     async fn difference(&self, catalog: &Catalog) -> Result<Changes, PostgresError> {
         self.catalog().await?.changes(&catalog.comparable(), &Retention { .. }).map_err(|conflict| self.comparison.conflicting(conflict))
     }
-
-    const fn owner(&self) -> Session<'_> { Session { user: self.comparison.login.user, settings: &[SESSION_SETTINGS, LOGIN_SETTINGS, RUN_SETTINGS], ..self.session } }
 
     async fn extend(&self, cluster: &Capabilities) -> Result<(), PostgresError> {
         let changes = self.comparison.extensions.iter().filter(|extension| cluster.extensions.contains(&extension.name));
@@ -461,6 +451,7 @@ impl SchemaCopy<'_> {
     // --- [REHEARSAL]
 
     async fn restore(&self, State { catalog, records }: &State, relations: &BTreeMap<String, Relation>) -> Result<(), PostgresError> {
+        const REHEARSAL: &str = include_str!("schema/rehearsal.sql");
         let created = self.difference(catalog).await?;
         let is_copied = |table: &str| catalog.get(&Id { kind: Kind::Table, path: table.to_owned() }).is_some_and(|held| held.origin != Origin::Managed);
         let hidden = relations.iter().filter(|(table, relation)| !relation.bounds.is_empty() && is_copied(table)).map(|(table, relation)| (table, &relation.bounds)).collect::<BTreeMap<_, _>>();
@@ -503,30 +494,6 @@ impl SchemaCopy<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn unread(database: &str, failure: &PostgresError) -> PostgresError { PostgresError::refused(format_args!("database `{database}`"), Report::new(failure)) }
-
-// --- [PLANNING]
-
-impl Evaluation<'_> {
-    async fn compare<'spec>(
-        &self,
-        changed: Vec<(Comparison<'spec>, Observation)>,
-        settings: &BTreeMap<String, String>,
-        free_bytes: Option<u64>,
-    ) -> Vec<(&'spec str, Result<Option<Approved<'spec>>, PostgresError>)> {
-        let databases = changed.iter().map(|(comparison, _)| comparison.database.name).collect_vec();
-        let comparing = async {
-            let image = self.docker.acquire(self.image, None).await?.id.to_string();
-            let proposing = async |administrator: Session<'_>| {
-                let approved = stream::iter(changed).then(async |(comparison, observation)| (comparison.database.name, comparison.propose(administrator, observation, free_bytes).await.map(Some)));
-                Ok(approved.collect::<Vec<_>>().await)
-            };
-            Box::pin(TemporaryServer { image: &image, settings, storage: Storage::Memory }.with_server(self.docker, proposing)).await
-        };
-        comparing.await.unwrap_or_else(|failure| databases.into_iter().map(|database| (database, Err(unread(database, &failure)))).collect())
-    }
-}
-
 impl Server<'_> {
     pub(crate) async fn compare_schemas<'spec>(
         &self,
@@ -567,3 +534,19 @@ impl Server<'_> {
         }
     }
 }
+
+impl Environment {
+    pub(crate) async fn observe(&self, connection: &mut PgConnection) -> Result<(State, String), PostgresError> { self.read(connection, false).await.map(|(state, _, basis)| (state, basis)) }
+
+    async fn read(&self, connection: &mut PgConnection, is_template: bool) -> Result<(State, Replica, String), PostgresError> {
+        let state = State::read_within(&mut *connection, self.scope.clone()).await?;
+        let replica = Replica::read(connection, manifest::Scope { is_template, .. }).await?;
+        let extensions = replica.extensions.iter().map(|extension| &extension.create).collect_vec();
+        let basis = digest([serde_json::json!([self.inputs, replica.create, replica.prepare, extensions]).to_string(), state.digest()]);
+        Ok((state, replica, basis))
+    }
+
+    fn reading(&self, query: &str) -> String { format!("BEGIN;\n{};\n{query};\nCOMMIT;\n", self.scope) }
+}
+
+fn unread(database: &str, failure: &PostgresError) -> PostgresError { PostgresError::refused(format_args!("database `{database}`"), Report::new(failure)) }

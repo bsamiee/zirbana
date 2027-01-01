@@ -70,17 +70,6 @@ pub(super) struct Host<'run> {
     observed: OnceCell<Facts>,
 }
 
-pub(super) struct Runtime {
-    pub connection: zirbana_ssh::Client,
-    pub docker: ProjectClient,
-    pub recovery: ProjectClient,
-    pub daemon: zirbana_docker::Daemon,
-    pub devices: BTreeMap<String, DeviceRequest>,
-    pub observed: Arc<Observation>,
-    memory: BTreeMap<Address, Size>,
-    pub installed: Option<String>,
-}
-
 impl<'run> Host<'run> {
     pub(super) fn new(machine: &'run Machine, deployment: &'run Deployment<'run>, planning: &Planning<'run>) -> Self {
         let (name, resources, inventory) = (machine.id.name(), &deployment.assignment.placement.resources, planning.inventory);
@@ -99,15 +88,22 @@ impl<'run> Host<'run> {
     }
 
     pub(super) fn facts(&self) -> Option<&Facts> { self.observed.get().or(self.known) }
-
     pub(super) fn reported(&self) -> Result<(&zirbana_ssh::Client, &Facts), DeploymentError> { Ok((&self.ready()?.connection, self.facts().ok_or_else(|| self.unprepared())?)) }
-
     pub(super) fn ready(&self) -> Result<&Runtime, DeploymentError> { self.runtime.get().ok_or_else(|| self.unprepared()) }
 
     fn unprepared(&self) -> DeploymentError { servers::unsupported(self.machine, "the host is not prepared") }
 }
 
-// --- [SITES]
+pub(super) struct Runtime {
+    pub connection: zirbana_ssh::Client,
+    pub docker: ProjectClient,
+    pub recovery: ProjectClient,
+    pub daemon: zirbana_docker::Daemon,
+    pub devices: BTreeMap<String, DeviceRequest>,
+    pub observed: Arc<Observation>,
+    memory: BTreeMap<Address, Size>,
+    pub installed: Option<String>,
+}
 
 pub(super) struct MachineSite<'step, 'run> {
     deploying: &'step Deploying<'run>,
@@ -284,7 +280,7 @@ impl<'run> Deploying<'run> {
         Ok(admission.memory.remove(id).unwrap_or_default())
     }
 
-    // --- [FILESYSTEMS]
+    // --- [STORAGE]
 
     pub(super) async fn mount_disk(&self, name: &Name, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let (state, address) = (&self.claimed.state(), Address::from(Segment::Disk(name.clone())));
@@ -294,8 +290,6 @@ impl<'run> Deploying<'run> {
         let guest = step.bounded(asset.guest_disk()).await??;
         guest.prepare(&self.claimed, &machine, state, step).await
     }
-
-    // --- [VOLUMES]
 
     pub(super) async fn volume(&self, name: &Name, request: uuid::Uuid) -> Result<(), DeploymentError> {
         let volume = self.placement.resources.volumes.iter().find(|volume| volume.id.name() == name).ok_or_else(|| DeploymentError::unplanned(name))?;
@@ -368,15 +362,6 @@ impl<'run> Deploying<'run> {
         self.claimed.prepare_archives(archived).await
     }
 
-    async fn lead_callers(&self, on: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
-        let _turn = self.fronts.lock().await;
-        Box::pin(Entrances::new(&self.claimed).install_fronts(on)).await?;
-        let (state, fronted) = (self.claimed.state(), self.placement.fronted(on));
-        let leading = Box::pin(self.claimed.complete_routes_of(&fronted, &self.connectivity(&state))).await;
-        leading.unwrap_or_else(|error| tracing::warn!(machine = %on, %error, "programs there do not reach every process they call yet"));
-        Ok(())
-    }
-
     pub(super) async fn copy_data(&self, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
         let create = async |owners: &BTreeSet<Address>| {
             let schemas = self.deployment.artifacts.schemas.without_files();
@@ -391,14 +376,13 @@ impl<'run> Deploying<'run> {
         self.claimed.fill_preview(self.review.original, &self.placement.resources.instances, step, create).await
     }
 
-    async fn contents(&self, instance: &Instance<Hosting>, exchange: &MessageExchange, settled: Option<&dyn Fn(&Address, Result<(), DeploymentError>)>) -> Result<Reconciled, DeploymentError> {
-        let (state, retirement) = (self.claimed.state(), if settled.is_some() { Retirement::Deferred } else { Retirement::Due });
-        let Some(on) = state.writer_of(instance) else {
-            let shares = instance.shares.iter().map(|share| ShareRequest::new(share, &self.deployment.artifacts.schemas, self.includes(&share.owner)));
-            return self.claimed.context().settle_server(instance, &shares.collect::<Vec<_>>(), exchange, retirement, settled, async |_, _| Ok(())).await;
-        };
-        let host = self.host(on.name())?;
-        Claimed::new(&self.services(host, self.requests(host))?, self.claimed.claim).contents(instance.name(), exchange, retirement, settled).await
+    async fn lead_callers(&self, on: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
+        let _turn = self.fronts.lock().await;
+        Box::pin(Entrances::new(&self.claimed).install_fronts(on)).await?;
+        let (state, fronted) = (self.claimed.state(), self.placement.fronted(on));
+        let leading = Box::pin(self.claimed.complete_routes_of(&fronted, &self.connectivity(&state))).await;
+        leading.unwrap_or_else(|error| tracing::warn!(machine = %on, %error, "programs there do not reach every process they call yet"));
+        Ok(())
     }
 
     // --- [DATABASES]
@@ -407,15 +391,6 @@ impl<'run> Deploying<'run> {
         let (state, instance) = (self.claimed.state(), self.placement.instance(address)?);
         let writer = state.writer_of(instance)?;
         self.review.machine().map(|cut| cut.machine).filter(|machine| *machine != writer)
-    }
-
-    async fn admit_hosts(&self, instance: &Instance<Hosting>, state: &Snapshot) -> Result<(), DeploymentError> {
-        let (environment, runtime) = (self.claimed.environment, instance.address().child(Segment::Runtime));
-        let configuration = &self.inventory.managed.get(instance.name()).ok_or_else(|| PlanError::unrecorded(instance.name()))?.configuration;
-        let shut_out = configuration.machines(environment).filter(|machine| state.target(*machine).retains_work() && !state.admits(environment, &runtime, &(&machine.id).into()));
-        let admitting = stream::iter(shut_out).then(async |machine| self.claimed.admit_machine(machine, [configuration], state).await);
-        let waiting = DeploymentError::waited(DeploymentError::collected(admitting.collect::<Vec<_>>().await))?;
-        waiting.map_or(Ok(()), |reason| Err(refused(&instance.address(), reason)))
     }
 
     pub(super) async fn database(&self, address: &Address, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
@@ -462,21 +437,32 @@ impl<'run> Deploying<'run> {
         Box::pin(context.discard_moved_databases(name)).await
     }
 
-    // --- [SUPERVISION]
-
-    fn duties<'held>(&'held self, host: &'held Host<'run>, state: &'held Snapshot) -> HostDuties<'held> {
-        let (machine, roles) = (&host.machine.id, Roles::new(self.claimed.environment, &self.entrances));
-        let hosted = self.serves(&self.placement, machine.name()).then_some(host.instances.as_slice());
-        HostDuties { operator: &self.claimed, placement: &self.placement, state, machine, roles, hosted }
+    async fn admit_hosts(&self, instance: &Instance<Hosting>, state: &Snapshot) -> Result<(), DeploymentError> {
+        let (environment, runtime) = (self.claimed.environment, instance.address().child(Segment::Runtime));
+        let configuration = &self.inventory.managed.get(instance.name()).ok_or_else(|| PlanError::unrecorded(instance.name()))?.configuration;
+        let shut_out = configuration.machines(environment).filter(|machine| state.target(*machine).retains_work() && !state.admits(environment, &runtime, &(&machine.id).into()));
+        let admitting = stream::iter(shut_out).then(async |machine| self.claimed.admit_machine(machine, [configuration], state).await);
+        let waiting = DeploymentError::waited(DeploymentError::collected(admitting.collect::<Vec<_>>().await))?;
+        waiting.map_or(Ok(()), |reason| Err(refused(&instance.address(), reason)))
     }
+
+    async fn contents(&self, instance: &Instance<Hosting>, exchange: &MessageExchange, settled: Option<&dyn Fn(&Address, Result<(), DeploymentError>)>) -> Result<Reconciled, DeploymentError> {
+        let (state, retirement) = (self.claimed.state(), if settled.is_some() { Retirement::Deferred } else { Retirement::Due });
+        let Some(on) = state.writer_of(instance) else {
+            let shares = instance.shares.iter().map(|share| ShareRequest::new(share, &self.deployment.artifacts.schemas, self.includes(&share.owner)));
+            return self.claimed.context().settle_server(instance, &shares.collect::<Vec<_>>(), exchange, retirement, settled, async |_, _| Ok(())).await;
+        };
+        let host = self.host(on.name())?;
+        Claimed::new(&self.services(host, self.requests(host))?, self.claimed.claim).contents(instance.name(), exchange, retirement, settled).await
+    }
+
+    // --- [SUPERVISION]
 
     pub(super) async fn supervise(&self, name: &Name, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
         let host = self.host(name)?;
         let (id, runtime, state, complete) = (&host.machine.id, host.ready()?, self.claimed.state(), self.is_complete());
         let (connection, facts) = host.reported()?;
         let units = ProjectServices::new(&self.claimed, manager(connection.clone().into(), &facts.home), Some(id));
-
-        // --- [DECLARED]
 
         let exchange = self.exchange(host.instances.iter().map(Instance::name)).await;
         let assigned = self.duties(host, &state);
@@ -495,15 +481,11 @@ impl<'run> Deploying<'run> {
         failures.iter().filter(|(owner, _)| selects(owner)).for_each(|(owner, error)| step.settle_part(owner, Err(error.clone())));
         step.admit().await?;
 
-        // --- [OBSERVERS]
-
         let beside = declared.into_iter().chain(duties.values().filter_map(|service| service.as_ref().ok()?.clone())).collect::<Vec<_>>();
         let observer = runtime.installed.as_ref().map(|version| assigned.assigned_monitor(&units.manager, version, &beside, complete));
         let observer = OptionFuture::from(observer).await.transpose().map(Option::flatten);
         let services = beside.into_iter().chain(observer.as_ref().ok().into_iter().flatten().cloned()).collect::<Vec<_>>();
         duties.insert(HostDuty::Monitor, observer);
-
-        // --- [CHANGES]
 
         let is_included = |daemon: &Id<{ Kind::Daemon }>| match HostDuty::try_from(daemon.name()).ok().and_then(|duty| duties.get(&duty)) {
             Some(Ok(service)) => service.is_some() || complete,
@@ -542,6 +524,12 @@ impl<'run> Deploying<'run> {
         let supplied = self.supplied(&daemon.on, &Probe::Host(&machine), owner, program.connections(), Some(trust), |connected| program.resolve(connected)).await?;
         step.admit().await?;
         units.bind(services, daemon, supplied, self.claimed.state().secrets::<work::machines::Daemon>(owner)).await
+    }
+
+    fn duties<'held>(&'held self, host: &'held Host<'run>, state: &'held Snapshot) -> HostDuties<'held> {
+        let (machine, roles) = (&host.machine.id, Roles::new(self.claimed.environment, &self.entrances));
+        let hosted = self.serves(&self.placement, machine.name()).then_some(host.instances.as_slice());
+        HostDuties { operator: &self.claimed, placement: &self.placement, state, machine, roles, hosted }
     }
 
     // --- [CONTAINERS]

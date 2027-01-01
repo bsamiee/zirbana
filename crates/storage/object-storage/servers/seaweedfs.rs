@@ -18,8 +18,6 @@ pub(super) struct Seaweedfs {
     pub(super) client: aws_sdk_iam::Client,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 #[async_trait]
 impl Users for Seaweedfs {
     async fn find(&self, name: &str) -> Result<Option<User>, ProviderError> {

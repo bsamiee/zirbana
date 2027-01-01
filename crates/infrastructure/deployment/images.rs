@@ -50,6 +50,32 @@ pub struct ImageReport {
     pub obstacles: Vec<ImageObstacle>,
 }
 
+impl fmt::Display for ImageReport {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { backend, applied, repositories, obstacles } = self;
+        repositories.iter().try_for_each(|RepositoryReport { repository, needed, absent, unneeded, removed, foreign, lists_untagged, failure }| {
+            writeln!(out, "{repository}")?;
+            needed.iter().try_for_each(|(image, needs)| {
+                writeln!(out, "  Keep {image}{}", if absent.contains(image) { ", which the registry does not have" } else { "" })?;
+                needs.iter().try_for_each(|need| writeln!(out, "    {need}"))
+            })?;
+            unneeded.iter().try_for_each(|(image, tags)| {
+                let verb = if removed.contains(image) { "Removed" } else { "Remove" };
+                writeln!(out, "  {verb} {image} {}", tags.iter().format(", "))
+            })?;
+            failure.iter().try_for_each(|failure| writeln!(out, "  The rest stays: {failure}"))?;
+            (*foreign > 0).then(|| writeln!(out, "  {foreign} others stay, as {backend} did not make them")).transpose()?;
+            if *lists_untagged { Ok(()) } else { writeln!(out, "  The registry lists no image without a tag. Its own garbage collection removes those") }
+        })?;
+        obstacles.iter().try_for_each(|obstacle| writeln!(out, "{obstacle}"))?;
+        match (applied, obstacles.is_empty()) {
+            (true, false) => writeln!(out, "Nothing was removed"),
+            (false, false) => writeln!(out, "With this, `images --apply` removes nothing"),
+            (_, true) => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RepositoryReport {
@@ -72,6 +98,20 @@ pub struct ImageNeed {
     pub environment: Option<Partition>,
     pub owner: Address,
     pub reason: ImageReason,
+}
+
+impl fmt::Display for ImageNeed {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { environment, owner, reason } = self;
+        write!(out, "{owner}")?;
+        environment.iter().try_for_each(|environment| write!(out, " in {environment}"))?;
+        match reason {
+            ImageReason::Archive { subject, until } => write!(out, ": archives of {subject} until {until} were made with it"),
+            ImageReason::Definition => out.write_str(": the definition names it"),
+            ImageReason::Release(consumers) => write!(out, ": {}", consumers.iter().format(", ")),
+            ImageReason::Plan { id, saved: Holder { user, host, started, .. } } => write!(out, ": plan {id}, which {user} saved on {host} at {started}, can still be applied"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -112,47 +152,7 @@ impl ImageObstacle {
     }
 }
 
-impl fmt::Display for ImageNeed {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { environment, owner, reason } = self;
-        write!(out, "{owner}")?;
-        environment.iter().try_for_each(|environment| write!(out, " in {environment}"))?;
-        match reason {
-            ImageReason::Archive { subject, until } => write!(out, ": archives of {subject} until {until} were made with it"),
-            ImageReason::Definition => out.write_str(": the definition names it"),
-            ImageReason::Release(consumers) => write!(out, ": {}", consumers.iter().format(", ")),
-            ImageReason::Plan { id, saved: Holder { user, host, started, .. } } => write!(out, ": plan {id}, which {user} saved on {host} at {started}, can still be applied"),
-        }
-    }
-}
-
-impl fmt::Display for ImageReport {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { backend, applied, repositories, obstacles } = self;
-        repositories.iter().try_for_each(|RepositoryReport { repository, needed, absent, unneeded, removed, foreign, lists_untagged, failure }| {
-            writeln!(out, "{repository}")?;
-            needed.iter().try_for_each(|(image, needs)| {
-                writeln!(out, "  Keep {image}{}", if absent.contains(image) { ", which the registry does not have" } else { "" })?;
-                needs.iter().try_for_each(|need| writeln!(out, "    {need}"))
-            })?;
-            unneeded.iter().try_for_each(|(image, tags)| {
-                let verb = if removed.contains(image) { "Removed" } else { "Remove" };
-                writeln!(out, "  {verb} {image} {}", tags.iter().format(", "))
-            })?;
-            failure.iter().try_for_each(|failure| writeln!(out, "  The rest stays: {failure}"))?;
-            (*foreign > 0).then(|| writeln!(out, "  {foreign} others stay, as {backend} did not make them")).transpose()?;
-            if *lists_untagged { Ok(()) } else { writeln!(out, "  The registry lists no image without a tag. Its own garbage collection removes those") }
-        })?;
-        obstacles.iter().try_for_each(|obstacle| writeln!(out, "{obstacle}"))?;
-        match (applied, obstacles.is_empty()) {
-            (true, false) => writeln!(out, "Nothing was removed"),
-            (false, false) => writeln!(out, "With this, `images --apply` removes nothing"),
-            (_, true) => Ok(()),
-        }
-    }
-}
-
-// --- [NEEDS]
+// --- [SURVEY]
 
 struct Need {
     image: Option<Reference>,
@@ -245,8 +245,6 @@ impl<'run> Known<'run> {
     }
 }
 
-// --- [SURVEYS]
-
 struct Survey<'run> {
     context: &'run Context<'run>,
     known: Vec<Known<'run>>,
@@ -255,8 +253,6 @@ struct Survey<'run> {
 }
 
 impl Survey<'_> {
-    // --- [TAGS]
-
     fn is_ours(&self, manifest: &StoredManifest) -> bool {
         manifest.annotations.get(&NAMESPACE.key(WorkloadLabel::Backend)).is_some_and(|backend| backend.as_str() == self.context.document.backend.as_ref())
     }
@@ -270,8 +266,6 @@ impl Survey<'_> {
         let digest = tag.strip_prefix(&format!("{}.", self.context.document.backend)).and_then(|digest| digest.parse::<Sha256Digest>().ok()).map(Digest::from);
         digest.is_some_and(|digest| database_images().iter().all(|current| current.digest != digest))
     }
-
-    // --- [REPOSITORIES]
 
     async fn examine(&self) -> (Vec<RepositoryReport>, Vec<ImageObstacle>) {
         let document = self.context.document;
@@ -364,7 +358,22 @@ impl Context<'_> {
     }
 }
 
-// --- [CLAIMS]
+impl Operator<'_> {
+    pub(crate) async fn keep_server_images(&self, instances: &[Instance<Hosting>]) -> Result<(), DeploymentError> {
+        let Some(repository) = self.repository().filter(|_| self.environment.backup.is_some()) else { return Ok(()) };
+        let (state, registry) = (self.state().await?, self.registry()?);
+        let images = instances.iter().filter_map(|instance| state.service_image(instance)).filter(|image| database_images().iter().any(|archived| archived.digest == image.digest));
+        let keeping = images.unique_by(|image| image.digest.to_string()).map(async |ImageDigest { reference, digest }| {
+            let kept = tagged(repository.as_ref(), &format!("{}.{}", self.document.backend, digest.digest()));
+            if registry.find(&kept).await?.is_none() {
+                registry.copy(&PinnedImage::new(&reference, digest), &kept).await?;
+            }
+            Ok::<_, DeploymentError>(())
+        });
+        let kept = join_all(keeping).await;
+        DeploymentError::all(kept.into_iter().filter_map(|kept| Some(kept.err()?.during("keep the image of a server for its archives in the registry"))))
+    }
+}
 
 async fn claimed<A: zirbana_state::Address, V: zirbana_state::Value>(
     subject: &Partition,
@@ -405,23 +414,4 @@ fn declared_images(document: &Document) -> impl Iterator<Item = Use<'_>> {
         let environment = named.map(|named| Partition::Environment(named.id.name().clone()));
         Use::of(image.clone(), named, ImageNeed { environment, owner, reason: ImageReason::Definition })
     })
-}
-
-// --- [SERVERS]
-
-impl Operator<'_> {
-    pub(crate) async fn keep_server_images(&self, instances: &[Instance<Hosting>]) -> Result<(), DeploymentError> {
-        let Some(repository) = self.repository().filter(|_| self.environment.backup.is_some()) else { return Ok(()) };
-        let (state, registry) = (self.state().await?, self.registry()?);
-        let images = instances.iter().filter_map(|instance| state.service_image(instance)).filter(|image| database_images().iter().any(|archived| archived.digest == image.digest));
-        let keeping = images.unique_by(|image| image.digest.to_string()).map(async |ImageDigest { reference, digest }| {
-            let kept = tagged(repository.as_ref(), &format!("{}.{}", self.document.backend, digest.digest()));
-            if registry.find(&kept).await?.is_none() {
-                registry.copy(&PinnedImage::new(&reference, digest), &kept).await?;
-            }
-            Ok::<_, DeploymentError>(())
-        });
-        let kept = join_all(keeping).await;
-        DeploymentError::all(kept.into_iter().filter_map(|kept| Some(kept.err()?.during("keep the image of a server for its archives in the registry"))))
-    }
 }

@@ -24,17 +24,7 @@ use crate::state::work::Infrastructure;
 use crate::state::work::certificates::{CertificateRequest, Issuer, KeyMaterial, OrderOutcome, OrderProgress, Proof};
 use crate::{DeploymentError, FailureClass};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const INTERVAL: SignedDuration = SignedDuration::from_secs(5);
-
-const PATIENCE: SignedDuration = SignedDuration::from_mins(10);
-
-const PAUSE: SignedDuration = SignedDuration::from_mins(1);
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [STAGES]
 
 impl Enrollment<'_> {
     pub(super) async fn order(&self, names: Option<&NEBTreeSet<SubjectName>>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Certificate, DeploymentError> {
@@ -85,6 +75,7 @@ impl Enrollment<'_> {
     // --- [AUTHORITY]
 
     async fn ask(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, progress: OrderProgress, order: &Order, key: &PrivateKey) -> Result<Next<OrderProgress, Certificate>, DeploymentError> {
+        const PAUSE: SignedDuration = SignedDuration::from_mins(1);
         let unplaced = order.names.iter().filter(|_| order.url.is_none());
         let located = join_all(unplaced.map(async |domain| self.located(domain, step).await.err())).await;
         if let Some(obstacle) = located.into_iter().flatten().reduce(joined) {
@@ -157,9 +148,9 @@ impl Enrollment<'_> {
     }
 }
 
-// --- [TRANSITIONS]
-
 fn patience(step: &Step<'_, Infrastructure, DeploymentError>, until: Option<Timestamp>) -> Until {
+    const INTERVAL: SignedDuration = SignedDuration::from_secs(5);
+    const PATIENCE: SignedDuration = SignedDuration::from_mins(10);
     let now = Timestamp::now();
     let left = until.map_or(INTERVAL, |until| until.duration_since(now).max(INTERVAL));
     let since = step.request.waiting().map_or(now, |waiting| waiting.since);

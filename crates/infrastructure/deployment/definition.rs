@@ -44,17 +44,6 @@ pub(crate) mod values;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DEFINITIONS]
-
-impl DefinitionSource {
-    pub(crate) async fn root(&self, folder: &Path) -> Result<Option<PathBuf>, DeploymentError> {
-        match self {
-            Self::Project => Language::project_at(folder).await.map(|(root, language)| language.map(|_| root)),
-            Self::Document(_) => Ok(Some(folder.to_owned())),
-        }
-    }
-}
-
 #[derive(Debug)]
 pub struct Definition {
     bytes: Arc<[u8]>,
@@ -64,8 +53,6 @@ pub struct Definition {
 }
 
 impl Definition {
-    // --- [EVALUATION]
-
     pub async fn load(run: &Run, host: &Host) -> Result<Self, DeploymentError> {
         match &host.definition {
             DefinitionSource::Project => Self::evaluate(run, host).await,
@@ -118,27 +105,10 @@ impl Definition {
         Ok(Self { bytes, project, positions, reads })
     }
 
-    // --- [CONTENT]
-
     pub const fn document(&self) -> &Document { self.project.document() }
-
     pub fn into_document(self) -> Document { self.project.into_document() }
-
     pub fn bytes(&self) -> &[u8] { &self.bytes }
-
     pub fn value(&self) -> Result<Value, DeploymentError> { Ok(decoding::read(&self.bytes)?) }
-
-    // --- [CHECKOUTS]
-
-    pub(crate) async fn bound(&self, host: &Host) -> Result<Option<Self>, DeploymentError> {
-        let document = self.document();
-        let state = recorded(EngineHome::User(&host.home), &checkout(&document.backend, &host.root).name).await?;
-        let Some(bound) = branched(document, &state) else { return Ok(None) };
-        Self::compile(serde_json::to_vec(&bound)?.into(), self.positions.clone(), self.reads.clone()).map(Some)
-    }
-
-    // --- [EDITS]
-
     pub fn reads(&self) -> impl Iterator<Item = &Path> { self.reads.iter().flat_map(|reads| &reads.paths).map(PathBuf::as_path) }
 
     pub fn is_affected_by<'edits>(&self, edits: &'edits BTreeMap<PathBuf, Edit>) -> Option<&'edits Path> {
@@ -146,12 +116,15 @@ impl Definition {
         edits.iter().find(|&(path, edit)| reads.is_affected_by(path, *edit)).map(|(path, _)| path.as_path())
     }
 
-    // --- [POSITIONS]
-
     pub(crate) const fn positions(&self) -> &SourceMap { &self.positions }
-}
 
-// --- [FAILURES]
+    pub(crate) async fn bound(&self, host: &Host) -> Result<Option<Self>, DeploymentError> {
+        let document = self.document();
+        let state = recorded(EngineHome::User(&host.home), &checkout(&document.backend, &host.root).name).await?;
+        let Some(bound) = branched(document, &state) else { return Ok(None) };
+        Self::compile(serde_json::to_vec(&bound)?.into(), self.positions.clone(), self.reads.clone()).map(Some)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -183,6 +156,15 @@ impl Classified for EvaluationError {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl DefinitionSource {
+    pub(crate) async fn root(&self, folder: &Path) -> Result<Option<PathBuf>, DeploymentError> {
+        match self {
+            Self::Project => Language::project_at(folder).await.map(|(root, language)| language.map(|_| root)),
+            Self::Document(_) => Ok(Some(folder.to_owned())),
+        }
+    }
+}
 
 pub(crate) fn branched(document: &Document, state: &Snapshot) -> Option<Document> {
     let now = Timestamp::now();

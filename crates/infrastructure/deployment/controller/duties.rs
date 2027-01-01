@@ -58,6 +58,14 @@ impl Schedule {
 
     pub fn next(&self) -> HashMap<Duty, (Instant, Duty)> { self.due.iter().map(|(duty, due)| (duty.lane(), (*due, *duty))).into_grouping_map().min() }
 
+    pub fn overdue(&self, at: Timestamp) -> Leadership {
+        let Leadership { failures, unmet } = self.leadership.clone();
+        Leadership {
+            failures: failures.into_iter().filter(|(_, failure)| failure.since + self.lease <= at).collect(),
+            unmet: unmet.into_iter().filter(|(_, unmet)| unmet.since + self.lease / 6 <= at).collect(),
+        }
+    }
+
     pub fn begin(mut self, duty: Duty) -> Self {
         self.due.remove(&duty);
         self
@@ -74,27 +82,6 @@ impl Schedule {
         self.due.entry(duty).or_insert(now + pause);
         self.leadership.failures.extend(failure.map(|failure| (duty, failure)));
         self
-    }
-
-    pub fn overdue(&self, at: Timestamp) -> Leadership {
-        let Leadership { failures, unmet } = self.leadership.clone();
-        Leadership {
-            failures: failures.into_iter().filter(|(_, failure)| failure.since + self.lease <= at).collect(),
-            unmet: unmet.into_iter().filter(|(_, unmet)| unmet.since + self.lease / 6 <= at).collect(),
-        }
-    }
-}
-
-impl Duty {
-    const fn lane(self) -> Self { if let Self::Restores | Self::Rollouts | Self::Grants | Self::Drift | Self::Repair = self { Self::Runs } else { self } }
-
-    fn period(self, lease: Duration) -> Duration {
-        match self {
-            Self::Commands | Self::Scaling => Duration::from_secs(1),
-            Self::Runs | Self::Restores | Self::Rollouts | Self::Machines | Self::Failovers | Self::Entrances | Self::Grants | Self::Controllers => lease / 6,
-            Self::Clusters => Duration::from_hours(12),
-            Self::Drift | Self::Repair | Self::Queues | Self::Backups | Self::SanitizedArchives | Self::Rehearsals | Self::Partitions | Self::Databases | Self::Addresses => lease,
-        }
     }
 }
 
@@ -181,6 +168,19 @@ impl Leader<'_> {
             Duty::Rehearsals => reviewer.review_rehearsals().await,
             Duty::Partitions => reviewer.advance_partitions().await,
             Duty::Databases => reviewer.maintain_databases().await,
+        }
+    }
+}
+
+impl Duty {
+    const fn lane(self) -> Self { if let Self::Restores | Self::Rollouts | Self::Grants | Self::Drift | Self::Repair = self { Self::Runs } else { self } }
+
+    fn period(self, lease: Duration) -> Duration {
+        match self {
+            Self::Commands | Self::Scaling => Duration::from_secs(1),
+            Self::Runs | Self::Restores | Self::Rollouts | Self::Machines | Self::Failovers | Self::Entrances | Self::Grants | Self::Controllers => lease / 6,
+            Self::Clusters => Duration::from_hours(12),
+            Self::Drift | Self::Repair | Self::Queues | Self::Backups | Self::SanitizedArchives | Self::Rehearsals | Self::Partitions | Self::Databases | Self::Addresses => lease,
         }
     }
 }

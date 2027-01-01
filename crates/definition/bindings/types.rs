@@ -59,23 +59,18 @@ impl<Item, Name> Shape<Item, Name> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Type<Name = String>(pub Shape<Box<Self>, Name>);
 
-impl Type {
-    pub fn render<Output>(&self, spell: &impl Fn(Shape<Output>) -> Output) -> Output { spell(self.0.map(String::clone, |part| part.render(spell))) }
-}
-
 impl<Name> Type<Name> {
-    pub(crate) fn named<Renamed>(&self, rename: &impl Fn(&Name) -> Renamed) -> Type<Renamed> { Type(self.0.map(rename, |part| Box::new(part.named(rename)))) }
-
     pub fn parts(&self) -> Vec<&Self> { iter::once(self).chain(self.0.parts().iter().flat_map(|part| part.parts())).collect() }
+    pub const fn declared(&self) -> Option<&Name> { if let Shape::Named(name) | Shape::Applied { name, .. } = &self.0 { Some(name) } else { None } }
 
     pub fn names(&self) -> impl Iterator<Item = &Name> {
         let names = self.parts().into_iter();
         names.filter_map(|part| if let Shape::Named(name) | Shape::Applied { name, .. } | Shape::Map { names: Some(name), .. } = &part.0 { Some(name) } else { None })
     }
 
-    pub const fn declared(&self) -> Option<&Name> { if let Shape::Named(name) | Shape::Applied { name, .. } = &self.0 { Some(name) } else { None } }
-
     pub(crate) fn is_generic(&self) -> bool { self.parts().into_iter().any(|part| matches!(part.0, Shape::Parameter)) }
+
+    pub(crate) fn named<Renamed>(&self, rename: &impl Fn(&Name) -> Renamed) -> Type<Renamed> { Type(self.0.map(rename, |part| Box::new(part.named(rename)))) }
 
     pub(crate) fn nullable(self) -> Self {
         match self {
@@ -89,6 +84,10 @@ impl<Name> Type<Name> {
         let parts = concrete.parts();
         parts.get(place).or(parts.last()).copied()
     }
+}
+
+impl Type {
+    pub fn render<Output>(&self, spell: &impl Fn(Shape<Output>) -> Output) -> Output { spell(self.0.map(String::clone, |part| part.render(spell))) }
 }
 
 // --- [DECLARATIONS]
@@ -111,6 +110,18 @@ pub enum Body<Name = String> {
 }
 
 impl<Name> Body<Name> {
+    pub fn cases(&self) -> &[Case<Name>] { if let Self::Union(union) = self { &union.cases } else { &[] } }
+    pub fn fields(&self) -> Option<&[Field<Name>]> { if let Self::Record { fields, .. } = self { Some(fields) } else { None } }
+
+    pub fn annotations(&self) -> Vec<&Type<Name>> {
+        match self {
+            Self::Record { fields, others } => fields.iter().map(|field| &field.annotation).chain(others.typed()).collect(),
+            Self::Words { .. } => Vec::new(),
+            Self::Union(union) => union.cases.iter().map(|case| &case.annotation).collect(),
+            Self::Alias(target) | Self::Recursive(target) => vec![target],
+        }
+    }
+
     pub(crate) fn named<Renamed>(self, rename: &impl Fn(&Name) -> Renamed) -> Body<Renamed> {
         match self {
             Self::Record { fields, others } => {
@@ -126,19 +137,6 @@ impl<Name> Body<Name> {
             Self::Union(union) => Body::Union(Union { cases: union.cases.into_iter().map(|case| Case { annotation: case.annotation.named(rename), ..case }).collect(), ..union }),
             Self::Alias(target) => Body::Alias(target.named(rename)),
             Self::Recursive(target) => Body::Recursive(target.named(rename)),
-        }
-    }
-
-    pub fn cases(&self) -> &[Case<Name>] { if let Self::Union(union) = self { &union.cases } else { &[] } }
-
-    pub fn fields(&self) -> Option<&[Field<Name>]> { if let Self::Record { fields, .. } = self { Some(fields) } else { None } }
-
-    pub fn annotations(&self) -> Vec<&Type<Name>> {
-        match self {
-            Self::Record { fields, others } => fields.iter().map(|field| &field.annotation).chain(others.typed()).collect(),
-            Self::Words { .. } => Vec::new(),
-            Self::Union(union) => union.cases.iter().map(|case| &case.annotation).collect(),
-            Self::Alias(target) | Self::Recursive(target) => vec![target],
         }
     }
 }

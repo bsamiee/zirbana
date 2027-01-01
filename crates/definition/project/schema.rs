@@ -11,10 +11,15 @@ use crate::resource::connection::Encoding;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const EXTENSION: &str = "x-builder";
-
 pub const GROUP: &str = "x-group";
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+pub(crate) trait Declared<const FIELD: usize> {
+    type Value;
+
+    fn default() -> Self::Value;
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
@@ -47,22 +52,16 @@ pub enum Annotation<'text> {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Outputs {
-    pub segment: String,
-    pub fields: BTreeMap<String, Encoding>,
-}
-
 impl Transform for Annotation<'_> {
     #[expect(clippy::expect_used, reason = "An annotation holds text, lists of text, and unit words alone, each of which JSON writes")]
     fn transform(&mut self, schema: &mut Schema) { schema.insert(EXTENSION.to_owned(), serde_json::to_value(&*self).expect("an annotation JSON writes")); }
 }
 
-pub(crate) trait Declared<const FIELD: usize> {
-    type Value;
-
-    fn default() -> Self::Value;
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Outputs {
+    pub segment: String,
+    pub fields: BTreeMap<String, Encoding>,
 }
 
 macro_rules! record {
@@ -113,9 +112,6 @@ macro_rules! words {
     };
 }
 
-pub(crate) use record;
-pub(crate) use words;
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn builder(positional: &[&'static str]) -> Annotation<'static> { Annotation::Builder(positional.to_vec()) }
@@ -164,3 +160,8 @@ pub(crate) fn omit_null(schema: &mut Schema) {
         }
     });
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub(crate) use record;
+pub(crate) use words;

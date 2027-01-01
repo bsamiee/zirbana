@@ -72,13 +72,13 @@ pub struct DiskKind {
 }
 
 impl DiskKind {
-    #[cfg(any(feature = "azure", feature = "digitalocean", feature = "incus"))]
-    pub(crate) const fn has_rates(&self) -> bool { self.iops.is_some() || self.throughput.is_some() }
-
     pub fn meets(&self, requested: &Self) -> bool {
         let rates = [(requested.iops, self.iops), (requested.throughput, self.throughput)];
         requested.name.eq_ignore_ascii_case(&self.name) && rates.into_iter().all(|(requested, current)| requested.is_none() || requested == current)
     }
+
+    #[cfg(any(feature = "azure", feature = "digitalocean", feature = "incus"))]
+    pub(crate) const fn has_rates(&self) -> bool { self.iops.is_some() || self.throughput.is_some() }
 }
 
 impl fmt::Display for DiskKind {

@@ -46,6 +46,51 @@ pub struct Probe<'name> {
     timeout: Duration,
 }
 
+impl<'name> Probe<'name> {
+    pub fn new(identity: ProbeIdentity<'name>, target: Target, certificates: &[CertificateDer<'static>], interval: Duration) -> Result<Self, InvalidSetting> {
+        let shown = |endpoint: &Url| format!("{}{}", &endpoint[..Position::BeforeUsername], &endpoint[Position::BeforeHost..Position::AfterPath]);
+        let (endpoint, connection) = match target {
+            Target::Http(request) => {
+                (!request.expected.is_empty()).ok_or_else(|| InvalidSetting::new("status", "names no HTTP status"))?;
+                let client = http_client("endpoint", &request.endpoint, certificates, &[], |client| client.pool_max_idle_per_host(0).tls_info(true))?;
+                (shown(&request.endpoint), Connection::Http(client, request))
+            }
+            Target::Grpc { endpoint, service } => {
+                let client = http_client("endpoint", &endpoint, certificates, &[b"h2"], |client| client.pool_max_idle_per_host(0).tls_info(true).http2_prior_knowledge())?;
+                let origin = endpoint.as_str().parse().map_err(|source: http::uri::InvalidUri| InvalidSetting::new("endpoint", source.to_string()))?;
+                (shown(&endpoint), Connection::Grpc { client, origin, service })
+            }
+            Target::Tcp(address) => (format!("tcp://{address}"), Connection::Stream { address, secured: None }),
+            Target::Tls(address) => {
+                let name = ServerName::try_from(address.host.to_string().trim_matches(['[', ']']).to_owned()).map_err(|source| InvalidSetting::new("endpoint", source.to_string()))?;
+                (format!("tls://{address}"), Connection::Stream { address, secured: Some((Arc::new(tls_config(certificates, &[])?), name)) })
+            }
+        };
+        Ok(Self { identity, endpoint, connection, interval: interval.try_into()?, timeout: interval })
+    }
+
+    pub fn timeout(self, limit: Duration) -> Self { Self { timeout: limit.min(self.timeout), ..self } }
+
+    pub async fn check(&self) -> Check<'name> {
+        let clock = Instant::now();
+        let check = Mutex::new(Check { probe: self.identity, endpoint: self.endpoint.clone(), started: Timestamp::now(), .. });
+        let expired = |_| Err(Failure { kind: FailureKind::Timeout, message: format!("no complete answer within {}", format_duration(self.timeout)) });
+        let failure = timeout(self.timeout, self.connection.attempt(&check)).await.unwrap_or_else(expired).err();
+        Check { elapsed: clock.elapsed(), failure, ..check.into_inner() }
+    }
+
+    pub fn checks(self) -> impl Stream<Item = Check<'name>> {
+        stream::unfold((None, self), async |(previous, probe)| {
+            while let Some(remaining) = previous.and_then(|start| probe.interval.remaining(start, Timestamp::now())) {
+                sleep(remaining).await;
+            }
+            let check = probe.check().await;
+            let interval = probe.interval.start(check.started);
+            Some((check, (Some(interval), probe)))
+        })
+    }
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
 #[display("{namespace}/{environment} · {name} at {location}")]
@@ -72,32 +117,13 @@ pub enum Target {
     Tls(Address),
 }
 
-#[derive(Debug, Clone)]
-pub struct HttpRequest {
-    pub endpoint: Url,
-    pub method: Method,
-    pub headers: HeaderMap,
-    pub body: Vec<u8>,
-    pub expected: RangeInclusive<StatusCode>,
-    pub answer_limit: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-#[display("{host}:{port}")]
-pub struct Address {
-    pub host: Host<String>,
-    pub port: u16,
-}
-
-#[derive(Debug, Clone)]
-enum Connection {
-    Http(Client, HttpRequest),
-    Grpc { client: Client, origin: http::Uri, service: Option<String> },
-    Stream { address: Address, secured: Option<(Arc<ClientConfig>, ServerName<'static>)> },
-}
-
-impl From<Url> for HttpRequest {
-    fn from(endpoint: Url) -> Self { Self { endpoint, method: Method::GET, headers: HeaderMap::new(), body: Vec::new(), expected: StatusCode::OK..=StatusCode::IM_USED, answer_limit: 1024 * 1024 } }
+impl Target {
+    pub fn with_any_answer(self) -> Self {
+        match self {
+            Self::Http(request) => Self::Http(HttpRequest { expected: StatusCode::OK..=StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS, answer_limit: 0, ..request }),
+            Self::Grpc { .. } | Self::Tcp(_) | Self::Tls(_) => self,
+        }
+    }
 }
 
 impl TryFrom<Url> for Target {
@@ -122,11 +148,78 @@ impl TryFrom<Url> for Target {
     }
 }
 
-impl Target {
-    pub fn with_any_answer(self) -> Self {
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    pub endpoint: Url,
+    pub method: Method,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+    pub expected: RangeInclusive<StatusCode>,
+    pub answer_limit: usize,
+}
+
+impl HttpRequest {
+    async fn judge(&self, mut response: Response) -> Result<(), Failure> {
+        let status = response.status();
+        self.expected.contains(&status).ok_or_else(|| Failure { kind: FailureKind::Status(status), message: status.to_string() })?;
+        let media = response.headers().get(CONTENT_TYPE).and_then(|header| header.to_str().ok()).and_then(|text| text.split(';').next());
+        let is_event_stream = media.is_some_and(|name| name.trim().eq_ignore_ascii_case("text/event-stream"));
+        let mut read = 0;
+        while !is_event_stream
+            && read < self.answer_limit
+            && let Some(part) = response.chunk().await?
+        {
+            read += part.len();
+        }
+        Ok(())
+    }
+}
+
+impl From<Url> for HttpRequest {
+    fn from(endpoint: Url) -> Self { Self { endpoint, method: Method::GET, headers: HeaderMap::new(), body: Vec::new(), expected: StatusCode::OK..=StatusCode::IM_USED, answer_limit: 1024 * 1024 } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[display("{host}:{port}")]
+pub struct Address {
+    pub host: Host<String>,
+    pub port: u16,
+}
+
+impl Address {
+    async fn connect(&self) -> Result<TcpStream, Failure> {
+        let addresses = lookup_host(self.to_string()).await.map_err(|source| Failure::new(FailureKind::Dns, source))?.collect::<Vec<_>>();
+        connect(&addresses).await.map_err(|source| Failure::new(FailureKind::Connect, source))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Connection {
+    Http(Client, HttpRequest),
+    Grpc { client: Client, origin: http::Uri, service: Option<String> },
+    Stream { address: Address, secured: Option<(Arc<ClientConfig>, ServerName<'static>)> },
+}
+
+impl Connection {
+    async fn attempt(&self, check: &Mutex<Check<'_>>) -> Result<(), Failure> {
         match self {
-            Self::Http(request) => Self::Http(HttpRequest { expected: StatusCode::OK..=StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS, answer_limit: 0, ..request }),
-            Self::Grpc { .. } | Self::Tcp(_) | Self::Tls(_) => self,
+            Self::Http(client, request) => {
+                check.lock().method = Some(request.method.to_string());
+                let sending = client.request(request.method.clone(), request.endpoint.clone()).headers(request.headers.clone()).body(request.body.clone());
+                let response = sending.send().await?;
+                check.lock().answered(&response);
+                request.judge(response).await
+            }
+            Self::Grpc { client, origin, service } => serving(client, origin, service.as_deref(), check).await,
+            Self::Stream { address, secured } => {
+                let stream = address.connect().await?;
+                check.lock().peer = stream.peer_addr().ok().map(|peer| peer.ip());
+                if let Some((config, name)) = secured {
+                    let stream = TlsConnector::from(Arc::clone(config)).connect(name.clone(), stream).await.map_err(|source| Failure::new(FailureKind::Tls, source))?;
+                    check.lock().certificate = stream.get_ref().1.peer_certificates().and_then(<[_]>::first).and_then(validity);
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -146,6 +239,24 @@ pub struct Check<'name> {
     pub peer: Option<IpAddr> = None,
     pub certificate: Option<Validity> = None,
     pub failure: Option<Failure> = None,
+}
+
+impl Check<'_> {
+    fn answered(&mut self, response: &Response) {
+        self.status = Some(response.status().as_u16());
+        self.peer = response.remote_addr().map(|peer| peer.ip());
+        self.certificate = response.extensions().get::<TlsInfo>().and_then(TlsInfo::peer_certificate).and_then(validity);
+    }
+}
+
+impl fmt::Display for Check<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { probe, endpoint, started, elapsed, method, status, certificate, failure, .. } = self;
+        write!(out, "{started} · {}{endpoint} · {} · {:.3}s", method.as_ref().map_or_default(|method| format!("{method} ")), probe.location, elapsed.as_secs_f64())?;
+        status.iter().try_for_each(|status| write!(out, " · {status}"))?;
+        certificate.iter().try_for_each(|validity| write!(out, " · certificate expires {}", validity.until))?;
+        failure.iter().try_for_each(|failure| write!(out, " · {failure}"))
+    }
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -196,6 +307,25 @@ pub struct Failure {
     pub message: String,
 }
 
+impl Failure {
+    fn new(kind: FailureKind, source: impl Error) -> Self { Self { kind, message: Report::new(source).to_string() } }
+}
+
+impl From<reqwest::Error> for Failure {
+    fn from(source: reqwest::Error) -> Self {
+        let mut causes = iter::successors(source.source(), |&cause| cause.source());
+        let is_handshake = causes.any(|cause| cause.downcast_ref::<io::Error>().and_then(io::Error::get_ref).is_some_and(|inner| inner.is::<io::Error>() || inner.is::<rustls::Error>()));
+        let kind = match &source {
+            _ if source.is_dns() => FailureKind::Dns,
+            _ if source.is_connect() && is_handshake => FailureKind::Tls,
+            _ if source.is_connect() => FailureKind::Connect,
+            _ if source.is_decode() || source.is_body() => FailureKind::Body,
+            _ => FailureKind::Request,
+        };
+        Self::new(kind, source.without_url())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, SerializeDisplay, DeserializeFromStr, derive_more::Display, strum::EnumIter)]
 #[display(rename_all = "kebab-case")]
 pub enum FailureKind {
@@ -220,141 +350,7 @@ impl FromStr for FailureKind {
     fn from_str(text: &str) -> Result<Self, Self::Err> { Self::iter().find(|kind| kind.to_string() == text).map_or_else(|| text.parse().map(Self::Status), Ok) }
 }
 
-impl Failure {
-    fn new(kind: FailureKind, source: impl Error) -> Self { Self { kind, message: Report::new(source).to_string() } }
-}
-
-impl From<reqwest::Error> for Failure {
-    fn from(source: reqwest::Error) -> Self {
-        let mut causes = iter::successors(source.source(), |&cause| cause.source());
-        let is_handshake = causes.any(|cause| cause.downcast_ref::<io::Error>().and_then(io::Error::get_ref).is_some_and(|inner| inner.is::<io::Error>() || inner.is::<rustls::Error>()));
-        let kind = match &source {
-            _ if source.is_dns() => FailureKind::Dns,
-            _ if source.is_connect() && is_handshake => FailureKind::Tls,
-            _ if source.is_connect() => FailureKind::Connect,
-            _ if source.is_decode() || source.is_body() => FailureKind::Body,
-            _ => FailureKind::Request,
-        };
-        Self::new(kind, source.without_url())
-    }
-}
-
-impl fmt::Display for Check<'_> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { probe, endpoint, started, elapsed, method, status, certificate, failure, .. } = self;
-        write!(out, "{started} · {}{endpoint} · {} · {:.3}s", method.as_ref().map_or_default(|method| format!("{method} ")), probe.location, elapsed.as_secs_f64())?;
-        status.iter().try_for_each(|status| write!(out, " · {status}"))?;
-        certificate.iter().try_for_each(|validity| write!(out, " · certificate expires {}", validity.until))?;
-        failure.iter().try_for_each(|failure| write!(out, " · {failure}"))
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [PROBES]
-
-impl<'name> Probe<'name> {
-    pub fn new(identity: ProbeIdentity<'name>, target: Target, certificates: &[CertificateDer<'static>], interval: Duration) -> Result<Self, InvalidSetting> {
-        let shown = |endpoint: &Url| format!("{}{}", &endpoint[..Position::BeforeUsername], &endpoint[Position::BeforeHost..Position::AfterPath]);
-        let (endpoint, connection) = match target {
-            Target::Http(request) => {
-                (!request.expected.is_empty()).ok_or_else(|| InvalidSetting::new("status", "names no HTTP status"))?;
-                let client = http_client("endpoint", &request.endpoint, certificates, &[], |client| client.pool_max_idle_per_host(0).tls_info(true))?;
-                (shown(&request.endpoint), Connection::Http(client, request))
-            }
-            Target::Grpc { endpoint, service } => {
-                let client = http_client("endpoint", &endpoint, certificates, &[b"h2"], |client| client.pool_max_idle_per_host(0).tls_info(true).http2_prior_knowledge())?;
-                let origin = endpoint.as_str().parse().map_err(|source: http::uri::InvalidUri| InvalidSetting::new("endpoint", source.to_string()))?;
-                (shown(&endpoint), Connection::Grpc { client, origin, service })
-            }
-            Target::Tcp(address) => (format!("tcp://{address}"), Connection::Stream { address, secured: None }),
-            Target::Tls(address) => {
-                let name = ServerName::try_from(address.host.to_string().trim_matches(['[', ']']).to_owned()).map_err(|source| InvalidSetting::new("endpoint", source.to_string()))?;
-                (format!("tls://{address}"), Connection::Stream { address, secured: Some((Arc::new(tls_config(certificates, &[])?), name)) })
-            }
-        };
-        Ok(Self { identity, endpoint, connection, interval: interval.try_into()?, timeout: interval })
-    }
-
-    pub fn timeout(self, limit: Duration) -> Self { Self { timeout: limit.min(self.timeout), ..self } }
-
-    pub async fn check(&self) -> Check<'name> {
-        let clock = Instant::now();
-        let check = Mutex::new(Check { probe: self.identity, endpoint: self.endpoint.clone(), started: Timestamp::now(), .. });
-        let expired = |_| Err(Failure { kind: FailureKind::Timeout, message: format!("no complete answer within {}", format_duration(self.timeout)) });
-        let failure = timeout(self.timeout, self.connection.attempt(&check)).await.unwrap_or_else(expired).err();
-        Check { elapsed: clock.elapsed(), failure, ..check.into_inner() }
-    }
-
-    pub fn checks(self) -> impl Stream<Item = Check<'name>> {
-        stream::unfold((None, self), async |(previous, probe)| {
-            while let Some(remaining) = previous.and_then(|start| probe.interval.remaining(start, Timestamp::now())) {
-                sleep(remaining).await;
-            }
-            let check = probe.check().await;
-            let interval = probe.interval.start(check.started);
-            Some((check, (Some(interval), probe)))
-        })
-    }
-}
-
-// --- [ATTEMPTS]
-
-impl Check<'_> {
-    fn answered(&mut self, response: &Response) {
-        self.status = Some(response.status().as_u16());
-        self.peer = response.remote_addr().map(|peer| peer.ip());
-        self.certificate = response.extensions().get::<TlsInfo>().and_then(TlsInfo::peer_certificate).and_then(validity);
-    }
-}
-
-impl Connection {
-    async fn attempt(&self, check: &Mutex<Check<'_>>) -> Result<(), Failure> {
-        match self {
-            Self::Http(client, request) => {
-                check.lock().method = Some(request.method.to_string());
-                let sending = client.request(request.method.clone(), request.endpoint.clone()).headers(request.headers.clone()).body(request.body.clone());
-                let response = sending.send().await?;
-                check.lock().answered(&response);
-                request.judge(response).await
-            }
-            Self::Grpc { client, origin, service } => serving(client, origin, service.as_deref(), check).await,
-            Self::Stream { address, secured } => {
-                let stream = address.connect().await?;
-                check.lock().peer = stream.peer_addr().ok().map(|peer| peer.ip());
-                if let Some((config, name)) = secured {
-                    let stream = TlsConnector::from(Arc::clone(config)).connect(name.clone(), stream).await.map_err(|source| Failure::new(FailureKind::Tls, source))?;
-                    check.lock().certificate = stream.get_ref().1.peer_certificates().and_then(<[_]>::first).and_then(validity);
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-impl Address {
-    async fn connect(&self) -> Result<TcpStream, Failure> {
-        let addresses = lookup_host(self.to_string()).await.map_err(|source| Failure::new(FailureKind::Dns, source))?.collect::<Vec<_>>();
-        connect(&addresses).await.map_err(|source| Failure::new(FailureKind::Connect, source))
-    }
-}
-
-impl HttpRequest {
-    async fn judge(&self, mut response: Response) -> Result<(), Failure> {
-        let status = response.status();
-        self.expected.contains(&status).ok_or_else(|| Failure { kind: FailureKind::Status(status), message: status.to_string() })?;
-        let media = response.headers().get(CONTENT_TYPE).and_then(|header| header.to_str().ok()).and_then(|text| text.split(';').next());
-        let is_event_stream = media.is_some_and(|name| name.trim().eq_ignore_ascii_case("text/event-stream"));
-        let mut read = 0;
-        while !is_event_stream
-            && read < self.answer_limit
-            && let Some(part) = response.chunk().await?
-        {
-            read += part.len();
-        }
-        Ok(())
-    }
-}
 
 async fn serving(client: &Client, origin: &http::Uri, service: Option<&str>, check: &Mutex<Check<'_>>) -> Result<(), Failure> {
     let transport = service_fn(async move |request: http::Request<tonic::body::Body>| {

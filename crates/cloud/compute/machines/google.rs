@@ -28,7 +28,6 @@ use crate::logins::{KeyAuthority, KeyChange, LoginKey, ssh_port_script};
 
 pub(crate) const EXTERNAL_IPV6: &str = "External IPv6";
 
-const OS_LOGIN: &str = "enable-oslogin";
 const SSH_KEYS: &str = "ssh-keys";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -67,12 +66,9 @@ impl Instances {
     }
 }
 
-fn instance<'user>(project: &'user Project, user: &'user str) -> Option<(&'user str, &'user str)> {
-    let path = model::Instance::path(project, &project.location, user).ok()?;
-    Some((path.place.name(), path.name))
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [MACHINES]
 
 impl Kind<Project> for Machine {
     type Native = model::Instance;
@@ -213,6 +209,17 @@ fn interface(request: &Request<'_>) -> Result<model::NetworkInterface, ProviderE
     Ok(interface.set_ipv_6_access_configs(external))
 }
 
+fn stops_for_maintenance(kind: &MachineType) -> bool {
+    let name = kind.name.as_deref().unwrap_or_default();
+    let migrated = if name.starts_with("z3-") { 18_000 } else { 42_000 };
+    !kind.accelerators.is_empty() || name.starts_with("h4d-") || name.ends_with("-metal") || hardware::google::bundled_gibibytes(kind) > Some(migrated)
+}
+
+fn instance<'user>(project: &'user Project, user: &'user str) -> Option<(&'user str, &'user str)> {
+    let path = model::Instance::path(project, &project.location, user).ok()?;
+    Some((path.place.name(), path.name))
+}
+
 // --- [ACCOUNTS]
 
 #[async_trait]
@@ -266,6 +273,7 @@ impl Compute for Project {
 // --- [LOGINS]
 
 async fn admit(project: &Project, key: LoginKey<'_>) -> Result<Vec<(&'static str, String)>, ProviderError> {
+    const OS_LOGIN: &str = "enable-oslogin";
     if item(shared_metadata(project).await?.as_ref(), OS_LOGIN).is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1") {
         let unnamed = || PROVIDER.refuse(&project.id, Refusal::Unsupported("the project uses OS Login, which takes the SSH key of a Google or service account alone"));
         let account = project.client.account().await?.ok_or_else(unnamed)?;
@@ -327,12 +335,4 @@ pub(crate) fn id_from_link(link: Option<&str>) -> Option<String> {
 pub(crate) fn performance(zone: &str, kind: Option<&DiskKind>) -> (Option<String>, Option<i64>, Option<i64>) {
     let count = |rate: Option<NonZero<u32>>| rate.map(|rate| rate.get().into());
     (kind.map(|kind| format!("zones/{zone}/diskTypes/{}", kind.name)), count(kind.and_then(|kind| kind.iops)), count(kind.and_then(|kind| kind.throughput)))
-}
-
-// --- [HARDWARE]
-
-fn stops_for_maintenance(kind: &MachineType) -> bool {
-    let name = kind.name.as_deref().unwrap_or_default();
-    let migrated = if name.starts_with("z3-") { 18_000 } else { 42_000 };
-    !kind.accelerators.is_empty() || name.starts_with("h4d-") || name.ends_with("-metal") || hardware::google::bundled_gibibytes(kind) > Some(migrated)
 }

@@ -20,45 +20,30 @@ pub(crate) trait Store {
     const HOLDS: Duration = LEASE;
 
     fn window(&self) -> Option<usize> { None }
-
     fn worker(&self, config: WorkerConfig) -> Worker;
-
     fn send(&self, job: &NewJob<usize>) -> impl Future<Output = Result<Uuid, JobsError>>;
-
     fn signal(&self, name: &str, payload: u32) -> impl Future<Output = Result<usize, JobsError>>;
-
     fn cancel(&self, id: Uuid) -> impl Future<Output = Result<bool, JobsError>>;
-
     fn replay(&self, occurrence: Occurrence) -> impl Future<Output = Result<Replay, JobsError>>;
-
     fn status(&self, id: Uuid) -> impl Future<Output = Result<Option<JobStatus>, JobsError>>;
-
     fn dead_letters(&self) -> impl Future<Output = Result<Vec<DeadLetter>, JobsError>>;
-
     fn route_to_version(&self, version: &str) -> impl Future<Output = Result<bool, JobsError>>;
-
     fn statistics(&self) -> impl Future<Output = Result<Option<QueueStatistics>, JobsError>> { ready(Ok(None)) }
-
     fn pass(&self, time: Duration) -> impl Future<Output = Result<(), JobsError>>;
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Store for MemoryQueue {
     const HOLDS: Duration = Duration::MAX;
 
     fn worker(&self, config: WorkerConfig) -> Worker { self.worker(config) }
-
     fn send(&self, job: &NewJob<usize>) -> impl Future<Output = Result<Uuid, JobsError>> { ready(Ok(self.send(job.clone()))) }
-
     fn signal(&self, name: &str, payload: u32) -> impl Future<Output = Result<usize, JobsError>> { ready(self.signal(name.to_owned(), &payload)) }
-
     fn cancel(&self, id: Uuid) -> impl Future<Output = Result<bool, JobsError>> { ready(Ok(self.cancel(id))) }
-
     fn replay(&self, occurrence: Occurrence) -> impl Future<Output = Result<Replay, JobsError>> { ready(Ok(self.replay(occurrence))) }
-
     fn status(&self, id: Uuid) -> impl Future<Output = Result<Option<JobStatus>, JobsError>> { ready(Ok(self.status(id))) }
-
     fn dead_letters(&self) -> impl Future<Output = Result<Vec<DeadLetter>, JobsError>> { ready(Ok(self.dead_letters(NonZero::<u16>::MAX.into()))) }
-
     fn route_to_version(&self, version: &str) -> impl Future<Output = Result<bool, JobsError>> { ready(Ok(self.route_to_version(version) > 0)) }
 
     async fn pass(&self, time: Duration) -> Result<(), JobsError> {
@@ -71,8 +56,6 @@ impl Store for MemoryQueue {
         Ok(())
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn keeps_versions_and_schedules(store: &impl Store) -> Result<(), Box<dyn Error>> {
     sends_missed_times_once(store).await?;

@@ -23,10 +23,6 @@ use zirbana_postgres_tests::{OwnServer, SharedServer, eventually, sqlstate, stat
 
 use super::{App, left, planned};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PATIENCE: Duration = Duration::from_secs(30);
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct DistantClient {
@@ -63,9 +59,7 @@ exec sleep infinity"#;
     }
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn with(settings: &BTreeMap<String, String>, changed: &[(&str, &str)]) -> BTreeMap<String, String> { settings.clone().into_iter().chain(stated(changed)).collect() }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn serves(own: &OwnServer, declared: &BTreeMap<String, String>, when: &str) -> Result<(), Box<dyn Error>> {
     let read = "SELECT name, current_setting(name) FROM unnest($1::text[]) given(name)";
@@ -76,6 +70,10 @@ pub(super) async fn serves(own: &OwnServer, declared: &BTreeMap<String, String>,
 }
 
 fn names<T>(refused: &Result<T, PostgresError>, words: &[&str]) -> bool { refused.as_ref().is_err_and(|failure| words.iter().any(|word| Report::new(failure).to_string().contains(word))) }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn with(settings: &BTreeMap<String, String>, changed: &[(&str, &str)]) -> BTreeMap<String, String> { settings.clone().into_iter().chain(stated(changed)).collect() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -132,6 +130,7 @@ async fn a_server_keeps_its_former_settings_until_new_ones_hold() -> Result<(), 
 
 #[tokio::test]
 async fn each_role_gets_its_share_and_a_login_learns_who_waits_or_is_at_its_limit() -> Result<(), Box<dyn Error>> {
+    const PATIENCE: Duration = Duration::from_secs(30);
     const COURIER: &str = "côté $1";
     const BLOCKED: &str = "EXISTS (SELECT FROM pg_locks WHERE clock_timestamp() - waitstart > current_setting('deadlock_timeout')::interval)";
     let own = OwnServer::with("postgres", stated(&[("log_statement", "ddl"), ("max_connections", "60")])).await?;

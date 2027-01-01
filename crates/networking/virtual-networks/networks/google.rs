@@ -24,10 +24,6 @@ mod nat_gateway;
 mod policies;
 mod routes;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const INTERNAL_IPV6: IpNet = IpNet::new_assert(IpAddr::V6(Ipv6Addr::new(0xFD20, 0, 0, 0, 0, 0, 0, 0)), 20);
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
@@ -42,9 +38,7 @@ impl Networks for Project {
 }
 
 fn linked(link: Option<&str>) -> String { link.map_or_default(resource_path).to_owned() }
-
 fn mark(description: Option<&str>) -> Option<Uuid> { description?.parse().ok() }
-
 fn regional_resource_path<N: Native>(project: &Project, region: &str, owner: Uuid) -> String { format!("projects/{}/regions/{region}/{}/{}", project.id, N::COLLECTION, named(owner)) }
 
 async fn list_in_network<N: Native>(project: &Project, network: &str) -> Result<Vec<N>, ProviderError> { N::list(project, Some(format!("network eq \".*/{network}\""))).try_collect().await }
@@ -72,19 +66,20 @@ impl Kind<Project> for Network {
     type Native = model::Network;
 
     fn capabilities() -> NetworkCapabilities {
+        const INTERNAL_IPV6: IpNet = IpNet::new_assert(IpAddr::V6(Ipv6Addr::new(0xFD20, 0, 0, 0, 0, 0, 0, 0)), 20);
         let (ipv6, egress) = (Some(Ipv6Ranges::Internal { within: INTERNAL_IPV6 }), Egress { reaches_subnets: false, .. });
         NetworkCapabilities { ranges: NetworkRanges::OfSubnets, ipv6, admits: Reach::Nothing, egress, .. }
+    }
+
+    fn observe(_: &Project, native: model::Network, (): &()) -> Result<Observation<Self>, ProviderError> {
+        let prefixes = native.internal_ipv_6_range.iter().map(|range| range.parse()).collect::<Result<_, _>>().map_err(ProviderError::sdk(PROVIDER, "decode address ranges"))?;
+        native.observation(Condition::Ready, Self { prefixes, ..Self::default() })
     }
 
     fn check(_: &Project, spec: &&NetworkSpec) -> Result<(), ProviderError> {
         let mut routes = spec.subnets.values().flat_map(|subnet| &subnet.routes).filter(|(_, via)| via.is_some());
         let inward = routes.find(|(destination, _)| spec.subnets.keys().any(|range| range.contains(*destination)));
         inward.map_or(Ok(()), |(range, _)| Err(PROVIDER.refuse(format_args!("the route to {range}"), Refusal::Invalid("a static route cannot lead into a subnet of its network"))))
-    }
-
-    fn observe(_: &Project, native: model::Network, (): &()) -> Result<Observation<Self>, ProviderError> {
-        let prefixes = native.internal_ipv_6_range.iter().map(|range| range.parse()).collect::<Result<_, _>>().map_err(ProviderError::sdk(PROVIDER, "decode address ranges"))?;
-        native.observation(Condition::Ready, Self { prefixes, ..Self::default() })
     }
 
     async fn create(project: &Project, spec: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -100,17 +95,6 @@ impl Kind<Project> for Network {
 impl Kind<Project> for Subnet {
     type Native = Subnetwork;
 
-    fn check(project: &Project, wanted: &SubnetRequest<'_>) -> Result<(), ProviderError> {
-        let is_supported = wanted.prefix.addr().is_ipv4() && (4..=29).contains(&wanted.prefix.prefix_len());
-        is_supported.ok_or_else(|| PROVIDER.refuse(wanted.prefix, Refusal::Unsupported("a new subnetwork needs an IPv4 range between /4 and /29")))?;
-        wanted.location.map_or_else(|| project.region(), Ok).map(drop)
-    }
-
-    fn id(project: &Project, wanted: &SubnetRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
-        let region = wanted.location.map_or_else(|| project.region(), Ok)?;
-        Ok(Some(regional_resource_path::<Subnetwork>(project, region, owner)))
-    }
-
     fn observe(_: &Project, native: Subnetwork, (): &()) -> Result<Observation<Self>, ProviderError> {
         let own = [&native.ip_cidr_range, &native.internal_ipv_6_prefix, &native.external_ipv_6_prefix].into_iter().flatten();
         let ranges = own.chain(native.secondary_ip_ranges.iter().filter_map(|range| range.ip_cidr_range.as_ref()));
@@ -122,6 +106,17 @@ impl Kind<Project> for Subnet {
             _ => None,
         });
         native.observation(is_ready.into(), Self { network: linked(native.network.as_deref()), prefixes, ipv6, location: last(native.region.as_deref()), default: false })
+    }
+
+    fn check(project: &Project, wanted: &SubnetRequest<'_>) -> Result<(), ProviderError> {
+        let is_supported = wanted.prefix.addr().is_ipv4() && (4..=29).contains(&wanted.prefix.prefix_len());
+        is_supported.ok_or_else(|| PROVIDER.refuse(wanted.prefix, Refusal::Unsupported("a new subnetwork needs an IPv4 range between /4 and /29")))?;
+        wanted.location.map_or_else(|| project.region(), Ok).map(drop)
+    }
+
+    fn id(project: &Project, wanted: &SubnetRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+        let region = wanted.location.map_or_else(|| project.region(), Ok)?;
+        Ok(Some(regional_resource_path::<Subnetwork>(project, region, owner)))
     }
 
     async fn create(project: &Project, wanted: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -153,7 +148,6 @@ fn numbered(native: Subnetwork, ipv6: Option<Ipv6Access>) -> Subnetwork {
 #[async_trait]
 impl Supplier<Peering> for Project {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
-
     fn list(&self) -> Discovery<'_, Peering> { model::Network::list(self, None).map_ok(|native| stream::iter(peerings(&native).into_iter().map(Ok))).try_flatten().boxed() }
 
     async fn find_order(&self, wanted: &PeeringRequest<'_>, owner: Uuid) -> Result<Option<Observation<Peering>>, ProviderError> {

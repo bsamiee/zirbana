@@ -78,8 +78,6 @@ impl Operator<'_> {
         Ok(Programs { namespace, versions, tasks })
     }
 
-    // --- [PLANS]
-
     pub(crate) async fn observe_cluster(&self, cluster: &Cluster, state: &Snapshot) -> Result<(ResourceObservation, Option<Contents>), DeploymentError> {
         let is_ours = cluster.k3s().is_some();
         if is_ours && state.outputs::<work::clusters::Cluster>(&(&cluster.id).into()).is_none() {
@@ -177,23 +175,6 @@ impl Claimed<'_> {
         }
     }
 
-    pub(super) async fn provide_namespace(&self, cluster: &Cluster, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<ClusterDetails, DeploymentError> {
-        let deadline = Instant::now() + step.remaining()?;
-        let providing = async {
-            let namespace = self.namespace(&cluster.id).await?;
-            if cluster.namespace.is_none() {
-                namespace.create(deadline).await?;
-            }
-            let absent = || refused(&(&cluster.id).into(), format!("has no namespace `{}`. Create it there, or leave out `namespace`", namespace.name));
-            let status = namespace.observe().await?.ok_or_else(absent)?;
-            let (server, namespace) = (namespace.cluster.server().to_string(), namespace.name.clone());
-            Ok(ClusterDetails { server, namespace, uid: status.uid, .. })
-        };
-        step.bounded(providing).await?
-    }
-
-    // --- [REMOVAL]
-
     pub(crate) async fn remove_cluster(&self, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let id = Id::<{ Kind::Cluster }>::try_from(&step.change.address).map_err(|error| refused(&step.change.address, error.to_string()))?;
         let state = self.state();
@@ -215,6 +196,21 @@ impl Claimed<'_> {
             step.bounded(ending).await??;
         }
         Ok(Outputs::default())
+    }
+
+    pub(super) async fn provide_namespace(&self, cluster: &Cluster, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<ClusterDetails, DeploymentError> {
+        let deadline = Instant::now() + step.remaining()?;
+        let providing = async {
+            let namespace = self.namespace(&cluster.id).await?;
+            if cluster.namespace.is_none() {
+                namespace.create(deadline).await?;
+            }
+            let absent = || refused(&(&cluster.id).into(), format!("has no namespace `{}`. Create it there, or leave out `namespace`", namespace.name));
+            let status = namespace.observe().await?.ok_or_else(absent)?;
+            let (server, namespace) = (namespace.cluster.server().to_string(), namespace.name.clone());
+            Ok(ClusterDetails { server, namespace, uid: status.uid, .. })
+        };
+        step.bounded(providing).await?
     }
 }
 

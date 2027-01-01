@@ -34,8 +34,6 @@ pub struct Account {
 }
 
 impl Account {
-    // --- [REGISTRATION]
-
     pub async fn register(client: Client, directory: &str, key: &AccountKey, contacts: &[&str], binding: Option<&ExternalAccountKey>) -> Result<Self, RequestError> {
         let session = match existing(&client, directory, key).await? {
             Some(session) => session,
@@ -54,10 +52,7 @@ impl Account {
     }
 
     pub const fn credentials(&self) -> &AccountCredentials { &self.credentials }
-
     pub fn profiles(&self) -> impl Iterator<Item = &str> { self.session.profiles().map(|profile| profile.name) }
-
-    // --- [CHANGES]
 
     pub async fn admits_new_keys(client: &Client, directory: &str) -> Result<(), RequestError> {
         #[derive(Deserialize)]
@@ -65,6 +60,7 @@ impl Account {
         struct Directory {
             key_change: Option<String>,
         }
+
         let agent = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
         let request = Request::get(directory).header(USER_AGENT, agent).body(BodyWrapper::default()).map_err(Error::from)?;
         let contents = exchange(client, request).await?.body.into_bytes().await.map_err(Error::Other)?;

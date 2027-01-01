@@ -52,15 +52,7 @@ use zirbana_state::{Claim, Files, Holder, Partition, Scope, StateFailure};
 
 pub(crate) const OWNER: Uuid = Uuid::from_u128(7);
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-// --- [REFUSALS]
-
-pub(crate) fn is_refused<T>(answer: &Result<T, DeploymentError>, name: impl Display) -> bool {
-    matches!(answer, Err(failure) if failure.class() == FailureClass::Refused && failure.to_string().starts_with(&format!("`{name}`: ")))
-}
-
-// --- [REGISTRIES]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub(crate) struct WithImage<Supplier>(pub Supplier);
@@ -78,18 +70,6 @@ impl<Supplier: Cloud> Cloud for WithImage<Supplier> {
     async fn reset(&self) -> Outcome { self.0.reset().await }
 }
 
-fn image_index() -> String {
-    let (platform, digest) = (json!({ "architecture": "amd64", "os": "linux" }), format!("sha256:{}", "0".repeat(64)));
-    let manifest = json!({ "mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": digest, "size": 2, "platform": platform });
-    json!({ "schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [manifest] }).to_string()
-}
-
-pub(crate) fn unserved(name: &str) -> String { format!("127.0.0.1:1/{name}@sha256:{}", "0".repeat(64)) }
-
-pub(crate) fn served_image(name: &str) -> String { format!("registry.example.net/{name}@{}", sha256(image_index().as_bytes())) }
-
-// --- [CHECKOUTS]
-
 pub(crate) struct Checkout {
     pub document: Document,
     pub environment: Name,
@@ -101,7 +81,6 @@ pub(crate) struct Checkout {
 
 impl Checkout {
     pub(crate) fn of(document: Document) -> io::Result<Self> { Self::within(document, Arc::new(TempDir::new_in("/tmp")?)) }
-
     pub(crate) fn beside(&self, document: Document) -> io::Result<Self> { Self::within(document, Arc::clone(&self.home)) }
 
     pub(crate) async fn holding(document: Document, change: impl FnOnce(&mut Snapshot) -> Outcome) -> Outcome<Self> {
@@ -128,11 +107,11 @@ impl Checkout {
         Partition { store, root: path.into_iter().collect(), key: None, .. }
     }
 
+    pub(crate) fn operator(&self) -> Result<Operator<'_>, DeploymentError> { Context::new(&self.run, &self.host, &self.document).operator(&self.environment) }
+
     pub(crate) async fn preview(&self, preview: &Name) -> Result<Claim<Address, Snapshot>, StateFailure> {
         self.partition([self.document.backend.as_ref(), ".previews", preview.as_ref()]).claim(Scope::everything(), &holder()).await
     }
-
-    pub(crate) fn operator(&self) -> Result<Operator<'_>, DeploymentError> { Context::new(&self.run, &self.host, &self.document).operator(&self.environment) }
 
     pub(crate) async fn operate<T>(&self, command: &'static str, work: impl AsyncFnOnce(&Operator<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let run = Run::new(command, self.host.started);
@@ -141,11 +120,8 @@ impl Checkout {
     }
 
     pub(crate) async fn inspect(&self) -> Result<Plan, DeploymentError> { self.planned(&Apps::new()).await }
-
     pub(crate) async fn apply(&self) -> Result<Applied, DeploymentError> { self.operate("apply", async |operator| operator.apply(&Apps::new()).await).await }
-
     pub(crate) async fn converge(&self) -> Result<(), DeploymentError> { DeploymentError::all(self.apply().await?.outcome.into_errors()) }
-
     pub(crate) async fn removal(&self, selection: RemovalSelection) -> Result<Retirement, DeploymentError> { self.operate("destroy", async |operator| operator.retirement(selection).await).await }
 
     pub(crate) async fn remove(&self, selection: RemovalSelection) -> Result<retirement::Applied, DeploymentError> {
@@ -166,13 +142,40 @@ impl Checkout {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [RUNS]
+
+pub(crate) fn is_refused<T>(answer: &Result<T, DeploymentError>, name: impl Display) -> bool {
+    matches!(answer, Err(failure) if failure.class() == FailureClass::Refused && failure.to_string().starts_with(&format!("`{name}`: ")))
+}
+
+pub(crate) fn runtime() -> io::Result<Runtime> { Builder::new_current_thread().enable_all().build() }
+pub(crate) fn boxed<F: Future>(making: impl FnOnce() -> F) -> Pin<Box<F>> { Box::pin(making()) }
+
+// --- [REGISTRIES]
+
+pub(crate) fn unserved(name: &str) -> String { format!("127.0.0.1:1/{name}@sha256:{}", "0".repeat(64)) }
+pub(crate) fn served_image(name: &str) -> String { format!("registry.example.net/{name}@{}", sha256(image_index().as_bytes())) }
+
+fn image_index() -> String {
+    let (platform, digest) = (json!({ "architecture": "amd64", "os": "linux" }), format!("sha256:{}", "0".repeat(64)));
+    let manifest = json!({ "mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": digest, "size": 2, "platform": platform });
+    json!({ "schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [manifest] }).to_string()
+}
+
+// --- [CHECKOUTS]
+
 pub(crate) fn declared(environment: zirbana_declarations::Environment) -> Outcome<Environment> {
     Ok(document(&backend("tools").environments(environment))?.environments.pop().ok_or("no environment is declared")?)
 }
 
 pub(crate) fn naming(data: &[&str]) -> Result<RemovalSelection, InvalidValue> { Ok(RemovalSelection::Obsolete { delete: data.iter().map(|address| address.parse()).collect::<Result<_, _>>()? }) }
-
 pub(crate) fn host(home: &Path) -> io::Result<Host> { Ok(Host::new(home.to_owned(), home.to_owned(), Engine::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))?)) }
+
+pub(crate) fn holder() -> Holder {
+    Holder { user: "1000".to_owned(), host: "laptop".to_owned(), program: "zirbana 1.0.0".to_owned(), command: "apply production".to_owned(), started: Timestamp::UNIX_EPOCH }
+}
 
 // --- [RECORDS]
 
@@ -222,7 +225,6 @@ pub(crate) fn deploy(
 }
 
 pub(crate) fn contents(app: &App, identity: Fingerprint) -> Contents { Contents { app: app.clone(), identity, .. } }
-
 pub(crate) fn stage() -> RolloutStage { RolloutStage { rollout: None, strategy: rollout::Strategy::default(), running: Running::default(), parts: BTreeMap::new(), .. } }
 
 pub(crate) fn member(release: Uuid, on: &str, service: Service) -> Result<replicas::Member, InvalidValue> {
@@ -234,11 +236,3 @@ pub(crate) fn placed(on: &str, copies: usize, member: Option<replicas::Member>) 
     let desired = Desired { copies, since: Timestamp::UNIX_EPOCH, cause: Cause::Declared };
     Ok(Replicas { desired, places: BTreeMap::from([(on.parse()?, copies)]), members: member.map(|member| ("web".to_owned(), member)).into_iter().collect(), .. })
 }
-
-pub(crate) fn holder() -> Holder {
-    Holder { user: "1000".to_owned(), host: "laptop".to_owned(), program: "zirbana 1.0.0".to_owned(), command: "apply production".to_owned(), started: Timestamp::UNIX_EPOCH }
-}
-
-pub(crate) fn runtime() -> io::Result<Runtime> { Builder::new_current_thread().enable_all().build() }
-
-pub(crate) fn boxed<F: Future>(making: impl FnOnce() -> F) -> Pin<Box<F>> { Box::pin(making()) }

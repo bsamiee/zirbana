@@ -50,16 +50,16 @@ pub struct Removed {
     pub failures: Vec<DeploymentError>,
 }
 
+impl Removed {
+    pub(crate) fn into_failures(self) -> Vec<DeploymentError> { self.failures }
+}
+
 impl fmt::Display for Removed {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.engines.iter().try_for_each(|version| writeln!(out, "engine {version}"))?;
         self.checkouts.iter().try_for_each(|folder| writeln!(out, "checkout {}", folder.display()))?;
         (self.readings > 0).then(|| writeln!(out, "{} build readings", self.readings)).transpose().map(drop)
     }
-}
-
-impl Removed {
-    pub(crate) fn into_failures(self) -> Vec<DeploymentError> { self.failures }
 }
 
 struct Collection<'home> {
@@ -70,19 +70,6 @@ struct Collection<'home> {
 }
 
 impl Collection<'_> {
-    fn settle<T: Default>(&self, outcome: Result<T, impl Into<DeploymentError>>) -> T {
-        outcome.unwrap_or_else(|failure| {
-            self.removed.lock().failures.push(failure.into());
-            T::default()
-        })
-    }
-
-    async fn while_reconnecting<T>(&self, work: impl AsyncFn() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let has_lost_docker = |failure: &DeploymentError| failure.causes().any(|cause| cause.find().is_some_and(DockerError::is_disconnected));
-        let pauses = ConstantBuilder::default().with_delay(Duration::from_secs(2)).without_max_times();
-        (|| work()).retry(pauses).when(|failure| has_lost_docker(failure) && Instant::now() < self.deadline).await
-    }
-
     async fn engines(&self) {
         let (engines, failures) = self.settle(prune(self.home).await);
         let mut removed = self.removed.lock();
@@ -170,26 +157,22 @@ impl Collection<'_> {
         forgetting.await.map_err(io::Error::from)??;
         Ok(Some(root.to_owned()))
     }
+
+    fn settle<T: Default>(&self, outcome: Result<T, impl Into<DeploymentError>>) -> T {
+        outcome.unwrap_or_else(|failure| {
+            self.removed.lock().failures.push(failure.into());
+            T::default()
+        })
+    }
+
+    async fn while_reconnecting<T>(&self, work: impl AsyncFn() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let has_lost_docker = |failure: &DeploymentError| failure.causes().any(|cause| cause.find().is_some_and(DockerError::is_disconnected));
+        let pauses = ConstantBuilder::default().with_delay(Duration::from_secs(2)).without_max_times();
+        (|| work()).retry(pauses).when(|failure| has_lost_docker(failure) && Instant::now() < self.deadline).await
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [COLLECTION]
-
-pub(crate) async fn collect_if_due(folder: &Path) {
-    let home = EngineHome::User(folder);
-    let timer = home.services().status(&ServiceId::new(cleanup_name(home), home.scope())).await.unwrap_or_else(|failure| {
-        tracing::warn!(error = %Report::new(failure), "could not observe the cleanup timer");
-        None
-    });
-    match timer {
-        Some(timer) if timer.is_active() && timer.enabled != Some(false) => (),
-        Some(_) | None => {
-            let collected = Box::pin(collect(home, pending())).await.and_then(|removed| DeploymentError::all(removed.failures));
-            collected.unwrap_or_else(|failure| tracing::warn!(error = %failure, "cleanup could not finish"));
-        }
-    }
-}
 
 pub async fn collect(home: EngineHome<'_>, stop: impl Future<Output = DeploymentError>) -> Result<Removed, DeploymentError> {
     let lock = home.path(Location::MaintenanceLock);
@@ -211,7 +194,20 @@ pub async fn collect(home: EngineHome<'_>, stop: impl Future<Output = Deployment
     Ok(collection.removed.into_inner())
 }
 
-// --- [ENGINES]
+pub(crate) async fn collect_if_due(folder: &Path) {
+    let home = EngineHome::User(folder);
+    let timer = home.services().status(&ServiceId::new(cleanup_name(home), home.scope())).await.unwrap_or_else(|failure| {
+        tracing::warn!(error = %Report::new(failure), "could not observe the cleanup timer");
+        None
+    });
+    match timer {
+        Some(timer) if timer.is_active() && timer.enabled != Some(false) => (),
+        Some(_) | None => {
+            let collected = Box::pin(collect(home, pending())).await.and_then(|removed| DeploymentError::all(removed.failures));
+            collected.unwrap_or_else(|failure| tracing::warn!(error = %failure, "cleanup could not finish"));
+        }
+    }
+}
 
 pub(super) async fn reach(home: EngineHome<'_>, records: &Records, selected: Option<(String, Docker)>) -> io::Result<(BTreeMap<String, Docker>, BTreeMap<PathBuf, DockerError>)> {
     let current = selected.as_ref().and_then(|(_, docker)| docker.host().local_socket());
@@ -233,8 +229,6 @@ pub(super) async fn reach(home: EngineHome<'_>, records: &Records, selected: Opt
     let (answering, silent): (Vec<_>, Vec<_>) = join_all(reaching).await.into_iter().partition_result();
     Ok((answering.into_iter().chain(selected).collect(), silent.into_iter().collect()))
 }
-
-// --- [BUILDS]
 
 pub(super) async fn discard_builds(docker: &ProjectClient, home: EngineHome<'_>) -> Result<(), DeploymentError> {
     let project = &docker.project;

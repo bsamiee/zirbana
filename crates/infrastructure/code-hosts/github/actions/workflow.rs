@@ -16,19 +16,13 @@ pub struct Expression(String);
 
 impl Expression {
     pub fn literal(text: &str) -> Self { Self(format!("'{}'", text.replace('\'', "''"))) }
-
     pub fn context(property: &str) -> Self { Self(property.to_owned()) }
-
     pub fn variable(name: &str) -> Self { Self(format!("vars.{name}")) }
-
     pub fn secret(name: &str) -> Self { Self(format!("secrets.{name}")) }
-
     pub fn call(function: &str, arguments: impl IntoIterator<Item = Self>) -> Self { Self(format!("{function}({})", arguments.into_iter().format(", "))) }
 
     pub fn equals(&self, value: &Self) -> Self { Self(format!("{self} == {value}")) }
-
     pub fn differs(&self, value: &Self) -> Self { Self(format!("{self} != {value}")) }
-
     pub fn is_set(&self) -> Self { self.differs(&Self::literal("")) }
 
     pub fn embedded(&self) -> String { format!("${{{{ {self} }}}}") }
@@ -237,6 +231,14 @@ pub struct Step {
     pub other: BTreeMap<String, Value> = BTreeMap::new(),
 }
 
+impl Step {
+    pub fn run(script: String) -> Self { Self { work: Work::Run { run: script, shell: "bash".to_owned() }, .. } }
+
+    pub fn uses<'input>(action: &str, inputs: impl IntoIterator<Item = (&'input str, String)>) -> Self {
+        Self { work: Work::Uses { uses: action.to_owned(), with: inputs.into_iter().map(|(name, value)| (name.to_owned(), value)).collect() }, .. }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum Work {
@@ -249,14 +251,6 @@ pub enum Work {
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         with: BTreeMap<String, String>,
     },
-}
-
-impl Step {
-    pub fn run(script: String) -> Self { Self { work: Work::Run { run: script, shell: "bash".to_owned() }, .. } }
-
-    pub fn uses<'input>(action: &str, inputs: impl IntoIterator<Item = (&'input str, String)>) -> Self {
-        Self { work: Work::Uses { uses: action.to_owned(), with: inputs.into_iter().map(|(name, value)| (name.to_owned(), value)).collect() }, .. }
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

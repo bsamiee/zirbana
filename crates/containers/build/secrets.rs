@@ -9,11 +9,6 @@ use secrecy::{ExposeSecret, SecretSlice};
 
 use crate::variables::{VariableError, VariableName};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-#[expect(clippy::expect_used, reason = "The pattern is fixed")]
-static NUGET_CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is-u)^\s*Username=(.*?);\s*Password=(.*?)(?:;ValidAuthenticationTypes=.*)?\s*$").expect("pattern of a NuGet credential"));
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
@@ -33,11 +28,6 @@ impl Secrets {
     }
 
     pub(crate) fn mask(&self) -> Mask { Mask::new(self.0.iter().flat_map(|(name, value)| iter::chain([value.expose_secret()], nuget_credential(name, value.expose_secret())))) }
-}
-
-fn nuget_credential<'secret>(name: &VariableName, value: &'secret [u8]) -> impl Iterator<Item = &'secret [u8]> {
-    let named = AsRef::<str>::as_ref(name).starts_with("NuGetPackageSourceCredentials_").then(|| NUGET_CREDENTIAL.captures(value)).flatten();
-    named.into_iter().flat_map(|credential| credential.extract::<2>().1)
 }
 
 pub(crate) struct Mask {
@@ -78,4 +68,14 @@ impl Mask {
         };
         (printed.len().saturating_sub(longest)..printed.len()).find(may_continue).unwrap_or(printed.len())
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn nuget_credential<'secret>(name: &VariableName, value: &'secret [u8]) -> impl Iterator<Item = &'secret [u8]> {
+    #[expect(clippy::expect_used, reason = "The pattern is fixed")]
+    static NUGET_CREDENTIAL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is-u)^\s*Username=(.*?);\s*Password=(.*?)(?:;ValidAuthenticationTypes=.*)?\s*$").expect("pattern of a NuGet credential"));
+    let named = AsRef::<str>::as_ref(name).starts_with("NuGetPackageSourceCredentials_").then(|| NUGET_CREDENTIAL.captures(value)).flatten();
+    named.into_iter().flat_map(|credential| credential.extract::<2>().1)
 }

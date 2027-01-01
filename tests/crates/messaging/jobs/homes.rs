@@ -9,11 +9,13 @@ use zirbana_jobs_tests::postgres::{local, stream};
 
 use self::Answer::{Holds, Nothing, Silent};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const RECEIPTS: &str = "receipts";
 const MOVE: Uuid = Uuid::from_u128(7);
 const LATER: Uuid = Uuid::from_u128(8);
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 enum Answer {
@@ -22,10 +24,10 @@ enum Answer {
     Silent { stores_it: bool },
 }
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 fn holds(queue: StoredQueue) -> Answer { Holds(Box::new(queue)) }
-
 fn origin(database: &str) -> Uuid { Uuid::from_u128(database.bytes().fold(0, |id, byte| (id << 8) | u128::from(byte))) }
-
 fn sender(is_stream: bool) -> QueueDefinition { QueueDefinition { location: QueueLocation::Remote { destination: None, receiver: None, is_stream }, ..local(RECEIPTS) } }
 
 fn holding(definition: QueueDefinition, stage: Stage, route: Uuid) -> StoredQueue {
@@ -33,23 +35,14 @@ fn holding(definition: QueueDefinition, stage: Stage, route: Uuid) -> StoredQueu
 }
 
 fn serving() -> StoredQueue { holding(local(RECEIPTS), Stage::Serving, LATER) }
-
 fn sends_to(receiver: &str) -> StoredQueue { holding(sender(false), Stage::Sending(Some(origin(receiver))), LATER) }
-
 fn frozen_for(target: &str) -> StoredQueue { holding(sender(false), Stage::Frozen(origin(target)), MOVE) }
-
 fn reserved_from(source: &str) -> StoredQueue { empty(holding(sender(false), Stage::Reserved(origin(source)), MOVE)) }
-
 fn arrived_from(source: &str) -> StoredQueue { StoredQueue { former: BTreeMap::from([(origin(source), MOVE)]), ..holding(local(RECEIPTS), Stage::Arrived(origin(source)), LATER) } }
-
 fn taken_over_from(former: &[&str]) -> StoredQueue { StoredQueue { former: former.iter().map(|former| (origin(former), MOVE)).collect(), ..serving() } }
-
 fn empty(queue: StoredQueue) -> StoredQueue { StoredQueue { contents: BTreeSet::new(), ..queue } }
-
 fn defined(definition: QueueDefinition) -> StoredQueue { StoredQueue { definition, ..serving() } }
-
 fn set_back() -> StoredQueue { StoredQueue { route: Uuid::nil(), ..serving() } }
-
 fn brought_back() -> StoredQueue { StoredQueue { former: BTreeMap::from([(origin("archive"), Uuid::nil())]), ..serving() } }
 
 fn installation(database: &str, queue: Option<StoredQueue>) -> Installation {

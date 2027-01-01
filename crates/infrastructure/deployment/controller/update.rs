@@ -61,8 +61,6 @@ struct Next<'enrollment> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [ORDER]
-
 pub fn next(members: &BTreeMap<Id<{ Kind::Machine }>, Member>) -> Option<&Id<{ Kind::Machine }>> {
     let is_refused = members.values().any(|member| member.request == Some(Request::Refused));
     let waiting = members.iter().filter(|(_, member)| !is_refused && member.is_active && matches!(member.request, Some(Request::Open { .. })));
@@ -70,6 +68,21 @@ pub fn next(members: &BTreeMap<Id<{ Kind::Machine }>, Member>) -> Option<&Id<{ K
 }
 
 impl Controller {
+    pub(super) async fn update(&self, run: &Run, enrollment: &Enrollment) -> Result<Option<Exit>, DeploymentError> {
+        let updating = async {
+            let next = if self.is_superseded().await? { None } else { self.next_engine(enrollment).await? };
+            Ok(OptionFuture::from(next.map(|next| self.install(run, next))).await.transpose()?.flatten())
+        };
+        let locked = async || Machine::LOCAL.root().while_locked(&self.installation.lock, updating).await?;
+        let updated = run.renewed().within(self.document.timeout).bounded(locked).await;
+        DeploymentError::cleaned(updated, self.forget_trial().await)
+    }
+
+    pub(super) async fn forget_trial(&self) -> Result<(), DeploymentError> {
+        let is_underway = self.trial.borrow().as_ref().is_some_and(Trial::is_underway);
+        if is_underway { self.settle(None).await } else { Ok(()) }
+    }
+
     async fn next_engine<'enrollment>(&self, enrollment: &'enrollment Enrollment) -> Result<Option<Next<'enrollment>>, DeploymentError> {
         let Some(((own, member), update)) = self.member(enrollment).zip(enrollment.desired.as_ref()) else { return Ok(None) };
         let Some(Request::Open { version }) = Request::new(update, member, Some(&self.engine(member)?)) else { return Ok(None) };
@@ -81,20 +94,6 @@ impl Controller {
         let members = others.chain([(own.clone(), this)]).collect();
         let trial = Trial { bundle: update.fingerprint, version, since: Timestamp::now(), refusal: None };
         Ok((next(&members) == Some(own)).then_some(Next { machine: own, update, asset: &member.asset, trial }))
-    }
-}
-
-// --- [TRIALS]
-
-impl Controller {
-    pub(super) async fn update(&self, run: &Run, enrollment: &Enrollment) -> Result<Option<Exit>, DeploymentError> {
-        let updating = async {
-            let next = if self.is_superseded().await? { None } else { self.next_engine(enrollment).await? };
-            Ok(OptionFuture::from(next.map(|next| self.install(run, next))).await.transpose()?.flatten())
-        };
-        let locked = async || Machine::LOCAL.root().while_locked(&self.installation.lock, updating).await?;
-        let updated = run.renewed().within(self.document.timeout).bounded(locked).await;
-        DeploymentError::cleaned(updated, self.forget_trial().await)
     }
 
     async fn install(&self, run: &Run, Next { machine, update, asset, trial }: Next<'_>) -> Result<Option<Exit>, DeploymentError> {
@@ -133,10 +132,5 @@ impl Controller {
         self.installation.record_trial(trial.as_ref()).await?;
         self.trial.send_replace(trial);
         Ok(())
-    }
-
-    pub(super) async fn forget_trial(&self) -> Result<(), DeploymentError> {
-        let is_underway = self.trial.borrow().as_ref().is_some_and(Trial::is_underway);
-        if is_underway { self.settle(None).await } else { Ok(()) }
     }
 }

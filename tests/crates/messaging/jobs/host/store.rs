@@ -15,7 +15,7 @@ use super::MAIL;
 use crate::delivery::History;
 use crate::store::{RETENTION, Store, keeps_versions_and_schedules};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Stored<'server> {
     jobs: &'server Jobs,
@@ -44,21 +44,13 @@ impl Store for Stored<'_> {
     }
 
     async fn send(&self, job: &NewJob<usize>) -> Result<Uuid, JobsError> { self.queue().typed().send(self.jobs.pool(), job).await }
-
     async fn signal(&self, name: &str, payload: u32) -> Result<usize, JobsError> { self.queue().signal(self.jobs.pool(), name, &payload).await }
-
     async fn cancel(&self, id: Uuid) -> Result<bool, JobsError> { self.queue().cancel(self.jobs.pool(), id).await }
-
     async fn replay(&self, occurrence: Occurrence) -> Result<Replay, JobsError> { self.queue().replay(self.jobs.pool(), occurrence).await }
-
     async fn status(&self, id: Uuid) -> Result<Option<JobStatus>, JobsError> { self.queue().status(self.jobs.pool(), id).await }
-
     async fn dead_letters(&self) -> Result<Vec<DeadLetter>, JobsError> { self.queue().dead_letters(self.jobs.pool(), NonZero::<u16>::MAX.into()).await }
-
     async fn statistics(&self) -> Result<Option<QueueStatistics>, JobsError> { Ok(self.queue().statistics(self.jobs.pool()).await?.queues.into_iter().next()) }
-
     async fn route_to_version(&self, version: &str) -> Result<bool, JobsError> { Ok(self.queue().route_to_version(self.jobs.pool(), version, self.stream.map(|_| MAIL)).await? > 0) }
-
     async fn pass(&self, time: Duration) -> Result<(), JobsError> { Ok(self.jobs.age(time).await?) }
 }
 

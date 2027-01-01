@@ -83,15 +83,8 @@ pub struct DiskOrder<'input> {
     pub current: Option<CurrentDisk<'input>> = None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CurrentDisk<'input> {
-    pub id: &'input str,
-    pub bytes: u64,
-}
-
 impl DiskOrder<'_> {
     pub fn added_bytes(&self) -> u64 { self.bytes.get().saturating_sub(self.current.map_or(0, |disk| disk.bytes)) }
-
     pub fn added_gibibytes(&self) -> u64 { self.bytes.get().div_ceil(GIB).saturating_sub(self.current.map_or(0, |disk| disk.bytes.div_ceil(GIB))) }
 
     #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
@@ -99,6 +92,12 @@ impl DiskOrder<'_> {
 
     #[cfg(any(feature = "azure", feature = "google"))]
     fn kind_or<'order>(&'order self, standard: &'order str) -> &'order str { self.kind.as_ref().map_or(standard, |kind| kind.name.as_str()) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurrentDisk<'input> {
+    pub id: &'input str,
+    pub bytes: u64,
 }
 
 // --- [OFFERINGS]
@@ -113,7 +112,6 @@ pub struct Offering {
 
 impl Offering {
     pub fn cost(&self) -> Result<Cost, CostError> { self.offer.estimate.cost() }
-
     pub fn is_read(&self) -> bool { self.offer.estimate.is_read() && self.limits.is_read() }
 }
 

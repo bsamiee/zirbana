@@ -145,7 +145,7 @@ impl Display for Pattern<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn words(words: impl IntoIterator<Item = String>) -> Value { words.into_iter().collect() }
-
 #[expect(clippy::expect_used, reason = "Definitions, scopes and evaluations hold text, lists and maps of text, flags and platforms alone")]
 pub(crate) fn identity(value: &impl Serialize) -> Digest { sha256(&serde_jcs::to_vec(value).expect("canonical JSON of text")) }
+
+fn words(words: impl IntoIterator<Item = String>) -> Value { words.into_iter().collect() }

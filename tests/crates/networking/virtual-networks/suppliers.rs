@@ -22,7 +22,6 @@ use super::fixtures::{
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DENIED: [(&str, &[&str]); 2] = [("22", &["0.0.0.0/1", "128.0.0.0/1"]), ("443", &["198.51.100.9/32"])];
-
 const EVERYWHERE: &[&str] = &["0.0.0.0/0"];
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -229,6 +228,29 @@ fn networks_end_as_declared_where_one_supplier_differs(
     account.opened(async |world| world.reaches(states(world.shop()?)?, by_hand).await)
 }
 
+#[test]
+fn every_droplet_stands_behind_the_firewall_and_a_rule_for_one_opens_nothing_for_all() -> Outcome {
+    DIGITALOCEAN.opened(async |world| {
+        let shop = world.shop()?;
+        let droplets = |objects: &mut Objects, network: &str| {
+            for (id, size) in [(8, "s-1vcpu-1gb"), (9, "gpu-h100x1-80gb")] {
+                objects.stock(&format!("droplets/{id}"), &json!({ "vpc_uuid": network, "size_slug": size, "tags": [] }));
+            }
+            state_at_digitalocean(objects, "one", ("droplet_ids", &json!([8])), &[("allow", "tcp", "5432", EVERYWHERE)]);
+            state_at_digitalocean(objects, "every", ("tags", &json!([format!("vpc:{network}")])), &[("allow", "tcp", "8080", EVERYWHERE), ("deny", "tcp", "25", EVERYWHERE)]);
+        };
+        world.reaches([Some(NetworkSpec { ingress: None, ..shop.clone() }), Some(shop.clone())], droplets).await?;
+        let found = world.declare("shop", Some(shop))?.observe([key(Part::Firewall)]).await?.remove(&key(Part::Firewall));
+        let firewall = found.and_then(|found| found.observed.try_as_firewall()).ok_or("the network has no firewall")?;
+        let told = (&firewall.unmanaged, firewall.undecoded.len());
+        assert_eq!(told, (&BTreeSet::from([rule(8080, "0.0.0.0/0")?]), 2), "a rule for one Droplet is none of the network, and a denial of one port hides no other: {firewall:?}");
+        let is_guarded = |droplet: &Value| droplet["tags"] == json!([format!("vpc:{}", droplet["vpc_uuid"].as_str().unwrap_or_default())]);
+        let guarded = world.shelf.change(|objects| objects.rows("droplets").filter(|(_, droplet)| is_guarded(droplet)).count());
+        assert_eq!(guarded, 2, "a Droplet and a GPU Droplet of the network stand behind its firewall");
+        Ok(())
+    })
+}
+
 // --- [REFUSALS]
 
 #[rstest]
@@ -339,29 +361,6 @@ fn a_denial_that_somebody_adds_between_a_read_and_its_write_is_refused() -> Outc
         former.reconcile(None, WITHIN).await?;
         let refused = Report::new(next.reconcile(Some(&former), WITHIN).await.err().ok_or("a run wrote over the denial of somebody else")?).to_string();
         assert!(refused.contains("by-hand"), "the refusal names the denial: {refused}");
-        Ok(())
-    })
-}
-
-#[test]
-fn every_droplet_stands_behind_the_firewall_and_a_rule_for_one_opens_nothing_for_all() -> Outcome {
-    DIGITALOCEAN.opened(async |world| {
-        let shop = world.shop()?;
-        let droplets = |objects: &mut Objects, network: &str| {
-            for (id, size) in [(8, "s-1vcpu-1gb"), (9, "gpu-h100x1-80gb")] {
-                objects.stock(&format!("droplets/{id}"), &json!({ "vpc_uuid": network, "size_slug": size, "tags": [] }));
-            }
-            state_at_digitalocean(objects, "one", ("droplet_ids", &json!([8])), &[("allow", "tcp", "5432", EVERYWHERE)]);
-            state_at_digitalocean(objects, "every", ("tags", &json!([format!("vpc:{network}")])), &[("allow", "tcp", "8080", EVERYWHERE), ("deny", "tcp", "25", EVERYWHERE)]);
-        };
-        world.reaches([Some(NetworkSpec { ingress: None, ..shop.clone() }), Some(shop.clone())], droplets).await?;
-        let found = world.declare("shop", Some(shop))?.observe([key(Part::Firewall)]).await?.remove(&key(Part::Firewall));
-        let firewall = found.and_then(|found| found.observed.try_as_firewall()).ok_or("the network has no firewall")?;
-        let told = (&firewall.unmanaged, firewall.undecoded.len());
-        assert_eq!(told, (&BTreeSet::from([rule(8080, "0.0.0.0/0")?]), 2), "a rule for one Droplet is none of the network, and a denial of one port hides no other: {firewall:?}");
-        let is_guarded = |droplet: &Value| droplet["tags"] == json!([format!("vpc:{}", droplet["vpc_uuid"].as_str().unwrap_or_default())]);
-        let guarded = world.shelf.change(|objects| objects.rows("droplets").filter(|(_, droplet)| is_guarded(droplet)).count());
-        assert_eq!(guarded, 2, "a Droplet and a GPU Droplet of the network stand behind its firewall");
         Ok(())
     })
 }

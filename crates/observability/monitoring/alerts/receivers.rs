@@ -40,103 +40,7 @@ pub struct Receiver {
     transport: Transport,
 }
 
-#[derive(Clone)]
-enum Transport {
-    Webhook { http: Http, headers: HeaderMap },
-    Slack(Http),
-    PagerDuty(PagerDuty),
-    Mail(Box<Mail>),
-}
-
-#[derive(Clone)]
-struct Http {
-    client: Client,
-    url: Url,
-}
-
-#[derive(Clone)]
-struct Mail {
-    client: AsyncSmtpTransport<Tokio1Executor>,
-    from: Mailbox,
-    to: Mailbox,
-}
-
-// --- [NOTIFICATIONS]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Notification {
-    pub delivery: Uuid,
-    pub occurrence: Uuid,
-    pub alert: AlertIdentity,
-    pub firing: bool,
-    pub since: Timestamp,
-    pub through: Timestamp,
-    pub severity: Severity,
-    pub evidence: Value,
-}
-
-// --- [FAILURES]
-
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum DeliveryError {
-    #[error("send the alert request")]
-    Request(#[source] reqwest::Error),
-    #[error("the alert receiver returned HTTP {status}{}{reason}", if reason.is_empty() { "" } else { " · " })]
-    Http { status: StatusCode, retry_after: Option<Duration>, reason: String },
-    #[error("build the alert message")]
-    Message(#[from] lettre::error::Error),
-    #[error("send the alert by SMTP{}", .0.status().map_or_default(|status| format!(" · SMTP {status}")))]
-    Smtp(#[from] smtp::Error),
-    #[error("the alert receiver did not confirm acceptance before the deadline")]
-    Timeout(#[from] Elapsed),
-    #[error(
-        "the outcome ‘{}’ was not recorded, as {}",
-        outcome.as_ref().map_or_else(Either::Left, Either::Right),
-        source.as_ref().map_or(Either::Left("another sender took over"), Either::Right)
-    )]
-    Unrecorded { outcome: Result<String, Box<Self>>, source: Option<StoreError> },
-}
-
-impl From<reqwest::Error> for DeliveryError {
-    fn from(source: reqwest::Error) -> Self { Self::Request(source.without_url()) }
-}
-
-impl DeliveryError {
-    pub fn kind(&self) -> ErrorKind {
-        match self {
-            Self::Message(_) => ErrorKind::InvalidInput,
-            Self::Request(source) if source.is_builder() => ErrorKind::InvalidInput,
-            Self::Request(source) if source.is_connect() || source.is_dns() => ErrorKind::NotConnected,
-            Self::Request(source) if source.is_timeout() => ErrorKind::TimedOut,
-            Self::Http { status, .. } => match *status {
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ErrorKind::PermissionDenied,
-                StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS => ErrorKind::ResourceBusy,
-                status if status.is_redirection() || status.is_client_error() => ErrorKind::InvalidInput,
-                _ => ErrorKind::Other,
-            },
-            Self::Smtp(source) if source.is_permanent() => ErrorKind::InvalidInput,
-            Self::Smtp(source) if source.is_transient() => ErrorKind::ResourceBusy,
-            Self::Timeout(_) => ErrorKind::TimedOut,
-            Self::Unrecorded { source, .. } => source.as_ref().map_or(ErrorKind::Interrupted, StoreError::kind),
-            Self::Request(_) | Self::Smtp(_) => ErrorKind::Other,
-        }
-    }
-
-    pub fn is_refusal(&self) -> bool { !matches!(self, Self::Unrecorded { .. }) && matches!(self.kind(), ErrorKind::InvalidInput | ErrorKind::PermissionDenied) }
-
-    pub(super) fn leaves_doubt(&self) -> bool { matches!(self.kind(), ErrorKind::TimedOut | ErrorKind::Other) }
-
-    pub(super) const fn retry_after(&self) -> Option<Duration> { if let Self::Http { retry_after, .. } = self { *retry_after } else { None } }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [RECEIVERS]
-
 impl Receiver {
-    fn new(id: Uuid, name: &str, transport: Transport, timeout: Duration) -> Self { Self { id, name: name.to_owned(), minimum: Severity::Info, delay: Duration::ZERO, timeout, transport } }
-
     pub fn webhook(name: &str, endpoint: Url, headers: HeaderMap, timeout: Duration) -> Result<Self, InvalidSetting> {
         let http = Http::new(endpoint)?;
         Ok(Self::new(identifier(&(name, "webhook", http.url.as_str())), name, Transport::Webhook { http, headers }, timeout))
@@ -163,7 +67,6 @@ impl Receiver {
     }
 
     pub fn with_minimum(self, minimum: Severity) -> Self { Self { minimum, ..self } }
-
     pub fn with_delay(self, delay: Duration) -> Self { Self { delay, ..self } }
 
     pub fn name(&self) -> &str { &self.name }
@@ -194,6 +97,34 @@ impl Receiver {
         };
         timeout(self.timeout, sending).await?
     }
+
+    fn new(id: Uuid, name: &str, transport: Transport, timeout: Duration) -> Self { Self { id, name: name.to_owned(), minimum: Severity::Info, delay: Duration::ZERO, timeout, transport } }
+}
+
+#[derive(Clone)]
+enum Transport {
+    Webhook { http: Http, headers: HeaderMap },
+    Slack(Http),
+    PagerDuty(PagerDuty),
+    Mail(Box<Mail>),
+}
+
+#[derive(Clone)]
+struct Http {
+    client: Client,
+    url: Url,
+}
+
+impl Http {
+    fn new(url: Url) -> Result<Self, InvalidSetting> { Ok(Self { client: http_client("alert receiver", &url, &[], &[], identity)?, url }) }
+    fn post(&self) -> RequestBuilder { self.client.post(self.url.clone()) }
+}
+
+#[derive(Clone)]
+struct Mail {
+    client: AsyncSmtpTransport<Tokio1Executor>,
+    from: Mailbox,
+    to: Mailbox,
 }
 
 impl Mail {
@@ -210,13 +141,84 @@ impl Mail {
     }
 }
 
-// --- [REQUESTS]
-
-impl Http {
-    fn new(url: Url) -> Result<Self, InvalidSetting> { Ok(Self { client: http_client("alert receiver", &url, &[], &[], identity)?, url }) }
-
-    fn post(&self) -> RequestBuilder { self.client.post(self.url.clone()) }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notification {
+    pub delivery: Uuid,
+    pub occurrence: Uuid,
+    pub alert: AlertIdentity,
+    pub firing: bool,
+    pub since: Timestamp,
+    pub through: Timestamp,
+    pub severity: Severity,
+    pub evidence: Value,
 }
+
+impl Notification {
+    fn summary(&self) -> impl fmt::Display { fmt::from_fn(|out| write!(out, "{} {} alert {}", if self.firing { "Firing" } else { "Recovered" }, self.severity, self.alert)) }
+
+    fn message(&self, limit: usize) -> String {
+        const NOTE: usize = 100;
+        let whole = format!("{}\nSince {}\nEvaluated {}\nOccurrence {}\n\n{}", self.summary(), self.since, self.through, self.occurrence, self.evidence);
+        let ends = |characters| whole.char_indices().nth(characters).map(|(end, _)| end);
+        let excerpt = ends(limit).and_then(|_| whole.split_at_checked(ends(limit.saturating_sub(NOTE))?));
+        let excerpt = excerpt.map(|(shown, left)| format!("{shown}…\n\nThe monitor has {} more characters of this alert.", left.chars().count()));
+        excerpt.unwrap_or(whole)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DeliveryError {
+    #[error("send the alert request")]
+    Request(#[source] reqwest::Error),
+    #[error("the alert receiver returned HTTP {status}{}{reason}", if reason.is_empty() { "" } else { " · " })]
+    Http { status: StatusCode, retry_after: Option<Duration>, reason: String },
+    #[error("build the alert message")]
+    Message(#[from] lettre::error::Error),
+    #[error("send the alert by SMTP{}", .0.status().map_or_default(|status| format!(" · SMTP {status}")))]
+    Smtp(#[from] smtp::Error),
+    #[error("the alert receiver did not confirm acceptance before the deadline")]
+    Timeout(#[from] Elapsed),
+    #[error(
+        "the outcome ‘{}’ was not recorded, as {}",
+        outcome.as_ref().map_or_else(Either::Left, Either::Right),
+        source.as_ref().map_or(Either::Left("another sender took over"), Either::Right)
+    )]
+    Unrecorded { outcome: Result<String, Box<Self>>, source: Option<StoreError> },
+}
+
+impl DeliveryError {
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Message(_) => ErrorKind::InvalidInput,
+            Self::Request(source) if source.is_builder() => ErrorKind::InvalidInput,
+            Self::Request(source) if source.is_connect() || source.is_dns() => ErrorKind::NotConnected,
+            Self::Request(source) if source.is_timeout() => ErrorKind::TimedOut,
+            Self::Http { status, .. } => match *status {
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ErrorKind::PermissionDenied,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT | StatusCode::TOO_EARLY | StatusCode::TOO_MANY_REQUESTS => ErrorKind::ResourceBusy,
+                status if status.is_redirection() || status.is_client_error() => ErrorKind::InvalidInput,
+                _ => ErrorKind::Other,
+            },
+            Self::Smtp(source) if source.is_permanent() => ErrorKind::InvalidInput,
+            Self::Smtp(source) if source.is_transient() => ErrorKind::ResourceBusy,
+            Self::Timeout(_) => ErrorKind::TimedOut,
+            Self::Unrecorded { source, .. } => source.as_ref().map_or(ErrorKind::Interrupted, StoreError::kind),
+            Self::Request(_) | Self::Smtp(_) => ErrorKind::Other,
+        }
+    }
+
+    pub fn is_refusal(&self) -> bool { !matches!(self, Self::Unrecorded { .. }) && matches!(self.kind(), ErrorKind::InvalidInput | ErrorKind::PermissionDenied) }
+
+    pub(super) fn leaves_doubt(&self) -> bool { matches!(self.kind(), ErrorKind::TimedOut | ErrorKind::Other) }
+    pub(super) const fn retry_after(&self) -> Option<Duration> { if let Self::Http { retry_after, .. } = self { *retry_after } else { None } }
+}
+
+impl From<reqwest::Error> for DeliveryError {
+    fn from(source: reqwest::Error) -> Self { Self::Request(source.without_url()) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn accepted(request: RequestBuilder) -> Result<Response, DeliveryError> {
     let response = request.send().await?;
@@ -244,19 +246,4 @@ async fn opening(mut response: Response) -> Result<String, DeliveryError> {
         opening.extend(chunk.into_iter().take(LIMIT - opening.len()));
     }
     Ok(String::from_utf8_lossy(&opening).trim().to_owned())
-}
-
-// --- [MESSAGES]
-
-impl Notification {
-    fn summary(&self) -> impl fmt::Display { fmt::from_fn(|out| write!(out, "{} {} alert {}", if self.firing { "Firing" } else { "Recovered" }, self.severity, self.alert)) }
-
-    fn message(&self, limit: usize) -> String {
-        const NOTE: usize = 100;
-        let whole = format!("{}\nSince {}\nEvaluated {}\nOccurrence {}\n\n{}", self.summary(), self.since, self.through, self.occurrence, self.evidence);
-        let ends = |characters| whole.char_indices().nth(characters).map(|(end, _)| end);
-        let excerpt = ends(limit).and_then(|_| whole.split_at_checked(ends(limit.saturating_sub(NOTE))?));
-        let excerpt = excerpt.map(|(shown, left)| format!("{shown}…\n\nThe monitor has {} more characters of this alert.", left.chars().count()));
-        excerpt.unwrap_or(whole)
-    }
 }

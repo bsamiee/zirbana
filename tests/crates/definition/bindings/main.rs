@@ -25,7 +25,54 @@ mod languages;
 
 const DEFINITIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tests/fixtures/definitions/queue-homes");
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(JsonSchema)]
+#[expect(dead_code, reason = "A case reads the schema alone")]
+struct Status {
+    #[schemars(extend("format" = "uuid"))]
+    change: Option<String>,
+}
+
+#[derive(JsonSchema)]
+#[expect(dead_code, reason = "A case reads the schema alone")]
+struct Disk {
+    status: disks::Status,
+}
+
+#[derive(JsonSchema)]
+#[expect(dead_code, reason = "A case reads the schema alone")]
+enum Copying {
+    Branch,
+    Clone,
+}
+
+#[derive(JsonSchema)]
+#[expect(dead_code, reason = "A case reads the schema alone")]
+struct Region(String);
+
+#[derive(JsonSchema)]
+#[expect(dead_code, reason = "A case reads the schema alone")]
+struct Zone(String);
+
+#[derive(JsonSchema)]
+#[schemars(untagged)]
+#[expect(dead_code, reason = "A case reads the schema alone")]
+enum Place {
+    Region(Region),
+    Zone(Zone),
+}
+
+#[derive(JsonSchema)]
+#[expect(dead_code, reason = "A case reads the schema alone")]
+struct Machine {
+    status: Status,
+    disk: Disk,
+    copying: Copying,
+    place: Place,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn ordered(value: Value) -> Value {
     match value {
@@ -40,6 +87,8 @@ fn refused_lines(text: &str) -> BTreeSet<usize> {
     let listed = numbered().skip_while(|(line, _)| !line.contains("refused =")).skip_while(|(line, _)| !line.ends_with(['(', '['])).skip(1).take_while(|(line, _)| !line.starts_with([')', ']']));
     iter::chain(listed, numbered().filter(|(line, _)| line.starts_with("fn refused_"))).map(|(_, number)| number).collect()
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn spellings() -> (Value, Value) {
     let rule = |tag: &str| {
@@ -336,51 +385,6 @@ fn a_field_reaches_the_record_under_any_name(
 }
 
 // --- [OPERATIONS]
-
-#[derive(JsonSchema)]
-#[expect(dead_code, reason = "A case reads the schema alone")]
-struct Status {
-    #[schemars(extend("format" = "uuid"))]
-    change: Option<String>,
-}
-
-#[derive(JsonSchema)]
-#[expect(dead_code, reason = "A case reads the schema alone")]
-struct Disk {
-    status: disks::Status,
-}
-
-#[derive(JsonSchema)]
-#[expect(dead_code, reason = "A case reads the schema alone")]
-enum Copying {
-    Branch,
-    Clone,
-}
-
-#[derive(JsonSchema)]
-#[expect(dead_code, reason = "A case reads the schema alone")]
-struct Region(String);
-
-#[derive(JsonSchema)]
-#[expect(dead_code, reason = "A case reads the schema alone")]
-struct Zone(String);
-
-#[derive(JsonSchema)]
-#[schemars(untagged)]
-#[expect(dead_code, reason = "A case reads the schema alone")]
-enum Place {
-    Region(Region),
-    Zone(Zone),
-}
-
-#[derive(JsonSchema)]
-#[expect(dead_code, reason = "A case reads the schema alone")]
-struct Machine {
-    status: Status,
-    disk: Disk,
-    copying: Copying,
-    place: Place,
-}
 
 #[test]
 fn types_of_one_name_are_told_apart_by_the_type_that_holds_them_and_keep_their_format() -> Result<(), Failure> {

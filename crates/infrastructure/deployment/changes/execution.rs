@@ -46,11 +46,6 @@ pub(crate) struct Executor<'run> {
     pub engines: &'run (dyn Fn() -> Vec<Docker> + Sync) = &Vec::new,
 }
 
-pub(crate) struct Executed {
-    pub execution: Execution<Infrastructure, DeploymentError>,
-    pub ended: Option<DeploymentError>,
-}
-
 impl Executor<'_> {
     pub(crate) async fn execute(
         self,
@@ -149,6 +144,11 @@ impl Executor<'_> {
     }
 }
 
+pub(crate) struct Executed {
+    pub execution: Execution<Infrastructure, DeploymentError>,
+    pub ended: Option<DeploymentError>,
+}
+
 impl Executed {
     pub(crate) fn uninterrupted(self) -> Result<Execution<Infrastructure, DeploymentError>, DeploymentError> { self.ended.map_or(Ok(self.execution), Err) }
 
@@ -157,8 +157,6 @@ impl Executed {
         DeploymentError::all(unfinished.into_iter().filter_map(|(address, unfinished)| Some(unfinished.try_as_failed()?.at(address)))).map(|()| completed)
     }
 }
-
-// --- [MACHINES]
 
 struct Machines<'run> {
     declared: &'run [Machine],

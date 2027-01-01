@@ -23,12 +23,6 @@ use crate::ledger::CATALOG;
 mod disks;
 mod shares;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const AUTOMOUNT: &str = "autofs";
-
-const LOCK: &str = concat!("/run/lock/", env!("CARGO_PKG_NAME"), "-mounts.lock");
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, strum::EnumTryAs)]
@@ -51,6 +45,11 @@ pub struct Mount {
 }
 
 impl Mount {
+    const AUTOMOUNT: &str = "autofs";
+    const LOCK: &str = concat!("/run/lock/", env!("CARGO_PKG_NAME"), "-mounts.lock");
+
+    pub fn directory(&self, volume: Uuid) -> PathBuf { self.path.join(CATALOG).join(volume.to_string()) }
+
     // --- [PREPARATION]
 
     pub async fn review(machine: &Machine, device: &BlockDevice, path: &Path, expected: Expected) -> Result<Result<DiskFilesystem, MountRefusal>, MachineError> {
@@ -77,7 +76,7 @@ impl Mount {
             export.prepare(machine, path, mount.id(), identity, within).await?;
             mount.install(machine).await
         };
-        let was_installed = machine.while_locked(LOCK, installing).await??;
+        let was_installed = machine.while_locked(Self::LOCK, installing).await??;
         let mounted = mount.start(machine).await;
         if mounted.is_err() && !was_installed {
             drop(mount.release(machine, within).await);
@@ -98,7 +97,7 @@ impl Mount {
         }
         self.require_own(machine, &manager, &units).await?;
         let is_free = match mount_table(machine).await?.get(&self.path) {
-            Some(mount) => mount.fs_type == AUTOMOUNT || self.is_source_of(machine, mount).await?,
+            Some(mount) => mount.fs_type == Self::AUTOMOUNT || self.is_source_of(machine, mount).await?,
             None => machine.exec(shell(CONTENTS).args([&self.path])).await?.is_empty(),
         };
         is_free.ok_or_else(|| self.refused(machine, MountRefusal::Occupied))?;
@@ -134,7 +133,7 @@ impl Mount {
         let answer = Filesystem::observe(machine, &self.path).await;
         let table = mount_table(machine).await?;
         let refusal = match (table.get(&self.path), &self.source) {
-            (Some(mount), Source::Nfs(export)) if answer.is_err() && (mount.fs_type == AUTOMOUNT || export.is_source_of(mount)) => Some(MountRefusal::Unresponsive),
+            (Some(mount), Source::Nfs(export)) if answer.is_err() && (mount.fs_type == Self::AUTOMOUNT || export.is_source_of(mount)) => Some(MountRefusal::Unresponsive),
             (Some(mount), Source::Nfs(export)) if export.is_source_of(mount) => export.other_transport(mount, table.values()),
             (Some(mount), Source::Device(_)) if self.is_source_of(machine, mount).await? => None,
             (Some(_) | None, Source::Nfs(_) | Source::Device(_)) => Some(MountRefusal::Unmounted),
@@ -158,7 +157,7 @@ impl Mount {
         let manager = Units::connect(machine, Scope::System).await?;
         self.require_own(machine, &manager, &units).await?;
         let remove = async || timeout(within, manager.remove(&units)).await.ok().transpose();
-        let is_attached = mount_table(machine).await?.get(&self.path).is_some_and(|mount| mount.fs_type != AUTOMOUNT);
+        let is_attached = mount_table(machine).await?.get(&self.path).is_some_and(|mount| mount.fs_type != Self::AUTOMOUNT);
         let is_silent = export.is_some() && is_attached && Filesystem::observe(machine, &self.path).await.is_err();
         let removed = if is_silent { None } else { remove().await? };
         let removed = match removed {
@@ -171,7 +170,7 @@ impl Mount {
         removed.ok_or_else(|| self.refused(machine, MountRefusal::Unresponsive))?;
         machine.remove_empty([&self.path]).await?;
         match export {
-            Some(export) => machine.while_locked(LOCK, export.release(machine, self.id(), within)).await?,
+            Some(export) => machine.while_locked(Self::LOCK, export.release(machine, self.id(), within)).await?,
             None => Ok(()),
         }
     }
@@ -208,10 +207,6 @@ impl Mount {
     }
 
     fn refused(&self, machine: &Machine, refusal: MountRefusal) -> VolumeError { refused(machine, &self.path, refusal) }
-
-    // --- [VOLUMES]
-
-    pub fn directory(&self, volume: Uuid) -> PathBuf { self.path.join(CATALOG).join(volume.to_string()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

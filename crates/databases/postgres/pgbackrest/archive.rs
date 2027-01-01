@@ -20,6 +20,35 @@ pub struct Archive {
 }
 
 impl Archive {
+    pub fn expiring(&self, policy: &Policy, now: Timestamp) -> impl Iterator<Item = &BaseBackup> {
+        let backups = move || self.clusters.iter().flat_map(|cluster| &cluster.backups);
+        let cutoff = now.saturating_sub(policy.retention()).unwrap_or(Timestamp::MIN);
+        let retained = backups().filter(|backup| backup.kind == BackupKind::Full && backup.completed <= cutoff).map(|backup| backup.label.as_str()).max();
+        backups().filter(move |backup| retained.is_some_and(|retained| backup.label.as_str() < retained))
+    }
+
+    pub fn problems(&self, policy: &Policy, now: Timestamp) -> impl Iterator<Item = Problem<'_>> {
+        let late = now.saturating_sub(policy.every.saturating_add(policy.every / 2)).unwrap_or(Timestamp::MIN);
+        let newest = self.clusters.last().and_then(|cluster| cluster.backups.iter().rfind(|backup| !backup.is_damaged));
+        let interruption = match newest {
+            None => Some(Problem::NoBaseBackup),
+            Some(backup) => (backup.completed < late).then_some(Problem::Overdue(backup)),
+        };
+        chain!(
+            self.writer.is_some_and(|writer| writer.archived_through.is_none()).then_some(Problem::SwitchedOff),
+            interruption,
+            self.with_writer().filter_map(|(cluster, writer)| writer?.missing_in(cluster)).map(Problem::Elsewhere),
+            self.clusters.iter().flat_map(Cluster::gaps),
+            self.clusters.iter().flat_map(|cluster| cluster
+                .timelines
+                .iter()
+                .filter(|(timeline, Timeline { forks, .. })| **timeline > 1 && forks.is_none())
+                .map(|(&timeline, _)| Problem::MissingHistory { timeline })),
+            self.clusters.iter().flat_map(|cluster| &cluster.backups).filter(|backup| backup.is_damaged).map(Problem::Damaged),
+            self.expiring(policy, now.saturating_sub(policy.every).unwrap_or(Timestamp::MIN)).map(Problem::Unexpired),
+        )
+    }
+
     pub(super) fn with_writer(&self) -> impl Iterator<Item = (&Cluster, Option<Writer>)> {
         let own = self.writer.and_then(|writer| self.clusters.iter().rposition(|cluster| cluster.system == writer.system));
         self.clusters.iter().enumerate().map(move |(index, cluster)| (cluster, self.writer.filter(|_| own == Some(index))))
@@ -37,6 +66,19 @@ pub struct Cluster {
 
 impl Cluster {
     pub(super) fn segments(&self, timeline: u32, segment: u64) -> Option<&RangeInclusive<u64>> { self.timelines.get(&timeline)?.wal.iter().find(|range| range.contains(&segment)) }
+
+    fn gaps(&self) -> impl Iterator<Item = Problem<'_>> {
+        let within = self.timelines.iter().flat_map(|(&timeline, Timeline { wal, .. })| {
+            let segment = move |number: &u64| Segment { timeline, number: *number };
+            wal.array_windows().map(move |[left, right]| Problem::Gap { after: segment(left.end()), before: segment(right.start()) })
+        });
+        let before_forks = self.timelines.iter().filter_map(move |(&timeline, contents)| {
+            let (parent, fork) = contents.fork()?;
+            let (entry, last) = (Segment::number_of(fork), *self.timelines.get(&parent)?.wal.last()?.end());
+            (last + 1 < entry).then_some(Problem::Gap { after: Segment { timeline: parent, number: last }, before: Segment { timeline, number: entry } })
+        });
+        within.chain(before_forks)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,12 +102,12 @@ pub struct Writer {
 }
 
 impl Writer {
+    pub(super) fn reaches(&self, cluster: &Cluster) -> Option<Timestamp> { self.archived_through.filter(|_| self.missing_in(cluster).is_none()) }
+
     fn missing_in(&self, cluster: &Cluster) -> Option<Segment> {
         let end = cluster.timelines.get(&self.timeline).and_then(|timeline| timeline.wal.last()).map(|wal| *wal.end());
         self.archived.filter(|segment| segment.timeline == self.timeline && Some(segment.number) > end)
     }
-
-    pub(super) fn reaches(&self, cluster: &Cluster) -> Option<Timestamp> { self.archived_through.filter(|_| self.missing_in(cluster).is_none()) }
 }
 
 // --- [SEGMENTS]
@@ -78,18 +120,14 @@ pub struct Segment {
 }
 
 impl Segment {
+    pub(super) const PER_DIRECTORY: u64 = (1 << 32) / Self::BYTES;
     const BYTES: u64 = 16 << 20;
 
-    pub(super) const PER_DIRECTORY: u64 = (1 << 32) / Self::BYTES;
-
     pub const fn number_of(position: Lsn) -> u64 { position.0 / Self::BYTES }
-
     pub const fn start(self) -> Lsn { Lsn(self.number * Self::BYTES) }
-
     pub const fn end(self) -> Lsn { Self { number: self.number + 1, ..self }.start() }
 
     pub(super) fn first_in(directory: &str) -> Option<Self> { format!("{directory}{:08}", 0).parse().ok() }
-
     pub(super) fn directory(self) -> String { format!("{:.16}", self.to_string()) }
 }
 
@@ -168,52 +206,4 @@ pub enum Problem<'archive> {
     Damaged(&'archive BaseBackup),
     #[display("Base backup {} is older than the archive is kept. Nothing expires it", _0.label)]
     Unexpired(&'archive BaseBackup),
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Archive {
-    pub fn expiring(&self, policy: &Policy, now: Timestamp) -> impl Iterator<Item = &BaseBackup> {
-        let backups = move || self.clusters.iter().flat_map(|cluster| &cluster.backups);
-        let cutoff = now.saturating_sub(policy.retention()).unwrap_or(Timestamp::MIN);
-        let retained = backups().filter(|backup| backup.kind == BackupKind::Full && backup.completed <= cutoff).map(|backup| backup.label.as_str()).max();
-        backups().filter(move |backup| retained.is_some_and(|retained| backup.label.as_str() < retained))
-    }
-
-    pub fn problems(&self, policy: &Policy, now: Timestamp) -> impl Iterator<Item = Problem<'_>> {
-        let late = now.saturating_sub(policy.every.saturating_add(policy.every / 2)).unwrap_or(Timestamp::MIN);
-        let newest = self.clusters.last().and_then(|cluster| cluster.backups.iter().rfind(|backup| !backup.is_damaged));
-        let interruption = match newest {
-            None => Some(Problem::NoBaseBackup),
-            Some(backup) => (backup.completed < late).then_some(Problem::Overdue(backup)),
-        };
-        chain!(
-            self.writer.is_some_and(|writer| writer.archived_through.is_none()).then_some(Problem::SwitchedOff),
-            interruption,
-            self.with_writer().filter_map(|(cluster, writer)| writer?.missing_in(cluster)).map(Problem::Elsewhere),
-            self.clusters.iter().flat_map(Cluster::gaps),
-            self.clusters.iter().flat_map(|cluster| cluster
-                .timelines
-                .iter()
-                .filter(|(timeline, Timeline { forks, .. })| **timeline > 1 && forks.is_none())
-                .map(|(&timeline, _)| Problem::MissingHistory { timeline })),
-            self.clusters.iter().flat_map(|cluster| &cluster.backups).filter(|backup| backup.is_damaged).map(Problem::Damaged),
-            self.expiring(policy, now.saturating_sub(policy.every).unwrap_or(Timestamp::MIN)).map(Problem::Unexpired),
-        )
-    }
-}
-
-impl Cluster {
-    fn gaps(&self) -> impl Iterator<Item = Problem<'_>> {
-        let within = self.timelines.iter().flat_map(|(&timeline, Timeline { wal, .. })| {
-            let segment = move |number: &u64| Segment { timeline, number: *number };
-            wal.array_windows().map(move |[left, right]| Problem::Gap { after: segment(left.end()), before: segment(right.start()) })
-        });
-        let before_forks = self.timelines.iter().filter_map(move |(&timeline, contents)| {
-            let (parent, fork) = contents.fork()?;
-            let (entry, last) = (Segment::number_of(fork), *self.timelines.get(&parent)?.wal.last()?.end());
-            (last + 1 < entry).then_some(Problem::Gap { after: Segment { timeline: parent, number: last }, before: Segment { timeline, number: entry } })
-        });
-        within.chain(before_forks)
-    }
 }

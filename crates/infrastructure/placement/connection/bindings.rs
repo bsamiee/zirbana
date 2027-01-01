@@ -67,15 +67,15 @@ impl<'definition, P> Bindings<'definition, P> {
         self.logins.values().find(|binding| binding.message.is_some_and(is_stored)).map(|binding| (binding.instance, binding.share))
     }
 
+    pub fn get(&self, view: &View<'definition>, app: &'definition App, key: &Key) -> Result<Option<Binding<'definition, P>>, PlanError> {
+        app.resources.get_key_value(key).map(|(key, request)| self.bind(view, ResourceRequest { app, key, request })).transpose()
+    }
+
     pub fn resolve(&self, view: &View<'definition>, app: &'definition App) -> impl ExactSizeIterator<Item = (&'definition Key, Connection<'definition>, Result<Binding<'definition, P>, PlanError>)> {
         app.connections().map(move |(key, connection)| {
             let binding = self.bind(view, ResourceRequest { app, key, request: connection.request });
             (key, connection, binding)
         })
-    }
-
-    pub fn get(&self, view: &View<'definition>, app: &'definition App, key: &Key) -> Result<Option<Binding<'definition, P>>, PlanError> {
-        app.resources.get_key_value(key).map(|(key, request)| self.bind(view, ResourceRequest { app, key, request })).transpose()
     }
 
     fn bind(&self, view: &View<'definition>, request: ResourceRequest<'definition>) -> Result<Binding<'definition, P>, PlanError> {
@@ -91,8 +91,6 @@ impl<'definition, P> Bindings<'definition, P> {
         }
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<'definition, P: ServicePlacement> Bindings<'definition, P> {
     pub fn connect(&self, view: &View<'definition>, app: &'definition App, servers: &Servers<'_>) -> Result<Vec<(VariableName, SecretString)>, NEVec<PlanError>> {

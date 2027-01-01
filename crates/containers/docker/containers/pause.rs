@@ -41,13 +41,6 @@ struct Halt {
     waker: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Limit {
-    Ahead,
-    Kept,
-    Broken,
-}
-
 impl Halt {
     async fn end(&self, docker: &Docker) -> Result<BTreeSet<String>, DockerError> {
         let limit = OptionFuture::from(self.waker.as_ref().map(|waker| docker.end_waker(waker))).await.unwrap_or(Ok(Limit::Ahead));
@@ -60,6 +53,13 @@ impl Halt {
         DockerError::all(limit.err().into_iter().chain(failures))?;
         Ok(if has_passed { self.containers.keys().cloned().collect() } else { ran.into_iter().flatten().collect() })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    Ahead,
+    Kept,
+    Broken,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -118,6 +118,11 @@ exit "${failed:-0}""#;
 }
 
 impl Docker {
+    pub async fn resume(&self, containers: &BTreeSet<String>) -> Result<(), DockerError> {
+        let resuming = containers.iter().map(async |id| self.wake(id).await.map(drop));
+        DockerError::all(join_all(resuming).await.into_iter().filter_map(Result::err))
+    }
+
     async fn can_run(&self, id: &str) -> Result<bool, DockerError> { Ok(self.container(id).await?.as_ref().is_some_and(Container::is_active)) }
 
     async fn end_waker(&self, waker: &str) -> Result<Limit, DockerError> {
@@ -128,11 +133,6 @@ impl Docker {
             _ if is_waiting => Limit::Ahead,
             _ => Limit::Broken,
         })
-    }
-
-    pub async fn resume(&self, containers: &BTreeSet<String>) -> Result<(), DockerError> {
-        let resuming = containers.iter().map(async |id| self.wake(id).await.map(drop));
-        DockerError::all(join_all(resuming).await.into_iter().filter_map(Result::err))
     }
 
     async fn wake(&self, id: &str) -> Result<bool, DockerError> {

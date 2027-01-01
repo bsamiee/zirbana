@@ -69,8 +69,6 @@ impl Draft<'_> {
     }
 }
 
-// --- [FOLDERS]
-
 fn current(owner: &Address, mount: &Mount, (directory, recorded): (Uuid, Option<Uuid>), listing: Option<&Listing<IgnoredAny>>) -> Result<Option<Uuid>, DeploymentError> {
     match listing.map(|listing| &listing.contents) {
         Some(Ok(Contents::Data(data))) => Ok(Some(data.current)),
@@ -83,8 +81,6 @@ fn current(owner: &Address, mount: &Mount, (directory, recorded): (Uuid, Option<
         Some(Err(refusal)) => Err(refused(owner, refusal.to_string())),
     }
 }
-
-// --- [PERMISSIONS]
 
 async fn compared(machine: Machine, root: PathBuf, Permissions { owner, mode }: &Permissions) -> Result<[Option<Field>; 2], MachineError> {
     let printed = machine.root().text([Path::new("stat"), Path::new("--printf=%u:%g %a"), root.as_path()]).await?;

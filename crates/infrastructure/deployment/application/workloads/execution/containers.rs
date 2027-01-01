@@ -29,8 +29,6 @@ use crate::state::invocations::{Invocation, Skip, Status, Withdrawal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SUPERVISION]
-
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Command {
     run: runs::Run,
@@ -47,8 +45,6 @@ impl Duty for Command {
     }
 }
 
-// --- [EXECUTIONS]
-
 pub(super) struct ContainerExecution<'held> {
     pub(super) hosts: &'held Hosts<'held>,
     pub(super) invocation: &'held Invocation,
@@ -57,17 +53,13 @@ pub(super) struct ContainerExecution<'held> {
 
 impl ContainerExecution<'_> {
     async fn machine(&self) -> Result<Machine, DeploymentError> { self.hosts.machine(self.invocation.registration.target.as_ref()).await }
-
     fn privilege(&self) -> Privilege { self.hosts.context.home().scope().into() }
-
     fn recorded(&self, container: String) -> runs::Run { runs::Run { folder: self.hosts.context.home().path(Location::Workloads).join(self.invocation.attempt.simple().to_string()), container } }
 
     fn created(&self) -> Result<runs::Run, DeploymentError> {
         let container = self.invocation.container.clone().ok_or_else(|| refused(&self.invocation.run.workload, "has no recorded command container"))?;
         Ok(self.recorded(container))
     }
-
-    // --- [OUTCOMES]
 
     fn status(&self, stage: Stage) -> Option<Status> {
         let unstarted = |reason: String| Status::Exited { ended: Timestamp::now(), code: None, signal: None, timed_out: false, output: Some(String::new()), reason: Some(reason) };
@@ -103,8 +95,6 @@ impl ContainerExecution<'_> {
         let container = self.hosts.docker(machine).await?.container(&run.container).await?.filter(Container::is_active);
         Ok(Some(container.map_or_else(|| self.invocation.run.status.clone(), |container| self.invocation.running(container.started, None))))
     }
-
-    // --- [STARTUP]
 
     async fn create(&self, docker: &Docker, runs: &Runs<'_>) -> Result<Result<String, Status>, DeploymentError> {
         let (project, name) = (&self.hosts.context.project, self.invocation.name());

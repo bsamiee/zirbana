@@ -39,8 +39,6 @@ pub(crate) mod observation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [RECONCILIATION]
-
 pub(crate) struct Reconciliation<'run> {
     pub state: &'run Snapshot,
     pub observations: &'run BTreeMap<Address, ResourceObservation> = const { &BTreeMap::new() },
@@ -153,16 +151,8 @@ impl Reconciliation<'_> {
     }
 }
 
-// --- [REFUSALS]
-
 #[derive(Debug, Default, derive_more::Deref, derive_more::IntoIterator)]
 pub(crate) struct Refusals(pub BTreeMap<Address, DeploymentError>);
-
-impl FromIterator<(Address, DeploymentError)> for Refusals {
-    fn from_iter<Refused: IntoIterator<Item = (Address, DeploymentError)>>(refused: Refused) -> Self {
-        Self(refused.into_iter().into_grouping_map().reduce(|held, _, next| held.beside(next)).into_iter().collect())
-    }
-}
 
 impl Refusals {
     pub(crate) fn observations(&self) -> impl Iterator<Item = (&Address, ResourceObservation)> {
@@ -170,20 +160,16 @@ impl Refusals {
     }
 }
 
-// --- [PROTECTIONS]
-
-pub(crate) struct Protections(BTreeMap<Address, bool>);
-
-impl From<&View<'_>> for Protections {
-    fn from(view: &View<'_>) -> Self {
-        let declared = view.declarations().into_iter().map(|declaration| (declaration.address.clone(), declaration.options.protect));
-        Self(declared.into_grouping_map().max().into_iter().collect())
+impl FromIterator<(Address, DeploymentError)> for Refusals {
+    fn from_iter<Refused: IntoIterator<Item = (Address, DeploymentError)>>(refused: Refused) -> Self {
+        Self(refused.into_iter().into_grouping_map().reduce(|held, _, next| held.beside(next)).into_iter().collect())
     }
 }
 
+pub(crate) struct Protections(BTreeMap<Address, bool>);
+
 impl Protections {
     pub(crate) fn protected(&self) -> impl Iterator<Item = &Address> { self.0.iter().filter(|(_, is_protected)| **is_protected).map(|(address, _)| address) }
-
     pub(crate) fn covers(&self, address: &Address) -> bool { self.protected().any(|protected| protected.contains(address)) }
 
     pub(crate) fn of(&self, address: &Address) -> Option<bool> {
@@ -195,7 +181,12 @@ impl Protections {
     }
 }
 
-// --- [WORKLOADS]
+impl From<&View<'_>> for Protections {
+    fn from(view: &View<'_>) -> Self {
+        let declared = view.declarations().into_iter().map(|declaration| (declaration.address.clone(), declaration.options.protect));
+        Self(declared.into_grouping_map().max().into_iter().collect())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Workloads<'run> {
@@ -283,32 +274,17 @@ impl Workloads<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [CHANGES]
-
 pub(crate) fn writes(graph: &Graph<Infrastructure>) -> impl Iterator<Item = &Change<Infrastructure>> {
     graph.iter().filter(|change| change.action.is_change() || change.action == Action::Check && (change.recorded || is_released(&change.address)))
 }
 
-// --- [OBJECTS]
-
-fn supplies(change: &Change<Infrastructure>) -> bool { change.action != Action::Remove && change.work.has_object() }
-
-fn takes_object(address: &Address, from: &Address) -> bool {
-    use StepKind::{Asset, Attachment, AttachmentRelease, Connector, Filesystem, Forwarding, Machine, Membership, Mesh, MountTarget, RouteTable, Runtime, Server, ServerRuntime, SharedFilesystem};
-    matches!(
-        (StepKind::of(address), from.kind()),
-        (Some(Asset(Segment::Disk(_) | Segment::Snapshot(_)) | Attachment(_) | Filesystem(_)), _)
-            | (Some(Machine(_)), Kind::Network | Kind::Subnet)
-            | (Some(SharedFilesystem(_)), Kind::Network)
-            | (Some(MountTarget(..)), Kind::SharedFilesystem | Kind::Subnet | Kind::Ingress)
-            | (Some(Runtime(_) | ServerRuntime(_) | Forwarding(_) | RouteTable(..) | Mesh(_) | Membership(..)), Kind::Machine)
-            | (Some(Connector(_)), Kind::Tunnel)
-            | (Some(Server(_)), Kind::Runtime)
-            | (Some(AttachmentRelease(Segment::Disk(_))), Kind::Disk | Kind::Machine)
-    )
+pub(crate) const fn acquisition_action(origin: &Origin) -> Action {
+    match origin {
+        Origin::Create => Action::Create,
+        Origin::Existing(_) => Action::Read,
+        Origin::Adopt { .. } => Action::Adopt,
+    }
 }
-
-// --- [RETENTION]
 
 impl Snapshot {
     pub(crate) fn moving_queues(&self) -> impl Iterator<Item = (&Address, &Work)> {
@@ -359,17 +335,24 @@ impl Snapshot {
     }
 }
 
+fn supplies(change: &Change<Infrastructure>) -> bool { change.action != Action::Remove && change.work.has_object() }
+
+fn takes_object(address: &Address, from: &Address) -> bool {
+    use StepKind::{Asset, Attachment, AttachmentRelease, Connector, Filesystem, Forwarding, Machine, Membership, Mesh, MountTarget, RouteTable, Runtime, Server, ServerRuntime, SharedFilesystem};
+    matches!(
+        (StepKind::of(address), from.kind()),
+        (Some(Asset(Segment::Disk(_) | Segment::Snapshot(_)) | Attachment(_) | Filesystem(_)), _)
+            | (Some(Machine(_)), Kind::Network | Kind::Subnet)
+            | (Some(SharedFilesystem(_)), Kind::Network)
+            | (Some(MountTarget(..)), Kind::SharedFilesystem | Kind::Subnet | Kind::Ingress)
+            | (Some(Runtime(_) | ServerRuntime(_) | Forwarding(_) | RouteTable(..) | Mesh(_) | Membership(..)), Kind::Machine)
+            | (Some(Connector(_)), Kind::Tunnel)
+            | (Some(Server(_)), Kind::Runtime)
+            | (Some(AttachmentRelease(Segment::Disk(_))), Kind::Disk | Kind::Machine)
+    )
+}
+
 fn retained<T: Listed + Clone>(current: &[T], prior: &[T], is_needed: impl Fn(&Address) -> bool) -> Vec<T> {
     let left = prior.iter().filter(|before| is_needed(&before.own_address()) && current.find(before.name()).is_none());
     current.iter().chain(left).cloned().collect()
-}
-
-// --- [REQUESTS]
-
-pub(crate) const fn acquisition_action(origin: &Origin) -> Action {
-    match origin {
-        Origin::Create => Action::Create,
-        Origin::Existing(_) => Action::Read,
-        Origin::Adopt { .. } => Action::Adopt,
-    }
 }

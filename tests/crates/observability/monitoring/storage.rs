@@ -8,10 +8,12 @@ use zirbana_monitoring::storage::RetentionSubject;
 
 use crate::{ENDED, Event, Failure, PROBE, SHOP, Site, Transport, WEB, alert, at, evaluation};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const CLEAR: AlertState = AlertState::Clear;
 const FIRING: AlertState = AlertState::Firing;
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn address(address: &str) -> BTreeMap<String, String> { BTreeMap::from([("address".to_owned(), address.to_owned())]) }
 

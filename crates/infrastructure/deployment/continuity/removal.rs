@@ -37,6 +37,40 @@ pub struct Removal {
     captured: Option<Timestamp>,
 }
 
+impl Removal {
+    pub async fn apply(self, operator: &Operator<'_>) -> Result<Removed, DeploymentError> {
+        let Self { backend, environment, store, source, archive, .. } = &self;
+        operator.require_own(backend, environment)?;
+        let (run, state, command) = (operator.run, operator.state().await?, format!("backup remove {environment}"));
+        let archives = Archives::at(operator, &state, store)?;
+        let deletion = run.bounded(async || archives.deletion(source.folder).await).await?;
+        let scope = match source.data.home(&state).filter(|_| source.folder == ArchiveFolder::Backups) {
+            Some((instance, name)) => Scope::default().reading([state.services.address(instance)]).reading(owners(&state, instance, name)),
+            None => Scope::default().reading([&source.data]),
+        };
+        let removing = operator.overlapping(scope, &command, async |review| {
+            run.bounded(async || {
+                let (state, changed) = (review.state(), || refused(source, archive, "the archive changed after review. Plan its removal again"));
+                (source.data.clone().within(source.folder, &state)? == *source).ok_or_else(changed)?;
+                let current = archives.removal(&deletion, &state, source, archive).await?;
+                current.as_ref().is_none_or(|current| *current == self).ok_or_else(changed)?;
+                review.accept().await?;
+                if current.is_some() {
+                    deletion.remove(&source.subject, archive).await?;
+                }
+                Ok(Removed { source: source.clone(), archive: archive.clone(), was_absent: current.is_none(), forgotten: None })
+            })
+            .await
+        });
+        let removed = removing.await?;
+        let forgotten = DeploymentError::contained(archives.forget_empty(&command).await)?.unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not look for other archives in the store that the environment left. `backup prune --apply` looks again");
+            None
+        });
+        Ok(Removed { forgotten, ..removed })
+    }
+}
+
 impl fmt::Display for Removal {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { store, source, archive, bytes, captured, .. } = self;
@@ -69,7 +103,7 @@ impl fmt::Display for Removed {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [REMOVAL]
+// --- [PLANS]
 
 impl Operator<'_> {
     pub async fn archive_removal(&self, folder: ArchiveFolder, data: Selector, archive: &ArchiveId) -> Result<Removal, DeploymentError> {
@@ -89,40 +123,6 @@ impl Operator<'_> {
             Err(RepositoryError::Archive { subject: source.subject.clone(), id: archive.uuid, problem: Problem::Missing }.into())
         });
         planning.await
-    }
-}
-
-impl Removal {
-    pub async fn apply(self, operator: &Operator<'_>) -> Result<Removed, DeploymentError> {
-        let Self { backend, environment, store, source, archive, .. } = &self;
-        operator.require_own(backend, environment)?;
-        let (run, state, command) = (operator.run, operator.state().await?, format!("backup remove {environment}"));
-        let archives = Archives::at(operator, &state, store)?;
-        let deletion = run.bounded(async || archives.deletion(source.folder).await).await?;
-        let scope = match source.data.home(&state).filter(|_| source.folder == ArchiveFolder::Backups) {
-            Some((instance, name)) => Scope::default().reading([state.services.address(instance)]).reading(owners(&state, instance, name)),
-            None => Scope::default().reading([&source.data]),
-        };
-        let removing = operator.overlapping(scope, &command, async |review| {
-            run.bounded(async || {
-                let (state, changed) = (review.state(), || refused(source, archive, "the archive changed after review. Plan its removal again"));
-                (source.data.clone().within(source.folder, &state)? == *source).ok_or_else(changed)?;
-                let current = archives.removal(&deletion, &state, source, archive).await?;
-                current.as_ref().is_none_or(|current| *current == self).ok_or_else(changed)?;
-                review.accept().await?;
-                if current.is_some() {
-                    deletion.remove(&source.subject, archive).await?;
-                }
-                Ok(Removed { source: source.clone(), archive: archive.clone(), was_absent: current.is_none(), forgotten: None })
-            })
-            .await
-        });
-        let removed = removing.await?;
-        let forgotten = DeploymentError::contained(archives.forget_empty(&command).await)?.unwrap_or_else(|error| {
-            tracing::warn!(%error, "could not look for other archives in the store that the environment left. `backup prune --apply` looks again");
-            None
-        });
-        Ok(Removed { forgotten, ..removed })
     }
 }
 
@@ -162,9 +162,21 @@ impl Archives<'_> {
     }
 }
 
+fn refused(source: &ArchivedData, archive: &ArchiveId, reason: impl fmt::Display) -> DeploymentError {
+    DeploymentError::reported(FailureClass::Refused, reason.to_string()).during(format!("remove archive {archive} of `{source}`"))
+}
+
 // --- [PROTECTION]
 
 impl Selector {
+    pub(super) fn protection<'state>(&'state self, state: &'state Snapshot) -> Option<&'state Address> {
+        let own = if let Self::Resource(owner) = self { state.protection(owner) } else { None };
+        own.or_else(|| {
+            let (instance, name) = self.home(state)?;
+            owners(state, instance, name).find_map(|owner| state.protection(owner)).or_else(|| server_protection(state, instance))
+        })
+    }
+
     fn home<'state>(&'state self, state: &'state Snapshot) -> Option<(&'state Name, &'state str)> {
         match self {
             Self::Database(Database { instance, name }) => Some((instance, name)),
@@ -175,14 +187,6 @@ impl Selector {
             }),
             Self::Resource(_) => None,
         }
-    }
-
-    pub(super) fn protection<'state>(&'state self, state: &'state Snapshot) -> Option<&'state Address> {
-        let own = if let Self::Resource(owner) = self { state.protection(owner) } else { None };
-        own.or_else(|| {
-            let (instance, name) = self.home(state)?;
-            owners(state, instance, name).find_map(|owner| state.protection(owner)).or_else(|| server_protection(state, instance))
-        })
     }
 }
 
@@ -206,8 +210,4 @@ fn owners<'state>(state: &'state Snapshot, instance: &Name, name: &str) -> impl 
         held.shares.iter().filter(move |(object, _)| whole || *object == name).map(|(_, owner)| owner)
     });
     owned.chain(super::readers(state, instance, name))
-}
-
-fn refused(source: &ArchivedData, archive: &ArchiveId, reason: impl fmt::Display) -> DeploymentError {
-    DeploymentError::reported(FailureClass::Refused, reason.to_string()).during(format!("remove archive {archive} of `{source}`"))
 }

@@ -19,15 +19,15 @@ pub enum Upstream {
     Gone,
 }
 
-struct Refusals {
-    upstream: watch::Receiver<Upstream>,
-    outage: Option<Outage>,
-}
-
 #[derive(Clone, Copy)]
 struct Outage {
     since: Instant,
     last: Instant,
+}
+
+struct Refusals {
+    upstream: watch::Receiver<Upstream>,
+    outage: Option<Outage>,
 }
 
 impl Refusals {

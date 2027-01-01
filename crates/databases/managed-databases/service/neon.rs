@@ -29,13 +29,9 @@ mod offers;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CAPABILITIES: Capabilities = Capabilities { administrator: AdministratorSource::Supplier, opens_alone: true, most_nodes: NonZero::<u32>::MAX, sizes_storage: false, suspends: true, .. };
-
 const BRANCHES_PER_PAGE: (&str, &str) = ("limit", "10000");
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [ANSWERS]
 
 #[derive(Deserialize)]
 struct Answer<T> {
@@ -71,13 +67,6 @@ struct ProjectSettings {
     block_public_connections: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-struct AllowedAddresses {
-    ips: Vec<String>,
-    protected_branches_only: bool,
-}
-
 impl ProjectSettings {
     fn sources(&self, is_protected: bool) -> BTreeSet<Source> {
         let AllowedAddresses { ips, protected_branches_only } = &self.allowed_ips;
@@ -105,6 +94,13 @@ impl ProjectSettings {
             }
         })
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct AllowedAddresses {
+    ips: Vec<String>,
+    protected_branches_only: bool,
 }
 
 // --- [BRANCHES]
@@ -245,7 +241,6 @@ pub struct BranchServer {
 
 impl BranchServer {
     fn id(&self) -> String { format!("{}/{}", self.project.id, self.branch.id) }
-
     fn writer(&self) -> Option<&Compute> { self.computes.iter().find(|compute| compute.kind == ComputeKind::Writer) }
 
     fn marked_name(&self) -> (&str, Option<Owner>) {
@@ -284,6 +279,10 @@ impl BranchServer {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn path(id: &str) -> Result<[&str; 2], ProviderError> { id.split_once('/').map(<[&str; 2]>::from).ok_or_else(|| PROVIDER.refuse(id, "its ID names its project, then its branch")) }
+
+// --- [SUPPLIERS]
+
 impl Natives<BranchServer> for Account {
     fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<BranchServer, ProviderError>> { servers(self, projects(self, None), None) }
 
@@ -314,7 +313,10 @@ impl Natives<BranchServer> for Account {
 impl Kind<Account> for Server {
     type Native = BranchServer;
 
-    fn capabilities() -> Capabilities { CAPABILITIES }
+    fn capabilities() -> Capabilities {
+        const CAPABILITIES: Capabilities = Capabilities { administrator: AdministratorSource::Supplier, opens_alone: true, most_nodes: NonZero::<u32>::MAX, sizes_storage: false, suspends: true, .. };
+        CAPABILITIES
+    }
 
     async fn complete(account: &Account, server: BranchServer) -> Result<BranchServer, ProviderError> {
         let databases = account.client.find::<Answer<Vec<Database>>>(["projects", &server.project.id, "branches", &server.branch.id, "databases"]).await?;
@@ -344,8 +346,6 @@ impl Kind<Account> for Server {
         let location = Location { region: Some(project.region_id.clone()), zone: None };
         Ok(Observation { name: Some(name.to_owned()), location, ..Observation::new(id.clone(), id, owner, condition, observed) })
     }
-
-    // --- [ORDERS]
 
     fn check(_: &Account, request: &Request<'_>) -> Result<(), ProviderError> {
         let refuse = |reason| Err(PROVIDER.refuse(request.name, Refusal::Unsupported(reason)));
@@ -407,8 +407,6 @@ impl Kind<Account> for Server {
         Ok(Submission::new(format!("{}/{}", branch.project_id, branch.id), operation))
     }
 
-    // --- [CHANGES]
-
     async fn mark(account: &Account, server: &Observation<Self>, owner: Uuid) -> Result<Operation, ProviderError> {
         let native = <Self as Kind<Account>>::current(account, server).await?;
         let (project, fields) = (["projects", &native.project.id], json!({ "name": Owner::name(native.marked_name().0, owner) }));
@@ -437,8 +435,6 @@ impl Kind<Account> for Server {
 
 #[async_trait]
 impl DatabaseService for Account {
-    // --- [CONNECTIONS]
-
     async fn administrator_password(&self, server: &Observation<Server>) -> Result<Option<SecretString>, ProviderError> {
         let id = &server.identity.id;
         let Some(AdministratorLogin { user, .. }) = &server.observed.administrator else { return Ok(None) };
@@ -457,15 +453,11 @@ impl DatabaseService for Account {
         reset_password(self, &server.identity.id, user).await.map(|(_, operation)| operation)
     }
 
-    // --- [COPIES]
-
     fn copying(&self, server: &Observation<Server>, _: &Point) -> Result<Copying, ProviderError> {
         server.observed.expires_at.is_none().ok_or_else(|| PROVIDER.refuse(&server.identity.id, Refusal::Unsupported("a branch with an end has no branches of its own. Copy its source")))?;
         let billing = Billing { increment_seconds: const { NonZero::new(3_600).unwrap() }, .. };
         Ok(Copying { method: CopyMethod::Branch, billing, lifetime: Some(SignedDuration::from_hours(30 * 24)), .. })
     }
-
-    // --- [OFFERS]
 
     async fn find_offer(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> { offers::find(self, terms).await }
 }
@@ -525,7 +517,5 @@ async fn reset_password(account: &Account, id: &str, user: &str) -> Result<(Answ
     let [project, branch] = path(id)?;
     account.client.start(Method::POST, ["projects", project, "branches", branch, "roles", user, "reset_password"], &json!({})).await
 }
-
-fn path(id: &str) -> Result<[&str; 2], ProviderError> { id.split_once('/').map(<[&str; 2]>::from).ok_or_else(|| PROVIDER.refuse(id, "its ID names its project, then its branch")) }
 
 fn whole_second(at: Timestamp) -> Timestamp { Timestamp::from_second(at.as_second()).unwrap_or(at) }

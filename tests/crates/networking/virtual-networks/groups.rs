@@ -25,15 +25,6 @@ use super::fixtures::{AZURE, Account, DIGITALOCEAN, GOOGLE, WITHIN, key, opening
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Parts;
-
-impl Resources for Parts {
-    type Address = ResourceKey;
-    type Outputs = Option<ObjectReference>;
-    type Work = ();
-}
-
 #[derive(Default)]
 pub(crate) struct Records(Mutex<BTreeMap<ResourceKey, Record<Parts>>>);
 
@@ -48,7 +39,16 @@ impl Ledger<Parts> for Records {
     }
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Parts;
+
+impl Resources for Parts {
+    type Address = ResourceKey;
+    type Outputs = Option<ObjectReference>;
+    type Work = ();
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn advance(topology: &Topology, goal: Goal, records: &Records) -> Outcome<BTreeMap<ResourceKey, Provenance>> {
     let known = records.0.lock().clone();

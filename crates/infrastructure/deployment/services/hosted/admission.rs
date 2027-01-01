@@ -88,32 +88,16 @@ impl Snapshot {
 impl HostedServer {
     pub(crate) fn address(&self) -> Address { Address::from(Segment::Instance(self.instance.0.clone())).child(Segment::Runtime) }
 
-    fn clusters<'env>(&self, environment: &'env Environment) -> impl Iterator<Item = &'env Cluster> {
-        environment.clusters.iter().filter(|cluster| self.consumers.contains(&cluster.id.clone().into()))
-    }
-
     pub(crate) fn machines<'env>(&self, environment: &'env Environment) -> impl Iterator<Item = &'env Machine> {
         let members = self.clusters(environment).flat_map(Cluster::members).collect::<BTreeSet<_>>();
         environment.machines.iter().filter(move |machine| members.contains(&machine.id) || self.consumers.contains(&machine.id.clone().into()))
     }
-
-    // --- [ADMISSION]
 
     pub(super) fn ranges(&self) -> impl Iterator<Item = &IpNet> {
         self.provider.terms().admits.into_iter().flatten().filter_map(|admit| match admit {
             provider::Admission::Range(range) => Some(range),
             provider::Admission::Runner => None,
         })
-    }
-
-    fn lists_machines(&self) -> bool {
-        let is_shut = self.provider.terms().admits.is_some() && !self.ranges().any(|range| Source::Network(*range) == Source::EVERYONE);
-        is_shut && !matches!((&self.origin, &self.provider), (Origin::Existing(_), _) | (_, HostedService::AwsRds(_)))
-    }
-
-    fn shared_sources(&self, environment: &Environment, state: &Snapshot) -> Result<BTreeSet<Source>, DeploymentError> {
-        let (granted, clusters) = (state.sources(self.name()), DeploymentError::collected::<_, Vec<_>>(self.clusters(environment).map(|cluster| self.cluster_ranges(cluster)))?);
-        Ok(self.ranges().copied().map(Source::Network).chain(public(&granted)).chain(clusters.into_iter().flatten()).collect())
     }
 
     pub(super) async fn firewall(
@@ -151,6 +135,20 @@ impl HostedServer {
         }
     }
 
+    fn clusters<'env>(&self, environment: &'env Environment) -> impl Iterator<Item = &'env Cluster> {
+        environment.clusters.iter().filter(|cluster| self.consumers.contains(&cluster.id.clone().into()))
+    }
+
+    fn lists_machines(&self) -> bool {
+        let is_shut = self.provider.terms().admits.is_some() && !self.ranges().any(|range| Source::Network(*range) == Source::EVERYONE);
+        is_shut && !matches!((&self.origin, &self.provider), (Origin::Existing(_), _) | (_, HostedService::AwsRds(_)))
+    }
+
+    fn shared_sources(&self, environment: &Environment, state: &Snapshot) -> Result<BTreeSet<Source>, DeploymentError> {
+        let (granted, clusters) = (state.sources(self.name()), DeploymentError::collected::<_, Vec<_>>(self.clusters(environment).map(|cluster| self.cluster_ranges(cluster)))?);
+        Ok(self.ranges().copied().map(Source::Network).chain(public(&granted)).chain(clusters.into_iter().flatten()).collect())
+    }
+
     async fn admission(
         &self,
         machine: &Machine,
@@ -184,8 +182,6 @@ impl HostedServer {
 
 // --- [ADDRESSES]
 
-fn public(ranges: &BTreeSet<IpNet>) -> impl Iterator<Item = Source> { ranges.iter().filter(|range| range.addr().is_ipv4() && range.addr().is_global()).copied().map(Source::Network) }
-
 impl Operator<'_> {
     async fn machine_egress(&self, connectivity: Option<&Connectivity<'_>>, machine: &Machine, identities: Identities<'_>) -> Result<Option<BTreeSet<IpNet>>, DeploymentError> {
         let address = Address::from(&machine.id);
@@ -215,6 +211,8 @@ impl Operator<'_> {
         Ok(self.egress(machine, reported, |key| Some(&observed.get(key)?.observed)).or_else(|| is_private.then(BTreeSet::new)))
     }
 }
+
+fn public(ranges: &BTreeSet<IpNet>) -> impl Iterator<Item = Source> { ranges.iter().filter(|range| range.addr().is_ipv4() && range.addr().is_global()).copied().map(Source::Network) }
 
 // --- [CHANGES]
 

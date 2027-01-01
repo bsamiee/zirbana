@@ -17,9 +17,7 @@ use crate::{Failure, Fleet, copies, office, on, production, program, refusals, s
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn joined() -> Environment { production(["box", "web"]).networks(office(["box", "web"])) }
-
 fn files() -> Address { Address::from(&literal!(Id<Volume>, "files")) }
-
 fn at(program: &str, machine: &str) -> Place { place(app(program, node(program)).select("web")).on(server(machine)) }
 
 fn storing(production: Environment) -> Backend {

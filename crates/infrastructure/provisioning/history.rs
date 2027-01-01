@@ -15,10 +15,6 @@ struct Attempt<Work, E> {
 #[derive(Debug)]
 pub struct History<R: Resources, E>(BTreeMap<R::Address, Attempt<R::Work, E>>);
 
-impl<R: Resources, E> Default for History<R, E> {
-    fn default() -> Self { Self(BTreeMap::new()) }
-}
-
 impl<R: Resources, E: Clone> History<R, E> {
     pub fn completed(&self, address: &R::Address) -> Option<&R::Work> { self.0.get(address).filter(|attempt| attempt.refusal.is_none()).map(|attempt| &attempt.work) }
 
@@ -54,6 +50,10 @@ impl<R: Resources, E: Clone> History<R, E> {
             }
         }
     }
+}
+
+impl<R: Resources, E> Default for History<R, E> {
+    fn default() -> Self { Self(BTreeMap::new()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

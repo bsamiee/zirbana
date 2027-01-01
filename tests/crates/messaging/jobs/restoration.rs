@@ -8,13 +8,15 @@ use zirbana_jobs::postgres::restoration::{Conflict, Outgoing, Participant, Recei
 
 use self::Database::{Restored, Serving};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const MAIL: &str = "mail";
 const TEXTS: &str = "texts";
 const SHOP: Uuid = Uuid::from_u128(1);
 const POST: Uuid = Uuid::from_u128(2);
 const OFFICE: Uuid = Uuid::from_u128(3);
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 enum Database {
@@ -31,14 +33,12 @@ impl Database {
     }
 }
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 fn progress(origin: Uuid) -> RelayProgress { RelayProgress { origin, stored: BTreeMap::new(), frozen: BTreeSet::new(), incoming: BTreeMap::new(), outgoing: BTreeMap::new() } }
-
 fn storing(origin: Uuid) -> RelayProgress { RelayProgress { stored: BTreeMap::from([(MAIL.to_owned(), BTreeSet::new())]), ..progress(origin) } }
-
 fn sending(receiver: Uuid, sent: Outgoing) -> RelayProgress { RelayProgress { outgoing: BTreeMap::from([(MAIL.to_owned(), Outgoing { receiver: Some(receiver), ..sent })]), ..progress(SHOP) } }
-
 fn receiving(receipts: Receipts) -> RelayProgress { RelayProgress { incoming: BTreeMap::from([(SHOP, BTreeMap::from([(MAIL.to_owned(), receipts)]))]), ..storing(POST) } }
-
 fn received(accepted: i64, positions: &[[i64; 2]]) -> Receipts { Receipts { accepted, pruned: 0, positions: positions.iter().map(|&[first, last]| first..=last).collect() } }
 
 fn sent(pruned: i64, positions: &[[i64; 2]]) -> Outgoing {
@@ -46,7 +46,6 @@ fn sent(pruned: i64, positions: &[[i64; 2]]) -> Outgoing {
 }
 
 fn restored(former: RelayProgress, copy: RelayProgress) -> Database { Restored { former: Some(former), copy } }
-
 fn behind() -> Database { restored(receiving(received(30, &[[1, 3]])), receiving(received(10, &[[1, 1]]))) }
 
 fn behind_in_mail_alone() -> Database {
@@ -68,7 +67,6 @@ fn got_back_from_office() -> Database {
 }
 
 fn forgetful() -> Database { Serving(receiving(Receipts { pruned: 4, ..received(40, &[]) })) }
-
 fn about_to_repeat() -> Database { restored(sending(POST, sent(4, &[])), sending(POST, Outgoing { pending: Some(3), ..sent(0, &[[1, 4]]) })) }
 
 fn unchanged() -> Database {
@@ -77,9 +75,7 @@ fn unchanged() -> Database {
 }
 
 const fn lost() -> (&'static str, Conflict<'static, &'static str>) { ("post", Conflict::Lost { queue: MAIL, sender: &"shop" }) }
-
 const fn elsewhere() -> (&'static str, Conflict<'static, &'static str>) { ("post", Conflict::Elsewhere { queue: MAIL, home: &"office" }) }
-
 const fn missing() -> (&'static str, Conflict<'static, &'static str>) { ("office", Conflict::Missing { queue: MAIL }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------

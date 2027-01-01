@@ -33,7 +33,6 @@ impl Servers {
     }
 
     fn all(&self) -> BTreeMap<String, SystemContainer> { self.systems.lock().clone() }
-
     fn get(&self, id: &str) -> io::Result<SystemContainer> { self.systems.lock().get(id).cloned().ok_or_else(|| io::ErrorKind::NotFound.into()) }
 
     async fn order(&self, id: String, hostname: String, user_data: &str) -> Result<SystemContainer, Box<dyn Error + Send + Sync>> {

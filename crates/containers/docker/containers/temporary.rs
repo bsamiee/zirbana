@@ -17,11 +17,6 @@ use crate::client::{Docker, ProjectClient, hosts::SYSTEM_SOCKET};
 use crate::errors::{DockerError, NotReady};
 use crate::ownership::Project;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-#[expect(clippy::expect_used, reason = "The bundled TOML names each image by digest")]
-pub static IMAGES: LazyLock<Images> = LazyLock::new(|| toml::from_str(include_str!("images.toml")).expect("pinned helper images"));
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[serde_with::apply(PinnedImage => #[serde(with = "As::<DisplayFromStr>")])]
@@ -55,11 +50,9 @@ impl Container {
     }
 
     pub async fn in_network(client: &ProjectClient, network: String) -> Result<Self, DockerError> { Self::with_curl(client, HostConfig { network_mode: Some(network), ..HostConfig::default() }).await }
-
     pub async fn beside(client: &ProjectClient, container: &str) -> Result<Self, DockerError> { Self::in_network(client, format!("container:{container}")).await }
 
     pub fn id(&self) -> &str { &self.id }
-
     pub fn commands(&self) -> Commands<'_> { self.client.commands(&self.id) }
 
     pub async fn scoped<T>(self, work: impl AsyncFnOnce(&Self) -> Result<T, DockerError>) -> Result<T, DockerError> {
@@ -70,9 +63,12 @@ impl Container {
     pub async fn close(self) -> Result<(), DockerError> { self.client.unfenced().remove(self.id()).await }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
-// --- [ISOLATION]
+#[expect(clippy::expect_used, reason = "The bundled TOML names each image by digest")]
+pub static IMAGES: LazyLock<Images> = LazyLock::new(|| toml::from_str(include_str!("images.toml")).expect("pinned helper images"));
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ProjectClient {
     pub async fn isolated<T, E: From<DockerError>>(&self, spec: &ContainerSpec, work: impl AsyncFnOnce(&super::Container) -> Result<T, E>) -> Result<T, E> {
@@ -102,8 +98,6 @@ impl ProjectClient {
         }
     }
 }
-
-// --- [ENGINE_ACCESS]
 
 impl Docker {
     pub(crate) async fn start_with_engine<T, Answer: Future<Output = Result<T, DockerError>>>(

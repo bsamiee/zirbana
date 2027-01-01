@@ -36,6 +36,8 @@ pub enum Protocol {
     Http2,
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 impl Process {
     pub const fn protocol(&self) -> Protocol {
         match self.api {

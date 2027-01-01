@@ -16,11 +16,6 @@ use super::schema::{Contents, Installation, QueueDefinition, QueueStorage, Recei
 use super::{RETRY_INTERVAL, ask};
 use crate::errors::JobsError;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const FOLLOW_INTERVAL: Duration = Duration::from_millis(100);
-const UNLIMITED: &str = "SELECT set_config('statement_timeout', '0', true), set_config('transaction_timeout', '0', true), set_config('idle_in_transaction_session_timeout', '0', true)";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [STAGES]
@@ -35,25 +30,6 @@ pub enum Step {
     Withdraw(Uuid),
     Thaw(Uuid),
     Settled,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum Obstacle {
-    #[display("the source does not store it")]
-    NotStored,
-    #[display("the source stores it as another kind")]
-    OtherKind,
-    #[display("the target has records of its own under this name")]
-    Taken,
-    #[display("another move of it is unfinished")]
-    Unfinished,
-    #[display("its schedules would stop, as the target runs none")]
-    SchedulesOff,
-    #[display("its contents arrived at the target, and the move can only be finished")]
-    Arrived,
-    #[display("the source went back to a time before its contents were copied, and works beside the copy at the target")]
-    Rewound,
 }
 
 impl Step {
@@ -95,6 +71,25 @@ impl Step {
             (..) => Ok(Self::Settled),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Obstacle {
+    #[display("the source does not store it")]
+    NotStored,
+    #[display("the source stores it as another kind")]
+    OtherKind,
+    #[display("the target has records of its own under this name")]
+    Taken,
+    #[display("another move of it is unfinished")]
+    Unfinished,
+    #[display("its schedules would stop, as the target runs none")]
+    SchedulesOff,
+    #[display("its contents arrived at the target, and the move can only be finished")]
+    Arrived,
+    #[display("the source went back to a time before its contents were copied, and works beside the copy at the target")]
+    Rewound,
 }
 
 // --- [CONTENTS]
@@ -175,7 +170,7 @@ impl MoveError {
     }
 }
 
-// --- [DATABASES]
+// --- [EXECUTION]
 
 #[derive(Debug)]
 pub struct End<'connection> {
@@ -186,6 +181,7 @@ pub struct End<'connection> {
 
 impl End<'_> {
     async fn reach_standbys(&mut self, queue: &str, until: Instant) -> Result<(), MoveError> {
+        const FOLLOW_INTERVAL: Duration = Duration::from_millis(100);
         let committed: String = ask!(self.schema, &mut *self.connection, "pg_current_wal_flush_lsn()");
         loop {
             let behind: Vec<String> = ask!(self.schema, &mut *self.connection, "jobs.standbys_behind($1::pg_lsn)", &committed);
@@ -230,41 +226,6 @@ impl End<'_> {
         Ok(())
     }
 }
-
-impl Schema {
-    pub async fn preview_move(
-        &self,
-        executor: impl PgExecutor<'_>,
-        QueueDefinition { name, location: QueueStorage { retention, stream }, .. }: &QueueDefinition<QueueStorage>,
-    ) -> Result<Preview, JobsError> {
-        let max_bytes = stream.and_then(|stream| stream.max_bytes).map(|bytes| i64::try_from(bytes.get()).unwrap_or(i64::MAX));
-        Ok(ask!(self, executor, "json_build_object('holdings', jobs.holdings($1), 'losses', jobs.losses($1, $2, $3), 'leases', array(SELECT jobs.live_leases($1)))", name, retention.get(), max_bytes))
-    }
-
-    pub async fn follows_standbys(&self, executor: impl PgExecutor<'_>) -> Result<bool, JobsError> {
-        Ok(ask!(
-            self,
-            executor,
-            "pg_has_role('pg_read_all_stats', 'USAGE') OR pg_has_role('pg_read_all_stats', 'MEMBER WITH ADMIN OPTION') OR NOT EXISTS (
-                SELECT FROM pg_catalog.pg_stat_replication r
-                WHERE r.state IS NULL AND NOT EXISTS (SELECT FROM pg_catalog.pg_replication_slots s WHERE s.active_pid = r.pid AND s.slot_type = 'logical'))"
-        ))
-    }
-
-    async fn awaits_delivery(&self, executor: impl PgExecutor<'_>, queue: &str, destination: &str, begun: Timestamp) -> Result<bool, JobsError> {
-        Ok(ask!(
-            self,
-            executor,
-            "EXISTS (SELECT FROM jobs.queue q JOIN jobs.outbox o ON o.queue = q.name AND o.sent_at <= $3 AND o.acknowledged_at IS NULL AND o.conflicted_at IS NULL
-                     WHERE q.name = $1 AND q.destination = $2 AND q.stage = 'sending')",
-            queue,
-            destination,
-            jiff_sqlx::Timestamp::from(begun)
-        ))
-    }
-}
-
-// --- [MOVES]
 
 #[derive(Debug)]
 pub struct Move<'connection> {
@@ -335,8 +296,6 @@ impl<'connection> Move<'connection> {
         }
     }
 
-    // --- [STEPS]
-
     async fn reserve(&mut self, source: &Installation, target: &Installation) -> Result<(), JobsError> {
         let (QueueDefinition { name, location, .. }, End { schema, connection, .. }) = (self.definition, &mut self.target);
         let (Receiver { origin, former }, route) = (source.receiver(name), target.queues.get(name).map(|arriving| arriving.route));
@@ -359,6 +318,7 @@ impl<'connection> Move<'connection> {
     }
 
     async fn copy(&mut self, id: Uuid) -> Result<(), JobsError> {
+        const UNLIMITED: &str = "SELECT set_config('statement_timeout', '0', true), set_config('transaction_timeout', '0', true), set_config('idle_in_transaction_session_timeout', '0', true)";
         let (definition, End { schema: sending, connection: source, .. }, End { schema: receiving, connection: target, .. }) = (self.definition, &mut self.source, &mut self.target);
         let mut reading = source.begin().await?;
         sqlx::query(UNLIMITED).execute(&mut *reading).await?;
@@ -383,8 +343,6 @@ impl<'connection> Move<'connection> {
         Ok(())
     }
 }
-
-// --- [ARRIVALS]
 
 #[derive(Debug)]
 #[must_use = "the target gives no leases until `open`"]
@@ -423,10 +381,37 @@ impl Arrival<'_, '_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn left_behind(queue: &str, source: &Installation, target: &Installation) -> Option<Uuid> {
-    let (held, arriving) = (source.queues.get(queue)?, target.queues.get(queue)?);
-    let has_moved_on = !arriving.has_contents() && arriving.former.get(&source.origin) == Some(&held.route);
-    (matches!(held.stage, Stage::Frozen(_)) && has_moved_on).then_some(held.route)
+impl Schema {
+    pub async fn preview_move(
+        &self,
+        executor: impl PgExecutor<'_>,
+        QueueDefinition { name, location: QueueStorage { retention, stream }, .. }: &QueueDefinition<QueueStorage>,
+    ) -> Result<Preview, JobsError> {
+        let max_bytes = stream.and_then(|stream| stream.max_bytes).map(|bytes| i64::try_from(bytes.get()).unwrap_or(i64::MAX));
+        Ok(ask!(self, executor, "json_build_object('holdings', jobs.holdings($1), 'losses', jobs.losses($1, $2, $3), 'leases', array(SELECT jobs.live_leases($1)))", name, retention.get(), max_bytes))
+    }
+
+    pub async fn follows_standbys(&self, executor: impl PgExecutor<'_>) -> Result<bool, JobsError> {
+        Ok(ask!(
+            self,
+            executor,
+            "pg_has_role('pg_read_all_stats', 'USAGE') OR pg_has_role('pg_read_all_stats', 'MEMBER WITH ADMIN OPTION') OR NOT EXISTS (
+                SELECT FROM pg_catalog.pg_stat_replication r
+                WHERE r.state IS NULL AND NOT EXISTS (SELECT FROM pg_catalog.pg_replication_slots s WHERE s.active_pid = r.pid AND s.slot_type = 'logical'))"
+        ))
+    }
+
+    async fn awaits_delivery(&self, executor: impl PgExecutor<'_>, queue: &str, destination: &str, begun: Timestamp) -> Result<bool, JobsError> {
+        Ok(ask!(
+            self,
+            executor,
+            "EXISTS (SELECT FROM jobs.queue q JOIN jobs.outbox o ON o.queue = q.name AND o.sent_at <= $3 AND o.acknowledged_at IS NULL AND o.conflicted_at IS NULL
+                     WHERE q.name = $1 AND q.destination = $2 AND q.stage = 'sending')",
+            queue,
+            destination,
+            jiff_sqlx::Timestamp::from(begun)
+        ))
+    }
 }
 
 pub(super) fn holder<Place>(queue: &str, [(source, departing), (target, arriving)]: [(Place, &Installation); 2]) -> Option<Place> {
@@ -437,4 +422,10 @@ pub(super) fn holder<Place>(queue: &str, [(source, departing), (target, arriving
         (Some(Stage::Frozen(_)), _) => Some(source),
         (..) => None,
     }
+}
+
+fn left_behind(queue: &str, source: &Installation, target: &Installation) -> Option<Uuid> {
+    let (held, arriving) = (source.queues.get(queue)?, target.queues.get(queue)?);
+    let has_moved_on = !arriving.has_contents() && arriving.former.get(&source.origin) == Some(&held.route);
+    (matches!(held.stage, Stage::Frozen(_)) && has_moved_on).then_some(held.route)
 }

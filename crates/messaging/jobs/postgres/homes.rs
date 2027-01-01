@@ -38,8 +38,6 @@ pub struct Databases<'reading, Key> {
 }
 
 impl<'reading, Key: Ord + Display> Databases<'reading, Key> {
-    // --- [CONSTRUCTION]
-
     pub fn new(
         readings: impl IntoIterator<Item = (&'reading Key, Reading<'reading>)>,
         declared: impl IntoIterator<Item = (&'reading Key, impl IntoIterator<Item = &'reading QueueDefinition>)>,
@@ -54,9 +52,7 @@ impl<'reading, Key: Ord + Display> Databases<'reading, Key> {
     // --- [READINGS]
 
     fn installation(&self, key: &Key) -> Option<&'reading Installation> { self.readings.get(key)?.installation() }
-
     fn installations(&self) -> impl Iterator<Item = (&'reading Key, &'reading Installation)> { self.readings.iter().filter_map(|(&key, reading)| Some((key, reading.installation()?))) }
-
     fn queues(&self, key: &Key) -> impl Iterator<Item = &'reading StoredQueue> { self.installation(key).into_iter().flat_map(|installation| installation.queues.values()) }
 
     fn rows(&self, queue: &str) -> impl Iterator<Item = (&'reading Key, &'reading Installation, &'reading StoredQueue)> {
@@ -64,17 +60,9 @@ impl<'reading, Key: Ord + Display> Databases<'reading, Key> {
     }
 
     fn destination(&self, queue: &QueueDefinition) -> Option<&'reading Key> { self.names.get(queue.destination()?).copied() }
-
     fn is_partly_unread(&self) -> bool { self.readings.values().any(|reading| !reading.is_leaving && reading.installed.is_err()) }
 
-    // --- [HOMES]
-
-    fn homes(&self) -> impl Iterator<Item = (&'reading QueueDefinition, &'reading Key)> {
-        let declared = self.declared.iter().flat_map(|(&key, queues)| queues.iter().map(move |&queue| (queue, key)));
-        declared.filter(|(queue, _)| queue.storage().is_some())
-    }
-
-    fn home(&self, queue: &str) -> Option<&'reading Key> { self.homes().find(|(stored, _)| stored.name == queue).map(|(_, home)| home) }
+    // --- [TRANSFERS]
 
     pub fn transfers(&self) -> impl Iterator<Item = (&'reading QueueDefinition, &'reading Key, Transfer<'reading, Key>)> {
         self.homes().map(|(queue, home)| (queue, home, self.transfer(&queue.name, queue.is_stream(), home)))
@@ -89,6 +77,13 @@ impl<'reading, Key: Ord + Display> Databases<'reading, Key> {
             (None, unread) => self.placed(queue, is_stream, home, unread),
         }
     }
+
+    fn homes(&self) -> impl Iterator<Item = (&'reading QueueDefinition, &'reading Key)> {
+        let declared = self.declared.iter().flat_map(|(&key, queues)| queues.iter().map(move |&queue| (queue, key)));
+        declared.filter(|(queue, _)| queue.storage().is_some())
+    }
+
+    fn home(&self, queue: &str) -> Option<&'reading Key> { self.homes().find(|(stored, _)| stored.name == queue).map(|(_, home)| home) }
 
     fn unread(&self, queue: &str, home: &Key) -> Vec<&'reading Key> {
         let is_unlocated = self.rows(queue).any(|(_, _, stored)| match stored.stage {
@@ -165,17 +160,17 @@ impl<'reading, Key: Ord + Display> Databases<'reading, Key> {
         declared.chain(staying.map(|queue| queue.definition.clone())).collect()
     }
 
+    pub fn receives(&self, key: &Key) -> bool {
+        let stored = self.queues(key).filter(|queue| queue.is_stored()).map(|queue| queue.definition.name.as_str()).collect::<BTreeSet<_>>();
+        let is_sent = |queue: &StoredQueue| queue.is_publishing() && stored.contains(queue.definition.name.as_str()) && self.destination(&queue.definition) == Some(key);
+        self.homes().any(|(_, home)| home == key) || self.installations().flat_map(|(_, installation)| installation.queues.values()).any(is_sent) || !stored.is_empty() && self.is_partly_unread()
+    }
+
     fn addressed(&self, queue: &QueueDefinition) -> QueueDefinition {
         let QueueLocation::Remote { is_stream, .. } = queue.location else { return queue.clone() };
         let home = self.home(&queue.name);
         let receiver = home.and_then(|home| self.installation(home)).map(|installation| installation.receiver(&queue.name));
         QueueDefinition { location: QueueLocation::Remote { destination: home.map(ToString::to_string), receiver, is_stream }, ..queue.clone() }
-    }
-
-    pub fn receives(&self, key: &Key) -> bool {
-        let stored = self.queues(key).filter(|queue| queue.is_stored()).map(|queue| queue.definition.name.as_str()).collect::<BTreeSet<_>>();
-        let is_sent = |queue: &StoredQueue| queue.is_publishing() && stored.contains(queue.definition.name.as_str()) && self.destination(&queue.definition) == Some(key);
-        self.homes().any(|(_, home)| home == key) || self.installations().flat_map(|(_, installation)| installation.queues.values()).any(is_sent) || !stored.is_empty() && self.is_partly_unread()
     }
 
     // --- [RELAYS]
@@ -188,10 +183,6 @@ impl<'reading, Key: Ord + Display> Databases<'reading, Key> {
 
     pub fn sends(&self, key: &Key, to: &Key) -> bool { self.forwarded(key).any(|home| home == to) }
 
-    fn forwarded(&self, key: &Key) -> impl Iterator<Item = &'reading Key> {
-        self.declared.get(key).into_iter().flatten().filter(|queue| queue.storage().is_none()).filter_map(|queue| self.home(&queue.name))
-    }
-
     pub fn senders(&self, key: &Key) -> impl Iterator<Item = &'reading Key> {
         let known = self.readings.keys().chain(self.declared.keys()).copied().collect::<BTreeSet<_>>();
         known.into_iter().filter(move |sender| self.destinations(sender).contains(key))
@@ -200,6 +191,10 @@ impl<'reading, Key: Ord + Display> Databases<'reading, Key> {
     pub fn needs_relay(&self, key: &Key) -> bool {
         let is_kept = |queue: &StoredQueue| queue.holds(Contents::Work) || queue.holds(Contents::Expiring) || !queue.is_stored() && queue.holds(Contents::Records);
         self.declared.contains_key(key) || self.queues(key).any(is_kept)
+    }
+
+    fn forwarded(&self, key: &Key) -> impl Iterator<Item = &'reading Key> {
+        self.declared.get(key).into_iter().flatten().filter(|queue| queue.storage().is_none()).filter_map(|queue| self.home(&queue.name))
     }
 
     // --- [DEPARTURES]

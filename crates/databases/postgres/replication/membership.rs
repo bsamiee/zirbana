@@ -19,6 +19,14 @@ pub(crate) const AUTHORITY: &str = "/etc/postgresql.authority.pem";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Address {
+    pub host: Host<String>,
+    pub resolved: Option<SocketAddr> = None,
+    pub port: NonZero<u16>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Membership {
@@ -33,20 +41,10 @@ pub struct Membership {
     pub silence: Duration = SILENCE,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Address {
-    pub host: Host<String>,
-    pub resolved: Option<SocketAddr> = None,
-    pub port: NonZero<u16>,
-}
-
 impl Membership {
     pub fn connection<'member>(&'member self, address: &'member Address) -> Connection<'member> {
         Connection { host: &address.host, address: address.resolved, port: address.port, tls: &self.tls, user: &self.user, password: &self.password, .. }
     }
-
-    // --- [SETTINGS]
 
     pub fn settings(&self, mode: Mode) -> BTreeMap<String, String> {
         let silence = format!("{}ms", milliseconds(self.silence));
@@ -92,8 +90,6 @@ impl Membership {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn expose<S: Serializer>(secret: &SecretString, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(secret.expose_secret()) }
-
 impl Server<'_> {
     pub async fn release_wal(&self, member: &MemberName) -> Result<(), PostgresError> {
         self.with_cluster(ADMINISTRATOR, async |connection| {
@@ -103,3 +99,5 @@ impl Server<'_> {
         .await
     }
 }
+
+pub(crate) fn expose<S: Serializer>(secret: &SecretString, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(secret.expose_secret()) }

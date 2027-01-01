@@ -13,11 +13,11 @@ use zirbana_certificates::{Certificate, Domain, ExternalAccountKey, PrivateKey, 
 use zirbana_docker_tests::{Service, docker, image, unique_name};
 use zirbana_faults::cancel_after;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const WITHIN: Duration = Duration::from_secs(20);
 
-// --- [AUTHORITIES]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Authority {
     client: Client,
@@ -73,19 +73,12 @@ impl Authority {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 fn start(options: &[&str], command: &[&str]) -> io::Result<String> {
     let name = unique_name(env!("CARGO_PKG_NAME"))?;
     docker(&[&["run", "--detach", "--name", &name], options, command].concat(), "").map(|_| name)
 }
-
-// --- [ORDERS]
-
-fn names<Name: Ord + FromStr<Err: Error + 'static>>(names: &[&str]) -> Result<NEBTreeSet<Name>, Box<dyn Error>> {
-    let names = names.iter().map(|name| name.parse()).collect::<Result<BTreeSet<_>, _>>()?;
-    NEBTreeSet::try_from_set(names).ok_or_else(|| "no names".into())
-}
-
-fn request(domains: &[&str]) -> Result<Order, Box<dyn Error>> { Ok(Order { names: names(domains)?, .. }) }
 
 async fn obtain(account: &Account, key: &PrivateKey, orders: &mut NEVec<Order>, publish: impl AsyncFn(&Domain, &BTreeSet<String>) -> Result<(), Box<dyn Error>>) -> Result<Progress, Box<dyn Error>> {
     loop {
@@ -99,6 +92,15 @@ async fn obtain(account: &Account, key: &PrivateKey, orders: &mut NEVec<Order>, 
         }
     }
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn names<Name: Ord + FromStr<Err: Error + 'static>>(names: &[&str]) -> Result<NEBTreeSet<Name>, Box<dyn Error>> {
+    let names = names.iter().map(|name| name.parse()).collect::<Result<BTreeSet<_>, _>>()?;
+    NEBTreeSet::try_from_set(names).ok_or_else(|| "no names".into())
+}
+
+fn request(domains: &[&str]) -> Result<Order, Box<dyn Error>> { Ok(Order { names: names(domains)?, .. }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

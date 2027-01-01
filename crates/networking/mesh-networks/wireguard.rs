@@ -101,13 +101,6 @@ pub struct Settings {
     pub mtu: NonZero<u16> = NonZero::new(1280).unwrap(),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("`{range}` has no free address for `{member}`")]
-pub struct RangeFull {
-    pub range: Ipv4Net,
-    pub member: String,
-}
-
 impl Settings {
     pub fn assign<'name>(&self, members: impl IntoIterator<Item = &'name str>, reserved: &BTreeMap<String, NEBTreeSet<Ipv4Addr>>) -> Result<BTreeMap<String, NEBTreeSet<Ipv4Addr>>, RangeFull> {
         let holders = reserved.iter().flat_map(|(member, addresses)| addresses.iter().map(move |address| (*address, member.as_str()))).collect::<BTreeMap<_, _>>();
@@ -124,6 +117,13 @@ impl Settings {
         let assigned = numbered.into_iter().filter_map(|(member, addresses)| Some((member.to_owned(), NEBTreeSet::try_from_set(addresses)?)));
         Ok(reserved.iter().map(|(member, addresses)| (member.clone(), addresses.clone())).chain(assigned).collect())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{range}` has no free address for `{member}`")]
+pub struct RangeFull {
+    pub range: Ipv4Net,
+    pub member: String,
 }
 
 // --- [NETWORKS]
@@ -145,20 +145,14 @@ impl Network {
         Ok(Self { settings, interface, members, addresses, routing })
     }
 
-    // --- [PLANNING]
-
     pub const fn addresses(&self) -> &BTreeMap<String, NEBTreeSet<Ipv4Addr>> { &self.addresses }
-
     pub fn peers(&self, name: &str) -> BTreeMap<&str, Peer> { self.routing.peers(name) }
-
     pub fn relayed(&self) -> impl Iterator<Item = (&str, [&str; 2])> { self.routing.relayed() }
 
     pub fn callers(&self, name: &str) -> BTreeSet<&str> {
         let dialed = self.routing.dialed().collect::<BTreeSet<_>>();
         dialed.iter().filter(|&&(from, to)| to == name && !dialed.contains(&(to, from))).map(|&(from, _)| from).collect()
     }
-
-    // --- [CONNECTIONS]
 
     pub async fn connect(&self) -> BTreeMap<String, MeshError> {
         let (unheard, unjoined) = self.distribute(None, None).await;
@@ -177,6 +171,33 @@ impl Network {
         let (Ok(evidence) | Err(evidence)) = if first.unreached.is_empty() { Ok(first) } else { deadline.poll(settle, |last| last.unwrap_or(first)).await };
         evidence
     }
+
+    pub async fn change_key(&self, membership: &Membership) -> Result<KeyChange<'_>, MeshError> {
+        let device = self.device(self.machine(&membership.name)?);
+        let Registration { keys, .. } = device.registered().await?.ok_or_else(|| MeshError::detached(&membership.name, None, Detachment::Absent))?;
+        if PublicKey::try_from(membership) == Ok(*keys.first()) {
+            device.prepare_key().await?;
+        }
+        let (unheard, _) = self.distribute(None, None).await;
+        Ok(KeyChange { network: self, membership: membership.clone(), unheard })
+    }
+
+    fn device(&self, machine: &Machine) -> Device<'_> { Device::new(machine, &self.interface) }
+    fn ranges(&self) -> BTreeSet<IpNet> { self.settings.ranges.iter().copied().map(IpNet::from).collect() }
+
+    fn machine(&self, name: &str) -> Result<&Machine, MeshError> {
+        let member = self.members.get(name).ok_or_else(|| MeshError::Undeclared { host: name.to_owned() })?;
+        member.machine.as_ref().ok_or_else(|| MeshError::Unreachable { host: name.to_owned() })
+    }
+
+    fn configuration(&self, name: &str) -> Result<Vec<String>, MeshError> {
+        let Settings { ranges, port, mtu, .. } = &self.settings;
+        let addresses = self.addresses.get(name).filter(|_| self.members.contains_key(name)).ok_or_else(|| MeshError::Undeclared { host: name.to_owned() })?;
+        let assigned = addresses.iter().filter_map(|address| Some(format!("{address}/{}", ranges.iter().find(|range| range.contains(address))?.prefix_len())));
+        Ok([port.to_string(), mtu.to_string()].into_iter().chain(assigned).collect())
+    }
+
+    async fn registered(&self, name: &str) -> Result<Option<Registration>, MeshError> { Ok(self.device(self.machine(name)?).registered().await?) }
 
     async fn current_evidence(&self) -> Evidence<'_> {
         let joined = self.members.iter().filter_map(|(name, member)| Some((name.as_str(), member.key?, member.machine.as_ref()?)));
@@ -217,8 +238,6 @@ impl Network {
         failures.partition(|(name, _)| joined.contains_key(name.as_str()))
     }
 
-    async fn registered(&self, name: &str) -> Result<Option<Registration>, MeshError> { Ok(self.device(self.machine(name)?).registered().await?) }
-
     fn configure<'call>(&'call self, name: &'call str, joined: &'call BTreeMap<&str, NEVec<PublicKey>>) -> BoxFuture<'call, Result<(), MeshError>> {
         const KEEPALIVE_SECONDS: u16 = 25;
         let addresses = |member: &str| self.addresses.get(member).filter(|_| joined.contains_key(member)).into_iter().flatten().copied();
@@ -237,34 +256,6 @@ impl Network {
             device.start(self.configuration(name)?, [("peers", peers), ("relay.nft", device.relay(&relayed))]).await
         })
     }
-
-    pub async fn change_key(&self, membership: &Membership) -> Result<KeyChange<'_>, MeshError> {
-        let device = self.device(self.machine(&membership.name)?);
-        let Registration { keys, .. } = device.registered().await?.ok_or_else(|| MeshError::detached(&membership.name, None, Detachment::Absent))?;
-        if PublicKey::try_from(membership) == Ok(*keys.first()) {
-            device.prepare_key().await?;
-        }
-        let (unheard, _) = self.distribute(None, None).await;
-        Ok(KeyChange { network: self, membership: membership.clone(), unheard })
-    }
-
-    // --- [LOOKUPS]
-
-    fn machine(&self, name: &str) -> Result<&Machine, MeshError> {
-        let member = self.members.get(name).ok_or_else(|| MeshError::Undeclared { host: name.to_owned() })?;
-        member.machine.as_ref().ok_or_else(|| MeshError::Unreachable { host: name.to_owned() })
-    }
-
-    fn device(&self, machine: &Machine) -> Device<'_> { Device::new(machine, &self.interface) }
-
-    fn ranges(&self) -> BTreeSet<IpNet> { self.settings.ranges.iter().copied().map(IpNet::from).collect() }
-
-    fn configuration(&self, name: &str) -> Result<Vec<String>, MeshError> {
-        let Settings { ranges, port, mtu, .. } = &self.settings;
-        let addresses = self.addresses.get(name).filter(|_| self.members.contains_key(name)).ok_or_else(|| MeshError::Undeclared { host: name.to_owned() })?;
-        let assigned = addresses.iter().filter_map(|address| Some(format!("{address}/{}", ranges.iter().find(|range| range.contains(address))?.prefix_len())));
-        Ok([port.to_string(), mtu.to_string()].into_iter().chain(assigned).collect())
-    }
 }
 
 #[async_trait]
@@ -273,8 +264,6 @@ impl Driver for Network {
         let relays = self.routing.unconnected().map(|[one, other]| Prerequisite::Unconnected { one: one.to_owned(), other: other.to_owned() });
         Ok(relays.chain(self.routing.unidentified().map(|member| Prerequisite::Egress(member.to_owned()))).collect())
     }
-
-    fn isolation(&self, _: &Membership) -> Isolation { Isolation { interface: self.interface.clone(), addresses: self.ranges(), ranges: BTreeSet::new() } }
 
     async fn enroll(&self, machine: &Machine, Enrollment { request, name, within }: &Enrollment<'_>) -> Result<Membership, MeshError> {
         let (device, interface) = (self.device(machine), self.configuration(name)?);
@@ -311,9 +300,9 @@ impl Driver for Network {
         }
         Ok(Departure { unheard, ..Departure::default() })
     }
-}
 
-// --- [KEY_CHANGES]
+    fn isolation(&self, _: &Membership) -> Isolation { Isolation { interface: self.interface.clone(), addresses: self.ranges(), ranges: BTreeSet::new() } }
+}
 
 #[derive(Debug)]
 #[must_use = "the former key stays in use until `complete`"]
@@ -335,10 +324,6 @@ impl KeyChange<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn identity(key: PublicKey) -> Identity { Identity { id: key.to_string(), immutable: key.to_string() } }
-
-fn by_name(members: impl IntoIterator<Item = Member>) -> BTreeMap<String, Member> { members.into_iter().map(|member| (member.host.id.clone(), member)).collect() }
-
 pub fn admissions(members: impl IntoIterator<Item = Member>, port: NonZero<u16>) -> BTreeMap<String, BTreeSet<IngressRule>> {
     let members = by_name(members);
     let routing = Routing::new(&members);
@@ -354,6 +339,9 @@ pub fn free_range(network: Uuid, occupied: &BTreeSet<IpNet>) -> Option<Ipv4Net> 
     let is_free = |range: &Ipv4Net| !occupied.iter().any(|other| overlap(other, &IpNet::from(*range)));
     ranges.skip(first).chain(ranges.take(first)).find(is_free)
 }
+
+fn identity(key: PublicKey) -> Identity { Identity { id: key.to_string(), immutable: key.to_string() } }
+fn by_name(members: impl IntoIterator<Item = Member>) -> BTreeMap<String, Member> { members.into_iter().map(|member| (member.host.id.clone(), member)).collect() }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

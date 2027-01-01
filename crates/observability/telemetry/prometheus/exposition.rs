@@ -18,30 +18,30 @@ pub enum Exposition {
     Text,
 }
 
-pub(super) const OFFERS: [(Exposition, &str); 5] = [
-    (Exposition::Protobuf, "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"),
-    (Exposition::OpenMetrics, "application/openmetrics-text;version=1.0.0"),
-    (Exposition::OpenMetrics, "application/openmetrics-text;version=0.0.1"),
-    (Exposition::Text, "text/plain;version=1.0.0"),
-    (Exposition::Text, "text/plain;version=0.0.4"),
-];
-
 impl Exposition {
+    pub(super) const OFFERS: [(Self, &str); 5] = [
+        (Self::Protobuf, "application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited"),
+        (Self::OpenMetrics, "application/openmetrics-text;version=1.0.0"),
+        (Self::OpenMetrics, "application/openmetrics-text;version=0.0.1"),
+        (Self::Text, "text/plain;version=1.0.0"),
+        (Self::Text, "text/plain;version=0.0.4"),
+    ];
+
     // --- [NEGOTIATION]
+
+    pub fn announced(content_type: &HeaderValue) -> Option<Self> {
+        let stated = content_type.to_str().ok()?.split(';').next()?.trim();
+        let is_stated = |media: &str| media.split(';').next().is_some_and(|media| media.eq_ignore_ascii_case(stated));
+        Self::OFFERS.iter().find(|(_, media)| is_stated(media)).map(|(exposition, _)| *exposition)
+    }
+
+    pub fn guessed(exposition: &[u8]) -> Self { if exposition.trim_ascii_end().ends_with(b"# EOF") { Self::OpenMetrics } else { Self::Text } }
 
     pub(super) fn accept(offers: &[(Self, &str)]) -> String {
         let offers = offers.iter().zip((2..offers.len() + 2).rev());
         let offers = offers.format_with(",", |((_, media), weight), out| out(&format_args!("{media};escaping=allow-utf-8;q=0.{weight},{media};q=0.{weight}")));
         format!("{offers},*/*;q=0.1")
     }
-
-    pub fn announced(content_type: &HeaderValue) -> Option<Self> {
-        let stated = content_type.to_str().ok()?.split(';').next()?.trim();
-        let is_stated = |media: &str| media.split(';').next().is_some_and(|media| media.eq_ignore_ascii_case(stated));
-        OFFERS.iter().find(|(_, media)| is_stated(media)).map(|(exposition, _)| *exposition)
-    }
-
-    pub fn guessed(exposition: &[u8]) -> Self { if exposition.trim_ascii_end().ends_with(b"# EOF") { Self::OpenMetrics } else { Self::Text } }
 
     // --- [DECODING]
 

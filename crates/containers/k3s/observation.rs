@@ -45,6 +45,19 @@ pub enum Installation {
     K3s(Box<Host>),
 }
 
+impl Installation {
+    async fn read(machine: &Machine) -> Result<Self, K3sError> {
+        const SYSTEM: [&str; 3] = ["/etc/machine-id", "/proc/sys/kernel/random/boot_id", "/sys/class/dmi/id/product_uuid"];
+        let machine = machine.current().await?.root();
+        if let Some(host) = Host::observe(&machine).await? {
+            return Ok(Self::K3s(host.into()));
+        }
+        let files = machine.contents::<Vec<u8>>(SYSTEM).await?;
+        let [machine_id, boot_id, system_uuid] = SYSTEM.map(|path| files.get(Path::new(path)).map_or_default(|id| String::from_utf8_lossy(id.trim_ascii()).into_owned()));
+        Ok(Self::None(NodeSystemInfo { machine_id, boot_id, system_uuid, ..NodeSystemInfo::default() }.into()))
+    }
+}
+
 // --- [ETCD]
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -60,12 +73,6 @@ pub struct EtcdMember {
 
 impl EtcdMember {
     pub fn node(&self) -> NodeName { NodeName::of_member(&self.name).unwrap_or_else(|| self.address.to_string().as_str().into()) }
-}
-
-fn peer_address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<IpAddr, D::Error> {
-    let peers = Vec::<String>::deserialize(deserializer)?;
-    let peer = peers.iter().find_map(|peer| peer.strip_prefix("https://")?.parse::<SocketAddr>().ok());
-    peer.map(|peer| peer.ip()).ok_or_else(|| de::Error::custom("a member of etcd states no IP address for its peers"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,14 +105,19 @@ pub struct Registration {
 
 impl Registration {
     pub(crate) fn is_ready(&self) -> bool { self.node.readiness == Readiness::Ready }
-
     pub(crate) fn is_vacant(&self) -> bool { self.occupants.as_ref().is_some_and(Vec::is_empty) }
-
     pub(crate) fn is_drained(&self) -> bool { !self.node.is_schedulable && self.is_vacant() }
-
     pub(crate) fn is_withdrawn(&self) -> bool { self.node.is_out_of_service || self.cordon == Some(Cordon::Convergence) }
-
     pub(crate) fn release(&self) -> Result<Option<Version>, InvalidVersion> { Some(&self.node.system.kubelet_version).filter(|version| !version.is_empty()).map(|version| version.parse()).transpose() }
+
+    async fn read(cluster: &Cluster, node: Node, volumes: BTreeSet<String>) -> Result<(NodeName, Self), K3sError> {
+        let (cordon, node) = (Cordon::of(&node), nodes::Node::from(node));
+        let occupants = match node.readiness {
+            Readiness::Ready if node.is_schedulable && !node.is_out_of_service => None,
+            Readiness::Ready | Readiness::NotReady { .. } | Readiness::Silent { .. } => Some(cluster.occupants(&node.name).await?),
+        };
+        Ok((NodeName::from(node.name.as_str()), Self { node, cordon, occupants, volumes }))
+    }
 }
 
 // --- [NODES]
@@ -133,8 +145,6 @@ pub struct Observation {
     pub nodes: BTreeMap<NodeName, Status>,
     pub control_plane: Result<BTreeMap<String, Timestamp>, Option<String>>,
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Observation {
     pub(crate) async fn read(machines: &BTreeMap<NodeName, Machine>, within: Duration) -> Result<Self, K3sError> {
@@ -191,28 +201,11 @@ impl Observation {
     }
 }
 
-impl Installation {
-    async fn read(machine: &Machine) -> Result<Self, K3sError> {
-        const SYSTEM: [&str; 3] = ["/etc/machine-id", "/proc/sys/kernel/random/boot_id", "/sys/class/dmi/id/product_uuid"];
-        let machine = machine.current().await?.root();
-        if let Some(host) = Host::observe(&machine).await? {
-            return Ok(Self::K3s(host.into()));
-        }
-        let files = machine.contents::<Vec<u8>>(SYSTEM).await?;
-        let [machine_id, boot_id, system_uuid] = SYSTEM.map(|path| files.get(Path::new(path)).map_or_default(|id| String::from_utf8_lossy(id.trim_ascii()).into_owned()));
-        Ok(Self::None(NodeSystemInfo { machine_id, boot_id, system_uuid, ..NodeSystemInfo::default() }.into()))
-    }
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Registration {
-    async fn read(cluster: &Cluster, node: Node, volumes: BTreeSet<String>) -> Result<(NodeName, Self), K3sError> {
-        let (cordon, node) = (Cordon::of(&node), nodes::Node::from(node));
-        let occupants = match node.readiness {
-            Readiness::Ready if node.is_schedulable && !node.is_out_of_service => None,
-            Readiness::Ready | Readiness::NotReady { .. } | Readiness::Silent { .. } => Some(cluster.occupants(&node.name).await?),
-        };
-        Ok((NodeName::from(node.name.as_str()), Self { node, cordon, occupants, volumes }))
-    }
+pub(crate) async fn list<K>(cluster: &Cluster) -> Result<Vec<K>, KubernetesError>
+where K: Resource<DynamicType = (), Scope = ClusterResourceScope> + Clone + Debug + DeserializeOwned {
+    Ok(Api::<K>::all(cluster.api().clone()).list(&ListParams::default()).await?.items)
 }
 
 async fn attached(cluster: &Cluster) -> Result<BTreeMap<String, BTreeSet<String>>, KubernetesError> {
@@ -230,7 +223,8 @@ async fn renewals(cluster: &Cluster) -> Result<BTreeMap<String, Timestamp>, Kube
     Ok(led.filter_map(|lease| Some((lease.name_any(), Timestamp::from_second(lease.spec?.renew_time?.0.as_second()).ok()?))).collect())
 }
 
-pub(crate) async fn list<K>(cluster: &Cluster) -> Result<Vec<K>, KubernetesError>
-where K: Resource<DynamicType = (), Scope = ClusterResourceScope> + Clone + Debug + DeserializeOwned {
-    Ok(Api::<K>::all(cluster.api().clone()).list(&ListParams::default()).await?.items)
+fn peer_address<'de, D: Deserializer<'de>>(deserializer: D) -> Result<IpAddr, D::Error> {
+    let peers = Vec::<String>::deserialize(deserializer)?;
+    let peer = peers.iter().find_map(|peer| peer.strip_prefix("https://")?.parse::<SocketAddr>().ok());
+    peer.map(|peer| peer.ip()).ok_or_else(|| de::Error::custom("a member of etcd states no IP address for its peers"))
 }

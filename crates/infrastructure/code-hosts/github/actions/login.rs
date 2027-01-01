@@ -1,17 +1,6 @@
 use super::toolchain::Action;
 use super::workflow::{Expression, Step};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const EXCHANGE: &str = r#"request=$(printf 'Authorization: Bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
-  curl -fsS --retry 3 -G -H @- ${AUDIENCE:+--data-urlencode "audience=$AUDIENCE"} "$ACTIONS_ID_TOKEN_REQUEST_URL" |
-  jq -ce '{($ENV.IDENTITY_FIELD): $ENV.IDENTITY, ($ENV.ASSERTION_FIELD): (.value // error("GitHub issued no identity token"))}')
-token=$(printf '%s' "$request" |
-  curl -fsS -H 'Content-Type: application/json' ${NAMESPACE:+-H "X-Vault-Namespace: $NAMESPACE"} --data-binary @- "${SERVER%/}/$ROUTE" |
-  jq -er 'getpath($ENV.TOKEN_PATH / ".")')
-printf '::add-mask::%s\n' "$token"
-printf '%s=%s\n' "$TOKEN_VARIABLE" "$token" >>"$GITHUB_ENV""#;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -83,6 +72,14 @@ struct Exchange {
 
 impl From<Exchange> for Step {
     fn from(Exchange { store, server, route, namespace, identity: (field, identity), assertion, audience, token, variable }: Exchange) -> Self {
+        const EXCHANGE: &str = r#"request=$(printf 'Authorization: Bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
+  curl -fsS --retry 3 -G -H @- ${AUDIENCE:+--data-urlencode "audience=$AUDIENCE"} "$ACTIONS_ID_TOKEN_REQUEST_URL" |
+  jq -ce '{($ENV.IDENTITY_FIELD): $ENV.IDENTITY, ($ENV.ASSERTION_FIELD): (.value // error("GitHub issued no identity token"))}')
+token=$(printf '%s' "$request" |
+  curl -fsS -H 'Content-Type: application/json' ${NAMESPACE:+-H "X-Vault-Namespace: $NAMESPACE"} --data-binary @- "${SERVER%/}/$ROUTE" |
+  jq -er 'getpath($ENV.TOKEN_PATH / ".")')
+printf '::add-mask::%s\n' "$token"
+printf '%s=%s\n' "$TOKEN_VARIABLE" "$token" >>"$GITHUB_ENV""#;
         let env = [
             ("SERVER", server),
             ("ROUTE", route),

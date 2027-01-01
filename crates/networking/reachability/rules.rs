@@ -17,8 +17,6 @@ pub const INTERNET: [IpNet; 2] = [IpNet::new_assert(IpAddr::V4(Ipv4Addr::UNSPECI
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [RULES]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[display("{protocol} from {source}")]
 pub struct IngressRule {
@@ -27,8 +25,17 @@ pub struct IngressRule {
 }
 
 impl IngressRule {
-    pub fn covers(&self, other: &Self) -> bool { self.protocol.covers(other.protocol) && self.source.contains(&other.source) }
+    pub fn read<'text>(name: &str, ports: impl IntoIterator<Item = &'text str>, sources: impl IntoIterator<Item = &'text str>) -> Option<BTreeSet<Self>> {
+        let protocols = Protocol::read(name, ports)?;
+        let sources = sources.into_iter().flat_map(|source| match source.trim() {
+            "*" => Either::Left(INTERNET.into_iter().map(Some)),
+            source => Either::Right(iter::once(range(source))),
+        });
+        let sources = sources.collect::<Option<Vec<_>>>()?;
+        Some(iproduct!(protocols, sources).map(|(protocol, source)| Self { protocol, source }).collect())
+    }
 
+    pub fn covers(&self, other: &Self) -> bool { self.protocol.covers(other.protocol) && self.source.contains(&other.source) }
     pub fn meets(&self, other: &Self) -> bool { self.protocol.meets(other.protocol) && overlap(&self.source, &other.source) }
 
     pub fn without(self, taken: &[Self]) -> impl Iterator<Item = Self> + use<> { taken.iter().fold(vec![self], |left, cut| left.into_iter().flat_map(|rule| rule.minus(cut)).collect()).into_iter() }
@@ -40,16 +47,6 @@ impl IngressRule {
             Ok(_) | Err(_) => self.protocol.without([cut.protocol]).into_iter().map(|protocol| Self { protocol, ..self }).collect(),
         }
     }
-
-    pub fn read<'text>(name: &str, ports: impl IntoIterator<Item = &'text str>, sources: impl IntoIterator<Item = &'text str>) -> Option<BTreeSet<Self>> {
-        let protocols = Protocol::read(name, ports)?;
-        let sources = sources.into_iter().flat_map(|source| match source.trim() {
-            "*" => Either::Left(INTERNET.into_iter().map(Some)),
-            source => Either::Right(iter::once(range(source))),
-        });
-        let sources = sources.collect::<Option<Vec<_>>>()?;
-        Some(iproduct!(protocols, sources).map(|(protocol, source)| Self { protocol, source }).collect())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -57,8 +54,6 @@ pub struct Source {
     pub range: IpNet,
     pub interface: Option<String>,
 }
-
-// --- [PROTOCOLS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
@@ -74,31 +69,6 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    pub fn covers(self, other: Self) -> bool { other.without([self]).is_empty() }
-
-    fn meets(self, other: Self) -> bool { self.without([other]) != self.parts() }
-
-    pub fn parts(self) -> Vec<Self> { if self == Self::Any { vec![Self::Tcp(Ports::ALL), Self::Udp(Ports::ALL), Self::Icmp] } else { vec![self] } }
-
-    pub fn without(self, taken: impl IntoIterator<Item = Self>) -> Vec<Self> {
-        let remainder = |part: Self, cut: Self| match (part, cut) {
-            (Self::Tcp(ports), Self::Tcp(taken)) => ports.without(taken).map(Self::Tcp).collect(),
-            (Self::Udp(ports), Self::Udp(taken)) => ports.without(taken).map(Self::Udp).collect(),
-            (Self::Icmp, Self::Icmp) | (_, Self::Any) => Vec::new(),
-            (part, Self::Tcp(_) | Self::Udp(_) | Self::Icmp) => vec![part],
-        };
-        taken.into_iter().fold(self.parts(), |left, cut| left.into_iter().flat_map(|part| remainder(part, cut)).collect())
-    }
-
-    pub const fn wire(self) -> (Option<&'static str>, Option<Ports>) {
-        match self {
-            Self::Tcp(ports) => (Some("tcp"), Some(ports)),
-            Self::Udp(ports) => (Some("udp"), Some(ports)),
-            Self::Icmp => (Some("icmp"), None),
-            Self::Any => (None, None),
-        }
-    }
-
     pub fn read<'text>(name: &str, ports: impl IntoIterator<Item = &'text str>) -> Option<Vec<Self>> {
         let ports = ports.into_iter().flat_map(|ports| ports.split(',')).map(|ports| ports.trim().parse::<Ports>().ok());
         ports.pad_using(1, |_| Some(Ports::ALL)).map(|ports| Self::named(name, ports?)).collect::<Option<Vec<_>>>().map(|protocols| protocols.concat())
@@ -114,9 +84,32 @@ impl Protocol {
             _ => None,
         }
     }
-}
 
-// --- [PORTS]
+    pub fn covers(self, other: Self) -> bool { other.without([self]).is_empty() }
+
+    pub fn parts(self) -> Vec<Self> { if self == Self::Any { vec![Self::Tcp(Ports::ALL), Self::Udp(Ports::ALL), Self::Icmp] } else { vec![self] } }
+
+    pub const fn wire(self) -> (Option<&'static str>, Option<Ports>) {
+        match self {
+            Self::Tcp(ports) => (Some("tcp"), Some(ports)),
+            Self::Udp(ports) => (Some("udp"), Some(ports)),
+            Self::Icmp => (Some("icmp"), None),
+            Self::Any => (None, None),
+        }
+    }
+
+    pub fn without(self, taken: impl IntoIterator<Item = Self>) -> Vec<Self> {
+        let remainder = |part: Self, cut: Self| match (part, cut) {
+            (Self::Tcp(ports), Self::Tcp(taken)) => ports.without(taken).map(Self::Tcp).collect(),
+            (Self::Udp(ports), Self::Udp(taken)) => ports.without(taken).map(Self::Udp).collect(),
+            (Self::Icmp, Self::Icmp) | (_, Self::Any) => Vec::new(),
+            (part, Self::Tcp(_) | Self::Udp(_) | Self::Icmp) => vec![part],
+        };
+        taken.into_iter().fold(self.parts(), |left, cut| left.into_iter().flat_map(|part| remainder(part, cut)).collect())
+    }
+
+    fn meets(self, other: Self) -> bool { self.without([other]) != self.parts() }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SerializeDisplay, DeserializeFromStr, JsonSchema)]
 #[schemars(with = "String")]
@@ -131,7 +124,6 @@ impl Ports {
     pub const fn new(first: u16, last: u16) -> Option<Self> { if first <= last { Some(Self { first, last }) } else { None } }
 
     pub const fn first(self) -> u16 { self.first }
-
     pub const fn last(self) -> u16 { self.last }
 
     fn without(self, taken: Self) -> impl Iterator<Item = Self> {

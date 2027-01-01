@@ -23,6 +23,15 @@ pub struct Replication {
     pub failovers: Vec<Failover> = Vec::new(),
 }
 
+impl Replication {
+    pub const fn new(writer: Id<{ Kind::Machine }>, Position { system, timeline, .. }: Position) -> Self { Self { writer, system, timeline, quorum: None, failovers: Vec::new() } }
+
+    pub fn promoted(self, writer: Id<{ Kind::Machine }>, Promotion { end, position, loss, .. }: &Promotion, evidence: Evidence, at: Timestamp) -> Self {
+        let failover = Failover { former: self.writer, divergence: *end, loss: *loss, evidence, at };
+        Self { writer, timeline: position.timeline, quorum: None, failovers: self.failovers.into_iter().chain([failover]).collect(), ..self }
+    }
+}
+
 #[stored(schemars::JsonSchema)]
 pub struct Failover {
     pub former: Id<{ Kind::Machine }>,
@@ -34,20 +43,9 @@ pub struct Failover {
     pub at: Timestamp,
 }
 
-zirbana::Rewrite! { Infrastructure: Loss, Position, Quorum }
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [WRITERS]
-
-impl Replication {
-    pub const fn new(writer: Id<{ Kind::Machine }>, Position { system, timeline, .. }: Position) -> Self { Self { writer, system, timeline, quorum: None, failovers: Vec::new() } }
-
-    pub fn promoted(self, writer: Id<{ Kind::Machine }>, Promotion { end, position, loss, .. }: &Promotion, evidence: Evidence, at: Timestamp) -> Self {
-        let failover = Failover { former: self.writer, divergence: *end, loss: *loss, evidence, at };
-        Self { writer, timeline: position.timeline, quorum: None, failovers: self.failovers.into_iter().chain([failover]).collect(), ..self }
-    }
-}
+zirbana::Rewrite! { Infrastructure: Loss, Position, Quorum }
 
 impl Snapshot {
     pub(crate) fn is_replicated(&self, instance: &Instance<Hosting>) -> bool {
@@ -57,9 +55,12 @@ impl Snapshot {
     pub(crate) fn is_written_on(&self, instance: &Instance<Hosting>, machine: &Id<{ Kind::Machine }>) -> bool { self.writer_of(instance) == Some(machine) }
 }
 
-// --- [CLAIMS]
-
 impl Claim {
+    pub(crate) async fn with_current_writers(&self) -> Result<Arc<Snapshot>, StateFailure> {
+        let state = self.state();
+        if state.services.is_replicated() { self.current().await } else { Ok(state) }
+    }
+
     pub(crate) async fn begin_replication(&self, instance: Address, writer: &Id<{ Kind::Machine }>, position: Position) -> Result<(), StateFailure> {
         let beginning = self.update(|state| {
             let known = state.writers.remove(&instance).filter(|known| known.system == position.system);
@@ -90,10 +91,5 @@ impl Claim {
         let left = state.writers.keys().filter(|instance| state.services.server(instance).is_none()).cloned().collect::<BTreeSet<_>>();
         let forgetting = self.beside(left.iter().map(Address::operation), async |claim| Ok(claim.update(|state| state.writers.retain(|instance, _| !left.contains(instance))).await?));
         forgetting.await
-    }
-
-    pub(crate) async fn with_current_writers(&self) -> Result<Arc<Snapshot>, StateFailure> {
-        let state = self.state();
-        if state.services.is_replicated() { self.current().await } else { Ok(state) }
     }
 }

@@ -43,17 +43,6 @@ struct Entry {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn contents() -> BTreeMap<PathBuf, Entry> {
-    let entry = |path: &str, kind, content: &str, owner, mode, modified| (PathBuf::from(path), Entry { kind, content: content.as_bytes().to_vec(), owner, mode, modified });
-    BTreeMap::from([
-        entry("", EntryType::Directory, "", [4242, 4243], 0o2750, 1_000_000_000),
-        entry("private", EntryType::Directory, "", [0, 0], 0o700, 1_000_000_001),
-        entry("private/key", EntryType::Regular, "secret", [4242, 0], 0o600, 1_100_000_000),
-        entry("page", EntryType::Regular, "page\n", [4242, 4243], 0o4640, 1_200_000_000),
-        entry("current", EntryType::Symlink, "page", [4242, 4243], 0o777, 1_300_000_000),
-    ])
-}
-
 fn packed(entries: &BTreeMap<PathBuf, Entry>) -> io::Result<Vec<u8>> {
     let mut archive = Builder::new(Vec::new());
     entries.iter().try_for_each(|(path, Entry { kind, content, owner: [user, group], mode, modified })| {
@@ -86,6 +75,19 @@ fn unpacked(archive: &[u8]) -> io::Result<BTreeMap<PathBuf, Entry>> {
         Ok((path, Entry { kind: header.entry_type(), content, owner: [header.uid()?, header.gid()?], mode: header.mode()?, modified: header.mtime()? }))
     });
     entries.collect()
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn contents() -> BTreeMap<PathBuf, Entry> {
+    let entry = |path: &str, kind, content: &str, owner, mode, modified| (PathBuf::from(path), Entry { kind, content: content.as_bytes().to_vec(), owner, mode, modified });
+    BTreeMap::from([
+        entry("", EntryType::Directory, "", [4242, 4243], 0o2750, 1_000_000_000),
+        entry("private", EntryType::Directory, "", [0, 0], 0o700, 1_000_000_001),
+        entry("private/key", EntryType::Regular, "secret", [4242, 0], 0o600, 1_100_000_000),
+        entry("page", EntryType::Regular, "page\n", [4242, 4243], 0o4640, 1_200_000_000),
+        entry("current", EntryType::Symlink, "page", [4242, 4243], 0o777, 1_300_000_000),
+    ])
 }
 
 fn sending(bytes: &[u8], end: impl Future<Output = io::Result<()>> + Send) -> impl AsyncRead + Send {

@@ -18,8 +18,6 @@ use crate::catalog::ServiceEngine;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [EVIDENCE]
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Evidence {
     pub machines: BTreeMap<Id<{ Kind::Machine }>, Limits>,
@@ -43,6 +41,23 @@ impl Evidence {
         evidence
     }
 
+    pub(crate) fn lists(&self, address: &Address) -> bool {
+        match address.segments() {
+            [Segment::Machine(machine)] => self.machines.get(machine).is_none_or(|limits| limits.availability.is_present()),
+            _ => self.workload(address).running.as_ref().is_some_and(|on| on.0.is_empty() || on.copies() > 0),
+        }
+    }
+
+    pub(super) fn workload(&self, address: &Address) -> &Workload { self.workloads.get(address).unwrap_or(const { &Workload { .. } }) }
+    pub(super) fn limits(&self, target: &ComputeTarget) -> Option<&Limits> { self.machines.get(target.try_as_machine_ref()?) }
+
+    pub(super) fn availability(&self, target: &ComputeTarget) -> Availability {
+        match target {
+            ComputeTarget::Machine(machine) => self.machines.get(machine).map_or_default(|limits| limits.availability),
+            ComputeTarget::Cluster(_) => Availability::Active,
+        }
+    }
+
     pub(super) fn assign(&mut self, assigned: BTreeMap<Address, Assignment>) {
         self.workloads.values_mut().for_each(|known| known.assigned = None);
         self.extend(assigned.into_iter().map(|(workload, on)| (workload, Workload { assigned: Some(on), .. })));
@@ -57,29 +72,11 @@ impl Evidence {
         self
     }
 
-    pub(super) fn workload(&self, address: &Address) -> &Workload { self.workloads.get(address).unwrap_or(const { &Workload { .. } }) }
-
-    pub(super) fn limits(&self, target: &ComputeTarget) -> Option<&Limits> { self.machines.get(target.try_as_machine_ref()?) }
-
-    pub(super) fn availability(&self, target: &ComputeTarget) -> Availability {
-        match target {
-            ComputeTarget::Machine(machine) => self.machines.get(machine).map_or_default(|limits| limits.availability),
-            ComputeTarget::Cluster(_) => Availability::Active,
-        }
-    }
-
     pub(super) fn joined(&self, is_usable: impl Fn(&Attachment) -> bool) -> BTreeSet<(Address, Address)> {
         let is_reached = |host: &&Host<Address>| host.id.root().try_as_machine_ref().and_then(|name| self.machines.get(name)).is_none_or(|limits| limits.availability.is_usable());
         let hosts = self.hosts.iter().filter(is_reached);
         let hosts = hosts.map(|host| Host { interfaces: host.interfaces.iter().filter(|interface| is_usable(&interface.attachment)).cloned().collect(), ..host.clone() });
         Topology::new(hosts).joined()
-    }
-
-    pub(crate) fn lists(&self, address: &Address) -> bool {
-        match address.segments() {
-            [Segment::Machine(machine)] => self.machines.get(machine).is_none_or(|limits| limits.availability.is_present()),
-            _ => self.workload(address).running.as_ref().is_some_and(|on| on.0.is_empty() || on.copies() > 0),
-        }
     }
 }
 
@@ -200,13 +197,11 @@ pub enum Availability {
 }
 
 impl Availability {
-    const fn is_present(self) -> bool { matches!(self, Self::Lost | Self::Unreachable | Self::Cordoned | Self::Retiring | Self::Active) }
-
     pub(super) const fn is_billed(self) -> bool { self.is_present() || matches!(self, Self::Ordered) }
-
     pub(super) const fn is_usable(self) -> bool { !matches!(self, Self::Absent | Self::Lost | Self::Unreachable) }
-
     pub(super) const fn is_in_service(self) -> bool { self.is_present() && self.is_usable() }
+
+    const fn is_present(self) -> bool { matches!(self, Self::Lost | Self::Unreachable | Self::Cordoned | Self::Retiring | Self::Active) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display)]
@@ -242,10 +237,6 @@ pub struct Compute {
 }
 
 impl Compute {
-    pub fn reserve(self, other: Self) -> Self {
-        Self { cpus: self.cpus.max(other.cpus), memory: self.memory.max(other.memory), gpus: self.gpus.max(other.gpus), disk_bytes: self.disk_bytes.max(other.disk_bytes) }
-    }
-
     pub fn total(parts: &(impl Iterator<Item = (Self, usize)> + Clone)) -> Self {
         let sum = |resource| parts.clone().map(|(compute, copies)| compute.amount(resource).saturating_mul(copies as u64)).fold(0, u64::saturating_add);
         Self {
@@ -254,6 +245,10 @@ impl Compute {
             gpus: NonZero::new(u16::try_from(sum(Resource::Gpu)).unwrap_or(u16::MAX)),
             disk_bytes: sum(Resource::Disk),
         }
+    }
+
+    pub fn reserve(self, other: Self) -> Self {
+        Self { cpus: self.cpus.max(other.cpus), memory: self.memory.max(other.memory), gpus: self.gpus.max(other.gpus), disk_bytes: self.disk_bytes.max(other.disk_bytes) }
     }
 
     pub(super) fn amount(self, resource: Resource) -> u64 {

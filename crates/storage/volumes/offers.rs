@@ -16,7 +16,10 @@ mod google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ORDERS]
+#[async_trait]
+pub trait Offers: Files {
+    async fn quote<'order>(&'order self, order: Order<'order>, at: Timestamp) -> Result<Quote<'order>, ProviderError>;
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum Order<'input> {
@@ -25,12 +28,7 @@ pub enum Order<'input> {
     Snapshot(&'input Observation<SharedFilesystem>),
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 #[cfg(any(feature = "aws", feature = "azure"))]
 fn holder(filesystem: &Observation<SharedFilesystem>) -> String { format!("of {}", filesystem.identity.id.rsplit('/').next().unwrap_or_default()) }
-
-// --- [OFFERS]
-
-#[async_trait]
-pub trait Offers: Files {
-    async fn quote<'order>(&'order self, order: Order<'order>, at: Timestamp) -> Result<Quote<'order>, ProviderError>;
-}

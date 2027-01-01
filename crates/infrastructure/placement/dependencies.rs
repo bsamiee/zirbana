@@ -21,7 +21,15 @@ use crate::services::{Delivery, Instance, MessageBinding, ResourceRequest};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [LINKS]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Effect {
+    Owns,
+    Brings,
+    Keeps,
+    Notifies,
+    Waits,
+    Connects,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema, zirbana::Rewrite)]
 #[serde(rename_all = "kebab-case")]
@@ -40,17 +48,10 @@ pub enum Relation {
     RunsOn,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Effect {
-    Owns,
-    Brings,
-    Keeps,
-    Notifies,
-    Waits,
-    Connects,
-}
-
 impl Relation {
+    pub(crate) fn has(self, effect: Effect) -> bool { self.effects().contains(&effect) }
+    pub(crate) const fn is_use(self) -> bool { matches!(self, Self::Uses | Self::Calls | Self::References) }
+
     const fn effects(self) -> &'static [Effect] {
         use Effect::{Brings, Connects, Keeps, Notifies, Owns, Waits};
 
@@ -66,10 +67,6 @@ impl Relation {
             Self::RunsOn => &[Brings, Keeps],
         }
     }
-
-    pub(crate) fn has(self, effect: Effect) -> bool { self.effects().contains(&effect) }
-
-    pub(crate) const fn is_use(self) -> bool { matches!(self, Self::Uses | Self::Calls | Self::References) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema, zirbana::Rewrite)]
@@ -142,8 +139,6 @@ impl<'link> LinkIndex<'link> {
     pub(crate) fn of(&self, address: &Address) -> impl Iterator<Item = &'link Link> { self.0.get(address).into_iter().flatten().copied() }
 }
 
-// --- [DEPENDENCIES]
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dependencies {
     pub(crate) roots: BTreeSet<Address>,
@@ -184,14 +179,10 @@ impl Dependencies {
     // --- [ADDRESSES]
 
     pub const fn links(&self) -> &BTreeSet<Link> { &self.links }
+    pub fn declared(&self) -> impl Iterator<Item = &Address> { self.links.iter().filter(|link| link.relation != Relation::RunsOn).flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
+    pub fn declares(&self, address: &Address) -> bool { self.declared().any(|declared| declared == address) }
 
     pub(crate) fn indexed(&self, end: fn(&Link) -> &Address) -> LinkIndex<'_> { LinkIndex(grouped(self.links.iter().map(|link| (end(link), [link])))) }
-
-    fn addresses(&self) -> impl Iterator<Item = &Address> { self.links.iter().flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
-
-    pub fn declared(&self) -> impl Iterator<Item = &Address> { self.links.iter().filter(|link| link.relation != Relation::RunsOn).flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
-
-    pub fn declares(&self, address: &Address) -> bool { self.declared().any(|declared| declared == address) }
 
     pub(crate) fn within(&self, includes: impl Fn(&Address) -> bool) -> Self {
         let joins = |link: &&Link| includes(&link.from) && includes(&link.to);
@@ -204,6 +195,8 @@ impl Dependencies {
         }
     }
 
+    fn addresses(&self) -> impl Iterator<Item = &Address> { self.links.iter().flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
+
     // --- [PRODUCERS]
 
     pub fn connections(&self) -> impl Iterator<Item = (&Address, &Address)> {
@@ -211,26 +204,12 @@ impl Dependencies {
         connected.filter(|link| matches!(link.from.kind(), Kind::App | Kind::Process | Kind::Container | Kind::Daemon)).map(|link| (&link.from, &link.to))
     }
 
-    pub(crate) fn runs(&self) -> BTreeMap<&Address, Vec<&Address>> { grouped(self.links.iter().filter(|link| link.relation == Relation::Runs).map(|link| (&link.from, [&link.to]))) }
-
-    pub(crate) fn consumers(&self) -> impl Iterator<Item = (&Address, &Address)> {
-        let runs = self.runs();
-        self.connections().flat_map(move |(program, resource)| runs.get(program).cloned().unwrap_or_else(|| vec![program]).into_iter().map(move |program| (program, resource)))
-    }
-
     pub fn calls(&self) -> impl Iterator<Item = (&Address, &Address)> {
         self.consumers().filter(|(caller, called)| called.kind() == Kind::Process && caller != called).map(|(caller, called)| (called, caller))
     }
 
     pub fn callers(&self, called: &Address) -> BTreeSet<&Address> { self.calls().filter(|(process, _)| *process == called).map(|(_, caller)| caller).collect() }
-
     pub fn called_by(&self, caller: &Address) -> BTreeSet<&Address> { self.calls().filter(|(_, program)| *program == caller).map(|(called, _)| called).collect() }
-
-    fn of_program(&self, program: &Address) -> impl Iterator<Item = &Link> {
-        let app = program.parent().filter(|_| program.kind() == Kind::Process);
-        let own = self.links.iter().filter(move |link| link.from == *program || Some(&link.from) == app.as_ref());
-        own.chain(self.commands.iter().filter(move |link| link.from == *program)).filter(move |link| link.to != *program)
-    }
 
     pub fn awaited(&self, program: &Address) -> impl Iterator<Item = &Address> {
         let is_call = |link: &Link| link.from.kind() == Kind::App && link.to.kind() == Kind::Process;
@@ -252,6 +231,19 @@ impl Dependencies {
 
     pub fn readers(&self) -> impl Iterator<Item = (&Address, &Address)> { self.readers.iter().map(|(owner, reader)| (owner, reader)) }
 
+    pub(crate) fn runs(&self) -> BTreeMap<&Address, Vec<&Address>> { grouped(self.links.iter().filter(|link| link.relation == Relation::Runs).map(|link| (&link.from, [&link.to]))) }
+
+    pub(crate) fn consumers(&self) -> impl Iterator<Item = (&Address, &Address)> {
+        let runs = self.runs();
+        self.connections().flat_map(move |(program, resource)| runs.get(program).cloned().unwrap_or_else(|| vec![program]).into_iter().map(move |program| (program, resource)))
+    }
+
+    fn of_program(&self, program: &Address) -> impl Iterator<Item = &Link> {
+        let app = program.parent().filter(|_| program.kind() == Kind::Process);
+        let own = self.links.iter().filter(move |link| link.from == *program || Some(&link.from) == app.as_ref());
+        own.chain(self.commands.iter().filter(move |link| link.from == *program)).filter(move |link| link.to != *program)
+    }
+
     // --- [EVIDENCE]
 
     pub(crate) fn present(&self, evidence: &Evidence) -> BTreeSet<&Address> {
@@ -264,12 +256,6 @@ impl Dependencies {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn readers<H>(instance: &Instance<H>) -> Vec<(Address, Address)> {
-    let (readers, owners): (Vec<_>, Vec<_>) = instance.shares.iter().partition(|share| share.is_read());
-    let owners = owners.into_iter().map(|share| (share.object(), &share.owner)).collect::<HashMap<_, _>>();
-    readers.into_iter().filter_map(|reader| Some(((*owners.get(reader.object())?).clone(), reader.owner.clone()))).collect()
-}
-
 pub(crate) fn reachable<Fact: Copy + Ord>(from: impl IntoIterator<Item = Fact>, next: impl Fn(&BTreeSet<Fact>, Fact) -> Vec<Fact>) -> BTreeSet<Fact> {
     let from = from.into_iter().collect::<BTreeSet<_>>();
     let steps = iter::successors(Some((from.clone(), from)), |(reached, latest)| {
@@ -277,4 +263,10 @@ pub(crate) fn reachable<Fact: Copy + Ord>(from: impl IntoIterator<Item = Fact>, 
         (!found.is_empty()).then(|| (reached | &found, found))
     });
     steps.last().map_or_default(|(reached, _)| reached)
+}
+
+fn readers<H>(instance: &Instance<H>) -> Vec<(Address, Address)> {
+    let (readers, owners): (Vec<_>, Vec<_>) = instance.shares.iter().partition(|share| share.is_read());
+    let owners = owners.into_iter().map(|share| (share.object(), &share.owner)).collect::<HashMap<_, _>>();
+    readers.into_iter().filter_map(|reader| Some(((*owners.get(reader.object())?).clone(), reader.owner.clone()))).collect()
 }

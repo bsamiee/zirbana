@@ -3,8 +3,6 @@ use zirbana_accounts::{Provider, Refusal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [PROPERTIES]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, strum::Display, strum::VariantArray)]
 #[serde(rename_all = "camelCase")]
 #[strum(serialize_all = "Train-Case")]
@@ -24,8 +22,6 @@ pub enum ObjectProperty {
     LegalHold,
     EventHold,
 }
-
-// --- [STORES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Versioning {
@@ -96,6 +92,5 @@ impl Capabilities {
     }
 
     pub(crate) fn require_versions(self) -> Result<(), Refusal> { self.keeps_versions().ok_or(Refusal::Unsupported("it keeps one version of each object")) }
-
     pub(crate) fn require_retention(self) -> Result<u16, Refusal> { self.longest_retention_days.ok_or(Refusal::Unsupported("it cannot lock an object version")) }
 }

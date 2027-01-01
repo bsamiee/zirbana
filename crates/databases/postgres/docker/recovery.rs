@@ -24,23 +24,7 @@ use crate::replication::Lsn;
 mod successor;
 mod volume;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const RECOVERY: [(&str, &str); 9] = [
-    ("archive_command", ""),
-    ("archive_mode", "on"),
-    ("hot_standby", "off"),
-    ("lc_messages", "C"),
-    ("log_destination", "stderr"),
-    ("log_line_prefix", "%e "),
-    ("log_min_messages", "fatal,startup:log"),
-    ("logging_collector", "off"),
-    ("recovery_target_action", "promote"),
-];
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [OUTCOMES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -70,8 +54,6 @@ struct Replay<'run> {
     postmaster: Postmaster<'run>,
     end: RecoveryEnd,
 }
-
-// --- [ISOLATED_SERVER]
 
 #[derive(Debug, Clone, Copy, derive_more::Deref)]
 pub struct IsolatedServer<'run> {
@@ -170,6 +152,13 @@ impl Restoration {
 // --- [REPLAY]
 
 impl Recovery {
+    pub fn holds_until(&self, end: &RecoveryEnd) -> Timestamp {
+        match self.target() {
+            Target::Instant { at, .. } => at,
+            Target::Newest | Target::Position(_) => end.committed.unwrap_or(self.backup().completed),
+        }
+    }
+
     async fn replay<'run>(&self, session: Session<'run>, archiving: &Archiving, directory: &str, source: &str, databases: &[&str]) -> Result<Replay<'run>, PostgresError> {
         const RELEASE: &str = r#"kill -KILL -- -1; rm -rf -- "$PGDATA" || rm -rf -- "$PGDATA""#;
         let reader = Program::configured(session, archiving, directory).await?.reader(archiving.processes.into());
@@ -219,13 +208,6 @@ impl Recovery {
         is_whole.ok_or_else(|| PostgresError::refused("archive", format_args!("ends at {position}, and led past {} when this recovery was chosen", self.reaches())))?;
         Ok((postmaster, RecoveryEnd { timeline, position, committed: committed.max(former), reached }))
     }
-
-    pub fn holds_until(&self, end: &RecoveryEnd) -> Timestamp {
-        match self.target() {
-            Target::Instant { at, .. } => at,
-            Target::Newest | Target::Position(_) => end.committed.unwrap_or(self.backup().completed),
-        }
-    }
 }
 
 impl<'run> Postmaster<'run> {
@@ -236,6 +218,12 @@ impl<'run> Postmaster<'run> {
 }
 
 impl<'run> Session<'run> {
+    pub(super) async fn recorded_limits(self) -> Result<Vec<String>, PostgresError> {
+        const LIMITS: &str = r#"LC_ALL=C pg_controldata "$PGDATA" | awk -F ' setting: +' '$1 ~ /^max_/ { sub(/xact/, "transaction", $1); print $1 "=" $2 }'"#;
+        let limits = self.run("sh", &["-ec", LIMITS], None).await?;
+        Ok(String::from_utf8_lossy(&limits).lines().map(str::to_owned).collect())
+    }
+
     async fn clone_data(self, source: &str, excluded: &[u32]) -> Result<u64, PostgresError> {
         const TABLESPACES: &str = r#"[ ! -d "$1/pg_tblspc" ] || find "$1/pg_tblspc" -mindepth 1 -maxdepth 1 -printf '%f\n'"#;
         const CLONE: &str = r#"
@@ -255,6 +243,17 @@ du --summarize --total --block-size=1 "$PGDATA" "$@" 2>/dev/null | tail --lines=
 
     async fn serve(self, directory: &str, settings: &BTreeMap<String, String>, recovery: &[(&str, String)]) -> Result<Postmaster<'run>, PostgresError> {
         const OUT_OF_MEMORY: &str = "53200";
+        const RECOVERY: [(&str, &str); 9] = [
+            ("archive_command", ""),
+            ("archive_mode", "on"),
+            ("hot_standby", "off"),
+            ("lc_messages", "C"),
+            ("log_destination", "stderr"),
+            ("log_line_prefix", "%e "),
+            ("log_min_messages", "fatal,startup:log"),
+            ("logging_collector", "off"),
+            ("recovery_target_action", "promote"),
+        ];
         let (command, files) = server(directory, settings, None, &[ISOLATION.as_slice(), &RECOVERY].concat());
         self.commands.client.upload(self.commands.container, &files).await?;
         self.run("sh", &["-ec", r#"rm -f "$PGDATA/postmaster.pid""#], None).await?;
@@ -271,12 +270,6 @@ du --summarize --total --block-size=1 "$PGDATA" "$@" 2>/dev/null | tail --lines=
             }
         }
     }
-
-    pub(super) async fn recorded_limits(self) -> Result<Vec<String>, PostgresError> {
-        const LIMITS: &str = r#"LC_ALL=C pg_controldata "$PGDATA" | awk -F ' setting: +' '$1 ~ /^max_/ { sub(/xact/, "transaction", $1); print $1 "=" $2 }'"#;
-        let limits = self.run("sh", &["-ec", LIMITS], None).await?;
-        Ok(String::from_utf8_lossy(&limits).lines().map(str::to_owned).collect())
-    }
 }
 
 fn server_log(ended: &PostgresError) -> Option<&str> {
@@ -286,7 +279,6 @@ fn server_log(ended: &PostgresError) -> Option<&str> {
 }
 
 fn sqlstate(ended: &PostgresError) -> Option<&str> { server_log(ended)?.lines().find_map(|line| line.split_once(" FATAL:  ")).map(|(code, _)| code) }
-
 fn last_transaction(ended: &PostgresError) -> Option<Timestamp> { server_log(ended)?.lines().rev().find_map(|line| line.split_once("last completed transaction was at log time ")?.1.parse().ok()) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

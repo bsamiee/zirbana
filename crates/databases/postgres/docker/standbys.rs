@@ -35,15 +35,7 @@ mod peers;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const SETTINGS: &str = "/etc/postgresql.member.conf";
-
 pub(super) const LIMITS: &str = "/etc/postgresql.limits.conf";
-
-const SAVE_POSITION: &str = "COPY (
-    SELECT jsonb_build_object('position', concat_ws('-', system_identifier, received_tli, latest_end_lsn), 'observed', latest_end_time)
-    FROM pg_stat_wal_receiver, pg_control_system() WHERE status = 'streaming' AND last_msg_send_time <> last_msg_receipt_time
-) TO PROGRAM 'read -r heard && echo \"$heard\" >last_position.next && mv last_position.next last_position.json || :'";
-
-const DISCONNECT: &str = "COPY (SELECT pid FROM pg_stat_wal_receiver) TO PROGRAM 'xargs --no-run-if-empty kill'";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,149 +46,6 @@ pub struct ReplicatedServer {
     pub name: String,
     pub data_directory: String,
     pub membership: Membership,
-}
-
-// --- [TURNS]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub enum Turn {
-    #[display("has no data")]
-    Empty,
-    #[display("lacks changes that the writer and the archive no longer have")]
-    Outdated,
-    #[display("has its data changed by another program")]
-    Busy,
-    #[display("recovers")]
-    Recovering {
-        mode: Mode,
-    },
-    #[display("starts{}", failure.as_ref().map_or_default(|failure| format!(" again, as it ended with {failure}")))]
-    Started {
-        failure: Option<String>,
-    },
-    #[display("follows the writer")]
-    Streaming,
-    #[display("catches up with the writer")]
-    CatchingUp,
-    Kept(Verdict),
-}
-
-impl Turn {
-    pub const fn is_settled(&self, expected: Mode) -> bool { matches!((self, expected), (Self::Kept(Verdict::Writing), Mode::Writing) | (Self::Streaming, Mode::Following)) }
-
-    pub const fn lacks_data(&self) -> bool { matches!(self, Self::Empty | Self::Outdated) }
-
-    const fn is_pending(&self) -> bool { matches!(self, Self::Busy | Self::Recovering { .. } | Self::Started { .. }) }
-}
-
-enum Condition {
-    Stopped(Option<String>),
-    Recovering(Mode),
-    Running(Box<Running>),
-}
-
-#[derive(Deserialize)]
-struct Running {
-    member: Member,
-    signal: Option<String>,
-    target_timeline: String,
-    revision: Option<String>,
-    sender: Option<String>,
-    wal_bytes: u64,
-    is_passing: bool,
-}
-
-impl Running {
-    fn data(&self) -> DataDirectory {
-        let Self { member, signal, .. } = self;
-        let mode = match (&member.role, signal) {
-            (Role::Writer { .. }, _) => Mode::Writing,
-            (Role::Standby(_), None) => Mode::Following,
-            (Role::Standby(_), signal) => Mode::of_signal(signal.as_deref()),
-        };
-        DataDirectory { position: Position { lsn: member.replayed(), ..member.position }, ancestors: member.ancestors.clone(), mode, is_running: true }
-    }
-
-    async fn lacks_limits(&self, session: Session<'_>) -> Result<bool, PostgresError> {
-        let Member { role: Role::Standby(Standby { is_paused: true, .. }), limits, .. } = &self.member else { return Ok(false) };
-        let recorded = session.recorded_limits().await?;
-        Ok(recorded.iter().filter_map(|recorded| recorded.split_once('=')).any(|(limit, needed)| needed.parse::<u64>().ok() > limits.get(limit).copied()))
-    }
-
-    fn upkeep(&self) -> String {
-        let passing = self.is_passing.then(|| {
-            format!(
-                "SELECT pg_try_advisory_lock(hashtextextended('promotion', 0)) AND (pg_stat_file('promote', true)).size IS NULL AND pg_sleep(1) IS NOT NULL
-        AND NOT coalesce((SELECT promote_triggered FROM pg_stat_recovery), false) AS is_over, pg_is_in_recovery() AS is_standby \\gset
-\\if :is_over
-\\if :is_standby
-{UNDO_PASSING};
-\\else
-{KEEP_PASSED};
-\\endif
-\\endif
-"
-            )
-        });
-        let unarchived = if let Role::Writer { slots, .. } = &self.member.role { slots.get(UNARCHIVED) } else { None };
-        let archiving = unarchived.map(|since| {
-            let again = archiving_again(since.unwrap_or(Lsn(0)));
-            format!("{again};\nSELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '{UNARCHIVED}';\n")
-        });
-        chain!(passing, archiving).collect()
-    }
-}
-
-// --- [REJOINING]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Origin {
-    Archive,
-    Member,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Divergence {
-    pub ahead: MemberName,
-    pub fork: Option<Position>,
-    pub end: Position,
-    pub commits: Vec<Commit>,
-}
-
-#[derive(Debug)]
-pub enum Joined<T> {
-    Following,
-    Copied(Origin),
-    Rewound(T),
-    Replaced { inspected: T, origin: Origin, reason: PostgresError },
-}
-
-// --- [PROMOTION]
-
-#[derive(Debug)]
-pub struct Promoted {
-    pub promotion: Promotion,
-    pub logins: Result<BTreeSet<String>, PostgresError>,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Instance<'_> {
-    pub async fn promote(&self, election: &Election, fence: &impl Fence, valid: &ValidLogins<'_>, within: Duration) -> Result<Promoted, PostgresError> {
-        let restoring = async |_: &Promotion| {
-            Ok::<_, PostgresError>(match self.restore_logins(valid).await {
-                Err(_) => self.restore_logins(valid).await,
-                restored => restored,
-            })
-        };
-        let promoting = with_either_login(valid.administrator, valid.former_administrator, async |login| {
-            self.administered_by(login).with_cluster(ADMINISTRATOR, async |connection| Ok(election.clone().promote(fence, connection, within, &restoring).await)).await
-        });
-        promoting.await.flatten().map(|(promotion, logins)| Promoted { promotion, logins })
-    }
 }
 
 impl ReplicatedServer {
@@ -312,6 +161,7 @@ impl ReplicatedServer {
         writer: &MemberName,
         answers: &BTreeMap<MemberName, Result<Member, PostgresError>>,
     ) -> Result<Option<(Turn, String)>, PostgresError> {
+        const DISCONNECT: &str = "COPY (SELECT pid FROM pg_stat_wal_receiver) TO PROGRAM 'xargs --no-run-if-empty kill'";
         let Role::Standby(Standby { receiver, replayed, .. }) = &member.role else { return Ok(None) };
         let Some(Ok(Member { role: Role::Writer { slots, archived, oldest }, position, ancestors, .. })) = answers.get(writer) else { return Ok(None) };
         if *receiver == Some(WalReceiverStatus::Streaming) {
@@ -456,8 +306,143 @@ exit 1
     }
 
     fn busy(&self) -> PostgresError { self.refused(format_args!("is being changed by another program. Repeat this once that one has ended")) }
-
     fn refused(&self, reason: fmt::Arguments<'_>) -> PostgresError { PostgresError::refused(format_args!("member `{}`", self.membership.name), reason) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Turn {
+    #[display("has no data")]
+    Empty,
+    #[display("lacks changes that the writer and the archive no longer have")]
+    Outdated,
+    #[display("has its data changed by another program")]
+    Busy,
+    #[display("recovers")]
+    Recovering {
+        mode: Mode,
+    },
+    #[display("starts{}", failure.as_ref().map_or_default(|failure| format!(" again, as it ended with {failure}")))]
+    Started {
+        failure: Option<String>,
+    },
+    #[display("follows the writer")]
+    Streaming,
+    #[display("catches up with the writer")]
+    CatchingUp,
+    Kept(Verdict),
+}
+
+impl Turn {
+    pub const fn is_settled(&self, expected: Mode) -> bool { matches!((self, expected), (Self::Kept(Verdict::Writing), Mode::Writing) | (Self::Streaming, Mode::Following)) }
+    pub const fn lacks_data(&self) -> bool { matches!(self, Self::Empty | Self::Outdated) }
+
+    const fn is_pending(&self) -> bool { matches!(self, Self::Busy | Self::Recovering { .. } | Self::Started { .. }) }
+}
+
+enum Condition {
+    Stopped(Option<String>),
+    Recovering(Mode),
+    Running(Box<Running>),
+}
+
+#[derive(Deserialize)]
+struct Running {
+    member: Member,
+    signal: Option<String>,
+    target_timeline: String,
+    revision: Option<String>,
+    sender: Option<String>,
+    wal_bytes: u64,
+    is_passing: bool,
+}
+
+impl Running {
+    fn data(&self) -> DataDirectory {
+        let Self { member, signal, .. } = self;
+        let mode = match (&member.role, signal) {
+            (Role::Writer { .. }, _) => Mode::Writing,
+            (Role::Standby(_), None) => Mode::Following,
+            (Role::Standby(_), signal) => Mode::of_signal(signal.as_deref()),
+        };
+        DataDirectory { position: Position { lsn: member.replayed(), ..member.position }, ancestors: member.ancestors.clone(), mode, is_running: true }
+    }
+
+    async fn lacks_limits(&self, session: Session<'_>) -> Result<bool, PostgresError> {
+        let Member { role: Role::Standby(Standby { is_paused: true, .. }), limits, .. } = &self.member else { return Ok(false) };
+        let recorded = session.recorded_limits().await?;
+        Ok(recorded.iter().filter_map(|recorded| recorded.split_once('=')).any(|(limit, needed)| needed.parse::<u64>().ok() > limits.get(limit).copied()))
+    }
+
+    fn upkeep(&self) -> String {
+        let passing = self.is_passing.then(|| {
+            format!(
+                "SELECT pg_try_advisory_lock(hashtextextended('promotion', 0)) AND (pg_stat_file('promote', true)).size IS NULL AND pg_sleep(1) IS NOT NULL
+        AND NOT coalesce((SELECT promote_triggered FROM pg_stat_recovery), false) AS is_over, pg_is_in_recovery() AS is_standby \\gset
+\\if :is_over
+\\if :is_standby
+{UNDO_PASSING};
+\\else
+{KEEP_PASSED};
+\\endif
+\\endif
+"
+            )
+        });
+        let unarchived = if let Role::Writer { slots, .. } = &self.member.role { slots.get(UNARCHIVED) } else { None };
+        let archiving = unarchived.map(|since| {
+            let again = archiving_again(since.unwrap_or(Lsn(0)));
+            format!("{again};\nSELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '{UNARCHIVED}';\n")
+        });
+        chain!(passing, archiving).collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Origin {
+    Archive,
+    Member,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Divergence {
+    pub ahead: MemberName,
+    pub fork: Option<Position>,
+    pub end: Position,
+    pub commits: Vec<Commit>,
+}
+
+#[derive(Debug)]
+pub enum Joined<T> {
+    Following,
+    Copied(Origin),
+    Rewound(T),
+    Replaced { inspected: T, origin: Origin, reason: PostgresError },
+}
+
+#[derive(Debug)]
+pub struct Promoted {
+    pub promotion: Promotion,
+    pub logins: Result<BTreeSet<String>, PostgresError>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Instance<'_> {
+    pub async fn promote(&self, election: &Election, fence: &impl Fence, valid: &ValidLogins<'_>, within: Duration) -> Result<Promoted, PostgresError> {
+        let restoring = async |_: &Promotion| {
+            Ok::<_, PostgresError>(match self.restore_logins(valid).await {
+                Err(_) => self.restore_logins(valid).await,
+                restored => restored,
+            })
+        };
+        let promoting = with_either_login(valid.administrator, valid.former_administrator, async |login| {
+            self.administered_by(login).with_cluster(ADMINISTRATOR, async |connection| Ok(election.clone().promote(fence, connection, within, &restoring).await)).await
+        });
+        promoting.await.flatten().map(|(promotion, logins)| Promoted { promotion, logins })
+    }
 }
 
 async fn failure(docker: &ProjectClient, container: &containers::Container) -> Result<Option<String>, PostgresError> {
@@ -468,6 +453,10 @@ async fn failure(docker: &ProjectClient, container: &containers::Container) -> R
 }
 
 fn attending(answers: &BTreeMap<MemberName, Result<Member, PostgresError>>, archived: Option<Lsn>) -> String {
+    const SAVE_POSITION: &str = "COPY (
+    SELECT jsonb_build_object('position', concat_ws('-', system_identifier, received_tli, latest_end_lsn), 'observed', latest_end_time)
+    FROM pg_stat_wal_receiver, pg_control_system() WHERE status = 'streaming' AND last_msg_send_time <> last_msg_receipt_time
+) TO PROGRAM 'read -r heard && echo \"$heard\" >last_position.next && mv last_position.next last_position.json || :'";
     let members = answers.iter().filter_map(|(name, answer)| Some((name.to_string(), answer.as_ref().ok()?.position.lsn)));
     let slots = chain!(members, archived.map(|lsn| (UNARCHIVED.to_owned(), lsn))).map(|(name, lsn)| format!("({}, '{lsn}'::pg_lsn)", literal(&name))).join(", ");
     format!(

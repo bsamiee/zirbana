@@ -31,12 +31,6 @@ use crate::state::Snapshot;
 use crate::state::controllers::{Duty, Failure, Session, UnmetDemand, has_enrollment, observe_enrollment};
 use crate::{DeploymentError, FailureClass};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const METRIC: &str = "monitoring.success";
-const WORKER: &str = "monitoring.worker";
-const LEADER: &str = "leader.json";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Default, Serialize, Deserialize)]
@@ -50,13 +44,15 @@ pub(super) struct Leader {
 }
 
 impl Leader {
+    const FILE: &str = "leader.json";
+
     pub(super) async fn read(beside: &Path) -> Result<Self, DeploymentError> {
-        let recorded = existing(fs_err::tokio::read(beside.with_file_name(LEADER)).await)?;
+        let recorded = existing(fs_err::tokio::read(beside.with_file_name(Self::FILE)).await)?;
         Ok(recorded.map(|recorded| zirbana::decoding::read(&recorded)).transpose()?.unwrap_or_default())
     }
 
     pub(super) async fn revise(beside: &Path, next: impl FnOnce(Self) -> Self + Send + 'static) -> Result<(), DeploymentError> {
-        let path = beside.with_file_name(LEADER);
+        let path = beside.with_file_name(Self::FILE);
         let revising = tokio::task::spawn_blocking(move || {
             let _lock = LockFile::new(path.with_added_extension("lock")).lock(Access::Exclusive)?;
             let recorded = existing(fs_err::read(&path))?.and_then(|recorded| zirbana::decoding::read(&recorded).ok());
@@ -108,12 +104,42 @@ impl ControllerHealth {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) async fn moved(context: &Context<'_>, main: &zirbana_state::Partition, preview: bool) -> Result<(), DeploymentError> {
+    if !has_enrollment(main).await? {
+        return Ok(());
+    }
+    let holder = context.host.claimant("refresh controller heartbeat after moving state");
+    let scope = zirbana_state::Scope::default().reading([crate::state::environment_address()]);
+    let refreshing = main.claim::<Address, Snapshot>(scope, &holder).during(async |claim| {
+        let mut state = Snapshot::from(claim.found());
+        state.declared.iter_mut().for_each(|named| named.preview = preview);
+        let Some(operator) = state.declared.as_deref().map(|named| context.recorded(named)) else { return Ok(()) };
+        observe_enrollment(main, &holder, async |session, reader| {
+            let current = async || {
+                claim.require_current().await?;
+                reader.require_current().await
+            };
+            context.run.bounded(async || DeploymentError::all(operator.monitors(&state).tell_leadership(session, current).await)).await
+        })
+        .await
+    });
+    refreshing.await
+}
+
+pub(super) fn leader(enrollment: Uuid) -> String { format!("controller:{enrollment}") }
+pub(super) fn unreachable(source: reqwest::Error) -> DeploymentError { DeploymentError::reported(FailureClass::Unavailable, source.without_url()).during("contact the monitoring heartbeat receiver") }
+
 impl Evaluator<'_> {
+    const METRIC: &str = "monitoring.success";
+    const WORKER: &str = "monitoring.worker";
+
     pub(super) fn reporting(&self) -> ServiceIdentity { ServiceIdentity { name: Some(HostDuty::Monitor.to_string()), ..self.settings.origin() } }
 
     pub(super) async fn report(&self, worker: impl Display, through: Timestamp, succeeded: bool) -> Result<(), DeploymentError> {
-        let reading = (METRIC, "1", Instrument::Gauge, Some(number(succeeded.into())));
-        let points = Observation { time: through, start: None }.points([KeyValue::new(WORKER, worker.to_string())], [reading]);
+        let reading = (Self::METRIC, "1", Instrument::Gauge, Some(number(succeeded.into())));
+        let points = Observation { time: through, start: None }.points([KeyValue::new(Self::WORKER, worker.to_string())], [reading]);
         self.publish(&resource_metrics(self.reporting().attributes(), metrics(points)).into(), through).await
     }
 
@@ -142,44 +168,16 @@ impl Evaluator<'_> {
             origin: self.reporting(),
             since: required.iter().map(|(_, oldest, _)| *oldest).min(),
             until: Some(through),
-            ..Query::from(SeriesFilter { metric: Some(METRIC.to_owned()), ..SeriesFilter::default() })
+            ..Query::from(SeriesFilter { metric: Some(Self::METRIC.to_owned()), ..SeriesFilter::default() })
         };
         let (page, standings) = tokio::join!(self.observations.read(&query, through), self.standings(through));
         let (page, standings) = both(page.map_err(DeploymentError::from), standings)?;
         let excused = standings.iter().filter_map(|standing| standing.excused(&self.alerting.defaults)).collect::<BTreeSet<_>>();
-        let latest = page.records.iter().filter_map(|series| Some((series.attributes.get(WORKER)?.as_str()?, series.samples.last()?))).sorted_by_key(|(_, sample)| sample.at);
+        let latest = page.records.iter().filter_map(|series| Some((series.attributes.get(Self::WORKER)?.as_str()?, series.samples.last()?))).sorted_by_key(|(_, sample)| sample.at);
         let latest = latest.collect::<BTreeMap<_, _>>();
         Ok(required.iter().all(|(worker, oldest, performers)| {
             let is_met = latest.get(worker.as_str()).is_some_and(|sample| sample.value == Some(1.0) && sample.at >= *oldest);
             is_met || performers.iter().all(|machine| excused.contains(machine))
         }))
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) fn leader(enrollment: Uuid) -> String { format!("controller:{enrollment}") }
-
-pub(super) fn unreachable(source: reqwest::Error) -> DeploymentError { DeploymentError::reported(FailureClass::Unavailable, source.without_url()).during("contact the monitoring heartbeat receiver") }
-
-pub(crate) async fn moved(context: &Context<'_>, main: &zirbana_state::Partition, preview: bool) -> Result<(), DeploymentError> {
-    if !has_enrollment(main).await? {
-        return Ok(());
-    }
-    let holder = context.host.claimant("refresh controller heartbeat after moving state");
-    let scope = zirbana_state::Scope::default().reading([crate::state::environment_address()]);
-    let refreshing = main.claim::<Address, Snapshot>(scope, &holder).during(async |claim| {
-        let mut state = Snapshot::from(claim.found());
-        state.declared.iter_mut().for_each(|named| named.preview = preview);
-        let Some(operator) = state.declared.as_deref().map(|named| context.recorded(named)) else { return Ok(()) };
-        observe_enrollment(main, &holder, async |session, reader| {
-            let current = async || {
-                claim.require_current().await?;
-                reader.require_current().await
-            };
-            context.run.bounded(async || DeploymentError::all(operator.monitors(&state).tell_leadership(session, current).await)).await
-        })
-        .await
-    });
-    refreshing.await
 }

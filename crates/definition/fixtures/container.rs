@@ -15,18 +15,16 @@ pub struct Container<T> {
     lease: Lease,
 }
 
+impl<T> Container<T> {
+    pub async fn stop(&self) -> Result<(), FixtureError> { self.lease.perform(self.part, Operation::Stop).await }
+    pub async fn crash(&self) -> Result<(), FixtureError> { self.lease.perform(self.part, Operation::Crash).await }
+    pub async fn start(&self) -> Result<(), FixtureError> { self.lease.perform(self.part, Operation::Start).await }
+}
+
 impl<T> Deref for Container<T> {
     type Target = T;
 
     fn deref(&self) -> &T { &self.connection }
-}
-
-impl<T> Container<T> {
-    pub async fn stop(&self) -> Result<(), FixtureError> { self.lease.perform(self.part, Operation::Stop).await }
-
-    pub async fn crash(&self) -> Result<(), FixtureError> { self.lease.perform(self.part, Operation::Crash).await }
-
-    pub async fn start(&self) -> Result<(), FixtureError> { self.lease.perform(self.part, Operation::Start).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

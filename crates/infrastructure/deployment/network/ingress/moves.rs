@@ -76,8 +76,17 @@ impl Operator<'_> {
     }
 }
 
-fn gone(zone: &ZoneId, Observation { observed: home, .. }: &Observation<Zone>) -> DeploymentError {
-    refused(&zone.into(), format!("has its records in {home}, which is gone at its supplier. They change again once the zone has left there"))
+impl Snapshot {
+    pub(crate) fn moving_zones<'state>(&'state self, environment: &'state Environment) -> impl Iterator<Item = &'state DnsZone> {
+        let former = environment.zones().filter_map(move |(_, declared)| Some(&*self.at_former_supplier(declared)?.declared));
+        self.zone_moves().flat_map(|(work, _)| [&work.former, &work.next]).chain(former)
+    }
+
+    pub(super) fn is_moving(&self, declared: &DnsZone) -> bool { self.zone_move(declared.id()).is_some() || self.at_former_supplier(declared).is_some() }
+
+    fn named_in(&self, zone: &ZoneId) -> impl Iterator<Item = (&Hostname, &HostnameRecords)> { self.names().filter(move |(_, known)| known.declared.id() == zone) }
+    fn at_former_supplier(&self, declared: &DnsZone) -> Option<&HostnameRecords> { self.named_in(declared.id()).map(|(_, known)| known).find(|known| is_elsewhere(&known.declared, declared)) }
+    fn move_scope(&self, zone: &ZoneId) -> BTreeSet<Address> { iter::chain([Address::from(zone).operation()], self.named_in(zone).map(|(host, _)| address(host).operation())).collect() }
 }
 
 pub(super) fn is_elsewhere(known: &DnsZone, declared: &DnsZone) -> bool {
@@ -86,22 +95,11 @@ pub(super) fn is_elsewhere(known: &DnsZone, declared: &DnsZone) -> bool {
     known.provider_scope().zip(declared.provider_scope()).is_some_and(|(known, declared)| is_named_apart || !known.shares_place(declared))
 }
 
-impl Snapshot {
-    fn named_in(&self, zone: &ZoneId) -> impl Iterator<Item = (&Hostname, &HostnameRecords)> { self.names().filter(move |(_, known)| known.declared.id() == zone) }
-
-    fn at_former_supplier(&self, declared: &DnsZone) -> Option<&HostnameRecords> { self.named_in(declared.id()).map(|(_, known)| known).find(|known| is_elsewhere(&known.declared, declared)) }
-
-    pub(super) fn is_moving(&self, declared: &DnsZone) -> bool { self.zone_move(declared.id()).is_some() || self.at_former_supplier(declared).is_some() }
-
-    pub(crate) fn moving_zones<'state>(&'state self, environment: &'state Environment) -> impl Iterator<Item = &'state DnsZone> {
-        let former = environment.zones().filter_map(move |(_, declared)| Some(&*self.at_former_supplier(declared)?.declared));
-        self.zone_moves().flat_map(|(work, _)| [&work.former, &work.next]).chain(former)
-    }
-
-    fn move_scope(&self, zone: &ZoneId) -> BTreeSet<Address> { iter::chain([Address::from(zone).operation()], self.named_in(zone).map(|(host, _)| address(host).operation())).collect() }
+fn gone(zone: &ZoneId, Observation { observed: home, .. }: &Observation<Zone>) -> DeploymentError {
+    refused(&zone.into(), format!("has its records in {home}, which is gone at its supplier. They change again once the zone has left there"))
 }
 
-// --- [MOVES]
+// --- [TRANSITIONS]
 
 impl Entrances<'_> {
     pub(super) async fn move_zone(&self, host: &Hostname, declared: &DnsZone, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
@@ -167,7 +165,7 @@ impl ZoneMove {
     }
 }
 
-// --- [DUTY]
+// --- [DUTIES]
 
 impl Operator<'_> {
     pub(super) async fn advance_zone_moves(&self) -> Result<(), DeploymentError> {

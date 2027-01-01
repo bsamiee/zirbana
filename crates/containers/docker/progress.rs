@@ -28,7 +28,6 @@ pub struct Step {
 
 impl Step {
     pub fn new(name: &str) -> Self { Self { id: name.to_owned(), name: name.to_owned(), parent: None } }
-
     pub fn part(&self, id: &str, name: &str) -> Self { Self { id: format!("{}/{id}", self.id), name: name.to_owned(), parent: Some(self.id.clone()) } }
 }
 
@@ -84,20 +83,6 @@ impl Reporter {
         lines.iter().for_each(|line| self.line(step, stream, line));
     }
 
-    fn line(&self, step: &Step, stream: OutputStream, line: &[u8]) {
-        let text = String::from_utf8_lossy(line).lines().collect::<String>();
-        tracing::info!(step = step.name, %stream, "{text}");
-        self.report(step, Event::Output { stream, text });
-    }
-
-    fn finish(&self, step: &Step) {
-        let parts = format!("{}/", step.id);
-        let unfinished = self.unfinished.lock().extract_if(.., |(id, _), _| *id == step.id || id.starts_with(&parts)).collect::<Vec<_>>();
-        for ((_, stream), (printing, mut buffer)) in unfinished {
-            buffer.finish().iter().for_each(|line| self.line(&printing, stream, line));
-        }
-    }
-
     pub fn report(&self, step: &Step, event: Event) {
         event.is_ending().then(|| self.finish(step));
         let Some(observer) = &self.observer else { return };
@@ -111,5 +96,19 @@ impl Reporter {
             [begun, news]
         };
         news.into_iter().flatten().for_each(|event| observer(Progress { step: step.clone(), event }));
+    }
+
+    fn line(&self, step: &Step, stream: OutputStream, line: &[u8]) {
+        let text = String::from_utf8_lossy(line).lines().collect::<String>();
+        tracing::info!(step = step.name, %stream, "{text}");
+        self.report(step, Event::Output { stream, text });
+    }
+
+    fn finish(&self, step: &Step) {
+        let parts = format!("{}/", step.id);
+        let unfinished = self.unfinished.lock().extract_if(.., |(id, _), _| *id == step.id || id.starts_with(&parts)).collect::<Vec<_>>();
+        for ((_, stream), (printing, mut buffer)) in unfinished {
+            buffer.finish().iter().for_each(|line| self.line(&printing, stream, line));
+        }
     }
 }

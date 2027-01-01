@@ -196,13 +196,6 @@ pub enum Phase {
     Withheld { needs: BTreeMap<Producer, Wait> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Stage {
-    Working,
-    Waiting,
-    Ended,
-}
-
 impl Phase {
     pub(crate) const fn is_working(&self) -> bool { matches!(self.stage(), Stage::Working) }
 
@@ -258,6 +251,13 @@ impl fmt::Display for Phase {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    Working,
+    Waiting,
+    Ended,
+}
+
 // --- [ACTIVITIES]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -296,21 +296,6 @@ impl fmt::Display for Transfer {
     }
 }
 
-#[derive(Debug)]
-struct RunningStep {
-    step: Step,
-    since: Timestamp,
-    transfers: BTreeMap<String, Transfer> = BTreeMap::new(),
-}
-
-impl RunningStep {
-    fn activity(&self) -> Activity {
-        let done_bytes = self.transfers.values().map(|transfer| transfer.done_bytes).sum();
-        let total_bytes = self.transfers.values().map(|transfer| transfer.total_bytes.map(NonZero::get)).sum::<Option<u64>>().and_then(NonZero::new);
-        Activity { step: self.step.name.clone(), transfer: (!self.transfers.is_empty()).then_some(Transfer { done_bytes, total_bytes }), since: self.since }
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct Steps {
     running: Vec<RunningStep>,
@@ -343,6 +328,21 @@ impl Steps {
             self.reported = next.clone().map(|activity| (activity, at));
             Phase::Advanced { activity: next }
         })
+    }
+}
+
+#[derive(Debug)]
+struct RunningStep {
+    step: Step,
+    since: Timestamp,
+    transfers: BTreeMap<String, Transfer> = BTreeMap::new(),
+}
+
+impl RunningStep {
+    fn activity(&self) -> Activity {
+        let done_bytes = self.transfers.values().map(|transfer| transfer.done_bytes).sum();
+        let total_bytes = self.transfers.values().map(|transfer| transfer.total_bytes.map(NonZero::get)).sum::<Option<u64>>().and_then(NonZero::new);
+        Activity { step: self.step.name.clone(), transfer: (!self.transfers.is_empty()).then_some(Transfer { done_bytes, total_bytes }), since: self.since }
     }
 }
 
@@ -499,13 +499,6 @@ pub struct Session {
     has_failed: bool,
 }
 
-impl fmt::Display for Session {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.components.iter().try_for_each(|(address, component)| writeln!(out, "{address} {}", component.current))?;
-        self.failure.iter().try_for_each(|failure| writeln!(out, "failed: {}", failure.message))
-    }
-}
-
 impl Session {
     pub fn activities(&self) -> impl Iterator<Item = (&Address, Activity)> {
         let underway = self.components.iter().filter_map(|(address, component)| Some((address, component.update.as_ref()?)));
@@ -597,9 +590,21 @@ impl Session {
     }
 }
 
+impl fmt::Display for Session {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.components.iter().try_for_each(|(address, component)| writeln!(out, "{address} {}", component.current))?;
+        self.failure.iter().try_for_each(|failure| writeln!(out, "failed: {}", failure.message))
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Run {
+    pub fn with_terminal<Guard: Send + 'static>(self, release: impl Fn() -> Guard + Send + Sync + 'static) -> Self {
+        let release = move || -> Box<dyn Send> { Box::new(release()) };
+        Self { terminal: Some(Arc::new(release)), ..self }
+    }
+
     pub(crate) fn doing(&self, address: &Address, step: impl fmt::Display) {
         let activity = Activity { step: step.to_string(), transfer: None, since: Timestamp::now() };
         self.progressed(Progress::Change { address: address.clone(), phase: Phase::Advanced { activity: Some(activity) } });
@@ -631,11 +636,6 @@ impl Run {
                 execution::Event::Completed => advance(Event::Completed { cached: false }),
             }
         }
-    }
-
-    pub fn with_terminal<Guard: Send + 'static>(self, release: impl Fn() -> Guard + Send + Sync + 'static) -> Self {
-        let release = move || -> Box<dyn Send> { Box::new(release()) };
-        Self { terminal: Some(Arc::new(release)), ..self }
     }
 
     pub(crate) fn foreground(&self) -> Option<Box<dyn Send>> { self.terminal.as_ref().map(|release| release()) }

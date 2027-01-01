@@ -23,48 +23,6 @@ pub(super) struct ServiceConnection<'record> {
 }
 
 impl<'record> ServiceConnection<'record> {
-    // --- [RECORD]
-
-    fn issued<T>(&self, value: Option<T>, kind: IssuedValue) -> Result<T, PlanError> { value.ok_or_else(|| PlanError::unissued(self.server.clone(), kind)) }
-
-    fn endpoint(&self) -> Result<&'record Endpoint, PlanError> { self.issued(self.serving.and_then(|serving| serving.endpoint.as_ref()), IssuedValue::Endpoint) }
-
-    fn credential(&self, login: &str) -> Option<Credential<'record>> { self.serving?.credentials.get(login).copied() }
-
-    fn login(&self, login: &str) -> Result<(&'record str, &'record SecretString), PlanError> {
-        self.issued(if let Some(Credential::Login { user, password }) = self.credential(login) { Some((user, password)) } else { None }, IssuedValue::Login)
-    }
-
-    fn key(&self) -> Result<[&'record SecretString; 2], PlanError> {
-        self.issued(if let Some(Credential::Key { id, secret }) = self.credential(self.login) { Some([id, secret]) } else { None }, IssuedValue::Login)
-    }
-
-    // --- [PROPERTIES]
-
-    fn url(&self, login: &str, access: Access) -> Result<Option<String>, PlanError> {
-        let (endpoint, (user, password)) = match (self.endpoint(), self.login(login)) {
-            (Ok(endpoint), Ok(login)) => (endpoint, login),
-            (Err(_), Err(_)) => return Err(PlanError::Unissued { producer: self.server.clone(), values: [IssuedValue::Endpoint, IssuedValue::Login].into() }),
-            (Err(error), Ok(_)) | (Ok(_), Err(error)) => return Err(error),
-        };
-        let named = access.name(self.object);
-        let url = match endpoint {
-            Endpoint::Database(endpoint) => {
-                let direct = zirbana_postgres::Connection { host: &endpoint.host, port: endpoint.port, tls: &endpoint.tls, user, password, database: self.object, .. };
-                let selected = match (&endpoint.pool, access) {
-                    (Some(Pool::Routed), _) => Some(zirbana_postgres::Connection { database: &named, ..direct }),
-                    (Some(pool @ Pool::Shared { .. }), Access::Transaction | Access::Reading) => pool.connection(zirbana_postgres::Connection { database: &named, ..direct }, login),
-                    (Some(pool), Access::Transaction) => pool.connection(direct, login),
-                    (Some(_), Access::Session | Access::Reading) | (None, _) => Some(direct),
-                };
-                self.issued(selected, IssuedValue::Endpoint)?.url(&self.authority).map(Some)
-            }
-            Endpoint::KeyValue(endpoint) => endpoint.url(zirbana_valkey::Login { user, password }).map(Some),
-            Endpoint::Bucket(_) => Ok(None),
-        };
-        url.map(|url| url.map(String::from)).map_err(|source| PlanError::unconnected(self.server.clone().into(), UnconnectedReason::Url(source)))
-    }
-
     pub(super) fn value(&self, property: Property) -> Result<Option<SecretString>, PlanError> {
         let bucket = || Ok::<_, PlanError>(self.endpoint()?.try_as_bucket_ref());
         let value = match property {
@@ -102,5 +60,41 @@ impl<'record> ServiceConnection<'record> {
         };
         (value.is_some() || property.is_nullable()).ok_or_else(|| PlanError::unconnected(self.server.clone().into(), UnconnectedReason::Property(property)))?;
         Ok(value.map(SecretString::from))
+    }
+
+    fn issued<T>(&self, value: Option<T>, kind: IssuedValue) -> Result<T, PlanError> { value.ok_or_else(|| PlanError::unissued(self.server.clone(), kind)) }
+    fn endpoint(&self) -> Result<&'record Endpoint, PlanError> { self.issued(self.serving.and_then(|serving| serving.endpoint.as_ref()), IssuedValue::Endpoint) }
+    fn credential(&self, login: &str) -> Option<Credential<'record>> { self.serving?.credentials.get(login).copied() }
+
+    fn login(&self, login: &str) -> Result<(&'record str, &'record SecretString), PlanError> {
+        self.issued(if let Some(Credential::Login { user, password }) = self.credential(login) { Some((user, password)) } else { None }, IssuedValue::Login)
+    }
+
+    fn key(&self) -> Result<[&'record SecretString; 2], PlanError> {
+        self.issued(if let Some(Credential::Key { id, secret }) = self.credential(self.login) { Some([id, secret]) } else { None }, IssuedValue::Login)
+    }
+
+    fn url(&self, login: &str, access: Access) -> Result<Option<String>, PlanError> {
+        let (endpoint, (user, password)) = match (self.endpoint(), self.login(login)) {
+            (Ok(endpoint), Ok(login)) => (endpoint, login),
+            (Err(_), Err(_)) => return Err(PlanError::Unissued { producer: self.server.clone(), values: [IssuedValue::Endpoint, IssuedValue::Login].into() }),
+            (Err(error), Ok(_)) | (Ok(_), Err(error)) => return Err(error),
+        };
+        let named = access.name(self.object);
+        let url = match endpoint {
+            Endpoint::Database(endpoint) => {
+                let direct = zirbana_postgres::Connection { host: &endpoint.host, port: endpoint.port, tls: &endpoint.tls, user, password, database: self.object, .. };
+                let selected = match (&endpoint.pool, access) {
+                    (Some(Pool::Routed), _) => Some(zirbana_postgres::Connection { database: &named, ..direct }),
+                    (Some(pool @ Pool::Shared { .. }), Access::Transaction | Access::Reading) => pool.connection(zirbana_postgres::Connection { database: &named, ..direct }, login),
+                    (Some(pool), Access::Transaction) => pool.connection(direct, login),
+                    (Some(_), Access::Session | Access::Reading) | (None, _) => Some(direct),
+                };
+                self.issued(selected, IssuedValue::Endpoint)?.url(&self.authority).map(Some)
+            }
+            Endpoint::KeyValue(endpoint) => endpoint.url(zirbana_valkey::Login { user, password }).map(Some),
+            Endpoint::Bucket(_) => Ok(None),
+        };
+        url.map(|url| url.map(String::from)).map_err(|source| PlanError::unconnected(self.server.clone().into(), UnconnectedReason::Url(source)))
     }
 }

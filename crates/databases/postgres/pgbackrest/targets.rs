@@ -10,6 +10,8 @@ use crate::replication::{Lsn, Position};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [RECOVERY]
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "RecoveryTarget"))]
 #[serde(rename_all = "camelCase")]
@@ -60,13 +62,6 @@ impl Target {
     }
 }
 
-impl Interval<'_> {
-    fn holds(&self, position: Lsn) -> bool {
-        let is_in_last_segment = self.followed == self.timeline && Segment::number_of(position) == Segment::number_of(*self.positions.end());
-        self.positions.contains(&position) || is_in_last_segment && *self.positions.start() <= position
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "ServerRecovery"))]
 pub struct Recovery {
@@ -79,13 +74,9 @@ pub struct Recovery {
 
 impl Recovery {
     pub const fn target(&self) -> Target { self.target }
-
     pub const fn backup(&self) -> &BaseBackup { &self.backup }
-
     pub const fn timeline(&self) -> u32 { self.timeline }
-
     pub const fn reaches(&self) -> Lsn { self.reaches }
-
     pub const fn replayed_bytes(&self) -> u64 { self.reaches.bytes_since(self.backup.position.lsn) }
 
     pub fn stop(&self) -> Option<[(&'static str, String); 2]> {
@@ -124,4 +115,13 @@ pub struct Window {
 
 impl From<&Interval<'_>> for Window {
     fn from(interval: &Interval<'_>) -> Self { Self { system: interval.system, timeline: interval.timeline, instants: interval.instants.clone() } }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Interval<'_> {
+    fn holds(&self, position: Lsn) -> bool {
+        let is_in_last_segment = self.followed == self.timeline && Segment::number_of(position) == Segment::number_of(*self.positions.end());
+        self.positions.contains(&position) || is_in_last_segment && *self.positions.start() <= position
+    }
 }

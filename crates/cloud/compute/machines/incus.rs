@@ -50,17 +50,6 @@ pub(crate) enum InstanceType {
     VirtualMachine,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct Settings {
-    architecture: String,
-    config: Option<Properties>,
-    description: String,
-    devices: Option<BTreeMap<String, Properties>>,
-    ephemeral: bool,
-    profiles: Option<Vec<String>>,
-    stateful: bool,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct Instance {
     pub(crate) location: String,
@@ -83,7 +72,6 @@ pub struct Instance {
 
 impl Instance {
     pub(crate) fn device(&self, label: &str) -> Option<&Properties> { self.expanded_devices.as_ref()?.get(label) }
-
     pub(crate) fn uuid(&self) -> Option<&str> { self.settings.config.as_ref()?.text("volatile.uuid") }
 
     pub(crate) fn detached(&self, label: &str) -> Option<Value> {
@@ -116,6 +104,17 @@ impl Instance {
             Status::Error | Status::Success | Status::Failure | Status::Cancelled | Status::Other(_) => PowerState::Unknown,
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct Settings {
+    architecture: String,
+    config: Option<Properties>,
+    description: String,
+    devices: Option<BTreeMap<String, Properties>>,
+    ephemeral: bool,
+    profiles: Option<Vec<String>>,
+    stateful: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -324,6 +323,14 @@ impl Compute for Project {
     }
 }
 
+pub async fn rebuild(project: &Project, machine: &Observation<Machine>, image: &str, remote: Option<&Url>) -> Result<Operation, ProviderError> {
+    let (launched, current) = join(launch_source(project, image, remote), Machine::current(project, machine)).await;
+    let ((source, _), _) = (launched?, current?);
+    project.client.submit(Method::POST, ["instances", &machine.identity.id, "rebuild"], Some(&json!({ "source": source }))).await
+}
+
+pub(crate) fn member(location: &str) -> Location { Location { region: Some(location).filter(|name| !matches!(*name, "" | "none")).map(str::to_owned), zone: None } }
+
 async fn former_host(project: &Project, instance: &Instance) -> Option<String> {
     let origin = instance.settings.config.as_ref()?.text("volatile.evacuate.origin")?;
     let started = instance.last_used_at.filter(|at| *at > Timestamp::UNIX_EPOCH)?;
@@ -332,12 +339,6 @@ async fn former_host(project: &Project, instance: &Instance) -> Option<String> {
             members.into_iter().find(|member| member.status == MemberStatus::Offline && member.server_name != instance.location).map(|member| member.server_name),
         (Ok(_) | Err(_), _) => Some(origin.to_owned()),
     }
-}
-
-pub async fn rebuild(project: &Project, machine: &Observation<Machine>, image: &str, remote: Option<&Url>) -> Result<Operation, ProviderError> {
-    let (launched, current) = join(launch_source(project, image, remote), Machine::current(project, machine)).await;
-    let ((source, _), _) = (launched?, current?);
-    project.client.submit(Method::POST, ["instances", &machine.identity.id, "rebuild"], Some(&json!({ "source": source }))).await
 }
 
 async fn launch_source(project: &Project, image: &str, remote: Option<&Url>) -> Result<(Value, Option<Vec<String>>), ProviderError> {
@@ -350,8 +351,6 @@ async fn launch_source(project: &Project, image: &str, remote: Option<&Url>) -> 
     };
     Ok((json!({ "type": "image", "alias": image, "server": server.as_str(), "protocol": "simplestreams" }), None))
 }
-
-pub(crate) fn member(location: &str) -> Location { Location { region: Some(location).filter(|name| !matches!(*name, "" | "none")).map(str::to_owned), zone: None } }
 
 fn limits(size: &Size) -> Result<Properties, ProviderError> {
     let (cpus, memory_bytes) = size.limits(PROVIDER)?;

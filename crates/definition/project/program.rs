@@ -92,19 +92,9 @@ pub struct Input<'document, Value = Content<'document>> {
     pub content: Value,
 }
 
-impl<'document> Input<'document, &'document Expression> {
-    pub(crate) fn all<Name: AsRef<str>, Path: AsRef<str>>(
-        owner: &Site,
-        env: &'document BTreeMap<Name, Expression>,
-        files: &'document BTreeMap<Path, ProgramFile>,
-    ) -> impl Iterator<Item = Self> + use<'document, Name, Path> {
-        let (variables, places) = (owner.key("env"), owner.key("files"));
-        let variables = env.iter().map(move |(name, content)| Self { at: variables.key(name), destination: Destination::Variable(name.as_ref()), content });
-        variables.chain(files.iter().map(move |(path, file)| Self { at: places.key(path), destination: Destination::File(path.as_ref(), file), content: &file.content }))
-    }
-}
-
 impl<'document> Input<'document> {
+    pub fn name(&self) -> String { self.destination.to_string() }
+
     pub(crate) fn read(document: &Document, at: Option<Site>, destination: Destination<'document>, content: Validated<Content<'document>, Refusal>) -> Validated<Self, Refusal> {
         match content {
             Validated::Good(content) => {
@@ -119,8 +109,18 @@ impl<'document> Input<'document> {
             Validated::Fail(refusals) => Validated::Fail(refusals),
         }
     }
+}
 
-    pub fn name(&self) -> String { self.destination.to_string() }
+impl<'document> Input<'document, &'document Expression> {
+    pub(crate) fn all<Name: AsRef<str>, Path: AsRef<str>>(
+        owner: &Site,
+        env: &'document BTreeMap<Name, Expression>,
+        files: &'document BTreeMap<Path, ProgramFile>,
+    ) -> impl Iterator<Item = Self> + use<'document, Name, Path> {
+        let (variables, places) = (owner.key("env"), owner.key("files"));
+        let variables = env.iter().map(move |(name, content)| Self { at: variables.key(name), destination: Destination::Variable(name.as_ref()), content });
+        variables.chain(files.iter().map(move |(path, file)| Self { at: places.key(path), destination: Destination::File(path.as_ref(), file), content: &file.content }))
+    }
 }
 
 // --- [PROGRAMS]
@@ -135,6 +135,55 @@ pub struct Program<'document> {
     pub(crate) scope: Option<Scope> = None,
     pub trigger: Trigger = Trigger::Manual,
     pub inputs: Vec<Input<'document>> = Vec::new(),
+}
+
+impl<'document> Program<'document> {
+    pub const fn is_run(&self) -> bool { matches!(self.kind, ProgramKind::Process(..) | ProgramKind::Container(_) | ProgramKind::Daemon(_)) }
+    pub fn fields(&self) -> impl Iterator<Item = Field<'document>> { self.inputs.iter().flat_map(|input| input.content.fields()) }
+
+    pub fn connections(&self) -> impl Iterator<Item = (&'document App, &'document Key)> {
+        self.fields().filter_map(|field| if let Supplier::Connection { app, key, .. } = field.supplier { Some((app, key)) } else { None })
+    }
+
+    pub fn secrets(&self) -> impl Iterator<Item = (&VariableName, Address)> {
+        self.inputs.iter().flat_map(|input| {
+            let reader = input.destination.subject().unwrap_or_else(|| self.address.clone());
+            input.content.secrets().map(move |name| (name, reader.clone()))
+        })
+    }
+
+    pub fn setting(&self, key: &Key) -> Option<&Content<'document>> {
+        self.inputs.iter().find(|input| matches!(input.destination, Destination::Setting(_, setting) if setting == key)).map(|input| &input.content)
+    }
+
+    pub fn mounts(&self) -> impl Iterator<Item = (Site, &'document Id<{ Kind::Volume }>)> + use<'document> {
+        let at = self.at.key("mounts");
+        self.mounts.iter().map(move |(path, volume)| (at.key(path), volume))
+    }
+
+    pub(crate) fn after(&self, document: &'document Document) -> impl Iterator<Item = (&'document Address, Result<Address, String>)> + use<'document> {
+        self.after.iter().map(|stated| (stated, document.awaited(stated)))
+    }
+
+    pub(crate) fn waits(&self, view: &View<'document>) -> Vec<Wait> {
+        let after = self.after(view.document).filter_map(|(_, earlier)| Some(Wait { earlier: earlier.ok()?, at: Some(self.at.key("after")) }));
+        let ProgramKind::Process(app, name, _) = self.kind else { return after.collect() };
+        let tasks = app.processes().filter(|(_, process)| process.run.is_preparation()).map(|(task, _)| task);
+        let prepared = tasks.take_while(|task| *task != name).map(|task| Wait { earlier: Address::from(&app.id).child(Segment::Process(task.clone())), at: None });
+        after.chain(self.calls(view, app)).chain(prepared).collect()
+    }
+
+    fn calls(&self, view: &View<'document>, app: &'document App) -> impl Iterator<Item = Wait> {
+        let requests = match app.source {
+            Source::Files(_) => None,
+            Source::Base(_) | Source::Dockerfile(_) | Source::Image(_) => Some(&app.resources),
+        };
+        let own = requests.into_iter().flatten().filter(move |(key, _)| view.binding(app, key).is_none());
+        let called = own.filter_map(|(key, request)| Some((key, request.try_as_process_ref()?)));
+        let answered = called.filter(move |(_, target)| view.document.apps.find(&target.app).is_some_and(|other| other.served(&target.process).is_ok()));
+        let is_alone = app.processes().nth(1).is_none();
+        answered.map(move |(key, target)| Wait { earlier: Address::from(target), at: Some(app.request_site(key)) }).filter(move |wait| is_alone || wait.earlier != self.address)
+    }
 }
 
 #[expect(clippy::module_name_repetitions, reason = "`Kind` is the kind of an address where readers import both")]
@@ -164,59 +213,7 @@ pub(crate) struct Wait {
     pub(crate) at: Option<Site>,
 }
 
-impl<'document> Program<'document> {
-    // --- [INPUTS]
-
-    pub fn fields(&self) -> impl Iterator<Item = Field<'document>> { self.inputs.iter().flat_map(|input| input.content.fields()) }
-
-    pub fn connections(&self) -> impl Iterator<Item = (&'document App, &'document Key)> {
-        self.fields().filter_map(|field| if let Supplier::Connection { app, key, .. } = field.supplier { Some((app, key)) } else { None })
-    }
-
-    pub fn secrets(&self) -> impl Iterator<Item = (&VariableName, Address)> {
-        self.inputs.iter().flat_map(|input| {
-            let reader = input.destination.subject().unwrap_or_else(|| self.address.clone());
-            input.content.secrets().map(move |name| (name, reader.clone()))
-        })
-    }
-
-    pub fn setting(&self, key: &Key) -> Option<&Content<'document>> {
-        self.inputs.iter().find(|input| matches!(input.destination, Destination::Setting(_, setting) if setting == key)).map(|input| &input.content)
-    }
-
-    pub const fn is_run(&self) -> bool { matches!(self.kind, ProgramKind::Process(..) | ProgramKind::Container(_) | ProgramKind::Daemon(_)) }
-
-    pub fn mounts(&self) -> impl Iterator<Item = (Site, &'document Id<{ Kind::Volume }>)> + use<'document> {
-        let at = self.at.key("mounts");
-        self.mounts.iter().map(move |(path, volume)| (at.key(path), volume))
-    }
-
-    // --- [ORDER]
-
-    pub(crate) fn after(&self, document: &'document Document) -> impl Iterator<Item = (&'document Address, Result<Address, String>)> + use<'document> {
-        self.after.iter().map(|stated| (stated, document.awaited(stated)))
-    }
-
-    pub(crate) fn waits(&self, view: &View<'document>) -> Vec<Wait> {
-        let after = self.after(view.document).filter_map(|(_, earlier)| Some(Wait { earlier: earlier.ok()?, at: Some(self.at.key("after")) }));
-        let ProgramKind::Process(app, name, _) = self.kind else { return after.collect() };
-        let tasks = app.processes().filter(|(_, process)| process.run.is_preparation()).map(|(task, _)| task);
-        let prepared = tasks.take_while(|task| *task != name).map(|task| Wait { earlier: Address::from(&app.id).child(Segment::Process(task.clone())), at: None });
-        after.chain(self.calls(view, app)).chain(prepared).collect()
-    }
-
-    fn calls(&self, view: &View<'document>, app: &'document App) -> impl Iterator<Item = Wait> {
-        let requests = match app.source {
-            Source::Files(_) => None,
-            Source::Base(_) | Source::Dockerfile(_) | Source::Image(_) => Some(&app.resources),
-        };
-        let own = requests.into_iter().flatten().filter(move |(key, _)| view.binding(app, key).is_none());
-        let called = own.filter_map(|(key, request)| Some((key, request.try_as_process_ref()?)));
-        let answered = called.filter(move |(_, target)| view.document.apps.find(&target.app).is_some_and(|other| other.served(&target.process).is_ok()));
-        let is_alone = app.processes().nth(1).is_none();
-        answered.map(move |(key, target)| Wait { earlier: Address::from(target), at: Some(app.request_site(key)) }).filter(move |wait| is_alone || wait.earlier != self.address)
-    }
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Document {
     fn awaited(&self, stated: &Address) -> Result<Address, String> {

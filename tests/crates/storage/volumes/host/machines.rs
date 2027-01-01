@@ -21,16 +21,12 @@ use zirbana_volumes::{Contents, Export, Host, Kind, Listing, Permissions, Tree, 
 pub(super) const WITHIN: Duration = Duration::from_mins(2);
 
 pub(super) const DIRECTORY: &str = "/mnt/disk/files";
-
 pub(super) const MOUNTPOINT: &str = "/mnt/shared";
 
 const PROGRAM: &str = "/program";
-
 const DISKS: &str = "/srv/disks";
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [SITES]
 
 #[derive(Debug, Clone)]
 pub(super) struct Site {
@@ -54,19 +50,14 @@ impl Site {
 
     pub(super) async fn sh(&self, script: &str, words: &[&Path]) -> Result<String, MachineError> { Ok(self.machine.text(shell(script).args(words)).await?.trim_ascii_end().to_owned()) }
 
-    // --- [VOLUMES]
-
     pub(super) async fn create<C: Kind>(&self, id: Uuid, owner: u32) -> Result<Volume<C>, VolumeError> { self.mount.create(&self.machine, id, &Permissions { .. }, &owner).await }
-
     pub(super) async fn open<C: Kind>(&self, id: Uuid) -> Result<Volume<C>, Box<dyn Error>> { Ok(self.mount.volume(&self.machine, id).await?.ok_or("nobody created the volume")?) }
-
     pub(super) async fn remove(&self, id: Uuid) -> Result<(), VolumeError> { self.mount.remove(&self.machine, id, async |_: Option<u32>| Ok(())).await }
+    pub(super) async fn folders(&self) -> Result<[BTreeSet<PathBuf>; 2], VolumeError> { self.folders_on(&self.machine, &self.mount.path).await }
 
     pub(super) async fn record(&self, id: Uuid) -> Result<Option<(Option<u32>, Option<VolumeRefusal>)>, VolumeError> {
         Ok(self.mount.records(&self.machine).await?.remove(&id).map(|Listing { owner, contents, .. }| (owner, contents.err())))
     }
-
-    pub(super) async fn folders(&self) -> Result<[BTreeSet<PathBuf>; 2], VolumeError> { self.folders_on(&self.machine, &self.mount.path).await }
 
     pub(super) async fn folders_on(&self, server: &Machine, root: &Path) -> Result<[BTreeSet<PathBuf>; 2], VolumeError> {
         let found = server.text(shell(r#"find "$1/.volumes" -mindepth 1 -maxdepth 2 -type d ! -name '.nfs*' -printf '%P\n'"#).args([root])).await?;
@@ -81,10 +72,7 @@ impl Site {
         Ok([found.lines().map(PathBuf::from).collect(), named.collect()])
     }
 
-    // --- [FILES]
-
     pub(super) async fn write(&self, files: &Path, text: &str) -> Result<(), MachineError> { self.sh(r#"printf %s "$2" >"$1/entry""#, &[files, Path::new(text)]).await.map(drop) }
-
     pub(super) async fn entry(&self, files: &Path) -> Result<String, MachineError> { self.sh(r#"cat -- "$1/entry""#, &[files]).await }
 
     pub(super) async fn tree(&self, text: &str) -> Result<Tree, MachineError> {
@@ -101,8 +89,6 @@ impl Site {
     }
 }
 
-// --- [COMPUTERS]
-
 pub(super) struct Computer {
     pub(super) machine: Machine,
     pub(super) system: SystemContainer,
@@ -110,12 +96,8 @@ pub(super) struct Computer {
 
 impl Computer {
     pub(super) const fn address(&self) -> IpAddr { IpAddr::V4(self.system.address) }
-
     pub(super) fn sh(&self, script: &str) -> io::Result<String> { self.system.exec(&["sh", "-ec", script], "") }
-
     pub(super) fn shorten_lease(&self) -> io::Result<()> { self.sh(r"mkdir -p /etc/nfs.conf.d && printf '[nfsd]\nlease-time=10\ngrace-time=10\n' >/etc/nfs.conf.d/lease.conf").map(drop) }
-
-    // --- [DISKS]
 
     pub(super) async fn format(&self, disk: &str) -> Result<(), Box<dyn Error>> {
         self.machine.ensure_program("mkfs.ext4", "e2fsprogs", WITHIN).await?;
@@ -127,8 +109,6 @@ impl Computer {
         mount_disk(&self.system.container, &format!("{DISKS}/{disk}"), &format!("/mnt/{disk}"))?;
         self.sh(&format!("mkdir -p /mnt/{disk}/files")).map(drop)
     }
-
-    // --- [MOUNTS]
 
     pub(super) async fn mount(&self, export: &Export) -> Result<(), MachineError> {
         const MOUNT: &str = r#"mkdir -p "$3" && exec timeout 20 mount -t nfs4 -o "$1" "$2" "$3""#;

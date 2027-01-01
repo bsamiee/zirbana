@@ -24,56 +24,7 @@ use crate::folders::Permissions;
 use crate::manifest::{Manifest, Node, PERMISSIONS};
 use crate::mounts::Mount;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PACK: &str = r#"pack() { COPYFILE_DISABLE=1 tar --create --file=- --directory="$1" --no-xattrs --no-acls --no-recursion --null --files-from=-; }"#;
-
-const UNPACK: &str = r#"unpack() { tar --extract --file=- --directory="$1" --no-same-owner --same-permissions; }"#;
-
-const CLONES: &str = r#"
-    clones() (
-        probe=$(mktemp -- "$1/.probe.XXXXXX") && exec 3<>"$probe" && rm -- "$probe" || exit 2
-        probe=$(mktemp -- "$1/.probe.XXXXXX") && exec 4<>"$probe" && rm -- "$probe" || exit 2
-        printf x >&3
-        cp --reflink=always -- /dev/fd/3 /dev/fd/4 2>/dev/null || exit 1
-    )"#;
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [LISTINGS]
-
-impl Node {
-    fn parse(node: &[u8], target: &[u8], digest: impl FnOnce(&str) -> Option<[u8; 32]>) -> Option<Self> {
-        let [kind, mode, bytes, stated] = str::from_utf8(node).ok()?.split(' ').collect_array()?;
-        let mode = u32::from_str_radix(mode, 8).ok()? & PERMISSIONS;
-        Some(match kind {
-            "d" => Self::Folder { mode },
-            "f" => Self::File { mode, bytes: bytes.parse().ok()?, digest: digest(stated)? },
-            "l" => Self::Link { target: OsStr::from_bytes(target).to_owned() },
-            _ => Self::Other,
-        })
-    }
-}
-
-impl Manifest {
-    pub(crate) fn parse<'listing>(nodes: impl IntoIterator<Item = [&'listing [u8]; 3]>, digest: impl Fn(&OsStr, &str) -> Option<[u8; 32]>) -> Option<Self> {
-        let nodes = nodes.into_iter().map(|[node, path, target]| {
-            let path = OsStr::from_bytes(path);
-            Node::parse(node, target, |stated| digest(path, stated)).map(|node| (path.to_owned(), node))
-        });
-        nodes.collect::<Option<_>>().map(Self)
-    }
-
-    pub(crate) fn digest(&self, path: &OsStr) -> Option<[u8; 32]> { if let Node::File { digest, .. } = self.0.get(path)? { Some(*digest) } else { None } }
-
-    pub(crate) fn split(self, present: &Self) -> (Self, Self) {
-        let is_shared = |(path, node): &(OsString, Node)| matches!(node, Node::File { .. }) && present.0.get(path) == Some(node);
-        let (shared, missing) = self.0.into_iter().partition(is_shared);
-        (Self(shared), Self(missing))
-    }
-}
-
-// --- [COPIES]
 
 #[derive(Debug, Clone, Copy)]
 pub enum Writers<'mounts> {
@@ -130,16 +81,6 @@ pub struct Copied {
     pub remarks: String,
 }
 
-// --- [TREES]
-
-#[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
-pub(crate) enum Depth {
-    #[strum(to_string = "-h")]
-    Root,
-    #[strum(to_string = "-hR")]
-    Files,
-}
-
 #[derive(Debug, Clone)]
 pub struct Tree {
     pub(crate) machine: Machine,
@@ -149,11 +90,19 @@ pub struct Tree {
 }
 
 impl Tree {
-    pub fn new(machine: Machine, path: impl Into<PathBuf>) -> Self { Self { machine, path: path.into(), .. } }
+    const CLONES: &str = r#"
+    clones() (
+        probe=$(mktemp -- "$1/.probe.XXXXXX") && exec 3<>"$probe" && rm -- "$probe" || exit 2
+        probe=$(mktemp -- "$1/.probe.XXXXXX") && exec 4<>"$probe" && rm -- "$probe" || exit 2
+        printf x >&3
+        cp --reflink=always -- /dev/fd/3 /dev/fd/4 2>/dev/null || exit 1
+    )"#;
 
+    pub fn new(machine: Machine, path: impl Into<PathBuf>) -> Self { Self { machine, path: path.into(), .. } }
     pub fn path(&self) -> &Path { &self.path }
 
     pub(crate) fn files(&self) -> &Path { self.handle.as_ref().unwrap_or(&self.path) }
+    pub(crate) fn refused(&self, refusal: VolumeRefusal) -> VolumeError { refusal.at(&self.machine, self.path.clone()) }
 
     pub(crate) async fn while_open<T, E: From<VolumeError>>(&self, read: impl AsyncFnOnce(Self) -> Result<T, E>) -> Result<T, E> {
         const OPEN: &str = r#"cd -- "$1" && shift && exec "$@""#;
@@ -165,11 +114,9 @@ impl Tree {
         self.machine.with_shell(&shell(OPEN).args([&self.path]), reading).await.map_err(VolumeError::from)?
     }
 
-    pub(crate) fn refused(&self, refusal: VolumeRefusal) -> VolumeError { refusal.at(&self.machine, self.path.clone()) }
-
     pub(crate) async fn clones(&self) -> Result<bool, VolumeError> {
         const PROBE: &str = r#"clones "$1"; case $? in 0) printf cloned;; 1) ;; *) exit 1;; esac"#;
-        Ok(!self.machine.exec(shell(&[CLONES, PROBE].join("\n")).args([&self.path])).await?.is_empty())
+        Ok(!self.machine.exec(shell(&[Self::CLONES, PROBE].join("\n")).args([&self.path])).await?.is_empty())
     }
 
     pub(crate) async fn dress(&self, Permissions { owner, mode }: &Permissions, depth: Depth) -> Result<(), VolumeError> {
@@ -242,34 +189,7 @@ impl Tree {
         Ok(self.machine.require_success(output, line(&command)).map(|_| remarks)?)
     }
 
-    // --- [TRANSFER]
-
-    pub(crate) async fn link(&self, shared: &Manifest, stage: &Self) -> Result<(), VolumeError> {
-        const LINK: &str = r#"
-            cd -- "$1" && exec xargs -0r sh -c '
-                cp -al --parents --target-directory="$0" -- "$@" 2>/dev/null ||
-                    exec cp -a --reflink=auto --remove-destination --parents --target-directory="$0" -- "$@"' "$2""#;
-        let linking = stage.machine.open(shell(LINK).args([&self.path, &stage.path])).await?;
-        Ok(linking.success(names(shared.0.keys()).as_slice()).await.map(drop)?)
-    }
-
-    pub(crate) async fn send(&self, contents: &Manifest, stage: &Self) -> Result<(), VolumeError> {
-        const RELAY: &str = r#"failed=$({ { pack "$1" || printf 1 >&3; } | unpack "$2" >&2; } 3>&1) && test -z "$failed""#;
-        let names = names(contents.0.keys());
-        if self.machine.is_beside(&stage.machine) {
-            let relay = stage.machine.open(shell(&[PACK, UNPACK, RELAY].join("\n")).args([&self.path, &stage.path])).await?;
-            return Ok(relay.success(names.as_slice()).await.map(drop)?);
-        }
-        let (archive, mut selection) = tokio::io::split(self.machine.hold(shell(&[PACK, r#"pack "$1""#].join("\n")).args([&self.path])).await?);
-        let selecting = async {
-            selection.write_all(&names).await?;
-            selection.shutdown().await
-        };
-        let unpacking = stage.machine.open(shell(&[UNPACK, r#"unpack "$1""#].join("\n")).args([&stage.path])).await?.success(archive);
-        let (selected, unpacked) = join(selecting, unpacking).await;
-        unpacked?;
-        Ok(ignore_closed(selected).map_err(MachineError::from)?)
-    }
+    // --- [TRANSFERS]
 
     pub async fn copy(&self, target: &Path, basis: Option<Basis>, refused: &BTreeSet<Attribute>, writers: Writers<'_>, within: Duration) -> Result<Copied, VolumeError> {
         const COPY: &str = r#"
@@ -302,7 +222,7 @@ impl Tree {
             Some(Basis::Linked(basis)) => ("linked", basis),
             Some(Basis::Copied(basis)) => ("copied", basis),
         };
-        let script = shell(&[CLONES, COPY].join("\n")).args([self.files(), target, Path::new(kind), &basis]);
+        let script = shell(&[Self::CLONES, COPY].join("\n")).args([self.files(), target, Path::new(kind), &basis]);
         let copying = async |refused: &BTreeSet<Attribute>| {
             let options = Attribute::VARIANTS.iter().filter(|attribute| !refused.contains(attribute)).flat_map(|attribute| attribute.options());
             self.machine.run(script.clone().args(options)).await
@@ -321,9 +241,77 @@ impl Tree {
         let lost = (!found.is_empty()).then(|| format!("the filesystem takes no {} of these files\n{complaints}", found.iter().format(" and ")).trim_end().to_owned());
         Ok(Copied { files, refused: found, remarks: lost.unwrap_or_default() })
     }
+
+    pub(crate) async fn link(&self, shared: &Manifest, stage: &Self) -> Result<(), VolumeError> {
+        const LINK: &str = r#"
+            cd -- "$1" && exec xargs -0r sh -c '
+                cp -al --parents --target-directory="$0" -- "$@" 2>/dev/null ||
+                    exec cp -a --reflink=auto --remove-destination --parents --target-directory="$0" -- "$@"' "$2""#;
+        let linking = stage.machine.open(shell(LINK).args([&self.path, &stage.path])).await?;
+        Ok(linking.success(names(shared.0.keys()).as_slice()).await.map(drop)?)
+    }
+
+    pub(crate) async fn send(&self, contents: &Manifest, stage: &Self) -> Result<(), VolumeError> {
+        const PACK: &str = r#"pack() { COPYFILE_DISABLE=1 tar --create --file=- --directory="$1" --no-xattrs --no-acls --no-recursion --null --files-from=-; }"#;
+        const UNPACK: &str = r#"unpack() { tar --extract --file=- --directory="$1" --no-same-owner --same-permissions; }"#;
+        const RELAY: &str = r#"failed=$({ { pack "$1" || printf 1 >&3; } | unpack "$2" >&2; } 3>&1) && test -z "$failed""#;
+        let names = names(contents.0.keys());
+        if self.machine.is_beside(&stage.machine) {
+            let relay = stage.machine.open(shell(&[PACK, UNPACK, RELAY].join("\n")).args([&self.path, &stage.path])).await?;
+            return Ok(relay.success(names.as_slice()).await.map(drop)?);
+        }
+        let (archive, mut selection) = tokio::io::split(self.machine.hold(shell(&[PACK, r#"pack "$1""#].join("\n")).args([&self.path])).await?);
+        let selecting = async {
+            selection.write_all(&names).await?;
+            selection.shutdown().await
+        };
+        let unpacking = stage.machine.open(shell(&[UNPACK, r#"unpack "$1""#].join("\n")).args([&stage.path])).await?.success(archive);
+        let (selected, unpacked) = join(selecting, unpacking).await;
+        unpacked?;
+        Ok(ignore_closed(selected).map_err(MachineError::from)?)
+    }
+}
+
+#[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
+pub(crate) enum Depth {
+    #[strum(to_string = "-h")]
+    Root,
+    #[strum(to_string = "-hR")]
+    Files,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Manifest {
+    pub(crate) fn parse<'listing>(nodes: impl IntoIterator<Item = [&'listing [u8]; 3]>, digest: impl Fn(&OsStr, &str) -> Option<[u8; 32]>) -> Option<Self> {
+        let nodes = nodes.into_iter().map(|[node, path, target]| {
+            let path = OsStr::from_bytes(path);
+            Node::parse(node, target, |stated| digest(path, stated)).map(|node| (path.to_owned(), node))
+        });
+        nodes.collect::<Option<_>>().map(Self)
+    }
+
+    pub(crate) fn digest(&self, path: &OsStr) -> Option<[u8; 32]> { if let Node::File { digest, .. } = self.0.get(path)? { Some(*digest) } else { None } }
+
+    pub(crate) fn split(self, present: &Self) -> (Self, Self) {
+        let is_shared = |(path, node): &(OsString, Node)| matches!(node, Node::File { .. }) && present.0.get(path) == Some(node);
+        let (shared, missing) = self.0.into_iter().partition(is_shared);
+        (Self(shared), Self(missing))
+    }
+}
+
+impl Node {
+    fn parse(node: &[u8], target: &[u8], digest: impl FnOnce(&str) -> Option<[u8; 32]>) -> Option<Self> {
+        let [kind, mode, bytes, stated] = str::from_utf8(node).ok()?.split(' ').collect_array()?;
+        let mode = u32::from_str_radix(mode, 8).ok()? & PERMISSIONS;
+        Some(match kind {
+            "d" => Self::Folder { mode },
+            "f" => Self::File { mode, bytes: bytes.parse().ok()?, digest: digest(stated)? },
+            "l" => Self::Link { target: OsStr::from_bytes(target).to_owned() },
+            _ => Self::Other,
+        })
+    }
+}
 
 fn walk(root: &Path, known: &Manifest) -> io::Result<Manifest> {
     let nodes = WalkDir::new(root).min_depth(1).into_iter().map(|entry| {

@@ -142,13 +142,6 @@ pub enum Redundancy {
     Local,
 }
 
-#[record(PartialOrd, Ord)]
-#[schemars(rename = "azure.Zone")]
-pub struct Zone {
-    pub subscription: Name,
-    pub resource_group: Name,
-}
-
 #[record]
 #[schemars(rename = "azure.Blob", description = "Existing Azure Blob Storage container. A token stated in `AZURE_ACCESS_TOKEN` must be issued for `https://storage.azure.com`.")]
 pub struct Blob {
@@ -157,4 +150,11 @@ pub struct Blob {
     pub container: ProviderName,
     #[schemars(description = "Credential variable prefix for Azure.")]
     pub credential: Option<VariableName> = None,
+}
+
+#[record(PartialOrd, Ord)]
+#[schemars(rename = "azure.Zone")]
+pub struct Zone {
+    pub subscription: Name,
+    pub resource_group: Name,
 }

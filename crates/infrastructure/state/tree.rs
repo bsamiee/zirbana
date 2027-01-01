@@ -39,18 +39,17 @@ struct Move<'transfer> {
 
 impl Move<'_> {
     fn arrival(&self, place: &Partition) -> Partition { self.to.at(self.to.relocated(&place.root, self.from)) }
+    fn is_ours(&self, root: &Head) -> bool { root.lineage.last() == Some(&self.attempt) }
+
+    async fn has_left(&self, place: &Partition, head: &Head) -> Result<bool, StateFailure> {
+        Ok(place.root != self.from.root && place.list(&[ATTACHMENTS]).await?.is_empty() && place.is_vacant(head).await?)
+    }
 
     async fn confirm(&self) -> Result<(), StateFailure> {
         match self.fence {
             Some(fence) => fence.require_open(),
             None => self.to.read_head().await?.is_some_and(|root| !root.is_moved() && self.is_ours(&root)).ok_or_else(|| self.to.ended()),
         }
-    }
-
-    fn is_ours(&self, root: &Head) -> bool { root.lineage.last() == Some(&self.attempt) }
-
-    async fn has_left(&self, place: &Partition, head: &Head) -> Result<bool, StateFailure> {
-        Ok(place.root != self.from.root && place.list(&[ATTACHMENTS]).await?.is_empty() && place.is_vacant(head).await?)
     }
 
     // --- [ARRIVAL]
@@ -159,8 +158,6 @@ impl Move<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Partition {
-    // --- [READERS]
-
     pub async fn share(&self, readers: &Readers, holder: &Holder, displaced: &[Self]) -> Result<(), StateFailure> {
         self.require_reader(readers)?;
         let sharing = self.with_tree(holder, displaced, async |Tree { guard, places, is_plain }| {
@@ -289,8 +286,6 @@ impl Partition {
         worked.and_then(|worked| withdrawn.map(|()| worked))
     }
 }
-
-// --- [STEPS]
 
 async fn each<T, Work: Future<Output = Result<(), StateFailure>>>(items: impl IntoIterator<Item = T>, work: impl Fn(T) -> Work) -> Result<(), StateFailure> {
     let working = stream::iter(items).map(work).buffer_unordered(MAX_CONCURRENT_COPIES);

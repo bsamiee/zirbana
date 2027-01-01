@@ -41,11 +41,8 @@ use crate::support::{BUSYBOX, Invocation, Variant, WITHIN};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const UNATTENDED: Duration = Duration::from_mins(4);
-
 pub(super) const STARTED: &str = "select pg_postmaster_start_time()";
-
 pub(super) const FOLLOWED: &str = "count(*) = 2 from pg_stat_replication where state = 'streaming'";
-
 pub(super) const REPLACE: &[&str] = &["machine", "replace", "production", "machine:web", "--apply"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -74,20 +71,31 @@ impl FromStr for Entry {
 
 // --- [WRITERS]
 
-fn entries(text: &str) -> Outcome<Vec<Entry>> { text.lines().map(str::parse).collect() }
-
-fn writers(entries: &[Entry]) -> Vec<&str> { entries.iter().map(|entry| entry.writer.as_str()).dedup().collect() }
-
-async fn is_primary(machine: &Machine) -> bool { machine.query("postgres", "select pg_is_in_recovery()").await.is_ok_and(|answer| answer == "f") }
-
 pub(super) async fn primaries<const MACHINES: usize>(shop: &Deployment<MACHINES>) -> Vec<&Machine> {
     stream::iter(&shop.machines).filter_map(async |machine| is_primary(machine).await.then_some(machine)).collect().await
 }
 
+fn entries(text: &str) -> Outcome<Vec<Entry>> { text.lines().map(str::parse).collect() }
+fn writers(entries: &[Entry]) -> Vec<&str> { entries.iter().map(|entry| entry.writer.as_str()).dedup().collect() }
+
+async fn is_primary(machine: &Machine) -> bool { machine.query("postgres", "select pg_is_in_recovery()").await.is_ok_and(|answer| answer == "f") }
+
 // --- [MACHINES]
 
-fn changes_power(call: &Call) -> bool { matches!(call, Call::Other { method: Method::PUT, path } if path.ends_with("/state")) }
+pub(super) async fn until<const MACHINES: usize>(shop: &Deployment<MACHINES>, machine: &str, is_reached: impl Fn(&MachineStatus) -> bool) -> Outcome<MachineStatus> {
+    shop.until(UNATTENDED, async || status(shop, machine).await, is_reached).await
+}
 
+pub(super) async fn take_down<const MACHINES: usize>(shop: &Deployment<MACHINES>, machine: &Machine, outage: Outage) -> Outcome {
+    let leader = shop.controllers().await?.leader;
+    drop(machine.interrupt(outage).await?);
+    if leader.is_some_and(|leader| leader.as_ref() == machine.name()) {
+        shop.expire_claims().await?;
+    }
+    Ok(())
+}
+
+fn changes_power(call: &Call) -> bool { matches!(call, Call::Other { method: Method::PUT, path } if path.ends_with("/state")) }
 fn orders(call: &Call) -> bool { matches!(call, Call::Other { method: Method::POST, path } if path.ends_with("/instances")) }
 
 fn only(report: MachineReport) -> Outcome<MachineStatus> { Ok(report.machines.into_values().exactly_one().map_err(|found| format!("a command on one machine reports {}", found.count()))?) }
@@ -98,22 +106,9 @@ async fn status<const MACHINES: usize>(shop: &Deployment<MACHINES>, machine: &st
     Ok(found.ok_or_else(|| format!("no {machine} is reported"))?.1)
 }
 
-pub(super) async fn until<const MACHINES: usize>(shop: &Deployment<MACHINES>, machine: &str, is_reached: impl Fn(&MachineStatus) -> bool) -> Outcome<MachineStatus> {
-    shop.until(UNATTENDED, async || status(shop, machine).await, is_reached).await
-}
-
 async fn requested<const MACHINES: usize>(shop: &Deployment<MACHINES>, change: Pause) -> Outcome {
     let requested = timeout(UNATTENDED, change.during(pending::<!>())).await;
     requested.map_err(|elapsed| format!("nobody asked the supplier for another state of the server: {elapsed}\n{}", shop.controller_journals()))??.resume();
-    Ok(())
-}
-
-pub(super) async fn take_down<const MACHINES: usize>(shop: &Deployment<MACHINES>, machine: &Machine, outage: Outage) -> Outcome {
-    let leader = shop.controllers().await?.leader;
-    drop(machine.interrupt(outage).await?);
-    if leader.is_some_and(|leader| leader.as_ref() == machine.name()) {
-        shop.expire_claims().await?;
-    }
     Ok(())
 }
 

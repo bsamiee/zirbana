@@ -15,20 +15,21 @@ use zirbana_telemetry::{ServiceIdentity, TelemetryStore, signals::resource_metri
 
 use crate::{Failure, Monitor, Site, Transport, WEB, at, decided};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const MINUTE: Duration = Duration::from_mins(1);
-const LIMIT: f64 = 5.0;
 
-fn capture(started: i64, completed: i64) -> Capture { Capture { started: at(started), completed: at(completed) } }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [METRICS]
+async fn judged(monitor: &Monitor<'_>, metric: &MetricRule, second: i64) -> Result<Evaluation<ThresholdState>, Failure> {
+    let (evaluation, failures) = monitor.store.evaluate_metrics(WEB, slice::from_ref(metric), &monitor.site.telemetry, at(second)).await?;
+    monitor.store.observe(WEB, &evaluation, at(second), &[]).await?;
+    failures.into_iter().next().map_or(Ok(evaluation), |failure| Err(failure.into()))
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(crate) fn metric(rule: &str, metric: &str) -> Result<MetricRule, Failure> { Ok(MetricRule { rule: rule.parse()?, metric: metric.to_owned(), origin: ServiceIdentity::default(), .. }) }
-
-fn depth(name: &str) -> Result<MetricRule, Failure> { metric("depth=above:5:0s:3s", name) }
-
-fn rise() -> Result<MetricRule, Failure> { Ok(MetricRule { reading: Reading::Increase, ..metric("restarts=above:2:9s:3s", "jobs")? }) }
 
 pub(crate) async fn gauge(telemetry: &TelemetryStore, deployment: u32, samples: &[(i64, u64)]) -> Result<(), Failure> {
     let origin = ServiceIdentity { name: Some("mail".to_owned()), deployment: Some(deployment.to_string()), ..ServiceIdentity::default() };
@@ -38,11 +39,10 @@ pub(crate) async fn gauge(telemetry: &TelemetryStore, deployment: u32, samples: 
     Ok(())
 }
 
-async fn judged(monitor: &Monitor<'_>, metric: &MetricRule, second: i64) -> Result<Evaluation<ThresholdState>, Failure> {
-    let (evaluation, failures) = monitor.store.evaluate_metrics(WEB, slice::from_ref(metric), &monitor.site.telemetry, at(second)).await?;
-    monitor.store.observe(WEB, &evaluation, at(second), &[]).await?;
-    failures.into_iter().next().map_or(Ok(evaluation), |failure| Err(failure.into()))
-}
+fn capture(started: i64, completed: i64) -> Capture { Capture { started: at(started), completed: at(completed) } }
+
+fn depth(name: &str) -> Result<MetricRule, Failure> { metric("depth=above:5:0s:3s", name) }
+fn rise() -> Result<MetricRule, Failure> { Ok(MetricRule { reading: Reading::Increase, ..metric("restarts=above:2:9s:3s", "jobs")? }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -55,6 +55,7 @@ fn a_threshold_is_decided_once_nothing_before_its_samples_can_change_it(
     #[strategy = 0..=6_u64] fresh_for: u64,
     #[strategy = btree_map(0..=12_i64, select(vec![1.0, 1.0, 5.0, 9.0, 9.0, f64::NAN]), 0..7)] samples: BTreeMap<i64, f64>,
 ) {
+    const LIMIT: f64 = 5.0;
     let now = 10_i64;
     let limit = side.map(|side| Limit::new(side, LIMIT, Duration::from_secs(held), Duration::from_secs(fresh_for))).transpose()?;
     let condition = limit.map_or(Threshold::Absent { held: Duration::from_secs(held) }, Threshold::Limit);

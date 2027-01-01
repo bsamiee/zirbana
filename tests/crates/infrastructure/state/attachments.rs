@@ -13,10 +13,9 @@ use crate::replaceable;
 
 const ARCHIVE: &[u8] = b"a working tree";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn claimed(environment: &Partition, scope: Scope) -> Result<Claim<String, Blob>, StateFailure> { environment.claim(scope, &holder("ann")).await }
-
 async fn save(claim: &Claim<String, Blob>, address: &str, contents: &[u8]) -> Result<Blob, StateFailure> { claim.attach(&address.to_owned(), contents.to_vec()).await }
 
 // --- [TESTS] ---------------------------------------------------------------------------

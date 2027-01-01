@@ -23,30 +23,12 @@ use crate::{capture::Capture, raw_mode::Terminal, signals::disposition};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-static SCREENS: Mutex<BTreeMap<[u64; 2], Weak<Screen>>> = Mutex::new(BTreeMap::new());
-
-static DRAWN: AtomicI32 = AtomicI32::new(-1);
-
 const ERASE_BELOW: &[u8] = b"\r\x1b[J";
 
+static SCREENS: Mutex<BTreeMap<[u64; 2], Weak<Screen>>> = Mutex::new(BTreeMap::new());
+static DRAWN: AtomicI32 = AtomicI32::new(-1);
+
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Default)]
-struct State {
-    owners: usize,
-    lines: Vec<Status<String, String>>,
-    output: Capture,
-    pauses: usize,
-    is_stale: bool,
-    is_running: bool,
-    failure: Option<ErrorKind>,
-}
-
-impl State {
-    const fn is_urgent(&self) -> bool { self.owners == 0 || (self.pauses == 0 && !self.output.is_empty()) }
-
-    const fn is_idle(&self) -> bool { !self.is_urgent() && !self.is_stale && (self.pauses > 0 || self.lines.is_empty()) }
-}
 
 #[derive(Debug)]
 pub(super) struct Screen {
@@ -58,8 +40,6 @@ pub(super) struct Screen {
 }
 
 impl Screen {
-    // --- [LIFECYCLE]
-
     pub(super) fn open(stream: BorrowedFd<'_>) -> io::Result<Arc<Self>> {
         let file = File::from(stream.try_clone_to_owned()?);
         let metadata = file.metadata()?;
@@ -84,13 +64,6 @@ impl Screen {
         state.owners += 1;
         drop(state);
         Ok(screen)
-    }
-
-    pub(super) fn close(&self) {
-        let mut state = self.state.lock();
-        state.owners -= 1;
-        self.changed.notify_all();
-        self.changed.wait_while(&mut state, |state| state.owners == 0 && state.is_running);
     }
 
     // --- [CONTENTS]
@@ -130,16 +103,6 @@ impl Screen {
 
     // --- [PAINTING]
 
-    fn wait(&self) -> bool {
-        let mut state = self.state.lock();
-        self.changed.wait_while(&mut state, |state| state.is_idle());
-        _ = self.changed.wait_timeout_while(&mut state, Duration::from_secs(1), |state| !state.is_urgent() && !state.is_stale);
-        _ = self.changed.wait_timeout_while(&mut state, Duration::from_millis(100), |state| !state.is_urgent() && state.is_stale);
-        state.is_running = state.owners > 0 || state.is_stale || !state.output.is_empty();
-        self.changed.notify_all();
-        state.is_running
-    }
-
     pub(super) fn paint(&self) -> io::Result<()> {
         let frame = &mut *self.frame.lock();
         let (window, is_foreground) = self.terminal.as_ref().map_or((None, false), |terminal| (terminal.size().ok(), terminal.foreground().is_some()));
@@ -164,22 +127,44 @@ impl Screen {
         *frame = next;
         write_all(self.file.as_fd(), &[b"\x1b[?2026h".as_slice(), erasing, &above, drawing.as_bytes(), b"\x1b[?2026l"].concat())
     }
+
+    fn wait(&self) -> bool {
+        let mut state = self.state.lock();
+        self.changed.wait_while(&mut state, |state| state.is_idle());
+        _ = self.changed.wait_timeout_while(&mut state, Duration::from_secs(1), |state| !state.is_urgent() && !state.is_stale);
+        _ = self.changed.wait_timeout_while(&mut state, Duration::from_millis(100), |state| !state.is_urgent() && state.is_stale);
+        state.is_running = state.owners > 0 || state.is_stale || !state.output.is_empty();
+        self.changed.notify_all();
+        state.is_running
+    }
+
+    // --- [CLEANUP]
+
+    pub(super) fn close(&self) {
+        let mut state = self.state.lock();
+        state.owners -= 1;
+        self.changed.notify_all();
+        self.changed.wait_while(&mut state, |state| state.owners == 0 && state.is_running);
+    }
+}
+
+#[derive(Debug, Default)]
+struct State {
+    owners: usize,
+    lines: Vec<Status<String, String>>,
+    output: Capture,
+    pauses: usize,
+    is_stale: bool,
+    is_running: bool,
+    failure: Option<ErrorKind>,
+}
+
+impl State {
+    const fn is_urgent(&self) -> bool { self.owners == 0 || (self.pauses == 0 && !self.output.is_empty()) }
+    const fn is_idle(&self) -> bool { !self.is_urgent() && !self.is_stale && (self.pauses > 0 || self.lines.is_empty()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn write_all(stream: BorrowedFd<'_>, mut bytes: &[u8]) -> io::Result<()> {
-    while !bytes.is_empty() {
-        match retry_on_intr(|| write(stream, bytes)) {
-            Ok(written) => (_, bytes) = bytes.split_at(written),
-            Err(Errno::AGAIN) => _ = retry_on_intr(|| poll(&mut [PollFd::new(&stream, PollFlags::OUT)], None))?,
-            Err(source) => return Err(source.into()),
-        }
-    }
-    Ok(())
-}
-
-// --- [ERASURE]
 
 pub(super) fn claim_lines() -> io::Result<SemaphorePermit<'static>> {
     static LINES: Semaphore = Semaphore::const_new(1);
@@ -219,4 +204,15 @@ extern "C" fn stop(signal: c_int) {
         libc::raise(signal)
     };
     drop(erase_before_stops());
+}
+
+fn write_all(stream: BorrowedFd<'_>, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        match retry_on_intr(|| write(stream, bytes)) {
+            Ok(written) => (_, bytes) = bytes.split_at(written),
+            Err(Errno::AGAIN) => _ = retry_on_intr(|| poll(&mut [PollFd::new(&stream, PollFlags::OUT)], None))?,
+            Err(source) => return Err(source.into()),
+        }
+    }
+    Ok(())
 }

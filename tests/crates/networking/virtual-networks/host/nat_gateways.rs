@@ -19,11 +19,11 @@ use super::{REGION, WITHIN, ZONE, in_zone, on_aws};
 use crate::fixtures::{key, opening, spec, topology, ways_out, with_subnet};
 use crate::groups::{Records, advance};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const CONSTRAINED_ZONE: &str = "us-west-2d";
 
-const NOT_AVAILABLE: &str = "<Response><Errors><Error><Code>NotAvailableInZone</Code><Message>Nat Gateway is not available in this availability zone</Message></Error></Errors></Response>";
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 struct Regional {
@@ -39,6 +39,7 @@ impl Regional {
     }
 
     async fn placed(&self, form: &str) -> Outcome<(Bytes, bool)> {
+        const NOT_AVAILABLE: &str = "<Response><Errors><Error><Code>NotAvailableInZone</Code><Message>Nat Gateway is not available in this availability zone</Message></Error></Errors></Response>";
         let mut url = Url::parse(&format!("http://moto/?{form}"))?;
         let stated = url.query_pairs().into_owned().collect_vec();
         let value = |name: &str| stated.iter().find(|(key, _)| key == name).map(|(_, value)| value.clone()).ok_or_else(|| format!("the order states no {name}"));
@@ -77,8 +78,6 @@ impl Regional {
     }
 }
 
-fn gateway_ids(xml: &str) -> impl Iterator<Item = &str> { xml.split("<natGatewayId>").skip(1).filter_map(|rest| rest.split('<').next()) }
-
 #[async_trait]
 impl Cloud for Regional {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
@@ -103,20 +102,24 @@ impl Cloud for Regional {
     }
 
     fn is_near(&self) -> bool { self.moto.is_near() }
-
     fn refusal(&self, status: StatusCode) -> Reply { self.moto.refusal(status) }
-
     fn writes(&self, request: &Request<Bytes>) -> bool { self.moto.writes(request) }
 }
 
-async fn reserved(client: &Client) -> Outcome<(String, Ipv4Addr)> {
-    let address = client.allocate_address().domain(DomainType::Vpc).send().await?;
-    Ok((address.allocation_id.ok_or("the address has no ID")?, address.public_ip.ok_or("the address is missing")?.parse()?))
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn gateway_ids(xml: &str) -> impl Iterator<Item = &str> { xml.split("<natGatewayId>").skip(1).filter_map(|rest| rest.split('<').next()) }
 
 async fn allocations(client: &Client) -> Outcome<Vec<String>> {
     let held = client.describe_addresses().send().await?;
     Ok(held.addresses().iter().filter_map(|address| address.allocation_id().map(str::to_owned)).collect())
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+async fn reserved(client: &Client) -> Outcome<(String, Ipv4Addr)> {
+    let address = client.allocate_address().domain(DomainType::Vpc).send().await?;
+    Ok((address.allocation_id.ok_or("the address has no ID")?, address.public_ip.ok_or("the address is missing")?.parse()?))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

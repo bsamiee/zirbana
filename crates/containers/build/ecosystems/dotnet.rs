@@ -92,7 +92,7 @@ impl SdkSelection {
     }
 }
 
-// --- [PROJECT_GRAPH]
+// --- [PROJECTS]
 
 #[derive(Deserialize)]
 struct ProjectGraph {
@@ -237,14 +237,6 @@ fn runnable(path: &str, files: &BTreeMap<String, Vec<u8>>) -> Result<Option<(App
 
 // --- [EVALUATION]
 
-fn is_expanded(files: &BTreeMap<String, Vec<u8>>) -> impl Fn(&Path) -> bool {
-    let texts = files.iter().filter(|(path, _)| LANGUAGE.role(Path::new(path)).is_some()).filter_map(|(_, bytes)| str::from_utf8(bytes).ok());
-    let words = texts.flat_map(|text| text.split(|mark: char| mark.is_whitespace() || "\"'<>;,".contains(mark))).filter(|word| !word.is_empty()).collect::<HashSet<_>>();
-    let is_outward = words.iter().any(|word| word.contains('*') && (word.contains("..") || word.contains("$(") || word.starts_with('/')));
-    let names = words.iter().filter_map(|word| word.rsplit(['/', '\\']).next()).collect::<HashSet<_>>();
-    move |path| is_outward || path.file_name().and_then(OsStr::to_str).is_some_and(|name| names.contains(name))
-}
-
 fn read(project: Project<'_>) -> Result<Reading<'_>, EcosystemError> {
     const SCRIPT: &str = r#"export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 POWERSHELL_TELEMETRY_OPTOUT=1
 export DOTNET_HOST_PATH=$(command -v dotnet)
@@ -271,4 +263,12 @@ pwsh -NoProfile -CommandWithArgs "$script" "$sdk" "$@""#;
     let command = ["sh", "-ec", SCRIPT, "sh"].map(str::to_owned).into_iter().chain(arguments).chain(entry.global_properties().iter().map(|&property| property.to_owned())).collect();
     let evaluation = Evaluation { image, files: read, folder: in_repository(&entry.project.root), command, secrets: secrets(variables).collect(), packages: &packages.builder, subject };
     Ok(Reading::Evaluation(evaluation, Box::new(move |printed: &[u8]| entry.recipe(printed))))
+}
+
+fn is_expanded(files: &BTreeMap<String, Vec<u8>>) -> impl Fn(&Path) -> bool {
+    let texts = files.iter().filter(|(path, _)| LANGUAGE.role(Path::new(path)).is_some()).filter_map(|(_, bytes)| str::from_utf8(bytes).ok());
+    let words = texts.flat_map(|text| text.split(|mark: char| mark.is_whitespace() || "\"'<>;,".contains(mark))).filter(|word| !word.is_empty()).collect::<HashSet<_>>();
+    let is_outward = words.iter().any(|word| word.contains('*') && (word.contains("..") || word.contains("$(") || word.starts_with('/')));
+    let names = words.iter().filter_map(|word| word.rsplit(['/', '\\']).next()).collect::<HashSet<_>>();
+    move |path| is_outward || path.file_name().and_then(OsStr::to_str).is_some_and(|name| names.contains(name))
 }

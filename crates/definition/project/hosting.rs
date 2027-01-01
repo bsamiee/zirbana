@@ -125,14 +125,6 @@ pub enum HostedService {
     CloudflareR2 {},
 }
 
-#[derive(Debug, Clone)]
-pub struct Terms<'service> {
-    pub scope: ProviderScope<'service>,
-    pub serves: ServiceKind,
-    pub size: Option<Cow<'service, str>> = None,
-    pub admits: Option<&'service [Admission]> = None,
-}
-
 impl HostedService {
     pub fn terms(&self) -> Terms<'_> {
         let database = |scope, size, admits| Terms { scope, serves: ResourceKind::Postgres.into(), size: Some(size), admits };
@@ -168,6 +160,14 @@ impl HostedService {
         });
         limits.into_iter().chain(refused).collect()
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct Terms<'service> {
+    pub scope: ProviderScope<'service>,
+    pub serves: ServiceKind,
+    pub size: Option<Cow<'service, str>> = None,
+    pub admits: Option<&'service [Admission]> = None,
 }
 
 // --- [INSTANCES]
@@ -323,8 +323,6 @@ where Address: From<T>
 {
     fn from(value: T) -> Self { Self::Declared(value.into()) }
 }
-
-// --- [REPLICAS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, derive_more::From, crate::Rewrite)]
 #[serde(rename_all = "camelCase")]

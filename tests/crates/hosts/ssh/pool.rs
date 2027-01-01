@@ -11,11 +11,13 @@ use zirbana_ssh_tests::Server;
 
 use super::{key, server};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const HOST_KEY: u8 = 1;
 const OTHER_KEY: u8 = 2;
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn destination(config: &ClientConfig, jump: Option<&Client>) -> Ready<Result<ClientConfig, Arc<SshError>>> { ready(Ok(ClientConfig { jump: jump.cloned(), ..config.clone() })) }
 

@@ -12,10 +12,6 @@ use serde_json::{Map, Number, Value, json};
 use serde_untagged::UntaggedEnumVisitor;
 use serde_with::{DeserializeAs, OneOrMany, Same};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const ROOT: &str = "json-schema:///message";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [DOCUMENTS]
@@ -32,13 +28,12 @@ pub struct Message {
     schemas: BTreeMap<Reference, Subschema>,
 }
 
-crate::Rewrite! { Message }
-
 impl Message {
     pub const fn document(&self) -> &Value { &self.document }
-
     pub const fn schemas(&self) -> &BTreeMap<Reference, Subschema> { &self.schemas }
 }
+
+crate::Rewrite! { Message }
 
 impl Serialize for Message {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { self.document.serialize(serializer) }
@@ -79,7 +74,6 @@ pub struct Reference(String);
 
 impl Reference {
     pub fn new<'token>(tokens: impl IntoIterator<Item = &'token str>) -> Self { tokens.into_iter().fold(Self::default(), |place, token| place.below(token)) }
-
     pub fn definition(name: &str) -> Self { Self::new(["$defs", name]) }
 
     pub fn local(reference: &str) -> Option<Self> {
@@ -88,7 +82,6 @@ impl Reference {
     }
 
     pub const fn is_whole(&self) -> bool { self.0.is_empty() }
-
     pub fn is_definition(&self) -> bool { self.0.strip_prefix("/$defs/").is_some_and(|name| !name.contains('/')) }
 
     pub fn names(&self) -> impl Iterator<Item = String> {
@@ -108,7 +101,6 @@ impl Reference {
     }
 
     fn below(&self, token: &str) -> Self { Self(format!("{}/{}", self.0, token.replace('~', "~0").replace('/', "~1"))) }
-
     fn schema(&self, document: &Value, named: &BTreeSet<Self>) -> Option<Subschema> { Some(Subschema::deserialize(self.apart(document.pointer(&self.0)?, named)).unwrap_or_default()) }
 
     fn apart(&self, value: &Value, named: &BTreeSet<Self>) -> Value {
@@ -149,6 +141,9 @@ impl Subschema {
         Self { form: Form::all_of(parts), ..annotated }
     }
 
+    pub const fn reference(&self) -> Option<&Reference> { if let Form::Reference(reference) = &self.form { Some(reference) } else { None } }
+    pub fn references(&self) -> Vec<&Reference> { iter::chain(self.reference(), self.form.parts().into_iter().flat_map(Self::references)).collect() }
+
     pub fn annotated_by(self, other: Self) -> Self {
         Self {
             title: self.title.or(other.title),
@@ -160,10 +155,6 @@ impl Subschema {
             form: self.form,
         }
     }
-
-    pub const fn reference(&self) -> Option<&Reference> { if let Form::Reference(reference) = &self.form { Some(reference) } else { None } }
-
-    pub fn references(&self) -> Vec<&Reference> { iter::chain(self.reference(), self.form.parts().into_iter().flat_map(Self::references)).collect() }
 }
 
 impl From<Form> for Subschema {
@@ -310,7 +301,6 @@ pub struct Integer {
 
 impl Integer {
     pub fn is_within(self, range: &RangeInclusive<i128>) -> bool { [self.minimum, self.maximum].iter().all(|bound| bound.is_some_and(|bound| range.contains(&bound))) }
-
     pub fn is_unsigned(self) -> bool { self.minimum.is_some_and(|minimum| minimum >= 0) }
 }
 
@@ -432,6 +422,7 @@ impl Keywords {
 pub fn json_type(value: &Value) -> JsonType { if value.is_i64() || value.is_u64() { JsonType::Integer } else { value.into() } }
 
 fn references(document: &Value) -> Result<BTreeSet<Reference>, MessageError> {
+    const ROOT: &str = "json-schema:///message";
     let is_current = |schema: &Value| Draft::default().detect(schema) == Draft::Draft202012;
     is_current(document).ok_or_else(|| MessageError::Dialect { at: "#/$schema".to_owned() })?;
     drop(jsonschema::options().with_draft(Draft::Draft202012).offline().build(document).map_err(Box::new)?);

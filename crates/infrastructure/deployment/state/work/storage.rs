@@ -111,4 +111,6 @@ pub struct ReservedAddress {
     pub origin: Origin,
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 zirbana::Rewrite! { Infrastructure: Format, Mount, hardware::DiskKind, mounts::DiskFilesystem }

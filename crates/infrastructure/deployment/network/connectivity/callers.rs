@@ -73,21 +73,6 @@ impl Connectivity<'_> {
         }
     }
 
-    fn answering_for(&self, server: &Address, is_reported: impl Fn(&Id<{ Kind::Machine }>) -> bool) -> Option<Vec<Server<Address, EnvironmentAddress>>> {
-        if let Some(StepKind::Proxy(entrance)) = StepKind::of(server) {
-            let entrance = &self.find::<Machine>(entrance)?.id;
-            return is_reported(entrance).then(|| vec![self.private_entrance(entrance, Trust::Public, None)]);
-        }
-        let instance = self.placement.resources.instances.iter().find(|instance| self.services().address(instance.name()) == *server)?;
-        let members = if self.state.replication(instance.name()).is_some() { instance.hosting.machines().collect_vec() } else { self.state.writer_of(instance).into_iter().collect() };
-        let located = members.iter().all(|member| is_reported(member)).then_some(members)?;
-        let answering = located.into_iter().flat_map(|member| {
-            let [loaded, _] = self.trusts(instance, member);
-            [None, loaded].map(|trust| self.service(instance, member, trust.as_ref()))
-        });
-        Some(answering.collect())
-    }
-
     pub(crate) fn caller_paths(&self) -> Vec<CallerPath> {
         let placement = self.placement;
         let services = placement.resources.instances.iter().flat_map(|instance| self.service_paths(instance));
@@ -104,6 +89,21 @@ impl Connectivity<'_> {
 
         let paths = services.chain(calls).chain(visits).chain(reading).chain(self.mount_paths());
         paths.filter(|path| path.encryption != Encryption::Local).collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    fn answering_for(&self, server: &Address, is_reported: impl Fn(&Id<{ Kind::Machine }>) -> bool) -> Option<Vec<Server<Address, EnvironmentAddress>>> {
+        if let Some(StepKind::Proxy(entrance)) = StepKind::of(server) {
+            let entrance = &self.find::<Machine>(entrance)?.id;
+            return is_reported(entrance).then(|| vec![self.private_entrance(entrance, Trust::Public, None)]);
+        }
+        let instance = self.placement.resources.instances.iter().find(|instance| self.services().address(instance.name()) == *server)?;
+        let members = if self.state.replication(instance.name()).is_some() { instance.hosting.machines().collect_vec() } else { self.state.writer_of(instance).into_iter().collect() };
+        let located = members.iter().all(|member| is_reported(member)).then_some(members)?;
+        let answering = located.into_iter().flat_map(|member| {
+            let [loaded, _] = self.trusts(instance, member);
+            [None, loaded].map(|trust| self.service(instance, member, trust.as_ref()))
+        });
+        Some(answering.collect())
     }
 
     fn service_paths(&self, instance: &Instance<Hosting>) -> Vec<CallerPath> {

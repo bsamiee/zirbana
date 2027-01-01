@@ -13,8 +13,8 @@ use crate::configuration::{WorkerConfig, WorkerOrigin};
 use crate::errors::JobsError;
 use crate::job::{InitialPosition, Jobs, NewJob, Records};
 use crate::message::MessageSchema;
+use crate::postgres::{Postgres, schema::Schema};
 use crate::worker::{Worker, delivery::Steps};
-use crate::{postgres::Postgres, postgres::schema::Schema};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,6 +30,12 @@ pub trait Receiver {
 
 pub trait Subscriber {
     fn subscribe(&self, worker: &str, from: InitialPosition, config: WorkerConfig) -> impl Future<Output = Result<Worker, JobsError>> + Send;
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Steps {
+    pub fn message<C, M: Message + DeserializeOwned>(&self, _channel: &Channel<C, M>) -> Result<M, JobsError> { Ok(self.envelope().decode()?) }
 }
 
 impl<C: Sender<M> + Sync, M: Message> Sender<M> for Channel<C, M> {
@@ -51,12 +57,6 @@ impl<C: Subscriber + Sync, M: Message> Subscriber for Channel<C, M> {
     async fn subscribe(&self, worker: &str, from: InitialPosition, config: WorkerConfig) -> Result<Worker, JobsError> {
         C::subscribe(self, worker, from, WorkerConfig { message: Some(schema::<M>()?), ..config }).await
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Steps {
-    pub fn message<C, M: Message + DeserializeOwned>(&self, _channel: &Channel<C, M>) -> Result<M, JobsError> { Ok(self.envelope().decode()?) }
 }
 
 macro_rules! senders {

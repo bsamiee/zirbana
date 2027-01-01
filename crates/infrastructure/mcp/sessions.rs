@@ -20,7 +20,47 @@ use crate::server::{Connection, ConnectionState};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [STATUS]
+#[derive(Default)]
+pub(crate) struct Sessions(RefCell<Vec<Session>>);
+
+impl Sessions {
+    pub(crate) fn status(&self) -> BTreeMap<String, JsonObject> {
+        let sessions = self.0.borrow();
+        let running = sessions.iter().filter(|session| !session.stop.is_cancelled());
+        grouped(running.map(|session| (session.root.display().to_string(), [(session.operation.to_owned(), json!(session.progress.borrow().status))])))
+    }
+
+    fn take(&self, is_meant: impl Fn(&Session) -> bool) -> Vec<Session> { self.0.borrow_mut().extract_if(.., |session| is_meant(session)).collect() }
+}
+
+#[expect(clippy::empty_structs_with_brackets, reason = "Tool arguments decode from a JSON object, which a unit struct refuses")]
+#[derive(Deserialize, JsonSchema, clap::Args)]
+pub(crate) struct Down {}
+
+#[derive(Serialize, JsonSchema)]
+pub(crate) struct Stopped {
+    ended: bool,
+}
+
+struct Session {
+    root: PathBuf,
+    operation: &'static str,
+    started: Instant,
+    stop: CancellationToken,
+    progress: watch::Receiver<Progress>,
+    running: JoinHandle<Result<(), DeploymentError>>,
+}
+
+impl Session {
+    async fn finish(sessions: Vec<Self>) -> Result<(), DeploymentError> {
+        let ended = join_all(sessions.into_iter().map(|session| {
+            session.stop.cancel();
+            session.running
+        }))
+        .await;
+        DeploymentError::all(ended.into_iter().filter_map(|result| result.map_err(|error| DeploymentError::reported(FailureClass::Defect, error.to_string())).flatten().err()))
+    }
+}
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,49 +89,7 @@ impl Surface for Updates {
     fn settle(&mut self) { self.0.send_modify(|progress| progress.has_settled = true); }
 }
 
-// --- [SESSIONS]
-
-struct Session {
-    root: PathBuf,
-    operation: &'static str,
-    started: Instant,
-    stop: CancellationToken,
-    progress: watch::Receiver<Progress>,
-    running: JoinHandle<Result<(), DeploymentError>>,
-}
-
-impl Session {
-    async fn finish(sessions: Vec<Self>) -> Result<(), DeploymentError> {
-        let ended = join_all(sessions.into_iter().map(|session| {
-            session.stop.cancel();
-            session.running
-        }))
-        .await;
-        DeploymentError::all(ended.into_iter().filter_map(|result| result.map_err(|error| DeploymentError::reported(FailureClass::Defect, error.to_string())).flatten().err()))
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct Sessions(RefCell<Vec<Session>>);
-
-impl Sessions {
-    pub(crate) fn status(&self) -> BTreeMap<String, JsonObject> {
-        let sessions = self.0.borrow();
-        let running = sessions.iter().filter(|session| !session.stop.is_cancelled());
-        grouped(running.map(|session| (session.root.display().to_string(), [(session.operation.to_owned(), json!(session.progress.borrow().status))])))
-    }
-
-    fn take(&self, is_meant: impl Fn(&Session) -> bool) -> Vec<Session> { self.0.borrow_mut().extract_if(.., |session| is_meant(session)).collect() }
-}
-
-#[expect(clippy::empty_structs_with_brackets, reason = "Tool arguments decode from a JSON object, which a unit struct refuses")]
-#[derive(Deserialize, JsonSchema, clap::Args)]
-pub(crate) struct Down {}
-
-#[derive(Serialize, JsonSchema)]
-pub(crate) struct Stopped {
-    ended: bool,
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Connection {
     pub(crate) async fn start<O: Operation>(self, request: Request<O>, run: Run, host: Host) -> Invocation {
@@ -99,6 +97,14 @@ impl Connection {
             Ok(call) => call.run.clone().answer(self.hold(call).await),
             Err(refused) => refused.into(),
         }
+    }
+
+    pub(crate) async fn stop(self, request: Request<Down>, run: Run, host: Host) -> Invocation {
+        let stated = request.place.directory.as_ref().map(|directory| host.root.join(directory));
+        let directory = stated.clone().unwrap_or_else(|| host.root.clone());
+        let run = run.with_directory(stated);
+        let opened = request.place.open(run.clone(), &host, Project::Directory).await;
+        run.answer(self.end(&directory, opened).await.map(|stopped| json!(stopped)))
     }
 
     async fn hold<O: Operation>(&self, call: Call<O>) -> Result<Value, DeploymentError> {
@@ -133,14 +139,6 @@ impl Connection {
         let is_cancelled = own.is_empty() || run.cancellation.is_cancelled();
         Session::finish(own).await?;
         Err(if is_cancelled { run.ended(Cancel::Requested) } else { DeploymentError::reported(FailureClass::Defect, format!("{} ended before its session settled", O::NAME)) })
-    }
-
-    pub(crate) async fn stop(self, request: Request<Down>, run: Run, host: Host) -> Invocation {
-        let stated = request.place.directory.as_ref().map(|directory| host.root.join(directory));
-        let directory = stated.clone().unwrap_or_else(|| host.root.clone());
-        let run = run.with_directory(stated);
-        let opened = request.place.open(run.clone(), &host, Project::Directory).await;
-        run.answer(self.end(&directory, opened).await.map(|stopped| json!(stopped)))
     }
 
     async fn end(&self, directory: &Path, opened: Result<(Run, Host), DeploymentError>) -> Result<Stopped, DeploymentError> {

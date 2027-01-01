@@ -27,7 +27,6 @@ fn recorded(request: Request<TestResources<Object, u32>>) -> Record<TestResource
 }
 
 fn naming(object: Object) -> Record<TestResources<Object, u32>> { recorded(Request { references: [object].into(), ..made() }) }
-
 fn needing(object: Object) -> Record<TestResources<Object, u32>> { recorded(Request { dependencies: [object].into(), ..made() }) }
 
 fn plan<const N: usize>(address: Object, action: Action, dependencies: [Object; N]) -> Change<TestResources<Object, u32>> {

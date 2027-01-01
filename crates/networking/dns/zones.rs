@@ -36,26 +36,21 @@ mod route53;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const AUTHORITY: [RecordType; 2] = [RecordType::NS, RecordType::SOA];
-
 pub(crate) const SIGNED: &str = "it is signed. Take its DS record out of the parent zone, wait for the TTL of that record and end the signing first";
 
-// --- [TYPES] ---------------------------------------------------------------------------
+const AUTHORITY: [RecordType; 2] = [RecordType::NS, RecordType::SOA];
 
-// --- [PROVIDERS]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[async_trait]
 pub trait ZoneProvider: Supplier<Zone> {
     fn serving<'zones>(&'zones self, apex: &'zones Name) -> Discovery<'zones, Zone>;
 
     async fn current_capabilities(&self) -> Result<Capabilities, DnsError> { Ok(self.capabilities()) }
-
     async fn capacity(&self, zone: &Observation<Zone>) -> Result<Capacity, DnsError>;
-
     fn check_values(&self, _: &RecordSet) -> Result<(), DnsError> { Ok(()) }
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError>;
-
     async fn send(&self, zone: &Observation<Zone>, writes: &[Write<'_>], owner: Option<Uuid>) -> Result<Operation, DnsError>;
 
     async fn set_ttl(&self, zone: &Observation<Zone>, row: &Observation<Record>, _: u32) -> Result<Operation, ProviderError> {
@@ -71,8 +66,6 @@ pub trait ZoneProvider: Supplier<Zone> {
         Ok(Mutations::new().then_each(changes.map(|(row, ttl)| self.set_ttl(zone, row, ttl))).await?)
     }
 }
-
-// --- [ZONES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -93,15 +86,6 @@ pub struct Zone {
     pub name_servers: BTreeSet<String>,
 }
 
-impl Resource for Zone {
-    type Capabilities = Capabilities;
-    type Request<'input> = &'input str;
-
-    const KIND: &'static str = "DNS zone";
-
-    fn native_account(&self) -> Option<&str> { self.account.as_deref() }
-}
-
 impl Zone {
     pub(crate) fn new(domain: &str, provider: Option<Provider>, name_servers: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
         let without_root = |name: &str| name.trim_end_matches('.').to_ascii_lowercase();
@@ -116,17 +100,25 @@ impl Zone {
 
     pub fn serves(&self, domain: &str) -> bool { PresentationFormat::ZONE.absolute(domain).is_ok_and(|name| self.apex().is_ok_and(|apex| apex == name)) }
 
+    pub(crate) fn apex(&self) -> Result<Name, DnsError> { PresentationFormat::ZONE.absolute(&self.domain) }
+    pub(crate) fn servers(&self) -> Result<BTreeSet<Name>, DnsError> { self.name_servers.iter().map(|server| PresentationFormat::ZONE.absolute(server)).collect() }
+
     pub fn delegation(&self, ttl: Ttl) -> Result<RecordSet, DnsError> { RecordSet::new(self.apex()?, ttl, self.servers()?.into_iter().map(|server| RData::NS(NS(server)))) }
 
     pub fn require_public(&self) -> Result<(), DnsError> {
         (self.visibility != Some(Visibility::Private)).ok_or_else(|| DnsError::refused(&self.domain, "public name servers do not serve a private zone"))
     }
 
-    pub(crate) fn servers(&self) -> Result<BTreeSet<Name>, DnsError> { self.name_servers.iter().map(|server| PresentationFormat::ZONE.absolute(server)).collect() }
-
-    pub(crate) fn apex(&self) -> Result<Name, DnsError> { PresentationFormat::ZONE.absolute(&self.domain) }
-
     pub(crate) fn check_record_name(&self, key: &RecordKey) -> Result<(), DnsError> { self.apex()?.zone_of(&key.name).ok_or_else(|| DnsError::refused(key, "it is outside the selected zone")) }
+}
+
+impl Resource for Zone {
+    type Capabilities = Capabilities;
+    type Request<'input> = &'input str;
+
+    const KIND: &'static str = "DNS zone";
+
+    fn native_account(&self) -> Option<&str> { self.account.as_deref() }
 }
 
 impl fmt::Display for Zone {
@@ -164,8 +156,6 @@ impl ApexTtls {
         desired.filter(|ttl| *ttl != current)
     }
 }
-
-// --- [RECORDS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
@@ -228,8 +218,6 @@ impl From<Result<RecordSet, DnsError>> for Content {
     fn from(set: Result<RecordSet, DnsError>) -> Self { set.map_or_else(|error| Self::Unreadable { reason: error.to_string() }, Self::Set) }
 }
 
-// --- [CLIENTS]
-
 #[derive(Debug, Clone)]
 pub struct ZoneClient {
     pub(crate) zone: Observation<Zone>,
@@ -267,7 +255,6 @@ impl ZoneClient {
     }
 
     pub const fn zone(&self) -> &Observation<Zone> { &self.zone }
-
     pub fn is(&self, zone: &Observation<Zone>) -> bool { Zone::is_same(&self.zone, zone) }
 
     pub fn managed(&self) -> Result<&dyn ZoneProvider, DnsError> {
@@ -284,7 +271,6 @@ impl ZoneClient {
     pub async fn capacity(&self) -> Result<Capacity, DnsError> { self.managed()?.capacity(&self.zone).await }
 
     pub fn check(&self, set: &RecordSet) -> Result<(), DnsError> { self.check_set(self.provider.as_deref(), &self.capabilities(), set) }
-
     pub fn check_ttl(&self, ttl: Ttl) -> Result<(), Unsupported> { self.capabilities().check_ttl(ttl) }
 
     pub async fn refusals(&self, changes: &[RecordChange]) -> Result<Vec<DnsError>, DnsError> {
@@ -326,7 +312,6 @@ impl ZoneClient {
     // --- [APEX]
 
     pub async fn apex_ttls(&self) -> Result<ApexTtls, DnsError> { self.managed()?.apex_ttls(&self.zone).await }
-
     pub async fn set_apex_ttls(&self, ttls: ApexTtls) -> Result<Operation, DnsError> { self.managed()?.set_apex_ttls(&self.zone, ttls).await }
 
     // --- [REMOVAL]
@@ -420,7 +405,5 @@ async fn authority<Account: ZoneProvider + ?Sized>(account: &Account, zone: &Obs
 // --- [NAMES]
 
 fn apex(provider: Provider, domain: &str) -> Result<Name, ProviderError> { PresentationFormat::ZONE.absolute(domain).map_err(ProviderError::sdk(provider, "read the domain")) }
-
 fn bare_name(name: &Name) -> String { PresentationFormat::ZONE.name(name).trim_end_matches('.').to_owned() }
-
 fn single_name(keys: Option<&BTreeSet<RecordKey>>) -> Option<String> { keys?.iter().map(|key| &key.name).dedup().exactly_one().ok().map(bare_name) }

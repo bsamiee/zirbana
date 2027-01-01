@@ -15,7 +15,13 @@ use zirbana_compute::fencing::{Ending, Evidence, fence};
 use zirbana_compute::machines::{self, BootDisk, Change, DiskDisposition, DiskRetention, Machine, MachineOrder, Size, aws};
 use zirbana_docker_tests::Service;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ZONE: &str = "us-west-2a";
+const GIBIBYTE: NonZero<u64> = NonZero::new(1 << 30).unwrap();
+const DISK: disks::Request<'static> = disks::Request { bytes: GIBIBYTE, kind: None, snapshot: None };
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 enum Kind {
@@ -25,9 +31,7 @@ enum Kind {
     Address,
 }
 
-const ZONE: &str = "us-west-2a";
-const GIBIBYTE: NonZero<u64> = NonZero::new(1 << 30).unwrap();
-const DISK: disks::Request<'static> = disks::Request { bytes: GIBIBYTE, kind: None, snapshot: None };
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn opened(internet: &Internet) -> Outcome<(Account, Client, String)> {
     let account = accounts::aws(internet, "us-west-2").await.in_zone(Some(ZONE));

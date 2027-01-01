@@ -37,7 +37,6 @@ impl Programs for Services {
     type Error = ServiceError;
 
     fn changes(&self) -> impl Stream<Item = Change> { stream::iter([Change::Listed(self.programs.keys().cloned().collect())]) }
-
     async fn probes(&self, name: &str) -> Result<Option<Probes>, ServiceError> { Ok(self.programs.get(name).map(|program| program.probes.clone())) }
 
     async fn observe(&self, name: &str) -> Result<Option<Process>, ServiceError> {

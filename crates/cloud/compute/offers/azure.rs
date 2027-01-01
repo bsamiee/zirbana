@@ -21,40 +21,7 @@ use crate::hardware::azure::{ResourceKind, ResourceSku, Restriction, sku, skus};
 use crate::machines::MachineOrder;
 use crate::machines::azure::{BootImage, Interface, Launch};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const SNAPSHOTS: &str = "Standard HDD Managed Disks";
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-impl ResourceSku {
-    fn storage(&self) -> Option<Storage> {
-        let nvme = self.nvme_disks()?;
-        self.temporary_disk().or((nvme > 0).then_some(0))?.checked_add(nvme).map(Storage::Local)
-    }
-
-    fn locations(&self, region: &str, selected: Option<&String>) -> BTreeSet<Place> {
-        let restricted = self.restrictions.iter().filter_map(|rule| if let Restriction::Zone { scope } = rule { Some(&scope.zones) } else { None }).flatten().collect::<BTreeSet<_>>();
-        let is_open = !self.restrictions.iter().any(|rule| matches!(rule, Restriction::Location));
-        let zones = self.location_info.iter().flat_map(|info| &info.zones).collect::<BTreeSet<_>>();
-        let place = |zone: Option<&String>, is_sold: bool| {
-            let availability = if is_open && is_sold { Availability::Offered } else { Availability::Unavailable };
-            Place { location: Location { region: Some(region.to_owned()), zone: zone.cloned() }, availability, .. }
-        };
-        let zone = |id: &String| place(Some(id), zones.contains(id) && !restricted.contains(id));
-        match selected {
-            Some(id) => [zone(id)].into(),
-            None => iter::once(place(None, true)).chain(zones.iter().copied().map(zone)).collect(),
-        }
-    }
-
-    fn is_sold(&self, region: &str, zone: Option<&String>) -> bool { self.locations(region, zone).iter().any(|place| place.availability == Availability::Offered) }
-
-    fn fits(&self, gibibytes: u64) -> bool {
-        let [least, most] = ["MinSizeGiB", "MaxSizeGiB"].map(|limit| self.capability::<u64>(limit));
-        least.zip(most).is_some_and(|(least, most)| (least..=most).contains(&gibibytes))
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -149,6 +116,7 @@ impl Catalog for Subscription {
     }
 
     async fn quote<'order>(&'order self, order: &'order Order<'_>, at: Timestamp) -> Result<Quote<'order>, ProviderError> {
+        const SNAPSHOTS: &str = "Standard HDD Managed Disks";
         let address = meter(self, "Virtual Network", "Standard IPv4 Static Public IP".to_owned(), &["IP Addresses"], Quantity::ONE, at);
         let addresses = counted(self, NETWORK_INTERFACES, "StandardSkuPublicIpAddresses", at);
         Ok(match order {
@@ -163,6 +131,35 @@ impl Catalog for Subscription {
             Order::PublicAddress | Order::Address(AddressFamily::Ipv4) => Quote::new(address, addresses),
             Order::Address(AddressFamily::Ipv6(_)) => Quote::new(ready(Price::free(order)), addresses),
         })
+    }
+}
+
+impl ResourceSku {
+    fn storage(&self) -> Option<Storage> {
+        let nvme = self.nvme_disks()?;
+        self.temporary_disk().or((nvme > 0).then_some(0))?.checked_add(nvme).map(Storage::Local)
+    }
+
+    fn locations(&self, region: &str, selected: Option<&String>) -> BTreeSet<Place> {
+        let restricted = self.restrictions.iter().filter_map(|rule| if let Restriction::Zone { scope } = rule { Some(&scope.zones) } else { None }).flatten().collect::<BTreeSet<_>>();
+        let is_open = !self.restrictions.iter().any(|rule| matches!(rule, Restriction::Location));
+        let zones = self.location_info.iter().flat_map(|info| &info.zones).collect::<BTreeSet<_>>();
+        let place = |zone: Option<&String>, is_sold: bool| {
+            let availability = if is_open && is_sold { Availability::Offered } else { Availability::Unavailable };
+            Place { location: Location { region: Some(region.to_owned()), zone: zone.cloned() }, availability, .. }
+        };
+        let zone = |id: &String| place(Some(id), zones.contains(id) && !restricted.contains(id));
+        match selected {
+            Some(id) => [zone(id)].into(),
+            None => iter::once(place(None, true)).chain(zones.iter().copied().map(zone)).collect(),
+        }
+    }
+
+    fn is_sold(&self, region: &str, zone: Option<&String>) -> bool { self.locations(region, zone).iter().any(|place| place.availability == Availability::Offered) }
+
+    fn fits(&self, gibibytes: u64) -> bool {
+        let [least, most] = ["MinSizeGiB", "MaxSizeGiB"].map(|limit| self.capability::<u64>(limit));
+        least.zip(most).is_some_and(|(least, most)| (least..=most).contains(&gibibytes))
     }
 }
 

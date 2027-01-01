@@ -53,25 +53,18 @@ mod withdrawal;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const LOADS_WITHIN: Duration = Duration::from_mins(1);
-const IDLE_WITHIN: Duration = Duration::from_secs(2);
-
 pub(crate) const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-// --- [TYPES] ---------------------------------------------------------------------------
+const LOADS_WITHIN: Duration = Duration::from_mins(1);
 
-// --- [ROUTES]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LedRoute<'route> {
     pub hostname: &'route Hostname,
     pub route: &'route Route,
     pub edge: Option<&'route Edge>,
-}
-
-impl<'route> From<&'route Addressed> for LedRoute<'route> {
-    fn from(Addressed { hostname, route, .. }: &'route Addressed) -> Self { Self { hostname, route, edge: route.edge.as_ref() } }
 }
 
 impl<'route> LedRoute<'route> {
@@ -101,35 +94,13 @@ impl<'route> LedRoute<'route> {
     }
 }
 
-impl Routes {
-    pub(crate) fn led(&self) -> impl Iterator<Item = LedRoute<'_>> {
-        self.hostnames.iter().flat_map(|(hostname, routes)| routes.iter().map(move |route| LedRoute { hostname, route, edge: route.edge.as_ref() }))
-    }
+impl<'route> From<&'route Addressed> for LedRoute<'route> {
+    fn from(Addressed { hostname, route, .. }: &'route Addressed) -> Self { Self { hostname, route, edge: route.edge.as_ref() } }
 }
-
-impl Snapshot {
-    fn led_routes(&self) -> impl Iterator<Item = LedRoute<'_>> { self.publications.values().flat_map(Publication::led) }
-
-    pub(crate) fn answered_directly(&self) -> impl Iterator<Item = &Hostname> { self.led_routes().filter(|led| led.is_direct()).map(|led| led.hostname) }
-}
-
-impl Publication {
-    pub(crate) fn led(&self) -> impl Iterator<Item = LedRoute<'_>> { self.serving().flat_map(|version| version.routes.led()) }
-
-    pub(crate) fn carries(&self, led: LedRoute<'_>) -> bool { self.led().any(|own| own.address() == led.address()) }
-}
-
-// --- [ENTRANCES]
 
 pub(crate) struct Entrances<'run> {
     claimed: Claimed<'run>,
     visitors: [EntryPoint<'run>; 3],
-}
-
-impl<'run> Deref for Entrances<'run> {
-    type Target = Claimed<'run>;
-
-    fn deref(&self) -> &Claimed<'run> { &self.claimed }
 }
 
 impl<'run> Entrances<'run> {
@@ -144,7 +115,6 @@ impl<'run> Entrances<'run> {
     }
 
     fn routed(&self) -> impl Iterator<Item = &Addressed> + Clone { self.view.routes().filter(|routed| routed.route.target.declared().is_some()) }
-
     fn is_declared(&self, machine: &Id<{ Kind::Machine }>) -> bool { self.environment.ingress.iter().flat_map(Ingress::machines).any(|declared| declared == machine) }
 
     // --- [CARRIERS]
@@ -203,6 +173,35 @@ impl<'run> Entrances<'run> {
         self.with_preview_ingress(opening).await
     }
 
+    pub(crate) async fn retire(
+        &self,
+        docker: &ProjectClient,
+        machine: &Id<{ Kind::Machine }>,
+        step: &mut Step<'_, Infrastructure, DeploymentError>,
+    ) -> Result<Outputs<Infrastructure>, DeploymentError> {
+        let state = self.claim.current().await?;
+        dns::await_expiry(step, &state, |_| true).await?;
+        let leave = async || self.holding([Address::from(machine)], async |entrances| boxed(|| entrances.leave(machine, WithdrawalCause::Undeclared)).await).await;
+        while let Some(reason) = DeploymentError::waited(step.bounded(Box::pin(leave())).await?)? {
+            step.pause(PROBE_INTERVAL, &reason.to_string()).await?;
+        }
+        self.close(docker, machine).await.map(|()| Outputs::default())
+    }
+
+    pub(crate) async fn close(&self, docker: &ProjectClient, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
+        let closing = async || {
+            let (address, carrier, state) = (Address::from(machine), Carrier::Entrance(machine.clone()), self.claim.current().await?);
+            let within = state.drain_left(machine, Timestamp::now());
+            let names = iter::chain(state.led(), state.names().map(|(host, _)| host)).filter_map(|host| host.as_ref().parse().ok()).collect();
+            self.holding([&address], async |_| gateway::close(self, docker, machine, &names, within).await).await?;
+            let state = self.claim.current().await?;
+            let named = state.published().filter(|(_, publication)| publication.knows(&carrier)).map(|(workload, _)| workload).collect_vec();
+            self.holding(&named, async |entrances| Ok(entrances.claim.leave_out(&named, &carrier).await?)).await?;
+            self.holding([&address], async |entrances| Ok(entrances.claim.record_entrance(machine, |_| None).await?)).await
+        };
+        self.with_preview_ingress(closing).await
+    }
+
     async fn converge(&self, gateway: Gateway<'_>, account: Option<&SecretSlice<u8>>) -> Result<bool, DeploymentError> {
         let is_relieved = Box::pin(self.relieve(gateway.owner)).await?;
         let state = self.state();
@@ -236,35 +235,6 @@ impl<'run> Entrances<'run> {
         Ok(())
     }
 
-    pub(crate) async fn retire(
-        &self,
-        docker: &ProjectClient,
-        machine: &Id<{ Kind::Machine }>,
-        step: &mut Step<'_, Infrastructure, DeploymentError>,
-    ) -> Result<Outputs<Infrastructure>, DeploymentError> {
-        let state = self.claim.current().await?;
-        dns::await_expiry(step, &state, |_| true).await?;
-        let leave = async || self.holding([Address::from(machine)], async |entrances| boxed(|| entrances.leave(machine, WithdrawalCause::Undeclared)).await).await;
-        while let Some(reason) = DeploymentError::waited(step.bounded(Box::pin(leave())).await?)? {
-            step.pause(PROBE_INTERVAL, &reason.to_string()).await?;
-        }
-        self.close(docker, machine).await.map(|()| Outputs::default())
-    }
-
-    pub(crate) async fn close(&self, docker: &ProjectClient, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
-        let closing = async || {
-            let (address, carrier, state) = (Address::from(machine), Carrier::Entrance(machine.clone()), self.claim.current().await?);
-            let within = state.drain_left(machine, Timestamp::now());
-            let names = iter::chain(state.led(), state.names().map(|(host, _)| host)).filter_map(|host| host.as_ref().parse().ok()).collect();
-            self.holding([&address], async |_| gateway::close(self, docker, machine, &names, within).await).await?;
-            let state = self.claim.current().await?;
-            let named = state.published().filter(|(_, publication)| publication.knows(&carrier)).map(|(workload, _)| workload).collect_vec();
-            self.holding(&named, async |entrances| Ok(entrances.claim.leave_out(&named, &carrier).await?)).await?;
-            self.holding([&address], async |entrances| Ok(entrances.claim.record_entrance(machine, |_| None).await?)).await
-        };
-        self.with_preview_ingress(closing).await
-    }
-
     async fn install_routes(&self, proxy: &Proxy<Container>, carrier: &Carrier, loaded: &LoadedConfiguration, state: &Snapshot) -> Result<(), DeploymentError> {
         let open = proxy.entry_points().await?;
         let declared = self.declared_routes(state, self.routed(), Some(loaded))?;
@@ -279,6 +249,12 @@ impl<'run> Entrances<'run> {
         let files = recorded.chain(unknown).collect_vec();
         Ok(proxy.install(files.iter().map(|(file, routes)| (*file, routes)), LOADS_WITHIN).await?)
     }
+}
+
+impl<'run> Deref for Entrances<'run> {
+    type Target = Claimed<'run>;
+
+    fn deref(&self) -> &Claimed<'run> { &self.claimed }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -302,6 +278,16 @@ pub(crate) fn served<'placement>(placement: &'placement Placement, workload: &Ad
 
 pub(crate) fn entrances(placement: &Placement, state: &Snapshot) -> BTreeSet<Id<{ Kind::Machine }>> {
     if placement.entrances.is_empty() { state.entered().map(|(machine, _)| machine).collect() } else { placement.entrances.clone() }
+}
+
+pub(crate) fn declared_fronts(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Result<BTreeMap<Address, traefik::Routes>, DeploymentError> {
+    let recorded = state.services.proxy(machine).into_iter().flat_map(|proxy| &proxy.member.fronts);
+    let declared = recorded.map(|(process, port)| {
+        let front = services::traefik::front(*port);
+        let route = traefik::Route { entry_point: services::traefik::entry_point(&front, *port).into(), http: Some(Http { .. }), revisions: BTreeMap::new() };
+        Ok((process.clone(), traefik::Routes::new([route])?))
+    });
+    declared.collect()
 }
 
 impl Operator<'_> {
@@ -335,27 +321,15 @@ impl Operator<'_> {
         grouped::<_, _, Vec<_>>(declared).into_iter().map(|(workload, routes)| Ok((workload, traefik::Routes::new(routes)?))).collect()
     }
 
-    fn is_uncertified(&self, state: &Snapshot, routed: &Addressed) -> bool {
-        matches!(self.issuance(&routed.hostname), Some(Issuance::Dns(..) | Issuance::Private)) && state.certified(&routed.hostname).is_none()
-    }
-
     pub(crate) fn answerable<'routed>(&self, state: &Snapshot, routes: impl IntoIterator<Item = &'routed Addressed>) -> Routes {
         let answerable = routes.into_iter().filter(|routed| state.leads(&routed.hostname) || !self.is_uncertified(state, routed)).collect_vec();
         answerable.as_slice().into()
     }
-}
 
-pub(crate) fn declared_fronts(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Result<BTreeMap<Address, traefik::Routes>, DeploymentError> {
-    let recorded = state.services.proxy(machine).into_iter().flat_map(|proxy| &proxy.member.fronts);
-    let declared = recorded.map(|(process, port)| {
-        let front = services::traefik::front(*port);
-        let route = traefik::Route { entry_point: services::traefik::entry_point(&front, *port).into(), http: Some(Http { .. }), revisions: BTreeMap::new() };
-        Ok((process.clone(), traefik::Routes::new([route])?))
-    });
-    declared.collect()
+    fn is_uncertified(&self, state: &Snapshot, routed: &Addressed) -> bool {
+        matches!(self.issuance(&routed.hostname), Some(Issuance::Dns(..) | Issuance::Private)) && state.certified(&routed.hostname).is_none()
+    }
 }
-
-// --- [ENTRIES]
 
 fn former_entries<'routes>(routes: impl Iterator<Item = &'routes Addressed> + Clone, state: &Snapshot, loaded: &LoadedConfiguration) -> BTreeMap<&'routes Hostname, Vec<Entry>> {
     let leaving = dns::former(routes.clone(), state);
@@ -369,19 +343,26 @@ fn former_entries<'routes>(routes: impl Iterator<Item = &'routes Addressed> + Cl
     former.collect()
 }
 
-// --- [PROXIES]
+// --- [ROUTES]
 
-impl Carrier {
-    pub(crate) async fn proxy(&self, docker: &ProjectClient, entrance: &Project, state: &Snapshot) -> Result<Option<Proxy<Container>>, DeploymentError> {
-        let Self::ServiceProxy(machine) = self else { return running_proxy(docker, entrance).await };
-        let Some(server) = state.services.proxy(machine) else { return Ok(None) };
-        let container = docker.container(&docker.project.container_name(server.name)).await?;
-        let running = container.filter(|container| docker.project.owns(container.labels()) && container.is_running());
-        Ok(running.map(|container| services::traefik::proxy(docker, container.id)))
+impl Routes {
+    pub(crate) fn led(&self) -> impl Iterator<Item = LedRoute<'_>> {
+        self.hostnames.iter().flat_map(|(hostname, routes)| routes.iter().map(move |route| LedRoute { hostname, route, edge: route.edge.as_ref() }))
     }
 }
 
-// --- [PROBES]
+impl Snapshot {
+    pub(crate) fn answered_directly(&self) -> impl Iterator<Item = &Hostname> { self.led_routes().filter(|led| led.is_direct()).map(|led| led.hostname) }
+
+    fn led_routes(&self) -> impl Iterator<Item = LedRoute<'_>> { self.publications.values().flat_map(Publication::led) }
+}
+
+impl Publication {
+    pub(crate) fn led(&self) -> impl Iterator<Item = LedRoute<'_>> { self.serving().flat_map(|version| version.routes.led()) }
+    pub(crate) fn carries(&self, led: LedRoute<'_>) -> bool { self.led().any(|own| own.address() == led.address()) }
+}
+
+// --- [PROXIES]
 
 pub(crate) fn readiness(labels: Option<&HashMap<String, String>>, port: NonZero<u16>) -> Result<Option<traefik::Check>, DeploymentError> {
     let recorded = ownership::labelled(labels, Label::Readiness).map(|recorded| read::<health::Probe>(recorded.as_bytes())).transpose()?;
@@ -392,7 +373,15 @@ pub(crate) fn readiness(labels: Option<&HashMap<String, String>>, port: NonZero<
     }))
 }
 
-// --- [PREVIEWS]
+impl Carrier {
+    pub(crate) async fn proxy(&self, docker: &ProjectClient, entrance: &Project, state: &Snapshot) -> Result<Option<Proxy<Container>>, DeploymentError> {
+        let Self::ServiceProxy(machine) = self else { return running_proxy(docker, entrance).await };
+        let Some(server) = state.services.proxy(machine) else { return Ok(None) };
+        let container = docker.container(&docker.project.container_name(server.name)).await?;
+        let running = container.filter(|container| docker.project.owns(container.labels()) && container.is_running());
+        Ok(running.map(|container| services::traefik::proxy(docker, container.id)))
+    }
+}
 
 fn is_own(preview: Option<&Name>, file: &str) -> bool { preview.is_none_or(|preview| file.strip_prefix(AsRef::<str>::as_ref(preview)).is_some_and(|file| file.starts_with('.'))) }
 

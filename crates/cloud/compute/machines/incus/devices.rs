@@ -18,10 +18,16 @@ pub(crate) struct Properties(BTreeMap<String, String>);
 
 impl Properties {
     pub(crate) fn owner(&self) -> Option<Owner> { Owner::among(self.0.iter().filter_map(|(key, value)| Some((key.strip_prefix("user.")?, value)))) }
-
     pub(crate) fn text(&self, name: &str) -> Option<&str> { self.0.get(name).map(String::as_str).filter(|value| !value.is_empty()) }
-
     pub(crate) fn is_on(&self, name: &str) -> bool { self.text(name).is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")) }
+    pub(crate) fn is_disk(&self) -> bool { self.text("type") == Some("disk") }
+    pub(crate) fn is_card(&self) -> bool { self.text("type") == Some("nic") }
+    pub(crate) fn is_root(&self) -> bool { self.is_disk() && self.text("path") == Some("/") }
+
+    pub(crate) fn volume(&self) -> Option<Volume<'_>> {
+        let is_custom = self.is_disk() && !self.is_root();
+        self.text("pool").zip(self.text("source")).filter(|_| is_custom).map(|(pool, source)| Volume { pool, name: source.split_once('/').map_or(source, |(name, _)| name) })
+    }
 
     pub(crate) fn owned(self, owner: Uuid) -> Self { self.with([(format!("user.{}", Owner::KEY).as_str(), owner)]) }
 
@@ -30,17 +36,6 @@ impl Properties {
     }
 
     pub(crate) fn without(self, name: &str) -> Self { Self(self.0.into_iter().filter(|(key, _)| key != name).collect()) }
-
-    pub(crate) fn is_disk(&self) -> bool { self.text("type") == Some("disk") }
-
-    pub(crate) fn is_card(&self) -> bool { self.text("type") == Some("nic") }
-
-    pub(crate) fn is_root(&self) -> bool { self.is_disk() && self.text("path") == Some("/") }
-
-    pub(crate) fn volume(&self) -> Option<Volume<'_>> {
-        let is_custom = self.is_disk() && !self.is_root();
-        self.text("pool").zip(self.text("source")).filter(|_| is_custom).map(|(pool, source)| Volume { pool, name: source.split_once('/').map_or(source, |(name, _)| name) })
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

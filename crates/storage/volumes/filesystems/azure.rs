@@ -26,7 +26,7 @@ const OWNER: &str = "owning_request";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [FILE_SHARES]
+// --- [FILESYSTEMS]
 
 #[skip_serializing_none]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -56,9 +56,7 @@ impl FileShare {
     }
 
     pub(crate) fn sized(capacity: Option<NonZero<u64>>) -> Result<Self, ProviderError> { Ok(Self { storage: capacity.map(|capacity| PROVIDER.gibibytes(capacity)).transpose()?, ..Self::default() }) }
-
     pub(crate) fn of_nfs(self) -> Self { Self { media_tier: Some(MEDIA.to_owned()), protocol: Some("NFS".to_owned()), ..self } }
-
     fn encrypted(self) -> Self { Self { nfs_protocol_properties: Some(NfsSettings { encryption_in_transit_required: Some(Requirement::Enabled) }), ..self } }
 }
 
@@ -75,7 +73,7 @@ enum Requirement {
     Disabled,
 }
 
-// --- [PRIVATE_ENDPOINTS]
+// --- [MOUNT_TARGETS]
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -142,6 +140,8 @@ pub struct ShareSnapshot {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn immutable(native: &Resource<()>, created: Option<&str>) -> Option<String> { native.id.as_ref().map(|id| created.map_or_else(|| id.clone(), |at| format!("{id}@{at}"))) }
+
 // --- [FILESYSTEMS]
 
 impl Kind<Subscription> for SharedFilesystem {
@@ -199,8 +199,6 @@ impl Kind<Subscription> for SharedFilesystem {
     }
 }
 
-fn immutable(native: &Resource<()>, created: Option<&str>) -> Option<String> { native.id.as_ref().map(|id| created.map_or_else(|| id.clone(), |at| format!("{id}@{at}"))) }
-
 // --- [MOUNT_TARGETS]
 
 impl Kind<Subscription> for MountTarget {
@@ -252,9 +250,9 @@ impl Kind<Subscription> for MountTarget {
     }
 }
 
-fn leads_to_share(native: &Resource<PrivateEndpoint>) -> bool { native.properties.connection().is_some() }
-
 impl Files for Subscription {}
+
+fn leads_to_share(native: &Resource<PrivateEndpoint>) -> bool { native.properties.connection().is_some() }
 
 // --- [SNAPSHOTS]
 

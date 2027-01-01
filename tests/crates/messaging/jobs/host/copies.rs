@@ -12,9 +12,11 @@ use zirbana_postgres_tests::SharedServer;
 
 use super::{EVENTS, MAIL, ORDERS, code, events};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const GROUPS: [&str; 2] = ["audit", "billing"];
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Original {
     jobs: Jobs,
@@ -51,17 +53,21 @@ impl Original {
     }
 }
 
-fn order(key: &str) -> serde_json::Result<NewJob<&str>> { Ok(NewJob::new(&key)?.with_retained_key(key.to_owned(), PositiveDuration::week())) }
-
-fn discarded<const QUEUES: usize>(counts: [(&str, [u64; 4]); QUEUES]) -> BTreeMap<String, Discarded> {
-    counts.map(|(queue, [jobs, dead_letters, messages, records])| (queue.to_owned(), Discarded { jobs, dead_letters, messages, records })).into()
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn fork(jobs: &Jobs, history: History) -> Result<BTreeMap<String, Discarded>, JobsError> {
     let mut transaction = jobs.pool().begin().await?;
     let discarded = jobs.schema().fork(&mut transaction, history).await?;
     transaction.commit().await?;
     Ok(discarded)
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn order(key: &str) -> serde_json::Result<NewJob<&str>> { Ok(NewJob::new(&key)?.with_retained_key(key.to_owned(), PositiveDuration::week())) }
+
+fn discarded<const QUEUES: usize>(counts: [(&str, [u64; 4]); QUEUES]) -> BTreeMap<String, Discarded> {
+    counts.map(|(queue, [jobs, dead_letters, messages, records])| (queue.to_owned(), Discarded { jobs, dead_letters, messages, records })).into()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

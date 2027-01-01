@@ -11,6 +11,8 @@ pub(crate) const STANDARD_DISK: &str = "pd-standard";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [MACHINES]
+
 pub(crate) async fn machine_type(project: &Project, zone: &str, name: &str) -> Result<MachineType, ProviderError> {
     let read = async || {
         let types = project.client.open(MachineTypes::builder()).await?;
@@ -35,8 +37,8 @@ pub(crate) fn gpus<'card>(cards: impl IntoIterator<Item = (Option<&'card str>, O
 }
 
 pub(crate) fn shares_card(machine: &MachineType) -> bool { machine.name.as_deref().is_some_and(|name| name.starts_with("g4-")) && machine.guest_cpus.is_some_and(|cpus| cpus < 48) }
-
 pub(crate) fn chips(name: &str) -> Option<u32> { name.split('-').find_map(|word| word.strip_suffix('t')?.parse().ok()) }
+pub(crate) fn series(name: &str) -> String { name.split('-').next().unwrap_or_default().to_ascii_uppercase() }
 
 pub(crate) fn bundled_gibibytes(machine: &MachineType) -> Option<u64> {
     let name = machine.name.as_deref()?;
@@ -52,8 +54,6 @@ pub(crate) fn bundled_gibibytes(machine: &MachineType) -> Option<u64> {
     };
     machine.bundled_local_ssds.as_ref().map_or(Some(0), |disks| u64::try_from(disks.partition_count?).ok()?.checked_mul(size?))
 }
-
-pub(crate) fn series(name: &str) -> String { name.split('-').next().unwrap_or_default().to_ascii_uppercase() }
 
 // --- [DISKS]
 

@@ -68,17 +68,17 @@ pub enum PrivilegeScope {
 }
 
 impl PrivilegeScope {
-    const fn is_exact(self) -> bool {
-        match self {
-            Self::Managed | Self::Adopted => true,
-            Self::Access => false,
-        }
-    }
-
     pub(crate) fn of_group(database: &Database, roles: &RoleNames) -> Self {
         match database.claim {
             Claim::Own if roles.iter().any(|role| role == database.owner) => Self::Managed,
             Claim::Nobody | Claim::Own | Claim::Another => Self::Access,
+        }
+    }
+
+    const fn is_exact(self) -> bool {
+        match self {
+            Self::Managed | Self::Adopted => true,
+            Self::Access => false,
         }
     }
 }
@@ -108,30 +108,15 @@ impl Grantees<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Server<'_> {
-    // --- [SCHEMAS]
-
     pub async fn grant_schema(&self, connection: &mut PgConnection, schema: &str, grants: &BTreeMap<&str, SchemaGrant<'_>>) -> Result<(), sqlx::Error> {
         const CHANGES: &str = concat!("WITH RECURSIVE ", include_str!("granted_by.sql"), include_str!("privileges/schema.sql"), include_str!("privileges/changes.sql"));
         let changes = sqlx::query_scalar::<_, String>(CHANGES).bind(Json(grants)).bind(schema).bind(self.owner).fetch_all(&mut *connection).await?;
         execute(connection, changes.join("; ")).await
     }
 
-    // --- [DATABASES]
-
     pub(crate) async fn pending_privileges(&self, connection: &mut PgConnection, grantees: &Grantees<'_>) -> Result<Vec<String>, sqlx::Error> {
         let former_owners = grantees.former_owners(&mut *connection).await?;
         self.privilege_changes(grantees, &former_owners).fetch_all(connection).await
-    }
-
-    fn privilege_changes<'query>(&'query self, grantees: &'query Grantees<'_>, former_owners: &'query [String]) -> QueryScalar<'query, Postgres, String, PgArguments> {
-        const CHANGES: &str = concat!("WITH RECURSIVE ", include_str!("granted_by.sql"), include_str!("privileges/database.sql"), include_str!("privileges/changes.sql"));
-        let RoleNames { writer, reader, owner, editor, viewer, additional } = grantees.roles;
-        let granted = [(writer, SchemaGrant::WRITER), (editor, SchemaGrant::WRITER), (reader, SchemaGrant::READER), (viewer, SchemaGrant::READER)];
-        let grants = granted.into_iter().filter(|(role, _)| grantees.groups.contains(&role.as_str()) || ![editor, viewer].contains(role)).collect::<BTreeMap<_, _>>();
-        let schema_owners = additional.iter().chain([owner]).collect::<Vec<_>>();
-        let reserved_schemas = self.reserved_schemas.iter().copied().chain([replication::SCHEMA.name]).collect::<Vec<_>>();
-        let changes = sqlx::query_scalar(CHANGES).bind(Json(grants)).bind(writer).bind(schema_owners).bind(former_owners);
-        changes.bind(reserved_schemas).bind(versions::SCHEMA.name).bind(grantees.scope.is_exact())
     }
 
     pub(crate) async fn reconcile_privileges(&self, connection: &mut PgConnection, grantees: &Grantees<'_>) -> Result<(), PostgresError> {
@@ -142,25 +127,6 @@ impl Server<'_> {
         let undeclared = former_owners.iter().map(String::as_str).filter(|former| roles.iter().all(|role| role != *former)).collect::<Vec<_>>();
         self.settle(&mut *connection, || sqlx::query_scalar(ADOPTION).bind(&roles.writer).bind(&undeclared).bind(*scope == PrivilegeScope::Adopted)).await?;
         self.settle(connection, || self.privilege_changes(grantees, &former_owners)).await
-    }
-
-    async fn settle<'query>(&'query self, connection: &mut PgConnection, pending: impl Fn() -> QueryScalar<'query, Postgres, String, PgArguments>) -> Result<(), PostgresError> {
-        let mut applied = Vec::new();
-        loop {
-            let changes = pending().fetch_all(&mut *connection).await?;
-            let transactions = match (changes.iter().find(|change| applied.contains(*change)), changes.as_slice()) {
-                (Some(repeated), _) => break Err(PostgresError::refused(format_args!("role `{}`", self.administrator.user), format_args!("ran `{repeated}` without effect"))),
-                (None, []) => break Ok(()),
-                (None, [earlier @ .., last]) => {
-                    let unflushed = earlier.iter().format_with("", |change, write| write(&format_args!("BEGIN; SET LOCAL synchronous_commit = off; {change}; COMMIT; ")));
-                    format!("{unflushed}BEGIN; {LOCAL_COMMIT}; {last}; COMMIT")
-                }
-            };
-            match execute(&mut *connection, transactions).await.map_err(PostgresError::from) {
-                Err(deadlock) if deadlock.code() == Some("40P01") => execute(&mut *connection, "ROLLBACK".to_owned()).await?,
-                outcome => applied = outcome.map(|()| changes)?,
-            }
-        }
     }
 
     pub(crate) async fn grant_privileges(&self, connection: &mut PgConnection, database: &str, grantees: &Grantees<'_>) -> Result<(), PostgresError> {
@@ -180,5 +146,35 @@ impl Server<'_> {
             self.reconcile_privileges(connection, &Grantees { roles, groups, scope }).await
         });
         preparing.await
+    }
+
+    fn privilege_changes<'query>(&'query self, grantees: &'query Grantees<'_>, former_owners: &'query [String]) -> QueryScalar<'query, Postgres, String, PgArguments> {
+        const CHANGES: &str = concat!("WITH RECURSIVE ", include_str!("granted_by.sql"), include_str!("privileges/database.sql"), include_str!("privileges/changes.sql"));
+        let RoleNames { writer, reader, owner, editor, viewer, additional } = grantees.roles;
+        let granted = [(writer, SchemaGrant::WRITER), (editor, SchemaGrant::WRITER), (reader, SchemaGrant::READER), (viewer, SchemaGrant::READER)];
+        let grants = granted.into_iter().filter(|(role, _)| grantees.groups.contains(&role.as_str()) || ![editor, viewer].contains(role)).collect::<BTreeMap<_, _>>();
+        let schema_owners = additional.iter().chain([owner]).collect::<Vec<_>>();
+        let reserved_schemas = self.reserved_schemas.iter().copied().chain([replication::SCHEMA.name]).collect::<Vec<_>>();
+        let changes = sqlx::query_scalar(CHANGES).bind(Json(grants)).bind(writer).bind(schema_owners).bind(former_owners);
+        changes.bind(reserved_schemas).bind(versions::SCHEMA.name).bind(grantees.scope.is_exact())
+    }
+
+    async fn settle<'query>(&'query self, connection: &mut PgConnection, pending: impl Fn() -> QueryScalar<'query, Postgres, String, PgArguments>) -> Result<(), PostgresError> {
+        let mut applied = Vec::new();
+        loop {
+            let changes = pending().fetch_all(&mut *connection).await?;
+            let transactions = match (changes.iter().find(|change| applied.contains(*change)), changes.as_slice()) {
+                (Some(repeated), _) => break Err(PostgresError::refused(format_args!("role `{}`", self.administrator.user), format_args!("ran `{repeated}` without effect"))),
+                (None, []) => break Ok(()),
+                (None, [earlier @ .., last]) => {
+                    let unflushed = earlier.iter().format_with("", |change, write| write(&format_args!("BEGIN; SET LOCAL synchronous_commit = off; {change}; COMMIT; ")));
+                    format!("{unflushed}BEGIN; {LOCAL_COMMIT}; {last}; COMMIT")
+                }
+            };
+            match execute(&mut *connection, transactions).await.map_err(PostgresError::from) {
+                Err(deadlock) if deadlock.code() == Some("40P01") => execute(&mut *connection, "ROLLBACK".to_owned()).await?,
+                outcome => applied = outcome.map(|()| changes)?,
+            }
+        }
     }
 }

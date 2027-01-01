@@ -15,17 +15,17 @@ use zirbana_service_manager::supervision::{self, Check, Manager};
 
 use crate::{Failure, Fleet, production, studio};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn sync(keep: Supervision) -> Daemon { daemon("sync", "sync").keep(keep) }
-
-fn search() -> Container { container("search", "busybox:1.37.0").port(8_743) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn on_this_computer(daemons: impl IntoIterator<Item = Daemon>, manager: Manager) -> Result<Result<Resources, NEVec<Refusal>>, Failure> {
     let document = document(&backend("studio").local(local().daemons(daemons)))?;
     Ok(Intent::local(&document, manager, &NativeNames::default()).map(|intent| intent.resources))
 }
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn sync(keep: Supervision) -> Daemon { daemon("sync", "sync").keep(keep) }
+fn search() -> Container { container("search", "busybox:1.37.0").port(8_743) }
 fn health(port: u16) -> Option<Check> { NonZero::new(port).map(|port| Check::Http { port, path: "/health".to_owned() }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------

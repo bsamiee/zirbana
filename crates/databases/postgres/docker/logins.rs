@@ -18,6 +18,17 @@ pub(super) struct RestoredLogins {
     pub(super) unmanaged: BTreeMap<String, bool>,
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Instance<'_> {
+    pub async fn restore_logins(&self, valid: &ValidLogins<'_>) -> Result<BTreeSet<String>, PostgresError> {
+        let name = self.container.primary_name();
+        let RestoredLogins { ended, withheld, .. } = valid.restore(Session { commands: &self.container.docker.commands(&name), .. }, self.owner).await?;
+        let absent = withheld.iter().map(|(user, principal)| format!("lacks role `{principal}`, which login `{user}` needs. Apply the database of that role again"));
+        PostgresError::unless("server", absent).map(|()| ended)
+    }
+}
+
 impl ValidLogins<'_> {
     pub(super) async fn restore(&self, session: Session<'_>, owner: &str) -> Result<RestoredLogins, PostgresError> {
         let observed = session.read::<BTreeMap<String, RoleEntry>>(RoleEntry::others("pg_authid", owner, &self.requests()).as_bytes()).await?;
@@ -57,17 +68,6 @@ impl ValidLogins<'_> {
         let configuring = concat!("PREPARE configuration (text, text, boolean) AS\n", include_str!("../roles/login.sql"), ";\n");
         session.psql([changes.as_str(), configuring, &configured, "COMMIT;\n", &sessions].concat().as_bytes(), &[]).await?;
         Ok(RestoredLogins { ended, withheld, unmanaged })
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Instance<'_> {
-    pub async fn restore_logins(&self, valid: &ValidLogins<'_>) -> Result<BTreeSet<String>, PostgresError> {
-        let name = self.container.primary_name();
-        let RestoredLogins { ended, withheld, .. } = valid.restore(Session { commands: &self.container.docker.commands(&name), .. }, self.owner).await?;
-        let absent = withheld.iter().map(|(user, principal)| format!("lacks role `{principal}`, which login `{user}` needs. Apply the database of that role again"));
-        PostgresError::unless("server", absent).map(|()| ended)
     }
 }
 

@@ -57,18 +57,6 @@ impl Copies {
     pub fn omits(&self, name: &[u8]) -> bool { self.omit.iter().any(|KeyPattern(pattern)| matches(pattern.as_bytes(), name)) }
 }
 
-fn matches(pattern: &[u8], name: &[u8]) -> bool {
-    let mut parts = pattern.split(|&byte| byte == b'*');
-    match (parts.next(), parts.next_back()) {
-        (Some(first), Some(last)) => {
-            let inner = name.strip_prefix(first).and_then(|rest| rest.strip_suffix(last));
-            let mut between = parts.filter(|part| !part.is_empty());
-            inner.and_then(|inner| between.try_fold(inner, |rest, part| rest.get(rest.windows(part.len()).position(|window| window == part)? + part.len()..))).is_some()
-        }
-        (whole, _) => whole == Some(name),
-    }
-}
-
 text! {
     KeyPattern(named "a key or object name such as `session:*`, where `*` stands for any characters", r"[^\x00]+");
 }
@@ -126,6 +114,16 @@ impl Request {
     }
 
     pub const fn options(&self) -> Option<&ResourceOptions> { options!(self) }
+    pub const fn capabilities(&self) -> &'static [Capability] { Interface::new(self, Client::Confidential).capabilities() }
+    pub fn message(&self) -> Option<&Message> { self.messages()?.0 }
+
+    pub const fn is_copied(&self) -> bool {
+        match self {
+            Self::Postgres(Postgres { copies, .. }) => copies.is_some(),
+            Self::Bucket(Bucket { copies, .. }) | Self::Kv(Kv { copies, .. }) => copies.is_some(),
+            Self::Cache(_) | Self::Stream(_) | Self::Queue(_) | Self::Receive(_) | Self::Identity(_) | Self::Process(_) => false,
+        }
+    }
 
     pub fn managed(mut self, stated: ResourceOptions) -> Self {
         if let Some(options) = options!(&mut self) {
@@ -134,23 +132,11 @@ impl Request {
         self
     }
 
-    pub const fn capabilities(&self) -> &'static [Capability] { Interface::new(self, Client::Confidential).capabilities() }
-
     pub(crate) const fn messages(&self) -> Option<(Option<&Message>, Option<&Key>)> {
         match self {
             Self::Queue(Queue { message, database, .. }) | Self::Receive(Receive { queue: Received { message, .. }, database }) | Self::Stream(Stream { message, database, .. }) =>
                 Some((message.as_ref(), database.as_ref())),
             Self::Postgres(_) | Self::Bucket(_) | Self::Cache(_) | Self::Kv(_) | Self::Identity(_) | Self::Process(_) => None,
-        }
-    }
-
-    pub fn message(&self) -> Option<&Message> { self.messages()?.0 }
-
-    pub const fn is_copied(&self) -> bool {
-        match self {
-            Self::Postgres(Postgres { copies, .. }) => copies.is_some(),
-            Self::Bucket(Bucket { copies, .. }) | Self::Kv(Kv { copies, .. }) => copies.is_some(),
-            Self::Cache(_) | Self::Stream(_) | Self::Queue(_) | Self::Receive(_) | Self::Identity(_) | Self::Process(_) => false,
         }
     }
 
@@ -166,4 +152,18 @@ impl Request {
 
 impl From<&Request> for ServiceKind {
     fn from(value: &Request) -> Self { Interface::new(value, Client::Confidential).kind() }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn matches(pattern: &[u8], name: &[u8]) -> bool {
+    let mut parts = pattern.split(|&byte| byte == b'*');
+    match (parts.next(), parts.next_back()) {
+        (Some(first), Some(last)) => {
+            let inner = name.strip_prefix(first).and_then(|rest| rest.strip_suffix(last));
+            let mut between = parts.filter(|part| !part.is_empty());
+            inner.and_then(|inner| between.try_fold(inner, |rest, part| rest.get(rest.windows(part.len()).position(|window| window == part)? + part.len()..))).is_some()
+        }
+        (whole, _) => whole == Some(name),
+    }
 }

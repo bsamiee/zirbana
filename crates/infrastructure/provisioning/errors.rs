@@ -11,6 +11,15 @@ use crate::record::Waiting;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+pub trait StepError<Address>: Error + From<ChangeError<Address>> {
+    fn find_source<Cause: Error + 'static>(&self) -> Option<&Cause> { search_sources(self) }
+    fn pending(&self) -> Option<&Pending> { self.find_source() }
+    fn awaited(&self) -> Option<&str> { if let Some(Pending::Awaiting(reason)) = self.pending() { Some(reason) } else { None } }
+    fn is_unrecorded(&self) -> bool { self.find_source::<LedgerError>().is_some() }
+
+    fn with_cleanup(self, cleanup: Self) -> Self;
+}
+
 // --- [CAUSES]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, thiserror::Error)]
@@ -40,18 +49,6 @@ pub struct AbandonedObject {
 }
 
 // --- [FAILURES]
-
-pub trait StepError<Address>: Error + From<ChangeError<Address>> {
-    fn find_source<Cause: Error + 'static>(&self) -> Option<&Cause> { search_sources(self) }
-
-    fn pending(&self) -> Option<&Pending> { self.find_source() }
-
-    fn awaited(&self) -> Option<&str> { if let Some(Pending::Awaiting(reason)) = self.pending() { Some(reason) } else { None } }
-
-    fn is_unrecorded(&self) -> bool { self.find_source::<LedgerError>().is_some() }
-
-    fn with_cleanup(self, cleanup: Self) -> Self;
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Fault {

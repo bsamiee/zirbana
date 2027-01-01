@@ -15,11 +15,12 @@ use zirbana_compute::machines::{self, AddressScope, DiskDisposition, DiskRetenti
 
 use crate::accounts::{OWNER, ZONE, found, google, order, owned, request};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const LOST: Uuid = Uuid::from_u128(3);
-
 const FOREIGN: Uuid = Uuid::from_u128(8);
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn taken_over_and_removed<T: Resource>(supplier: &dyn Supplier<T>, id: &str, change: Option<T::Change<'_>>) -> Outcome<T> {
     let listed = async || Ok::<_, ProviderError>(census(supplier).await?.into_iter().any(|resource| resource.identity.id == id));

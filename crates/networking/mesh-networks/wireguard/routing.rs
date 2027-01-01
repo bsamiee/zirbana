@@ -9,15 +9,11 @@ use super::Member;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [PEERS]
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
     pub endpoint: Option<IpAddr>,
     pub carries: BTreeSet<String>,
 }
-
-// --- [ROUTING]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Routing {
@@ -44,17 +40,6 @@ impl Routing {
         Self { routes: routes.collect(), relays: members.iter().filter(|(_, member)| member.relays).map(|(name, _)| name.clone()).collect() }
     }
 
-    fn route(&self, from: &str, to: &str) -> Option<&Route<String>> { self.routes.get(from)?.get(to) }
-
-    fn is_direct(&self, one: &str, other: &str) -> bool { self.route(one, other).or_else(|| self.route(other, one)).is_some() }
-
-    fn relay(&self, one: &str, other: &str) -> Option<&str> {
-        let mut relays = self.relays.iter().map(String::as_str).filter(|relay| ![one, other].contains(relay) && !self.is_direct(one, other));
-        relays.find(|relay| self.is_direct(one, relay) && self.is_direct(relay, other))
-    }
-
-    fn pairs(&self) -> impl Iterator<Item = [&str; 2]> { self.routes.keys().map(String::as_str).array_combinations() }
-
     pub(super) fn peers(&self, member: &str) -> BTreeMap<&str, Peer> {
         let others = self.routes.keys().map(String::as_str).filter(|other| *other != member);
         let carried = others.map(|other| (self.relay(member, other).unwrap_or(other), other.to_owned())).into_grouping_map().collect::<BTreeSet<_>>();
@@ -74,6 +59,14 @@ impl Routing {
     }
 
     pub(super) fn relayed(&self) -> impl Iterator<Item = (&str, [&str; 2])> { self.pairs().filter_map(move |[one, other]| Some((self.relay(one, other)?, [one, other]))) }
-
     pub(super) fn unconnected(&self) -> impl Iterator<Item = [&str; 2]> { self.pairs().filter(move |&[one, other]| !self.is_direct(one, other) && self.relay(one, other).is_none()) }
+
+    fn route(&self, from: &str, to: &str) -> Option<&Route<String>> { self.routes.get(from)?.get(to) }
+    fn is_direct(&self, one: &str, other: &str) -> bool { self.route(one, other).or_else(|| self.route(other, one)).is_some() }
+    fn pairs(&self) -> impl Iterator<Item = [&str; 2]> { self.routes.keys().map(String::as_str).array_combinations() }
+
+    fn relay(&self, one: &str, other: &str) -> Option<&str> {
+        let mut relays = self.relays.iter().map(String::as_str).filter(|relay| ![one, other].contains(relay) && !self.is_direct(one, other));
+        relays.find(|relay| self.is_direct(one, relay) && self.is_direct(relay, other))
+    }
 }

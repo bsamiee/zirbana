@@ -16,20 +16,6 @@ pub enum Endpoint {
     Unix(PathBuf),
 }
 
-impl From<SocketAddr> for Endpoint {
-    fn from(address: SocketAddr) -> Self { Self::Tcp { host: scoped_host(address).into(), port: address.port() } }
-}
-
-impl fmt::Display for Endpoint {
-    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Tcp { host, port } if host.contains(':') => write!(output, "[{host}]:{port}"),
-            Self::Tcp { host, port } => write!(output, "{host}:{port}"),
-            Self::Unix(path) => write!(output, "{}", path.display()),
-        }
-    }
-}
-
 impl Endpoint {
     pub const fn port(&self) -> Option<NonZero<u16>> {
         match self {
@@ -42,6 +28,20 @@ impl Endpoint {
         match self {
             Self::Tcp { host, port } => connect_first(lookup_host((host.as_ref(), *port)).await?).await.map(configure).map(Either::Left),
             Self::Unix(path) => UnixStream::connect(path).await.map(Either::Right),
+        }
+    }
+}
+
+impl From<SocketAddr> for Endpoint {
+    fn from(address: SocketAddr) -> Self { Self::Tcp { host: scoped_host(address).into(), port: address.port() } }
+}
+
+impl fmt::Display for Endpoint {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tcp { host, port } if host.contains(':') => write!(output, "[{host}]:{port}"),
+            Self::Tcp { host, port } => write!(output, "{host}:{port}"),
+            Self::Unix(path) => write!(output, "{}", path.display()),
         }
     }
 }

@@ -13,7 +13,6 @@ use crate::copies::Weight;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const STABILIZATION: Duration = Duration::from_mins(5);
 const TOLERANCE: f64 = 0.1;
 const MOST_USED: f64 = 1.0 - TOLERANCE;
 
@@ -111,9 +110,7 @@ impl<Time: Copy + Into<Duration>> Policy<Time> {
 
 impl<Time> Policy<Time> {
     pub const fn min(&self) -> u16 { self.min }
-
     pub const fn max(&self) -> NonZero<u16> { self.max }
-
     pub const fn targets(&self) -> &NEVec<Target<Time>> { &self.targets }
 
     fn bounded(&self, desired: Desired) -> Desired { Desired { copies: desired.copies.clamp(self.min.into(), self.max.get().into()), ..desired } }
@@ -141,6 +138,35 @@ pub struct Load {
     pub queues: Option<Vec<Backlog>> = None,
 }
 
+impl Load {
+    fn need(&self, target: Target, desired: usize) -> Option<Need> {
+        match target {
+            Target::QueueAge(age) => Some(Need { copies: self.queues.as_ref()?.iter().map(|backlog| backlog.copies(age, self.serving)).max().unwrap_or_default(), is_whole: true }),
+            Target::Cpu(_) | Target::Memory(_) | Target::Requests(_) if desired == 0 => Some(Need { copies: 0, is_whole: true }),
+            Target::Cpu(part) => self.utilized(self.cpu.as_deref()?, part.into(), 1.0, desired),
+            Target::Memory(part) => self.utilized(self.memory.as_deref()?, part.into(), self.duplication(desired), desired),
+            Target::Requests(RequestRate(rate)) => {
+                let Requests { per_second, is_complete } = self.requests?;
+                let least = per_second / rate;
+                Some(Estimate { least, most: if is_complete && self.serving > 0 { least } else { f64::INFINITY } }.settled(desired))
+            }
+        }
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "Copies are counted in thousands at most")]
+    fn duplication(&self, desired: usize) -> f64 { (self.serving as f64 / desired as f64).max(1.0) }
+
+    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss, reason = "Copies are counted in thousands at most")]
+    fn utilized(&self, readings: &[f64], part: f64, duplication: f64, desired: usize) -> Option<Need> {
+        let (used, read) = (readings.iter().sum::<f64>(), readings.len() as f64);
+        let unread = self.serving.saturating_sub(readings.len()) as f64;
+        let need = Estimate { least: used / part / duplication, most: (used + unread) / part / duplication }.settled(desired);
+        let is_exhausted = used >= read * MOST_USED && used / part > read;
+        let doubled = if is_exhausted { desired.max((2.0 * read / duplication).ceil() as usize) } else { 0 };
+        (!readings.is_empty()).then_some(Need { copies: need.copies.max(doubled), ..need })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Requests {
     pub per_second: f64,
@@ -157,6 +183,25 @@ pub struct Backlog {
     pub worker: Option<Worker> = None,
 }
 
+impl Backlog {
+    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss, reason = "Copies are counted in thousands at most")]
+    fn copies(&self, age: Duration, serving: usize) -> usize {
+        let (jobs, seconds) = (self.ready.saturating_add(self.leased) as f64, age.as_secs_f64());
+        let slots = self.worker.map_or(1, |worker| worker.slots.get().into());
+        let working = match self.worker {
+            Some(Worker { attempt, .. }) if !attempt.is_zero() => {
+                let started = ((self.ready as f64 / seconds + self.arrivals_per_second) * attempt.as_secs_f64() / slots as f64).ceil() as usize;
+                started.max(self.leased.div_ceil(slots) as usize)
+            }
+            Some(_) | None if self.oldest_ready.is_some_and(|oldest| oldest > age) => 2 * serving,
+            Some(_) | None => serving,
+        };
+        let expected = self.arrivals_per_second.mul_add(seconds, jobs).floor() as u64;
+        let is_awaited = self.next_ready.is_some_and(|next| next <= age);
+        working.max(1).min(expected.div_ceil(slots) as usize).max(is_awaited.into())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Worker {
     pub slots: NonZero<u16>,
@@ -167,6 +212,20 @@ pub struct Worker {
 struct Estimate {
     least: f64,
     most: f64,
+}
+
+impl Estimate {
+    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss, reason = "Copies are counted in thousands at most")]
+    fn settled(self, desired: usize) -> Need {
+        let [short, ample] = [1.0 + TOLERANCE, 1.0 - TOLERANCE].map(|factor| desired as f64 * factor);
+        let (copies, is_whole) = match self {
+            Self { least, .. } if least > short => (least.ceil() as usize, true),
+            Self { most, .. } if most < ample => (most.ceil() as usize, true),
+            Self { least, .. } if least >= ample => (desired, true),
+            Self { least, .. } => (least.ceil() as usize, false),
+        };
+        Need { copies, is_whole }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -208,14 +267,13 @@ pub struct Autoscaler {
     recommendations: Vec<Desired>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl Autoscaler {
     pub fn new(desired: Desired, now: Timestamp) -> Self { Self { desired, recommendations: vec![Desired { since: now, ..desired }] } }
 
     pub const fn desired(&self) -> Desired { self.desired }
 
     pub fn advance<Time: Copy + Into<Duration>>(self, policy: &Policy<Time>, load: &Load, now: Timestamp) -> Self {
+        const STABILIZATION: Duration = Duration::from_mins(5);
         let Self { desired, recommendations } = self;
         let desired = desired.changed(policy.bounded(Desired { since: now, cause: Cause::Declared, ..desired }));
         let needs = policy.targets.iter().map(|target| target.resolved()).map(|target| (target, load.need(target, desired.copies))).collect_vec();
@@ -227,69 +285,5 @@ impl Autoscaler {
         let recommendations = larger.chain(needed).collect_vec();
         let largest = recommendations.first().map(|largest| policy.bounded(*largest)).filter(|largest| may_fall || largest.copies > desired.copies).unwrap_or(desired);
         Self { desired: desired.changed(Desired { since: now, ..largest }), recommendations }
-    }
-}
-
-// --- [NEEDS]
-
-impl Load {
-    fn need(&self, target: Target, desired: usize) -> Option<Need> {
-        match target {
-            Target::QueueAge(age) => Some(Need { copies: self.queues.as_ref()?.iter().map(|backlog| backlog.copies(age, self.serving)).max().unwrap_or_default(), is_whole: true }),
-            Target::Cpu(_) | Target::Memory(_) | Target::Requests(_) if desired == 0 => Some(Need { copies: 0, is_whole: true }),
-            Target::Cpu(part) => self.utilized(self.cpu.as_deref()?, part.into(), 1.0, desired),
-            Target::Memory(part) => self.utilized(self.memory.as_deref()?, part.into(), self.duplication(desired), desired),
-            Target::Requests(RequestRate(rate)) => {
-                let Requests { per_second, is_complete } = self.requests?;
-                let least = per_second / rate;
-                Some(Estimate { least, most: if is_complete && self.serving > 0 { least } else { f64::INFINITY } }.settled(desired))
-            }
-        }
-    }
-
-    #[expect(clippy::cast_precision_loss, reason = "Copies are counted in thousands at most")]
-    fn duplication(&self, desired: usize) -> f64 { (self.serving as f64 / desired as f64).max(1.0) }
-
-    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss, reason = "Copies are counted in thousands at most")]
-    fn utilized(&self, readings: &[f64], part: f64, duplication: f64, desired: usize) -> Option<Need> {
-        let (used, read) = (readings.iter().sum::<f64>(), readings.len() as f64);
-        let unread = self.serving.saturating_sub(readings.len()) as f64;
-        let need = Estimate { least: used / part / duplication, most: (used + unread) / part / duplication }.settled(desired);
-        let is_exhausted = used >= read * MOST_USED && used / part > read;
-        let doubled = if is_exhausted { desired.max((2.0 * read / duplication).ceil() as usize) } else { 0 };
-        (!readings.is_empty()).then_some(Need { copies: need.copies.max(doubled), ..need })
-    }
-}
-
-impl Backlog {
-    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss, reason = "Copies are counted in thousands at most")]
-    fn copies(&self, age: Duration, serving: usize) -> usize {
-        let (jobs, seconds) = (self.ready.saturating_add(self.leased) as f64, age.as_secs_f64());
-        let slots = self.worker.map_or(1, |worker| worker.slots.get().into());
-        let working = match self.worker {
-            Some(Worker { attempt, .. }) if !attempt.is_zero() => {
-                let started = ((self.ready as f64 / seconds + self.arrivals_per_second) * attempt.as_secs_f64() / slots as f64).ceil() as usize;
-                started.max(self.leased.div_ceil(slots) as usize)
-            }
-            Some(_) | None if self.oldest_ready.is_some_and(|oldest| oldest > age) => 2 * serving,
-            Some(_) | None => serving,
-        };
-        let expected = self.arrivals_per_second.mul_add(seconds, jobs).floor() as u64;
-        let is_awaited = self.next_ready.is_some_and(|next| next <= age);
-        working.max(1).min(expected.div_ceil(slots) as usize).max(is_awaited.into())
-    }
-}
-
-impl Estimate {
-    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss, reason = "Copies are counted in thousands at most")]
-    fn settled(self, desired: usize) -> Need {
-        let [short, ample] = [1.0 + TOLERANCE, 1.0 - TOLERANCE].map(|factor| desired as f64 * factor);
-        let (copies, is_whole) = match self {
-            Self { least, .. } if least > short => (least.ceil() as usize, true),
-            Self { most, .. } if most < ample => (most.ceil() as usize, true),
-            Self { least, .. } if least >= ample => (desired, true),
-            Self { least, .. } => (least.ceil() as usize, false),
-        };
-        Need { copies, is_whole }
     }
 }

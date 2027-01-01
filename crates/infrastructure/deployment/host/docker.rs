@@ -19,20 +19,6 @@ pub(crate) const GUEST_SOCKET: &str = "sock/docker.sock";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub(crate) enum Provider {
-    #[display("guest {}", LIMA_INSTANCE)]
-    Guest,
-    #[display("Docker Desktop")]
-    Desktop,
-    #[display("rootless Docker")]
-    Rootless,
-    #[display("Docker Engine")]
-    System,
-    #[display("Docker")]
-    Other,
-}
-
 #[derive(Debug, Clone)]
 pub struct LocalEngine<'home> {
     pub(crate) home: EngineHome<'home>,
@@ -41,8 +27,6 @@ pub struct LocalEngine<'home> {
 }
 
 impl<'home> LocalEngine<'home> {
-    // --- [DISCOVERY]
-
     pub fn find(home: EngineHome<'home>) -> Result<Self, DockerError> {
         match configured()? {
             Some(selected) => Ok(Self::at(home, selected)),
@@ -77,13 +61,6 @@ impl<'home> LocalEngine<'home> {
         engines.into_iter().flatten()
     }
 
-    fn is_present(&self) -> io::Result<bool> {
-        match self.provider {
-            Provider::Guest => fs_err::exists(self.home.path(Location::Guest)),
-            Provider::Desktop | Provider::Rootless | Provider::System | Provider::Other => fs_err::exists(&self.socket),
-        }
-    }
-
     pub fn host(&self) -> Host {
         let socket = canonical(&self.socket);
         match self.provider {
@@ -92,7 +69,12 @@ impl<'home> LocalEngine<'home> {
         }
     }
 
-    // --- [CONNECTION]
+    fn is_present(&self) -> io::Result<bool> {
+        match self.provider {
+            Provider::Guest => fs_err::exists(self.home.path(Location::Guest)),
+            Provider::Desktop | Provider::Rootless | Provider::System | Provider::Other => fs_err::exists(&self.socket),
+        }
+    }
 
     pub async fn connect(&self) -> Result<Docker, DeploymentError> { self.reached(self.host().answer(Duration::ZERO).await).await }
 
@@ -126,16 +108,30 @@ impl<'home> LocalEngine<'home> {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn canonical(socket: &Path) -> PathBuf {
-    let resolved = socket.ancestors().find_map(|folder| Some(fs_err::canonicalize(folder).ok()?.join(socket.strip_prefix(folder).ok()?)));
-    resolved.as_deref().unwrap_or(socket).components().collect()
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub(crate) enum Provider {
+    #[display("guest {}", LIMA_INSTANCE)]
+    Guest,
+    #[display("Docker Desktop")]
+    Desktop,
+    #[display("rootless Docker")]
+    Rootless,
+    #[display("Docker Engine")]
+    System,
+    #[display("Docker")]
+    Other,
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn is_forbidden(refused: &DockerError) -> bool { matches!(refused, DockerError::Unreachable(_)) && refused.kind() == ErrorKind::PermissionDenied }
 
 pub(crate) async fn identified(docker: Docker) -> Result<(Docker, Daemon), DockerError> {
     let daemon = docker.clone().with_request_timeout(Ready::within().into()).daemon().await?;
     Ok((docker, daemon))
+}
+
+fn canonical(socket: &Path) -> PathBuf {
+    let resolved = socket.ancestors().find_map(|folder| Some(fs_err::canonicalize(folder).ok()?.join(socket.strip_prefix(folder).ok()?)));
+    resolved.as_deref().unwrap_or(socket).components().collect()
 }

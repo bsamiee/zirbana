@@ -34,8 +34,6 @@ use crate::state::work::steps::StepKind;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CONDITION]
-
 #[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 #[display("Machines of {environment}\n{}", machines.iter().format_with("", |(machine, condition), out| out(&format_args!("  {machine} is {condition}"))))]
@@ -69,6 +67,24 @@ pub struct MachineStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<MountStatus>,
     pub misses_controller: bool,
+}
+
+impl Display for MachineStatus {
+    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
+        let Self { availability, stage, waiting, requires_action, successor, fences, awaiting, updated, contact, entrance, mounts, misses_controller } = self;
+        writeln!(out, "{availability}")?;
+        stage.iter().try_for_each(|stage| writeln!(out, "    now {stage}"))?;
+        let waits = if *requires_action { "needs you" } else { "waits" };
+        waiting.iter().try_for_each(|Waiting { since, reason, .. }| writeln!(out, "    {waits} since {since}, as {reason}"))?;
+        successor.iter().try_for_each(|successor| writeln!(out, "    {successor}"))?;
+        fences.iter().try_for_each(|(writer, Fenced { evidence, at })| writeln!(out, "    {writer} is fenced since {at}, as {evidence}"))?;
+        awaiting.iter().try_for_each(|data| writeln!(out, "    {data} waits for `zirbana backup restore`"))?;
+        updated.iter().try_for_each(|update| writeln!(out, "    {update}"))?;
+        contact.iter().try_for_each(|contact| writeln!(out, "    {contact}"))?;
+        entrance.iter().try_for_each(|entrance| writeln!(out, "    {entrance}"))?;
+        mounts.iter().try_for_each(|mount| writeln!(out, "    {mount}"))?;
+        if *misses_controller { writeln!(out, "    its controller does not report. Install it again with `zirbana controller install`") } else { Ok(()) }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
@@ -141,26 +157,6 @@ impl NextServer {
     }
 }
 
-impl Display for MachineStatus {
-    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
-        let Self { availability, stage, waiting, requires_action, successor, fences, awaiting, updated, contact, entrance, mounts, misses_controller } = self;
-        writeln!(out, "{availability}")?;
-        stage.iter().try_for_each(|stage| writeln!(out, "    now {stage}"))?;
-        let waits = if *requires_action { "needs you" } else { "waits" };
-        waiting.iter().try_for_each(|Waiting { since, reason, .. }| writeln!(out, "    {waits} since {since}, as {reason}"))?;
-        successor.iter().try_for_each(|successor| writeln!(out, "    {successor}"))?;
-        fences.iter().try_for_each(|(writer, Fenced { evidence, at })| writeln!(out, "    {writer} is fenced since {at}, as {evidence}"))?;
-        awaiting.iter().try_for_each(|data| writeln!(out, "    {data} waits for `zirbana backup restore`"))?;
-        updated.iter().try_for_each(|update| writeln!(out, "    {update}"))?;
-        contact.iter().try_for_each(|contact| writeln!(out, "    {contact}"))?;
-        entrance.iter().try_for_each(|entrance| writeln!(out, "    {entrance}"))?;
-        mounts.iter().try_for_each(|mount| writeln!(out, "    {mount}"))?;
-        if *misses_controller { writeln!(out, "    its controller does not report. Install it again with `zirbana controller install`") } else { Ok(()) }
-    }
-}
-
-// --- [REPLACEMENT]
-
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Replacement {
@@ -175,6 +171,27 @@ pub struct Replacement {
     pub is_only_entrance: bool,
     pub is_planned: bool,
     pub applied: bool,
+}
+
+impl Display for Replacement {
+    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
+        let Self { environment, machine, status, archives, abandoned, is_only_entrance, is_planned, applied } = self;
+        write!(out, "{machine} in {environment} is {status}")?;
+        archives.iter().try_for_each(|SelectedArchive { data, source }| writeln!(out, "  {data} goes back to {source}"))?;
+        if !archives.is_empty() {
+            writeln!(out, "  What was written there after these times is lost with the machine")?;
+        }
+        abandoned.iter().try_for_each(|owner| writeln!(out, "  {owner} is given up"))?;
+        if *is_only_entrance {
+            writeln!(out, "  It is the only entrance, so all hostnames are offline until the new server serves them")?;
+        }
+        let order = if *is_planned {
+            "orders the new server first and gives the former one back once the new one answers. Both are paid for meanwhile"
+        } else {
+            "gives the former server back and orders the new one"
+        };
+        if *applied { Ok(()) } else { writeln!(out, "Nothing was changed. `--apply` {order}") }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -212,57 +229,9 @@ impl From<AwaitedSource> for SelectedSource {
     }
 }
 
-impl Display for Replacement {
-    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
-        let Self { environment, machine, status, archives, abandoned, is_only_entrance, is_planned, applied } = self;
-        write!(out, "{machine} in {environment} is {status}")?;
-        archives.iter().try_for_each(|SelectedArchive { data, source }| writeln!(out, "  {data} goes back to {source}"))?;
-        if !archives.is_empty() {
-            writeln!(out, "  What was written there after these times is lost with the machine")?;
-        }
-        abandoned.iter().try_for_each(|owner| writeln!(out, "  {owner} is given up"))?;
-        if *is_only_entrance {
-            writeln!(out, "  It is the only entrance, so all hostnames are offline until the new server serves them")?;
-        }
-        let order = if *is_planned {
-            "orders the new server first and gives the former one back once the new one answers. Both are paid for meanwhile"
-        } else {
-            "gives the former server back and orders the new one"
-        };
-        if *applied { Ok(()) } else { writeln!(out, "Nothing was changed. `--apply` {order}") }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Operator<'_> {
-    async fn machine_status(&self) -> Result<impl Fn(&Machine) -> MachineStatus, DeploymentError> {
-        let (state, Contacts { roster, machines: contacts, .. }) = self.run.bounded(async || Ok::<_, DeploymentError>((self.state().await?, self.contacts().await?))).await?;
-        Ok(move |machine: &Machine| {
-            let address = Address::from(&machine.id);
-            let (open, ordering) = (state.machine_operation(machine.id.name()), state.open(&address));
-            let successor = open.and_then(|open| NextServer::of(open.stage, state.object(&address)));
-            let condition = state.condition(machine.id.name()).clone();
-            let waiting = ordering.into_iter().chain(open.map(|open| open.request)).filter_map(Request::waiting).max_by_key(Waiting::requires_action);
-            let requires_action = waiting.as_ref().is_some_and(Waiting::requires_action);
-            let withdrawal = state.entrance(&machine.id).and_then(|entrance| entrance.withdrawal.as_ref());
-            MachineStatus {
-                availability: state.target(machine).availability,
-                stage: open.map(|open| open.stage.stage().into()),
-                waiting,
-                requires_action,
-                successor,
-                fences: condition.fences,
-                awaiting: condition.awaiting.into_keys().collect(),
-                updated: condition.updated,
-                contact: contacts.get(&machine.id).filter(|contact| !matches!(contact, Contact::Reachable { .. })).cloned(),
-                entrance: withdrawal.map(|withdrawal| ClosedEntrance::new(withdrawal, !roster.members.is_empty())),
-                mounts: state.records.keys().filter_map(|address| MountStatus::of(&state, address, machine.id.name())).collect(),
-                misses_controller: roster.silent(&state).any(|(silent, _)| *silent == machine.id),
-            }
-        })
-    }
-
     pub async fn machines(&self) -> Result<MachineReport, DeploymentError> {
         let status = self.machine_status().await?;
         Ok(MachineReport { environment: self.name().clone(), machines: self.environment.machines.iter().map(|machine| (machine.id.clone(), status(machine))).collect() })
@@ -291,6 +260,33 @@ impl Operator<'_> {
         let is_only_entrance = state.is_only_entrance(id);
         let (status, failure) = if is_applied { self.observe_change(machine, requested.map_or_default(MachineRequest::from)).await? } else { (self.machine_status().await?(machine), None) };
         Ok((Replacement { environment: self.name().clone(), machine: id.clone(), status, archives, abandoned, is_only_entrance, is_planned, applied: is_applied }, failure))
+    }
+
+    async fn machine_status(&self) -> Result<impl Fn(&Machine) -> MachineStatus, DeploymentError> {
+        let (state, Contacts { roster, machines: contacts, .. }) = self.run.bounded(async || Ok::<_, DeploymentError>((self.state().await?, self.contacts().await?))).await?;
+        Ok(move |machine: &Machine| {
+            let address = Address::from(&machine.id);
+            let (open, ordering) = (state.machine_operation(machine.id.name()), state.open(&address));
+            let successor = open.and_then(|open| NextServer::of(open.stage, state.object(&address)));
+            let condition = state.condition(machine.id.name()).clone();
+            let waiting = ordering.into_iter().chain(open.map(|open| open.request)).filter_map(Request::waiting).max_by_key(Waiting::requires_action);
+            let requires_action = waiting.as_ref().is_some_and(Waiting::requires_action);
+            let withdrawal = state.entrance(&machine.id).and_then(|entrance| entrance.withdrawal.as_ref());
+            MachineStatus {
+                availability: state.target(machine).availability,
+                stage: open.map(|open| open.stage.stage().into()),
+                waiting,
+                requires_action,
+                successor,
+                fences: condition.fences,
+                awaiting: condition.awaiting.into_keys().collect(),
+                updated: condition.updated,
+                contact: contacts.get(&machine.id).filter(|contact| !matches!(contact, Contact::Reachable { .. })).cloned(),
+                entrance: withdrawal.map(|withdrawal| ClosedEntrance::new(withdrawal, !roster.members.is_empty())),
+                mounts: state.records.keys().filter_map(|address| MountStatus::of(&state, address, machine.id.name())).collect(),
+                misses_controller: roster.silent(&state).any(|(silent, _)| *silent == machine.id),
+            }
+        })
     }
 
     async fn report_change(&self, id: &Id<{ Kind::Machine }>, request: MachineRequest) -> Result<(MachineReport, Option<DeploymentError>), DeploymentError> {

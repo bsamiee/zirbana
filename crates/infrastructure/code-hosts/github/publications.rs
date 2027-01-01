@@ -22,16 +22,16 @@ pub enum Attempt {
 }
 
 impl Attempt {
+    pub(super) async fn look_up<T, E>(self, lookup: impl AsyncFn() -> Result<Option<T>, E>) -> Result<Option<T>, E> {
+        (async || lookup().await.transpose().ok_or(())).retry(self.lookups()).await.ok().transpose()
+    }
+
     const fn lookups(self) -> ExponentialBuilder {
         let repeats = match self {
             Self::First => 0,
             Self::Repeated => 3,
         };
         ExponentialBuilder::new().with_max_times(repeats)
-    }
-
-    pub(super) async fn look_up<T, E>(self, lookup: impl AsyncFn() -> Result<Option<T>, E>) -> Result<Option<T>, E> {
-        (async || lookup().await.transpose().ok_or(())).retry(self.lookups()).await.ok().transpose()
     }
 }
 
@@ -153,8 +153,6 @@ impl GitHub {
     pub const COMMENT_LIMIT: usize = 65_536;
     pub const DESCRIPTION_LIMIT: usize = 140;
 
-    // --- [COMMENTS]
-
     pub async fn comment(&self, attempt: Attempt, pull: NonZero<u64>, body: &str) -> Result<Comment, GitHubError> {
         let path = ["issues", &pull.to_string(), "comments"];
         let same_text = async || self.api.rows::<Comment>(path, []).try_filter(|comment| ready(comment.body.lines().eq(body.lines()))).try_next().await;
@@ -162,8 +160,6 @@ impl GitHub {
     }
 
     pub async fn edit_comment(&self, comment: NonZero<u64>, body: &str) -> Result<Comment, GitHubError> { self.revise(&["issues", "comments", &comment.to_string()], &json!({ "body": body })).await }
-
-    // --- [COMMIT_STATUSES]
 
     pub async fn commit_status(&self, attempt: Attempt, commit: Commit, status: &CommitStatus) -> Result<(), GitHubError> {
         let sha = self.own(commit)?.to_string();
@@ -173,8 +169,6 @@ impl GitHub {
         };
         self.publish(attempt, same_status, &["statuses", &sha], status).await.map(drop)
     }
-
-    // --- [CHECKS]
 
     pub async fn check(&self, attempt: Attempt, commit: Commit, check: &Check) -> Result<NonZero<u64>, GitHubError> {
         let sha = self.own(commit)?.to_string();
@@ -188,8 +182,6 @@ impl GitHub {
         };
         Ok(id)
     }
-
-    // --- [RECOVERY]
 
     pub(super) async fn publish<T: DeserializeOwned>(
         &self,

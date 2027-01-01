@@ -15,11 +15,14 @@ use zirbana_volumes::offers::Order;
 
 use super::{account, aws, azure, gibibytes, rate};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const DAY: &str = "2026-12-24T00:00:00Z";
+
 const REGIONAL: Request<'static> = Request { redundancy: Redundancy::Regional, .. };
 const ZONAL: Request<'static> = Request { redundancy: Redundancy::Zonal, .. };
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 enum Asked {
@@ -42,10 +45,24 @@ impl Asked {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn monthly(estimate: &Partial<Price>) -> Option<String> {
+    let [fixed] = estimate.fixed().ok()?.try_into().ok()?;
+    Some(Cost::over(fixed, Period::Month).round_dp(6).normalize().to_string())
+}
+
+fn by_use(estimate: &Partial<Price>) -> Vec<String> {
+    let metered = estimate.items.iter().filter_map(|price| if let Charge::Metered { price } = &price.charge { price.tiers.first() } else { None });
+    metered.map(|tier| tier.amount.normalize().to_string()).collect()
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+// --- [QUOTES]
+
 const fn filesystem(redundancy: Redundancy) -> SharedFilesystem { SharedFilesystem { redundancy: Some(redundancy), tls: Tls::Required, export: None, created_at: None, .. } }
-
 fn backed_up(redundancy: Redundancy, has_backups: bool) -> SharedFilesystem { SharedFilesystem { automatic_backups: Some(has_backups), ..filesystem(redundancy) } }
-
 fn filestore(redundancy: Redundancy, tier: &str, capacity: u64) -> SharedFilesystem { SharedFilesystem { tier: Some(tier.to_owned()), capacity: gibibytes(capacity), ..filesystem(redundancy) } }
 
 fn quoted(provider: Provider, asked: &Asked, judge: impl AsyncFnOnce(Quote<'_>) -> Outcome) -> Outcome {
@@ -59,16 +76,6 @@ fn quoted(provider: Provider, asked: &Asked, judge: impl AsyncFnOnce(Quote<'_>) 
         };
         judge(files.quote(order, DAY.parse()?).await?).await
     })
-}
-
-fn monthly(estimate: &Partial<Price>) -> Option<String> {
-    let [fixed] = estimate.fixed().ok()?.try_into().ok()?;
-    Some(Cost::over(fixed, Period::Month).round_dp(6).normalize().to_string())
-}
-
-fn by_use(estimate: &Partial<Price>) -> Vec<String> {
-    let metered = estimate.items.iter().filter_map(|price| if let Charge::Metered { price } = &price.charge { price.tiers.first() } else { None });
-    metered.map(|tier| tier.amount.normalize().to_string()).collect()
 }
 
 // --- [LISTS]
@@ -180,7 +187,12 @@ fn azure_lists(objects: &mut Objects) {
     None,
     &["0.36", "0.04", "0.07", "0.06"]
 )]
-#[case::efs_that_stays_without_them(Provider::Aws, Asked::Change(Request { throughput: Some(Throughput::Elastic), ..ZONAL }, Box::new(backed_up(Redundancy::Zonal, false))), None, &["0.192", "0.04", "0.07"])]
+#[case::efs_that_stays_without_them(
+    Provider::Aws,
+    Asked::Change(Request { throughput: Some(Throughput::Elastic), ..ZONAL }, Box::new(backed_up(Redundancy::Zonal, false))),
+    None,
+    &["0.192", "0.04", "0.07"]
+)]
 #[case::zonal_filestore_with_iops(Provider::Google, Asked::Filesystem(Request { capacity: gibibytes(1_024), iops: NonZero::new(4_000), ..ZONAL }), Some("200.88"), &["0.01"])]
 #[case::regional_filestore_with_iops(Provider::Google, Asked::Filesystem(Request { capacity: gibibytes(1_024), iops: NonZero::new(4_000), ..REGIONAL }), Some("363.04"), &["0.01"])]
 #[case::regional_filestore_by_its_capacity(Provider::Google, Asked::Filesystem(Request { capacity: gibibytes(1_024), ..REGIONAL }), Some("460.8"), &["0.01"])]

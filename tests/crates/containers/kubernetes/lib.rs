@@ -36,12 +36,9 @@ use zirbana_service_manager::supervision::Stop;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const PORT: NonZero<u16> = NonZero::new(8080).unwrap();
-
 pub const FOLDER: &str = "/srv/pods";
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [SHARED_CLUSTER]
 
 #[derive(Debug, Clone)]
 pub struct SharedCluster {
@@ -65,6 +62,12 @@ impl SharedCluster {
         Ok((shared, namespace))
     }
 
+    pub fn address(&self) -> Result<Ipv4Net, Box<dyn Error + Send + Sync>> { Ok(self.cluster.server().host().ok_or("the kubeconfig names no host")?.parse::<Ipv4Addr>()?.into()) }
+
+    pub fn program(&self, script: &str) -> Program { program(&self.image, script) }
+    pub fn tools(&self) -> Program { Program { image: self.tools.clone(), .. } }
+    pub fn web(&self, page: &str) -> Program { web(&self.image, page) }
+
     pub async fn namespace(&self, purpose: &str) -> Result<Namespace, KubernetesError> {
         let namespace = self.cluster.namespace(unique(purpose), project("shop")?);
         namespace.create(deadline()).await?;
@@ -77,16 +80,6 @@ impl SharedCluster {
         connect(&kubeconfig).await
     }
 
-    // --- [PROGRAMS]
-
-    pub fn program(&self, script: &str) -> Program { program(&self.image, script) }
-
-    pub fn tools(&self) -> Program { Program { image: self.tools.clone(), .. } }
-
-    pub fn web(&self, page: &str) -> Program { web(&self.image, page) }
-
-    // --- [NODES]
-
     pub async fn join(&self, purpose: &str) -> Result<OwnNode, Box<dyn Error + Send + Sync>> {
         let (name, network) = (unique(purpose), Network::open(&self.network)?);
         let options = [format!("--volume={}:/srv/cluster:ro", self.network)];
@@ -96,11 +89,7 @@ impl SharedCluster {
         node.wait_ready().await?;
         Ok(node)
     }
-
-    pub fn address(&self) -> Result<Ipv4Net, Box<dyn Error + Send + Sync>> { Ok(self.cluster.server().host().ok_or("the kubeconfig names no host")?.parse::<Ipv4Addr>()?.into()) }
 }
-
-// --- [OWN_NODE]
 
 #[derive(Debug, Clone)]
 pub struct OwnNode {
@@ -127,16 +116,7 @@ impl OwnNode {
 // --- [ACCESS]
 
 pub fn project(name: &str) -> Result<Owner, KubernetesError> { Owner::new("zirbana-tests", name) }
-
-async fn connect(kubeconfig: &Kubeconfig) -> Result<Cluster, Box<dyn Error + Send + Sync>> {
-    Ok(Cluster::connect(Access::kubeconfig(&SecretString::from(serde_json::to_string(kubeconfig)?), None).await?)?)
-}
-
 pub fn unique(purpose: &str) -> String { format!("{purpose}-{:08x}", Uuid::new_v4().as_fields().0) }
-
-fn fenced(namespace: &Namespace, fence: impl Fn() -> BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>> + Send + Sync + 'static) -> Namespace {
-    namespace.cluster.clone().fenced(fence).namespace(&namespace.name, namespace.owner.clone())
-}
 
 pub async fn before_first_change<Late, First>(namespace: &Namespace, work: impl AsyncFnOnce(Namespace) -> Late, rival: impl AsyncFnOnce() -> First) -> (Late, First) {
     let (reached, passed) = (Arc::new(SetOnce::new()), Arc::new(SetOnce::new()));
@@ -170,6 +150,14 @@ pub fn cut_after(namespace: &Namespace, changes: usize) -> Namespace {
         let is_cut = made.fetch_add(1, Ordering::Relaxed) >= changes;
         async move { if is_cut { Err("the connection is cut".into()) } else { Ok(()) } }.boxed()
     })
+}
+
+async fn connect(kubeconfig: &Kubeconfig) -> Result<Cluster, Box<dyn Error + Send + Sync>> {
+    Ok(Cluster::connect(Access::kubeconfig(&SecretString::from(serde_json::to_string(kubeconfig)?), None).await?)?)
+}
+
+fn fenced(namespace: &Namespace, fence: impl Fn() -> BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>> + Send + Sync + 'static) -> Namespace {
+    namespace.cluster.clone().fenced(fence).namespace(&namespace.name, namespace.owner.clone())
 }
 
 // --- [PROGRAMS]

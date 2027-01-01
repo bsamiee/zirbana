@@ -43,7 +43,10 @@ const UNREPRESENTABLE: Refusal = Refusal::Invalid("the store cannot represent th
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SPECIFICATION]
+trait Document<Store>: PartialEq + Sized {
+    fn read(store: &Store, bucket: &str) -> impl Future<Output = Result<Self, ProviderError>> + Send;
+    fn write(self, store: &Store, bucket: &str) -> impl Future<Output = Result<(), ProviderError>> + Send;
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,8 +81,6 @@ impl BucketSpec {
     }
 }
 
-// --- [OBSERVATION]
-
 #[derive(Debug, schemars::JsonSchema)]
 #[schemars(with = "BucketSettings<'static>")]
 pub struct Bucket {
@@ -113,14 +114,6 @@ impl Resource for Bucket {
             Err(refusal) => Comparison { refusal: Some(refusal), ..Comparison::default() },
         }
     }
-}
-
-// --- [WRITES]
-
-trait Document<Store>: PartialEq + Sized {
-    fn read(store: &Store, bucket: &str) -> impl Future<Output = Result<Self, ProviderError>> + Send;
-
-    fn write(self, store: &Store, bucket: &str) -> impl Future<Output = Result<(), ProviderError>> + Send;
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -238,6 +231,10 @@ impl ObjectStorage {
         }
     }
 
+    pub(crate) async fn versioning(&self, name: &str) -> Result<Option<BucketVersioningStatus>, ProviderError> {
+        self.s3.get_bucket_versioning().bucket(name).send().await.map(|answer| answer.status).map_err(read_error(self.provider))
+    }
+
     async fn locate_bucket(&self, name: &str) -> Result<Option<Self>, ProviderError> {
         match self.s3.head_bucket().bucket(name).send().await {
             Ok(head) => Ok(Some(Self { location: Location { region: head.bucket_region.or_else(|| self.location.region.clone()), zone: None }, ..self.clone() })),
@@ -248,10 +245,6 @@ impl ObjectStorage {
                 Ok(Some(self.at(Some(&region)))),
             Err(error) => Err(ProviderError::unread(format_args!("bucket {name}, which is answered alike when it is missing and when it is denied,"))(read_error(self.provider)(error))),
         }
-    }
-
-    pub(crate) async fn versioning(&self, name: &str) -> Result<Option<BucketVersioningStatus>, ProviderError> {
-        self.s3.get_bucket_versioning().bucket(name).send().await.map(|answer| answer.status).map_err(read_error(self.provider))
     }
 
     async fn encryption(&self, name: &str) -> Result<BTreeSet<String>, ProviderError> {
@@ -331,9 +324,7 @@ impl ObjectStorage {
 #[async_trait]
 impl Scope for ObjectStorage {
     fn provider(&self) -> Provider { self.provider }
-
     fn location(&self) -> &Location { &self.location }
-
     fn limits(&self) -> Limits { self.limits }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> {
@@ -345,7 +336,6 @@ impl Scope for ObjectStorage {
 #[async_trait]
 impl Supplier<Bucket> for ObjectStorage {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: if self.provider == Provider::Aws { Ownership::Writable } else { Ownership::Unrecorded }, idempotency: Idempotency::Name } }
-
     fn capabilities(&self) -> Capabilities { self.capabilities }
 
     fn list(&self) -> Discovery<'_, Bucket> {

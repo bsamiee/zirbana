@@ -11,6 +11,8 @@ use crate::machine::{Connection, Duplex, Endpoint, Forward, Machine};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [CONNECTIONS]
+
 impl Machine {
     pub fn client(&self) -> Option<&Client> {
         let connection: &dyn Any = self.connection();
@@ -21,9 +23,7 @@ impl Machine {
 #[async_trait]
 impl Connection for Client {
     fn host(&self) -> Cow<'_, str> { (&*self.config().host).into() }
-
     fn is_root(&self) -> bool { &*self.config().user == "root" }
-
     fn is_closed(&self) -> bool { Self::is_closed(self) }
 
     fn is_same_host(&self, other: &dyn Connection) -> bool {
@@ -39,13 +39,9 @@ impl Connection for Client {
     fn keep_open(&self) -> Option<Box<dyn Send + Sync>> { Some(Box::new(self.background_task())) }
 
     async fn current(&self) -> Result<Option<Arc<dyn Connection>>, MachineError> { Ok(Some(Arc::new(Self::current(self).await.map_err(|failure| MachineError::Connection(failure))?))) }
-
     async fn reconnect(&self) -> Result<Option<Arc<dyn Connection>>, MachineError> { Ok(Some(Arc::new(Self::reconnect(self).await?))) }
-
     async fn open(&self, name: String, command: Vec<OsString>) -> Result<Process<MachineError>, MachineError> { Ok(renamed(self.process(command).await?, name)) }
-
     async fn hold(&self, name: String, command: Vec<OsString>) -> Result<Process<MachineError>, MachineError> { Ok(renamed(Self::hold(self, command).await?, name)) }
-
     async fn connect(&self, endpoint: Endpoint) -> Result<Box<dyn Duplex>, MachineError> { Ok(Box::new(self.direct(endpoint.into()).await?)) }
 
     async fn expose(&self, target: SocketAddr) -> Result<Forward, MachineError> {
@@ -76,11 +72,8 @@ fn renamed(process: Process<SshError>, name: String) -> Process<MachineError> {
 
 impl ConnectionError for SshError {
     fn kind(&self) -> ErrorKind { Self::kind(self) }
-
     fn is_login_refused(&self) -> bool { Self::is_login_refused(self) }
-
     fn is_channel_refused(&self) -> bool { matches!(self, Self::ChannelOpen { target: Some(_), .. } | Self::Forward { .. }) }
-
     fn is_retryable(&self) -> bool { Self::is_retryable(self) }
 }
 

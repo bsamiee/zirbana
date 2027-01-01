@@ -42,18 +42,6 @@ pub struct Convergence<'cluster> {
     action: Option<Action>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [CONVERGENCE]
-
-impl<'cluster> Members<'cluster> {
-    pub async fn observe(&self) -> Result<Observation, K3sError> { Observation::read(self.machines, self.policy.answer).await }
-
-    pub fn converge(self, patience: Duration) -> Convergence<'cluster> {
-        Convergence { members: self, deadline: Instant::now() + patience, fenced: self.fenced.clone(), recovery: self.recovery.cloned(), action: None }
-    }
-}
-
 impl Convergence<'_> {
     pub async fn next(&mut self) -> Result<Result<Option<&Action>, Reason>, K3sError> {
         if let Some(action) = self.action.take() {
@@ -137,9 +125,27 @@ impl Convergence<'_> {
     }
 }
 
-// --- [MEMBERS]
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl<'cluster> Members<'cluster> {
+    pub async fn observe(&self) -> Result<Observation, K3sError> { Observation::read(self.machines, self.policy.answer).await }
+
+    pub fn converge(self, patience: Duration) -> Convergence<'cluster> {
+        Convergence { members: self, deadline: Instant::now() + patience, fenced: self.fenced.clone(), recovery: self.recovery.cloned(), action: None }
+    }
+}
+
+// --- [LIFECYCLE]
 
 impl Members<'_> {
+    pub async fn uninstall(&self) -> Result<(), K3sError> { self.each(async |_, machine| self.remove(&machine).await).await }
+
+    pub(crate) async fn install(&self, node: &NodeName, token: &Token, phase: &Phase) -> Result<(Machine, Role), K3sError> {
+        let (member, machine) = (self.topology.members.get(node).ok_or_else(|| unreached(node))?, self.reach(node).await?);
+        member.install(&machine, &self.topology.release, token, phase, self.policy.start).await?;
+        Ok((machine, member.role))
+    }
+
     async fn enter(&self, node: &NodeName, phase: &Phase) -> Result<(), K3sError> {
         let token = &self.tokens.declared;
         let (machine, role) = self.install(node, token, phase).await?;
@@ -152,12 +158,6 @@ impl Members<'_> {
             passwords.delete_opt(&format!("{node}.node-password.k3s"), &DeleteParams::default()).await.map_err(KubernetesError::from)?;
         }
         members::start(&machine, role, self.policy.start).await
-    }
-
-    pub(crate) async fn install(&self, node: &NodeName, token: &Token, phase: &Phase) -> Result<(Machine, Role), K3sError> {
-        let (member, machine) = (self.topology.members.get(node).ok_or_else(|| unreached(node))?, self.reach(node).await?);
-        member.install(&machine, &self.topology.release, token, phase, self.policy.start).await?;
-        Ok((machine, member.role))
     }
 
     async fn rotate(&self, server: &Machine, login: &Token) -> Result<(), K3sError> {
@@ -173,8 +173,6 @@ impl Members<'_> {
         }
         Ok(())
     }
-
-    pub async fn uninstall(&self) -> Result<(), K3sError> { self.each(async |_, machine| self.remove(&machine).await).await }
 
     async fn remove(&self, machine: &Machine) -> Result<(), K3sError> {
         let Policy { deletes, grace, start, .. } = self.policy;

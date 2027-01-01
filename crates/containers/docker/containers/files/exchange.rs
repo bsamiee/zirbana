@@ -27,13 +27,13 @@ pub struct Contents(BTreeMap<String, Option<Digest>>);
 impl Contents {
     const ARCHIVE: &'static str = "/";
 
+    pub fn revision(&self) -> Option<&Digest> { self.0.get(Self::ARCHIVE)?.as_ref() }
+
     pub(crate) fn declared(spec: &ContainerSpec) -> Self {
         let archive = spec.revision.iter().map(|revision| (Self::ARCHIVE.to_owned(), revision.digest.clone()));
         let files = spec.uploads.iter().map(|upload| (upload.path.clone(), sha256(upload.bytes.expose_secret())));
         Self(archive.chain(files).map(|(path, digest)| (path, Some(digest))).collect())
     }
-
-    pub fn revision(&self) -> Option<&Digest> { self.0.get(Self::ARCHIVE)?.as_ref() }
 
     pub(crate) fn update(&self, spec: &ContainerSpec) -> Result<Option<Edit>, Difference> {
         let revised = match (&spec.revision, self.0.get(Self::ARCHIVE)) {
@@ -55,9 +55,7 @@ impl Contents {
     }
 
     fn agreeing(&self, next: &Self) -> Self { Self(self.0.iter().map(|(path, digest)| (path.clone(), digest.clone().filter(|_| next.0.get(path) == Some(digest)))).collect()) }
-
     fn path(namespace: &Namespace) -> String { format!("/.{}", namespace.key(Label::Contents)) }
-
     fn record(&self, namespace: &Namespace) -> Result<Upload, DockerError> { Ok(Upload { path: Self::path(namespace), owner: FileOwner::Ids(0, 0), bytes: serde_json::to_vec(self)?.into(), .. }) }
 }
 
@@ -97,16 +95,16 @@ struct Exchange {
 }
 
 impl Exchange {
-    fn beside(namespace: &Namespace, path: &str, version: &str) -> String {
-        let (folder, file) = path.rsplit_once('/').unwrap_or_default();
-        format!("{folder}/.{namespace}.{file}.{version}")
-    }
-
     async fn new(client: &ProjectClient, container: String, FileUpdate { uploads, removed, replaces_folders }: &FileUpdate) -> Result<(Self, Vec<(UploadToContainerOptions, Vec<u8>)>), DockerError> {
         let next = |upload: &Upload| Self::beside(&client.project.namespace, &absolute(&upload.path), "next");
         let archives = client.archives(&container, uploads.iter().map(|upload| (next(upload), upload))).await?;
         let paths = removed.iter().chain(uploads.iter().map(|upload| &upload.path)).map(|path| absolute(path)).collect();
         Ok((Self { client: client.clone(), container, removals: removed.len(), replaces_folders: *replaces_folders, paths }, archives))
+    }
+
+    fn beside(namespace: &Namespace, path: &str, version: &str) -> String {
+        let (folder, file) = path.rsplit_once('/').unwrap_or_default();
+        format!("{folder}/.{namespace}.{file}.{version}")
     }
 
     async fn run(&self, step: Step) -> Result<(), DockerError> {
@@ -123,8 +121,6 @@ impl Exchange {
     }
 
     fn unfenced(&self) -> Self { Self { client: self.client.unfenced(), ..self.clone() } }
-
-    // --- [EDITS]
 
     async fn edit(&self, reloading: Option<&ContainerSpec>, [earlier, later]: [&Contents; 2]) -> Result<(), EditError> {
         self.record(&earlier.agreeing(later)).await?;
@@ -207,6 +203,16 @@ impl ProjectClient {
         self.finishing(Box::pin(editing)).await
     }
 
+    pub(crate) async fn contents(&self, container: &ContainerSummary) -> Result<Contents, DockerError> {
+        let namespace = &self.project.namespace;
+        let Some(created) = namespace.value(container.labels.as_ref(), Label::Contents) else { return Ok(Contents::default()) };
+        let read = |text: &[u8]| decode::<Contents>("digests of the files of a container", text);
+        let created = read(created.as_bytes()).unwrap_or_default();
+        let recorded = self.read_archived(summary_id(container)?, &Contents::path(namespace)).await?;
+        let unknown = |created: &Contents| Contents(created.0.keys().map(|path| (path.clone(), None)).collect());
+        Ok(recorded.map_or_else(|| created.clone(), |recorded| read(&recorded).unwrap_or_else(|_| unknown(&created))))
+    }
+
     async fn require_signal_handler(&self, container: &str, signal: Signal) -> Result<(), DockerError> {
         const STATUS: &str = "cat /proc/1/wchan; echo; for child in $(cat /proc/1/task/1/children); do cat /proc/$child/status; break; done; cat /proc/1/status";
         let printed = self.run_within(container, &["sh", "-c", STATUS], &[""; 0]).await?;
@@ -227,16 +233,6 @@ impl ProjectClient {
             Reload::Command(words) => self.commands(container).exec(words).await.map(drop),
         }?;
         self.wait_ready(spec, container).await
-    }
-
-    pub(crate) async fn contents(&self, container: &ContainerSummary) -> Result<Contents, DockerError> {
-        let namespace = &self.project.namespace;
-        let Some(created) = namespace.value(container.labels.as_ref(), Label::Contents) else { return Ok(Contents::default()) };
-        let read = |text: &[u8]| decode::<Contents>("digests of the files of a container", text);
-        let created = read(created.as_bytes()).unwrap_or_default();
-        let recorded = self.read_archived(summary_id(container)?, &Contents::path(namespace)).await?;
-        let unknown = |created: &Contents| Contents(created.0.keys().map(|path| (path.clone(), None)).collect());
-        Ok(recorded.map_or_else(|| created.clone(), |recorded| read(&recorded).unwrap_or_else(|_| unknown(&created))))
     }
 }
 

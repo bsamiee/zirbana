@@ -143,6 +143,8 @@ pub struct BurnRate {
     pub severity: Severity = Severity::Warning,
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 fn fraction<'de, D: Deserializer<'de>, const INCLUDES_ONE: bool>(deserializer: D) -> Result<Decimal, D::Error> {
     let value = Decimal::try_from(f64::deserialize(deserializer)?).map_err(Error::custom)?;
     let in_range = value > Decimal::ZERO && (value < Decimal::ONE || INCLUDES_ONE && value == Decimal::ONE);

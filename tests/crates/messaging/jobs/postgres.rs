@@ -15,30 +15,7 @@ use zirbana_jobs::postgres::{OutboxRelay, Queue, Stream};
 use zirbana_jobs::{InitialPosition, Lease, NewJob, PositiveDuration, Postgres, Worker, WorkerConfig};
 use zirbana_postgres_tests::{Database, SharedServer, until};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-// --- [DEFINITIONS]
-
-pub fn stored(name: &str, stream: Option<StreamStorage>) -> QueueDefinition<QueueStorage> {
-    QueueDefinition { name: name.to_owned(), address: None, senders: Vec::new(), location: QueueStorage { retention: PositiveDuration::week(), stream } }
-}
-
-pub fn local(name: &str) -> QueueDefinition {
-    let QueueDefinition { name, address, senders, location } = stored(name, None);
-    QueueDefinition { name, address, senders, location: QueueLocation::Local(location) }
-}
-
-pub fn remote(name: &str) -> QueueDefinition { relayed_to("mail", name) }
-
-pub fn relayed_to(destination: &str, name: &str) -> QueueDefinition {
-    QueueDefinition { location: QueueLocation::Remote { destination: Some(destination.to_owned()), receiver: None, is_stream: false }, ..local(name) }
-}
-
-pub fn stream(name: &str, storage: StreamStorage) -> QueueDefinition {
-    QueueDefinition { location: QueueLocation::Local(QueueStorage { retention: PositiveDuration::week(), stream: Some(storage) }), ..local(name) }
-}
-
-// --- [DATABASES]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Jobs {
@@ -57,15 +34,6 @@ impl Jobs {
         Self::installed(trusted(port, name), None, queues).await
     }
 
-    async fn installed(pool: PgPool, database: Option<Database>, queues: &[QueueDefinition]) -> Result<Self, Box<dyn Error>> {
-        let jobs = Self { postgres: Postgres::new(pool, Schema::default()), database };
-        jobs.schema().install(&mut *jobs.pool().acquire().await?).await?;
-        for queue in queues {
-            jobs.schema().define(jobs.pool(), queue).await?;
-        }
-        Ok(jobs)
-    }
-
     pub async fn copy(&self) -> Result<Self, Box<dyn Error>> {
         let Database { name, server, .. } = self.database.as_ref().ok_or("a database of the shared server")?;
         let copy = server.reserve("copy");
@@ -81,20 +49,12 @@ impl Jobs {
     }
 
     pub fn pool(&self) -> &PgPool { self.postgres.pool() }
-
     pub fn schema(&self) -> &Schema { self.postgres.schema() }
-
     pub fn login(&self) -> PgConnectOptions { PgConnectOptions::clone(&self.pool().connect_options()) }
-
     pub fn queue<'queue>(&'queue self, name: &'queue str) -> Queue<'queue> { self.schema().queue(name) }
-
     pub fn stream<'stream>(&'stream self, name: &'stream str) -> Stream<'stream> { self.schema().stream(name) }
-
     pub fn worker(&self, queue: &str, config: WorkerConfig) -> Worker { self.postgres.queue(queue.to_owned(), config) }
-
     pub fn reader(&self, stream: &str, group: &str) -> Worker { self.postgres.stream(stream.to_owned(), group.to_owned(), InitialPosition::Start, WorkerConfig::default()) }
-
-    // --- [CONTENTS]
 
     pub async fn execute(&self, statements: impl Into<String>) -> Result<(), sqlx::Error> { sqlx::raw_sql(AssertSqlSafe(statements.into())).execute(self.pool()).await.map(drop) }
 
@@ -133,13 +93,8 @@ impl Jobs {
         sqlx::query_scalar(DELETE).bind(queue).fetch_all(self.pool()).await
     }
 
-    // --- [TIME]
-
     pub async fn age(&self, by: Duration) -> Result<(), sqlx::Error> { self.execute(aged(by)).await }
-
     pub async fn maintained(&self) -> Result<(), Box<dyn Error>> { until(self.pool(), "pg_try_advisory_xact_lock(hashtextextended('jobs.maintain', 0)) AND jobs.maintain() >= '0'").await }
-
-    // --- [SESSIONS]
 
     pub async fn blocked_by<T: Debug>(&self, holding: &mut PgConnection, ending: &'static str, blocked: impl Future<Output = T>) -> Result<T, Box<dyn Error>> {
         let holder = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut *holding).await?;
@@ -152,8 +107,6 @@ impl Jobs {
         Ok(blocked.await)
     }
 
-    // --- [RELAYS]
-
     pub async fn relay(&self, destinations: impl IntoIterator<Item = (&str, &Self)>) -> Result<(), Box<dyn Error>> {
         relay(&self.login(), destinations.into_iter().map(|(name, database)| (name.to_owned(), database.login()))).await
     }
@@ -163,14 +116,25 @@ impl Jobs {
         let accepting = |batch: String| sqlx::query_scalar("SELECT jobs.accept_messages($1::json)::text").bind(batch).fetch_one(target.pool());
         OptionFuture::from(asking.fetch_one(self.pool()).await?.map(accepting)).await.transpose()
     }
+
+    async fn installed(pool: PgPool, database: Option<Database>, queues: &[QueueDefinition]) -> Result<Self, Box<dyn Error>> {
+        let jobs = Self { postgres: Postgres::new(pool, Schema::default()), database };
+        jobs.schema().install(&mut *jobs.pool().acquire().await?).await?;
+        for queue in queues {
+            jobs.schema().define(jobs.pool(), queue).await?;
+        }
+        Ok(jobs)
+    }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [DATABASES]
 
 pub fn trusted(port: NonZero<u16>, database: &str) -> PgPool {
     let options = PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(port.get()).username("postgres").database(database).ssl_mode(PgSslMode::Disable);
     PgPoolOptions::new().max_connections(4).connect_lazy_with(options)
 }
-
-// --- [TIME]
 
 pub fn aged(by: Duration) -> String {
     format!(
@@ -189,8 +153,6 @@ pub fn aged(by: Duration) -> String {
     )
 }
 
-// --- [RELAYS]
-
 pub async fn relay(source: &PgConnectOptions, destinations: impl IntoIterator<Item = (String, PgConnectOptions)>) -> Result<(), Box<dyn Error>> {
     const SETTLED: &str = "NOT EXISTS (SELECT FROM jobs.outbox WHERE acknowledged_at IS NULL AND conflicted_at IS NULL)
         AND NOT EXISTS (SELECT FROM jobs.queue q WHERE q.stage = 'sending' AND q.pruned_through > q.receipts_pruned_through
@@ -199,4 +161,25 @@ pub async fn relay(source: &PgConnectOptions, destinations: impl IntoIterator<It
     let settled = until(&PgPoolOptions::new().max_connections(1).connect_lazy_with(source.clone()), SETTLED).await;
     let failures = relaying.close().await;
     settled.map_err(|late| format!("{late}, {failures:?}").into())
+}
+
+// --- [QUEUES]
+
+pub fn stored(name: &str, stream: Option<StreamStorage>) -> QueueDefinition<QueueStorage> {
+    QueueDefinition { name: name.to_owned(), address: None, senders: Vec::new(), location: QueueStorage { retention: PositiveDuration::week(), stream } }
+}
+
+pub fn local(name: &str) -> QueueDefinition {
+    let QueueDefinition { name, address, senders, location } = stored(name, None);
+    QueueDefinition { name, address, senders, location: QueueLocation::Local(location) }
+}
+
+pub fn remote(name: &str) -> QueueDefinition { relayed_to("mail", name) }
+
+pub fn relayed_to(destination: &str, name: &str) -> QueueDefinition {
+    QueueDefinition { location: QueueLocation::Remote { destination: Some(destination.to_owned()), receiver: None, is_stream: false }, ..local(name) }
+}
+
+pub fn stream(name: &str, storage: StreamStorage) -> QueueDefinition {
+    QueueDefinition { location: QueueLocation::Local(QueueStorage { retention: PositiveDuration::week(), stream: Some(storage) }), ..local(name) }
 }

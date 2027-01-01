@@ -62,6 +62,34 @@ pub enum Expression {
     Literal(SettingValue),
 }
 
+impl<T> From<T> for Expression
+where SettingValue: From<T>
+{
+    fn from(value: T) -> Self { Self::Literal(value.into()) }
+}
+
+impl<Owner> Rewrite<Owner> for Expression {
+    fn rewritten(self, rewriter: &mut impl Rewriter) -> Self {
+        match self {
+            Self::Derived(derived) => Self::Derived(Rewrite::<Definition>::rewritten(derived, rewriter)),
+            Self::Literal(SettingValue::Text(text)) => Self::Literal(SettingValue::Text(rewriter.private(text))),
+            Self::Literal(SettingValue::Integer(_) | SettingValue::Boolean(_)) => self,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Expression {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        UntaggedEnumVisitor::new()
+            .expecting("text, a whole number, a boolean, `output`, `secret`, `localValue`, `join`, `json`, `toml` or `base64`. Write a fraction as text, such as `\"1.1\"`")
+            .string(|text| Ok(Self::from(text)))
+            .i64(|number| Ok(Self::from(number)))
+            .bool(|flag| Ok(Self::from(flag)))
+            .map(|fields| fields.deserialize().map(Self::Derived))
+            .deserialize(deserializer)
+    }
+}
+
 #[record(strum::VariantNames)]
 #[strum(serialize_all = "camelCase")]
 #[schemars(inline)]
@@ -119,34 +147,6 @@ pub struct Join {
     pub parts: Vec<Expression>,
 }
 
-impl<T> From<T> for Expression
-where SettingValue: From<T>
-{
-    fn from(value: T) -> Self { Self::Literal(value.into()) }
-}
-
-impl<Owner> Rewrite<Owner> for Expression {
-    fn rewritten(self, rewriter: &mut impl Rewriter) -> Self {
-        match self {
-            Self::Derived(derived) => Self::Derived(Rewrite::<Definition>::rewritten(derived, rewriter)),
-            Self::Literal(SettingValue::Text(text)) => Self::Literal(SettingValue::Text(rewriter.private(text))),
-            Self::Literal(SettingValue::Integer(_) | SettingValue::Boolean(_)) => self,
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for Expression {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        UntaggedEnumVisitor::new()
-            .expecting("text, a whole number, a boolean, `output`, `secret`, `localValue`, `join`, `json`, `toml` or `base64`. Write a fraction as text, such as `\"1.1\"`")
-            .string(|text| Ok(Self::from(text)))
-            .i64(|number| Ok(Self::from(number)))
-            .bool(|flag| Ok(Self::from(flag)))
-            .map(|fields| fields.deserialize().map(Self::Derived))
-            .deserialize(deserializer)
-    }
-}
-
 // --- [TREES]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema, crate::Rewrite)]
@@ -163,28 +163,6 @@ pub enum Tree<Leaf = Expression> {
     Null,
     #[serde(untagged)]
     Leaf(Leaf),
-}
-
-impl<'de> Deserialize<'de> for Tree {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        UntaggedEnumVisitor::new()
-            .expecting("text, a number, a boolean, `null`, `object`, `array`, or a value such as `output` or `secret`")
-            .unit(|| Ok(Self::Null))
-            .string(|text| Ok(Self::Leaf(text.into())))
-            .bool(|flag| Ok(Self::Leaf(flag.into())))
-            .i64(|number| Ok(Self::Leaf(number.into())))
-            .u64(|number| Ok(i64::try_from(number).map_or_else(|_| Self::Number(number.into()), |whole| Self::Leaf(whole.into()))))
-            .f64(|number| Number::from_f64(number).map(Self::Number).ok_or_else(|| Error::invalid_value(Unexpected::Float(number), &"a finite number")))
-            .map(|mut rest| {
-                let first = rest.next_key::<String>()?;
-                match first.as_deref() {
-                    Some("object") => rest.next_value().map(Self::Object),
-                    Some("array") => rest.next_value().map(Self::Array),
-                    _ => Expression::deserialize(MapAccessDeserializer::new(Peeked { first, rest })).map(Self::Leaf),
-                }
-            })
-            .deserialize(deserializer)
-    }
 }
 
 impl<Leaf> Tree<Leaf> {
@@ -218,6 +196,28 @@ impl<Leaf> Tree<Leaf> {
             Self::Null => Validated::Good(Tree::Null),
             Self::Leaf(leaf) => read(at, leaf).map(Tree::Leaf),
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for Tree {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        UntaggedEnumVisitor::new()
+            .expecting("text, a number, a boolean, `null`, `object`, `array`, or a value such as `output` or `secret`")
+            .unit(|| Ok(Self::Null))
+            .string(|text| Ok(Self::Leaf(text.into())))
+            .bool(|flag| Ok(Self::Leaf(flag.into())))
+            .i64(|number| Ok(Self::Leaf(number.into())))
+            .u64(|number| Ok(i64::try_from(number).map_or_else(|_| Self::Number(number.into()), |whole| Self::Leaf(whole.into()))))
+            .f64(|number| Number::from_f64(number).map(Self::Number).ok_or_else(|| Error::invalid_value(Unexpected::Float(number), &"a finite number")))
+            .map(|mut rest| {
+                let first = rest.next_key::<String>()?;
+                match first.as_deref() {
+                    Some("object") => rest.next_value().map(Self::Object),
+                    Some("array") => rest.next_value().map(Self::Array),
+                    _ => Expression::deserialize(MapAccessDeserializer::new(Peeked { first, rest })).map(Self::Leaf),
+                }
+            })
+            .deserialize(deserializer)
     }
 }
 

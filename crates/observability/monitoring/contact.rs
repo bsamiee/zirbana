@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [OBSERVATIONS]
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(transparent)]
@@ -20,8 +22,6 @@ pub enum Attempt {
     Answered { boot: Option<Uuid> },
     Failed,
 }
-
-// --- [OBSERVATIONS]
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,75 +59,12 @@ impl<Subject: Ord> Observations<Subject> {
     }
 }
 
-// --- [VERDICTS]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum Contact<Location: Ord, Subject> {
-    Reachable { boot: Option<Uuid>, at: StoreTime, missed_by: BTreeSet<Location> },
-    Silent(Silence),
-    Unknown { reason: Unobserved<Subject> },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "ContactSilence"))]
-#[display("silent since {since}, seen from {observers} of {of} locations")]
-pub struct Silence {
-    pub since: StoreTime,
-    pub observers: NonZero<usize>,
-    pub of: NonZero<usize>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub enum Unobserved<Subject> {
-    #[display("no location that is heard has looked at it")]
-    Unwatched,
-    #[display("the locations that looked at it reach nothing themselves")]
-    Isolated,
-    #[display("the way to it leads through {_0}, which does not answer")]
-    Behind(Subject),
-}
-
-impl<Location: Ord + fmt::Display, Subject: fmt::Display> fmt::Display for Contact<Location, Subject> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Reachable { at, missed_by, .. } => {
-                write!(out, "reachable at {at}")?;
-                missed_by.iter().try_for_each(|location| write!(out, ", missed by {location}"))
-            }
-            Self::Silent(silence) => write!(out, "{silence}"),
-            Self::Unknown { reason } => write!(out, "unknown, as {reason}"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-pub enum Doubt<Subject> {
-    #[display("{_0}")]
-    Unobserved(Unobserved<Subject>),
-    #[display("{observers} of {of} locations miss it, and a loss needs most of them, at least two")]
-    Outvoted { observers: NonZero<usize>, of: NonZero<usize> },
-    #[display("it is silent since {_0}, which is too short for a verdict")]
-    Recent(StoreTime),
-    #[display("it is one of {_0} that are silent at once, as after a failure of the network")]
-    Joint(usize),
-    #[display("it still serves requests, so only the way its locations look at it has failed")]
-    Serving,
-}
-
-// --- [LOCATIONS]
-
 #[derive(Debug, Clone)]
 pub struct Locations<Location, Subject> {
     pub enrolled: BTreeMap<Location, Option<Subject>>,
     pub gateways: BTreeMap<Subject, Subject>,
     pub fresh_for: Duration,
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<Location: Ord + Clone, Subject: Ord + Hash + Clone> Locations<Location, Subject> {
     pub fn contacts(&self, records: &BTreeMap<Location, (StoreTime, Observations<Subject>)>, now: StoreTime) -> BTreeMap<Subject, Contact<Location, Subject>> {
@@ -167,6 +104,67 @@ impl<Location: Ord + Clone, Subject: Ord + Hash + Clone> Locations<Location, Sub
         judged.collect()
     }
 }
+
+// --- [VERDICTS]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Contact<Location: Ord, Subject> {
+    Reachable { boot: Option<Uuid>, at: StoreTime, missed_by: BTreeSet<Location> },
+    Silent(Silence),
+    Unknown { reason: Unobserved<Subject> },
+}
+
+impl<Location: Ord + fmt::Display, Subject: fmt::Display> fmt::Display for Contact<Location, Subject> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reachable { at, missed_by, .. } => {
+                write!(out, "reachable at {at}")?;
+                missed_by.iter().try_for_each(|location| write!(out, ", missed by {location}"))
+            }
+            Self::Silent(silence) => write!(out, "{silence}"),
+            Self::Unknown { reason } => write!(out, "unknown, as {reason}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "ContactSilence"))]
+#[display("silent since {since}, seen from {observers} of {of} locations")]
+pub struct Silence {
+    pub since: StoreTime,
+    pub observers: NonZero<usize>,
+    pub of: NonZero<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum Unobserved<Subject> {
+    #[display("no location that is heard has looked at it")]
+    Unwatched,
+    #[display("the locations that looked at it reach nothing themselves")]
+    Isolated,
+    #[display("the way to it leads through {_0}, which does not answer")]
+    Behind(Subject),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+pub enum Doubt<Subject> {
+    #[display("{_0}")]
+    Unobserved(Unobserved<Subject>),
+    #[display("{observers} of {of} locations miss it, and a loss needs most of them, at least two")]
+    Outvoted { observers: NonZero<usize>, of: NonZero<usize> },
+    #[display("it is silent since {_0}, which is too short for a verdict")]
+    Recent(StoreTime),
+    #[display("it is one of {_0} that are silent at once, as after a failure of the network")]
+    Joint(usize),
+    #[display("it still serves requests, so only the way its locations look at it has failed")]
+    Serving,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn losses<'contact, Location: Ord + 'contact, Subject: Clone + 'contact>(
     contacts: impl IntoIterator<Item = (&'contact Subject, &'contact Contact<Location, Subject>)>,

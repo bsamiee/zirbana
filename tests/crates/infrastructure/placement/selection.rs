@@ -22,6 +22,10 @@ use zirbana_service_manager::supervision::Manager;
 
 use crate::{Failure, Fleet, production, program, studio};
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn on_this_computer(declared: &Backend) -> Result<Intent<()>, Failure> { Ok(Intent::local(&document(declared)?, Manager::LOCAL, &NativeNames::default()).map_err(PlanError::Refused)?) }
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn sharing() -> Result<Fleet, Failure> {
@@ -39,8 +43,6 @@ fn standing(fleet: Fleet, apps: BTreeSet<Address>) -> Result<Fleet, PlanError> {
 }
 
 fn addresses(texts: &[&str]) -> Result<BTreeSet<Address>, Failure> { Ok(texts.iter().map(|text| text.parse()).collect::<Result<_, _>>()?) }
-
-fn on_this_computer(declared: &Backend) -> Result<Intent<()>, Failure> { Ok(Intent::local(&document(declared)?, Manager::LOCAL, &NativeNames::default()).map_err(PlanError::Refused)?) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

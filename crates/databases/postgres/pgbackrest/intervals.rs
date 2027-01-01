@@ -20,6 +20,13 @@ pub struct Interval<'archive> {
     pub backups: Vec<&'archive BaseBackup>,
 }
 
+#[derive(Clone, Copy)]
+struct End<'archive> {
+    timeline: u32,
+    position: Lsn,
+    contents: &'archive Timeline,
+}
+
 struct Line<'archive> {
     timeline: u32,
     contents: &'archive Timeline,
@@ -29,16 +36,8 @@ struct Line<'archive> {
     is_current: bool,
 }
 
-#[derive(Clone, Copy)]
-struct End<'archive> {
-    timeline: u32,
-    position: Lsn,
-    contents: &'archive Timeline,
-}
-
 impl<'archive> Line<'archive> {
     const fn last(&self) -> Segment { Segment { timeline: self.timeline, number: *self.wal.end() } }
-
     fn inherited(&self) -> Option<&'archive BaseBackup> { self.backups.iter().copied().rfind(|backup| backup.position.timeline != self.timeline) }
 
     fn undated(&self) -> impl Iterator<Item = (u32, Lsn)> + use<> {
@@ -66,6 +65,18 @@ impl Archive {
 }
 
 impl Cluster {
+    pub(super) fn undated(&self) -> impl Iterator<Item = (u32, Lsn)> { self.lines(None).flat_map(|line| line.undated()).unique() }
+
+    pub(super) fn segments_before(&self, timeline: u32, position: Lsn) -> impl Iterator<Item = Segment> {
+        let forks = self.timelines.get(&timeline).and_then(|contents| contents.forks.as_ref());
+        let path = iter::chain([timeline], forks.into_iter().flat_map(|forks| forks.keys().rev().copied())).collect_vec();
+        let backups = self.backups.iter().filter(|backup| path.contains(&backup.position.timeline) && backup.position.lsn < position);
+        let (entry, settled) = (Segment::number_of(position), backups.map(|backup| backup.last.number).max());
+        let earlier = iter::successors(Some(1_u64), |back| back.checked_mul(2)).map_while(move |back| entry.checked_sub(back));
+        let numbers = iter::chain([entry], earlier.take_while(move |&number| Some(number) > settled));
+        numbers.filter_map(move |number| path.iter().copied().find(|&timeline| self.segments(timeline, number).is_some()).map(|timeline| Segment { timeline, number }))
+    }
+
     fn lines(&self, writer: Option<Writer>) -> impl Iterator<Item = Line<'_>> {
         let stretches = self.timelines.iter().flat_map(|(&timeline, contents)| contents.wal.iter().map(move |wal| (timeline, contents, wal)));
         stretches.filter_map(move |(timeline, contents, wal)| {
@@ -99,19 +110,5 @@ impl Cluster {
             (parent == timeline && wal.end() + 1 == entry && self.segments(child, entry).is_some()).then_some(End { timeline: child, position: fork, contents })
         });
         successors.max_by_key(|successor| successor.position)
-    }
-
-    // --- [TIMES]
-
-    pub(super) fn undated(&self) -> impl Iterator<Item = (u32, Lsn)> { self.lines(None).flat_map(|line| line.undated()).unique() }
-
-    pub(super) fn segments_before(&self, timeline: u32, position: Lsn) -> impl Iterator<Item = Segment> {
-        let forks = self.timelines.get(&timeline).and_then(|contents| contents.forks.as_ref());
-        let path = iter::chain([timeline], forks.into_iter().flat_map(|forks| forks.keys().rev().copied())).collect_vec();
-        let backups = self.backups.iter().filter(|backup| path.contains(&backup.position.timeline) && backup.position.lsn < position);
-        let (entry, settled) = (Segment::number_of(position), backups.map(|backup| backup.last.number).max());
-        let earlier = iter::successors(Some(1_u64), |back| back.checked_mul(2)).map_while(move |back| entry.checked_sub(back));
-        let numbers = iter::chain([entry], earlier.take_while(move |&number| Some(number) > settled));
-        numbers.filter_map(move |number| path.iter().copied().find(|&timeline| self.segments(timeline, number).is_some()).map(|timeline| Segment { timeline, number }))
     }
 }

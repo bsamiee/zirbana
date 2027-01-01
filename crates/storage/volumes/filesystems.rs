@@ -28,6 +28,29 @@ pub(crate) mod google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[async_trait]
+pub trait Files: Supplier<SharedFilesystem> + Supplier<MountTarget> + Supplier<Snapshot> {
+    async fn mount_targets(&self, filesystem: &Observation<SharedFilesystem>) -> Result<Vec<Observation<MountTarget>>, ProviderError> {
+        let leads_there = |target: &Observation<MountTarget>| ready(target.observed.filesystem.eq_ignore_ascii_case(&filesystem.identity.id));
+        Supplier::<MountTarget>::list(self).try_filter(leads_there).try_collect().await
+    }
+
+    async fn snapshots(&self, filesystem: &Observation<SharedFilesystem>) -> Result<Vec<Observation<Snapshot>>, ProviderError> {
+        let is_of_it = |snapshot: &Observation<Snapshot>| ready(snapshot.observed.filesystem.eq_ignore_ascii_case(&filesystem.identity.id));
+        Supplier::<Snapshot>::list(self).try_filter(is_of_it).try_collect().await
+    }
+
+    async fn export(&self, filesystem: &Observation<SharedFilesystem>, client: &Locality) -> Result<Export, ProviderError> {
+        let refusal = match &filesystem.observed.export {
+            None if filesystem.is_pending() => Refusal::State("it is still being created"),
+            None => Refusal::Unsupported("it serves no NFS 4"),
+            Some(_) => Refusal::State("no mount target of it is ready in the network of the machine"),
+        };
+        let exports = filesystem.observed.exports(&self.mount_targets(filesystem).await?).collect::<Vec<_>>();
+        Export::nearest(exports, client).ok_or_else(|| self.provider().refuse(&filesystem.identity.id, refusal))
+    }
+}
+
 // --- [CAPABILITIES]
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -213,13 +236,6 @@ pub struct MountTarget {
     pub security_groups: Option<BTreeSet<String>>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct MountTargetRequest<'input> {
-    pub filesystem: &'input Observation<SharedFilesystem>,
-    pub subnet: &'input str,
-    pub security_groups: Option<&'input BTreeSet<String>>,
-}
-
 impl Resource for MountTarget {
     type Request<'input> = MountTargetRequest<'input>;
     type Change<'input> = &'input BTreeSet<String>;
@@ -231,6 +247,13 @@ impl Resource for MountTarget {
         let groups = Difference::new("securityGroups", security_groups, &target.observed.security_groups);
         Comparison { is_changing: target.is_pending(), ..Comparison::of(SyncStatus::OutOfSync, groups) }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MountTargetRequest<'input> {
+    pub filesystem: &'input Observation<SharedFilesystem>,
+    pub subnet: &'input str,
+    pub security_groups: Option<&'input BTreeSet<String>>,
 }
 
 // --- [SNAPSHOTS]
@@ -249,29 +272,4 @@ impl Resource for Snapshot {
     type Request<'input> = &'input Observation<SharedFilesystem>;
 
     const KIND: &'static str = "filesystem snapshot";
-}
-
-// --- [EXPORTS]
-
-#[async_trait]
-pub trait Files: Supplier<SharedFilesystem> + Supplier<MountTarget> + Supplier<Snapshot> {
-    async fn mount_targets(&self, filesystem: &Observation<SharedFilesystem>) -> Result<Vec<Observation<MountTarget>>, ProviderError> {
-        let leads_there = |target: &Observation<MountTarget>| ready(target.observed.filesystem.eq_ignore_ascii_case(&filesystem.identity.id));
-        Supplier::<MountTarget>::list(self).try_filter(leads_there).try_collect().await
-    }
-
-    async fn snapshots(&self, filesystem: &Observation<SharedFilesystem>) -> Result<Vec<Observation<Snapshot>>, ProviderError> {
-        let is_of_it = |snapshot: &Observation<Snapshot>| ready(snapshot.observed.filesystem.eq_ignore_ascii_case(&filesystem.identity.id));
-        Supplier::<Snapshot>::list(self).try_filter(is_of_it).try_collect().await
-    }
-
-    async fn export(&self, filesystem: &Observation<SharedFilesystem>, client: &Locality) -> Result<Export, ProviderError> {
-        let refusal = match &filesystem.observed.export {
-            None if filesystem.is_pending() => Refusal::State("it is still being created"),
-            None => Refusal::Unsupported("it serves no NFS 4"),
-            Some(_) => Refusal::State("no mount target of it is ready in the network of the machine"),
-        };
-        let exports = filesystem.observed.exports(&self.mount_targets(filesystem).await?).collect::<Vec<_>>();
-        Export::nearest(exports, client).ok_or_else(|| self.provider().refuse(&filesystem.identity.id, refusal))
-    }
 }

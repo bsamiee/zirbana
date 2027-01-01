@@ -22,15 +22,15 @@ use zirbana_volumes::{Export, HandshakeError, Network, Obstacle, ServerError, Tr
 
 use super::machines::{Computer, Computers, DIRECTORY, MOUNTPOINT, WITHIN, export, exports, losing_power};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const OWNER: Uuid = Uuid::from_u128(1);
-
 const NEIGHBOR: Uuid = Uuid::from_u128(2);
 
 const OWN: &str = "/mnt/first/files";
-
 const BESIDE: &str = "/mnt/second/files";
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn locking(client: &Computer, file: &str) -> Result<Box<dyn Duplex>, Box<dyn Error>> {
     const WRITER: &str = r#"
@@ -51,6 +51,8 @@ async fn takes_lock(client: &Computer, file: &str) -> Result<bool, Box<dyn Error
     let output = client.machine.run(shell(r#"exec 9<>"$1/$2" && exec timeout 60 flock --nonblock 9"#).args([MOUNTPOINT, file])).await?;
     Ok(output.success("flock").is_ok())
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn two_owners_and_a_lock() -> Result<(Computers<2>, [Exports; 2], Box<dyn Duplex>), Box<dyn Error>> {
     let computers = Computers::launch(["server", "client"]).await?;
@@ -282,7 +284,10 @@ async fn a_host_says_what_it_lacks_before_anything_changes() -> Result<(), Box<d
     machine.root().place([("/etc/exports", Content::file("/srv *(ro)\n", 0o644))]).await?;
     let exports = Exports { directories: [("/srv".into(), BTreeMap::new())].into(), .. };
     let obstacles = server::obstacles(&machine, [(OWNER, Some(&exports))]).await?;
-    assert_matches!(obstacles.as_slice(), [.., Obstacle::Overlay, Obstacle::Release { package, .. }, Obstacle::Exports { file }] if package == "nfs-kernel-server" && file == Path::new("/etc/exports"));
+    assert_matches!(
+        obstacles.as_slice(),
+        [.., Obstacle::Overlay, Obstacle::Release { package, .. }, Obstacle::Exports { file }] if package == "nfs-kernel-server" && file == Path::new("/etc/exports")
+    );
     let refusal = server::reconcile(&machine, [(OWNER, Some(&exports))], WITHIN).await;
     assert_eq!(refusal.map_err(|failure| failure.kind()), Err(ErrorKind::Unsupported));
     assert_eq!(machine.packages().await?.iter().filter(|package| package.name == "nfs-kernel-server").count(), 0, "nothing was installed");

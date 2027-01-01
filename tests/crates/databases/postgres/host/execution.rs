@@ -21,14 +21,11 @@ use zirbana_postgres_tests::{PASSWORD, SharedServer, both, sqlstate, until};
 
 use super::{App, Folder, hazards, id, planned, renames, same, unapproved};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const LOCK_TIMEOUT: Duration = Duration::from_millis(400);
 
-fn partitioned(table: &str) -> BTreeMap<QualifiedName, Partitioning> {
-    let every = const { NonZero::new(1_000).unwrap() };
-    BTreeMap::from([(QualifiedName { schema: "public".to_owned(), name: table.to_owned() }, Partitioning::Count { every, keep: None, ahead: None })])
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Folder {
     fn reviewed(&self, proposal: &Proposal) -> Self { Self { reviewed: Some(Review::Changes(Box::new(proposal.clone()))), ..self.clone() } }
@@ -53,6 +50,13 @@ impl App {
         observed.capacity.free_bytes = Some(free_bytes);
         Ok(server.propose(&spec, observed).await.refused.into_keys().collect())
     }
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn partitioned(table: &str) -> BTreeMap<QualifiedName, Partitioning> {
+    let every = const { NonZero::new(1_000).unwrap() };
+    BTreeMap::from([(QualifiedName { schema: "public".to_owned(), name: table.to_owned() }, Partitioning::Count { every, keep: None, ahead: None })])
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -251,7 +255,11 @@ async fn a_rename_behind_a_running_release_names_who_holds_a_row_goes_on_after_i
     let mut holder = app.pool.begin().await?;
     let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid() FROM orders WHERE id = 1 FOR UPDATE").fetch_one(&mut *holder).await?;
     let (held, begun, batches) = run().await;
-    assert_matches!(&held, Err(PostgresError::Filling { obstruction: Some(Obstruction::Rows { oldest: Some(oldest), .. }), .. }) if oldest.pid == pid.cast_unsigned(), "a run whose last row belongs to an app");
+    assert_matches!(
+        &held,
+        Err(PostgresError::Filling { obstruction: Some(Obstruction::Rows { oldest: Some(oldest), .. }), .. }) if oldest.pid == pid.cast_unsigned(),
+        "a run whose last row belongs to an app"
+    );
     assert_eq!(begun, [(1, total)], "steps that began while the app held its row");
     assert_matches!(batches.as_slice(), [Batch::Filled { rows: 1.., .. }, .., Batch::Waiting(Obstruction::Rows { .. })], "batches before the standstill");
     holder.commit().await?;

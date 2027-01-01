@@ -12,17 +12,16 @@ use zirbana_managed_databases::servers::{Route, Server};
 
 use crate::scenarios::{CLUSTER, opened, supplied};
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn listed(client: &ServerClient) -> Outcome<Vec<Observation<Pool>>> { Ok(census(&*client.service.pools(&client.server).ok_or("the supplier has no pools")?).await?) }
+async fn sizes(client: &ServerClient) -> Outcome<BTreeMap<String, u32>> { Ok(listed(client).await?.into_iter().filter_map(|pool| Some((pool.observed.user?, pool.observed.size.get()))).collect()) }
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn connections(count: u32) -> NonZero<u32> { NonZero::new(count).unwrap_or(NonZero::<u32>::MIN) }
-
 fn allotted<'input>(users: &[&'input str], size: u32) -> Allotment<'input> { Allotment { users: users.to_vec(), size: connections(size) } }
-
 fn sized<const COUNT: usize>(pools: [(&str, u32); COUNT]) -> BTreeMap<String, u32> { pools.map(|(user, size)| (user.to_owned(), size)).into() }
-
-async fn listed(client: &ServerClient) -> Outcome<Vec<Observation<Pool>>> { Ok(census(&*client.service.pools(&client.server).ok_or("the supplier has no pools")?).await?) }
-
-async fn sizes(client: &ServerClient) -> Outcome<BTreeMap<String, u32>> { Ok(listed(client).await?.into_iter().filter_map(|pool| Some((pool.observed.user?, pool.observed.size.get()))).collect()) }
 
 fn with_pools(pools: &[(&str, u32)], run: impl AsyncFnOnce(&Internet, &ServerClient, Pooler<'_>) -> Outcome) -> Outcome {
     supplied(Provider::Digitalocean, async |internet, service| {

@@ -91,5 +91,4 @@ fn revision(held: &Value) -> HeaderValue {
 }
 
 fn done(metadata: &Value) -> Reply { found(&json!({ "type": "sync", "metadata": metadata })) }
-
 fn started(objects: &Objects) -> Reply { json_reply(StatusCode::ACCEPTED, &json!({ "type": "async", "metadata": objects.template("operations") })) }

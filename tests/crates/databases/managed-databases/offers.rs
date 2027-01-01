@@ -16,7 +16,7 @@ use zirbana_managed_databases::servers::{Engine, Server};
 
 use crate::scenarios::{EMPTY, capacity, order, service};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const THIRTEEN: NonZero<u16> = NonZero::new(13).unwrap();
 const EIGHTEEN: NonZero<u16> = NonZero::new(18).unwrap();
@@ -52,6 +52,21 @@ const EXTENSIONS: &str = "\
 | [pgvector](https://neon.com/docs/extensions/pgvector) | 0.8.7 | 0.8.7 | - | Install with `CREATE EXTENSION vector;` |
 | [wal2json](https://neon.com/docs/extensions/wal2json) | 2.7 | 2.7 | 2.7 | `CREATE EXTENSION` not required. |
 ";
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[track_caller]
+fn assert_priced(Offer { estimate, .. }: &Offer, want: &[(&str, Option<Measure>, Period)], is_complete: bool) {
+    let listed = estimate.items.iter().map(|price| match &price.charge {
+        Charge::Usage { cost } => (Some(cost.hourly.round_dp(9).normalize().to_string()), None, Some(Hour)),
+        Charge::Metered { price } => (price.tiers.first().map(|tier| tier.amount.normalize().to_string()), price.measure, price.per),
+        Charge::Prepaid { .. } => (None, None, None),
+    });
+    let want = want.iter().map(|&(amount, measure, period)| (Some(amount.to_owned()), measure, Some(period))).collect::<Vec<_>>();
+    assert_eq!((listed.collect::<Vec<_>>(), estimate.gaps.is_empty(), estimate.is_read()), (want, is_complete, true), "{estimate}");
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn clusters(objects: &mut Objects) {
     let layout = json!({ "num_nodes": 1, "sizes": ["db-s-1vcpu-1gb", "db-amd-1vcpu-1gb", "db-intel-1vcpu-1gb"] });
@@ -118,17 +133,6 @@ fn neon(plan: &'static str, prices: String) -> Shelf {
         objects.publish("pricing", &json!(prices));
         objects.publish("extensions", &json!(EXTENSIONS));
     })
-}
-
-#[track_caller]
-fn assert_priced(Offer { estimate, .. }: &Offer, want: &[(&str, Option<Measure>, Period)], is_complete: bool) {
-    let listed = estimate.items.iter().map(|price| match &price.charge {
-        Charge::Usage { cost } => (Some(cost.hourly.round_dp(9).normalize().to_string()), None, Some(Hour)),
-        Charge::Metered { price } => (price.tiers.first().map(|tier| tier.amount.normalize().to_string()), price.measure, price.per),
-        Charge::Prepaid { .. } => (None, None, None),
-    });
-    let want = want.iter().map(|&(amount, measure, period)| (Some(amount.to_owned()), measure, Some(period))).collect::<Vec<_>>();
-    assert_eq!((listed.collect::<Vec<_>>(), estimate.gaps.is_empty(), estimate.is_read()), (want, is_complete, true), "{estimate}");
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

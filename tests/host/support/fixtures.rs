@@ -26,8 +26,6 @@ use super::{ENGINE, WITHIN};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [HOLDERS]
-
 pub(crate) struct Holder {
     child: Child,
     client: Client<Join<ChildStdout, ChildStdin>>,
@@ -50,8 +48,6 @@ impl Holder {
     pub(crate) async fn killed(mut self) -> io::Result<()> { self.child.kill().await }
 }
 
-// --- [INVENTORIES]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Kind {
     Container,
@@ -60,6 +56,8 @@ pub(crate) enum Kind {
     Network,
     Volume,
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Checkout {
     pub(crate) async fn objects(&self) -> Outcome<BTreeSet<(Kind, String)>> {
@@ -84,22 +82,6 @@ impl Checkout {
         Ok(found.into_iter().flat_map(|(kind, names)| names.into_iter().map(move |name| (kind, name))).collect())
     }
 }
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-pub(crate) fn engine_at(home: &Path, directory: &Path) -> io::Result<Engine> {
-    let environment = BTreeMap::from([("HOME".into(), home.into()), ("DOCKER_HOST".into(), docker_host()?.into())]);
-    Ok(Engine { executable: ENGINE.into(), directory: directory.to_owned(), environment })
-}
-
-pub(crate) fn home_of_run() -> Outcome<PathBuf> {
-    let run = run_id()?;
-    let home = PathBuf::from(format!("/tmp/zirbana.{run:.8}"));
-    fs_err::create_dir_all(&home)?;
-    Ok(home)
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn eventually<T>(visit: impl AsyncFnMut() -> Outcome<T>) -> Outcome<T> { eventually_within(WITHIN, visit).await }
 
@@ -145,4 +127,16 @@ pub(crate) async fn visited_every<T>(pause: Duration, visit: impl AsyncFn() -> O
 pub(crate) async fn tenants(observer: &mut PgConnection) -> Outcome<Vec<String>> {
     const HELD: &str = "SELECT 'database ' || datname FROM pg_database UNION ALL SELECT 'role ' || rolname FROM pg_roles ORDER BY 1";
     Ok(sqlx::query_scalar(HELD).fetch_all(observer).await?)
+}
+
+pub(crate) fn engine_at(home: &Path, directory: &Path) -> io::Result<Engine> {
+    let environment = BTreeMap::from([("HOME".into(), home.into()), ("DOCKER_HOST".into(), docker_host()?.into())]);
+    Ok(Engine { executable: ENGINE.into(), directory: directory.to_owned(), environment })
+}
+
+pub(crate) fn home_of_run() -> Outcome<PathBuf> {
+    let run = run_id()?;
+    let home = PathBuf::from(format!("/tmp/zirbana.{run:.8}"));
+    fs_err::create_dir_all(&home)?;
+    Ok(home)
 }

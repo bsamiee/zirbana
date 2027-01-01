@@ -83,10 +83,6 @@ pub struct CommandError {
     pub diagnostic: String,
 }
 
-impl From<CommandError> for io::Error {
-    fn from(refused: CommandError) -> Self { Self::new(refused.kind(), refused) }
-}
-
 impl CommandError {
     pub const fn kind(&self) -> ErrorKind {
         match self.status {
@@ -95,6 +91,10 @@ impl CommandError {
             ExitStatus::Exited(_) | ExitStatus::Signalled(_) => ErrorKind::Other,
         }
     }
+}
+
+impl From<CommandError> for io::Error {
+    fn from(refused: CommandError) -> Self { Self::new(refused.kind(), refused) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -114,6 +114,25 @@ pub async fn run<Stop>(mut command: Command, console: Option<Console<'_>>, grace
         while_sending(sent, receive(program, supervisor, stdout, stderr)).await.map_err(|failure| failure.source).flatten()
     };
     supervise(command, grace, stopped, attend).await.map_err(during("run the command"))
+}
+
+pub fn line(words: impl IntoIterator<Item: AsRef<OsStr>>) -> String {
+    let words = words.into_iter().collect::<Vec<_>>();
+    let quoted = Quoter::new().allow_nul(true).join(words.iter().map(|word| word.as_ref().as_encoded_bytes()));
+    String::from_utf8_lossy_owned(quoted.unwrap_or_default())
+}
+
+pub fn with_group(group: &str, path: Option<&OsStr>, invocation: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<std::process::Command, shlex::QuoteError> {
+    const LINE: &str = "GROUP_COMMAND";
+    let words = invocation.into_iter().collect::<Vec<_>>();
+    let search = match path {
+        Some(path) => [b"PATH=".as_slice(), &shlex::bytes::try_quote(path.as_bytes())?, b" exec "].concat(),
+        None => b"unset PATH; exec ".to_vec(),
+    };
+    let line = [format!("unset {LINE}; ").as_bytes(), &search, &shlex::bytes::try_join(words.iter().map(|word| word.as_ref().as_bytes()))?].concat();
+    let mut command = std::process::Command::new("sg");
+    command.args([group, "-c", &format!("exec /bin/sh -c 'eval \"${LINE}\"'")]).env(LINE, OsString::from_vec(line));
+    Ok(command)
 }
 
 async fn run_in_foreground<Stop>(command: Command, grace: Duration, stopped: Pin<&mut impl Future<Output = Stop>>) -> Result<Result<ExitStatus, Stop>, TerminalError> {
@@ -160,29 +179,9 @@ async fn supervise<Stop>(
     ended.and_then(|outcome| finished.map(|_| outcome))
 }
 
-pub fn line(words: impl IntoIterator<Item: AsRef<OsStr>>) -> String {
-    let words = words.into_iter().collect::<Vec<_>>();
-    let quoted = Quoter::new().allow_nul(true).join(words.iter().map(|word| word.as_ref().as_encoded_bytes()));
-    String::from_utf8_lossy_owned(quoted.unwrap_or_default())
-}
-
-pub fn with_group(group: &str, path: Option<&OsStr>, invocation: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<std::process::Command, shlex::QuoteError> {
-    const LINE: &str = "GROUP_COMMAND";
-    let words = invocation.into_iter().collect::<Vec<_>>();
-    let search = match path {
-        Some(path) => [b"PATH=".as_slice(), &shlex::bytes::try_quote(path.as_bytes())?, b" exec "].concat(),
-        None => b"unset PATH; exec ".to_vec(),
-    };
-    let line = [format!("unset {LINE}; ").as_bytes(), &search, &shlex::bytes::try_join(words.iter().map(|word| word.as_ref().as_bytes()))?].concat();
-    let mut command = std::process::Command::new("sg");
-    command.args([group, "-c", &format!("exec /bin/sh -c 'eval \"${LINE}\"'")]).env(LINE, OsString::from_vec(line));
-    Ok(command)
-}
-
 // --- [PIPES]
 
 pub fn is_closed(source: &io::Error) -> bool { matches!(source.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::NotConnected) }
-
 pub fn ignore_closed(written: io::Result<()>) -> io::Result<()> { written.or_else(|source| is_closed(&source).ok_or(source)) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

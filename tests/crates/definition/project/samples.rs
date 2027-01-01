@@ -10,8 +10,6 @@ use zirbana::project::{Document, Version};
 
 const ENTRY: &str = "sample";
 
-const PROCESS: &str = "app:app/process:web";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Sampler<'schema, 'path> {
@@ -21,8 +19,6 @@ struct Sampler<'schema, 'path> {
 }
 
 impl<'schema> Sampler<'schema, '_> {
-    fn limit(&self) -> usize { self.within.map_or(usize::MAX, |_| 1) }
-
     fn samples(&self, node: &'schema Value, name: &str) -> Vec<Value> {
         let examples = |item| self.samples(item, name);
         let word = node.get("type").and_then(|word| word.as_str().or_else(|| word.as_array()?.last()?.as_str()));
@@ -80,6 +76,8 @@ impl<'schema> Sampler<'schema, '_> {
         });
         rows.take(self.limit()).collect()
     }
+
+    fn limit(&self) -> usize { self.within.map_or(usize::MAX, |_| 1) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -89,6 +87,8 @@ pub(crate) fn documents() -> Vec<Value> {
     Sampler { schema: schema.as_value(), expanded: &RefCell::default(), within: None }.samples(schema.as_value(), "document")
 }
 
+pub(crate) fn is_entry(key: &str) -> bool { key.contains(ENTRY) }
+
 fn definition<'schema>(schema: &'schema Value, node: &'schema Value) -> Option<(&'schema str, &'schema Value)> {
     let name = node.get("$ref")?.as_str()?.strip_prefix("#/$defs/")?;
     Some((name, schema.get("$defs")?.get(name)?))
@@ -96,9 +96,8 @@ fn definition<'schema>(schema: &'schema Value, node: &'schema Value) -> Option<(
 
 fn forms(node: &Value) -> Option<&Vec<Value>> { ["anyOf", "oneOf"].into_iter().find_map(|keyword| node.get(keyword)?.as_array()) }
 
-pub(crate) fn is_entry(key: &str) -> bool { key.contains(ENTRY) }
-
 fn texts(node: &Value, name: &str) -> Vec<Value> {
+    const PROCESS: &str = "app:app/process:web";
     let stated = match name {
         _ if let Some(kind) = name.strip_prefix("Id_") => return vec![json!(format!("{kind}:{kind}"))],
         "Address" | "Producer" | "target" | "workload" => PROCESS,

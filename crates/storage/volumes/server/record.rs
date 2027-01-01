@@ -19,13 +19,10 @@ use crate::export::Authentication;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(super) const RECORD: &str = concat!("/etc/exports.d/", env!("CARGO_PKG_NAME"), ".json");
 pub(super) const EXPORTS: &str = concat!("/etc/exports.d/", env!("CARGO_PKG_NAME"), ".exports");
 pub(super) const SETTINGS: &str = concat!("/etc/nfs.conf.d/", env!("CARGO_PKG_NAME"), ".conf");
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [DISKS]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,12 +32,6 @@ pub(super) struct Disk {
 }
 
 impl Disk {
-    pub(super) fn clients(&self) -> PathBuf { self.mount.join(".nfsd/clients") }
-
-    fn scope(&self) -> PathBuf { self.clients().join("scope") }
-
-    fn exclusions(&self) -> PathBuf { self.mount.join(".nfsd/exclusions.json") }
-
     pub(super) async fn attached<'disk>(root: &Machine, disks: impl IntoIterator<Item = &'disk Self>) -> Result<BTreeMap<Self, DiskRecords>, MachineError> {
         const READ: &str = r#"
             while test "$#" -gt 0; do
@@ -62,7 +53,11 @@ impl Disk {
         attached.collect()
     }
 
+    pub(super) fn clients(&self) -> PathBuf { self.mount.join(".nfsd/clients") }
     pub(super) fn exclude(&self, root: &Machine, exclusions: &[Exclusion]) -> Result<(PathBuf, Content), MachineError> { Ok((self.exclusions(), Content::file(encoded(root, &exclusions)?, 0o600))) }
+
+    fn scope(&self) -> PathBuf { self.clients().join("scope") }
+    fn exclusions(&self) -> PathBuf { self.mount.join(".nfsd/exclusions.json") }
 }
 
 pub(super) struct DiskRecords {
@@ -81,8 +76,6 @@ impl ClientRecords {
     pub(super) fn scope(&self) -> (PathBuf, Content) { (self.disk.scope(), Content::file(self.scope.to_string(), 0o600)) }
 }
 
-// --- [EXCLUSIONS]
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Exclusion {
@@ -90,8 +83,6 @@ pub(super) struct Exclusion {
     pub(super) client: String,
     pub(super) addresses: NEBTreeSet<IpAddr>,
 }
-
-// --- [EXPORTS]
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,8 +115,6 @@ impl fmt::Display for Row<'_> {
     }
 }
 
-// --- [RECORDS]
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Record {
@@ -135,7 +124,9 @@ pub(super) struct Record {
 }
 
 impl Record {
-    pub(super) async fn read(root: &Machine) -> Result<Option<Self>, MachineError> { root.read(RECORD).await?.map(|record| root.decode("exports of its NFS server", &record)).transpose() }
+    const RECORD: &str = concat!("/etc/exports.d/", env!("CARGO_PKG_NAME"), ".json");
+
+    pub(super) async fn read(root: &Machine) -> Result<Option<Self>, MachineError> { root.read(Self::RECORD).await?.map(|record| root.decode("exports of its NFS server", &record)).transpose() }
 
     pub(super) async fn derive(root: &Machine, former: Option<&Self>, directories: BTreeMap<PathBuf, Directory>) -> Result<(Self, BTreeSet<Disk>), ServerError> {
         let disks = directories.values().map(|directory| &directory.disk).collect::<BTreeSet<_>>();
@@ -175,16 +166,9 @@ impl Record {
         rows.filter(move |row| !self.is_excluded(row))
     }
 
-    fn is_excluded(&self, Row { path, directory, client, .. }: &Row<'_>) -> bool {
-        let excluding = self.exclusions.get(&directory.disk.filesystem).into_iter().flatten().filter(|exclusion| exclusion.addresses.contains(client));
-        excluding.flat_map(|exclusion| self.exported_by(exclusion.owner)).any(|(closed, _)| overlap(closed, path))
-    }
-
-    // --- [FILES]
-
     pub(super) fn file(&self, root: &Machine) -> Result<(PathBuf, Content), MachineError> {
         let content = if self.directories.is_empty() { Content::Absent } else { Content::file(encoded(root, self)?, 0o600) };
-        Ok((RECORD.into(), content))
+        Ok((Self::RECORD.into(), content))
     }
 
     pub(super) fn exports(&self) -> (PathBuf, Content) { (EXPORTS.into(), Content::file(format!("{}\n", self.rows().format("\n")), 0o644)) }
@@ -201,6 +185,11 @@ impl Record {
         let mounts = self.directories.values().map(|directory| directory.disk.mount.clone()).collect();
         let options = UnitOptions { requires: [tracker.clone()].into(), after: [tracker.clone(), service("tlshd")].into(), requires_mounts_for: records.clone(), wants_mounts_for: mounts, .. };
         [(server, options), (tracker, UnitOptions { requires_mounts_for: records, .. })].map(|(unit, options)| DropIn { name: env!("CARGO_PKG_NAME").to_owned(), unit, options, .. })
+    }
+
+    fn is_excluded(&self, Row { path, directory, client, .. }: &Row<'_>) -> bool {
+        let excluding = self.exclusions.get(&directory.disk.filesystem).into_iter().flatten().filter(|exclusion| exclusion.addresses.contains(client));
+        excluding.flat_map(|exclusion| self.exported_by(exclusion.owner)).any(|(closed, _)| overlap(closed, path))
     }
 }
 

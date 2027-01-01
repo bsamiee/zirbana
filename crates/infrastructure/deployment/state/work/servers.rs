@@ -157,20 +157,6 @@ pub enum ReplacementStage {
     Removing { replacement: Option<ObjectReference>, reason: String },
 }
 
-impl RecoveryStage for ReplacementStage {
-    const FIRST: Self = Self::Ordering;
-
-    fn undo<E: Error>(self, cause: Cause<'_, E>) -> Undo<Self> {
-        match (self, cause) {
-            (Self::Ordering, Cause::Failed(_)) => Undo::Nothing,
-            (Self::Ordering, Cause::Withdrawn(withdrawal)) => Undo::Stage(Self::Removing { replacement: None, reason: withdrawal.to_string() }),
-            (Self::Preparing(replacement), Cause::Withdrawn(withdrawal)) => Undo::Stage(Self::Removing { replacement: Some(replacement), reason: withdrawal.to_string() }),
-            (Self::Preparing(_), Cause::Failed(_)) | (Self::Moving(_), _) => Undo::Irreversible,
-            (removing @ Self::Removing { .. }, _) => Undo::Stage(removing),
-        }
-    }
-}
-
 impl ReplacementStage {
     pub(super) fn effect(&self, address: &Address, request: &Request<Infrastructure>) -> Option<impl FnOnce(&mut Snapshot)> {
         let (Self::Moving(replacement), true) = (self, request.is_open()) else { return None };
@@ -184,31 +170,16 @@ impl ReplacementStage {
     }
 }
 
-impl MemberRecord<'_> {
-    pub(crate) fn loopback(self) -> Result<PublicEndpoint, DeploymentError> {
-        let [port, ..] = ServiceEngine::from(&self.ownership()?.engine).ports() else { return Err(self.missing("port of its engine".to_owned())) };
-        Ok(PublicEndpoint { host: Host::Ipv4(Ipv4Addr::LOCALHOST), port: self.port(*port)?, tls: Tls::Disabled })
-    }
-}
+impl RecoveryStage for ReplacementStage {
+    const FIRST: Self = Self::Ordering;
 
-impl Snapshot {
-    pub(crate) fn hosted_endpoint(&self, server: &Name) -> Option<&PublicEndpoint> { self.outputs::<HostedServer>(&self.services.address(server).child(Segment::Runtime))?.details.endpoint.as_ref() }
-
-    pub fn served_share(&self, share: &str) -> Option<ServedShare<'_>> {
-        let (RecordedName(server), held) = self.services.instances.iter().find(|(_, held)| held.logins.contains_key(share))?;
-        let hosted = self.hosted_endpoint(server).map(|endpoint| (None, endpoint.clone()));
-        let (machine, endpoint) = hosted.or_else(|| {
-            let writer = self.writer(server).ok()?;
-            Some((writer.machine, writer.loopback().ok()?))
-        })?;
-        let administrator = held.administrator.as_ref().map(|login| login.current().into());
-        Some(ServedShare { server, machine, endpoint, login: held.logins.get(share)?.current().into(), administrator })
-    }
-
-    pub(crate) fn serving_mut(&mut self, runtime: &Address, server: &ObjectReference) -> Option<&mut Supplied<HostedDetails>> {
-        match self.records.get_mut(runtime).and_then(Record::outputs_mut).map(|outputs| &mut outputs.values) {
-            Some(Outputs::HostedServer(serving)) if serving.object == *server => Some(serving),
-            _ => None,
+    fn undo<E: Error>(self, cause: Cause<'_, E>) -> Undo<Self> {
+        match (self, cause) {
+            (Self::Ordering, Cause::Failed(_)) => Undo::Nothing,
+            (Self::Ordering, Cause::Withdrawn(withdrawal)) => Undo::Stage(Self::Removing { replacement: None, reason: withdrawal.to_string() }),
+            (Self::Preparing(replacement), Cause::Withdrawn(withdrawal)) => Undo::Stage(Self::Removing { replacement: Some(replacement), reason: withdrawal.to_string() }),
+            (Self::Preparing(_), Cause::Failed(_)) | (Self::Moving(_), _) => Undo::Irreversible,
+            (removing @ Self::Removing { .. }, _) => Undo::Stage(removing),
         }
     }
 }
@@ -251,7 +222,43 @@ pub(crate) struct ArchiveBranch<'state> {
     pub object: &'state ObjectReference,
 }
 
+// --- [REMOVAL]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
+pub struct Disposal;
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+zirbana::Rewrite! { Infrastructure: CopyOrder, NamedPool, Source, Tls }
+
+impl MemberRecord<'_> {
+    pub(crate) fn loopback(self) -> Result<PublicEndpoint, DeploymentError> {
+        let [port, ..] = ServiceEngine::from(&self.ownership()?.engine).ports() else { return Err(self.missing("port of its engine".to_owned())) };
+        Ok(PublicEndpoint { host: Host::Ipv4(Ipv4Addr::LOCALHOST), port: self.port(*port)?, tls: Tls::Disabled })
+    }
+}
+
 impl Snapshot {
+    pub fn served_share(&self, share: &str) -> Option<ServedShare<'_>> {
+        let (RecordedName(server), held) = self.services.instances.iter().find(|(_, held)| held.logins.contains_key(share))?;
+        let hosted = self.hosted_endpoint(server).map(|endpoint| (None, endpoint.clone()));
+        let (machine, endpoint) = hosted.or_else(|| {
+            let writer = self.writer(server).ok()?;
+            Some((writer.machine, writer.loopback().ok()?))
+        })?;
+        let administrator = held.administrator.as_ref().map(|login| login.current().into());
+        Some(ServedShare { server, machine, endpoint, login: held.logins.get(share)?.current().into(), administrator })
+    }
+
+    pub(crate) fn hosted_endpoint(&self, server: &Name) -> Option<&PublicEndpoint> { self.outputs::<HostedServer>(&self.services.address(server).child(Segment::Runtime))?.details.endpoint.as_ref() }
+
+    pub(crate) fn serving_mut(&mut self, runtime: &Address, server: &ObjectReference) -> Option<&mut Supplied<HostedDetails>> {
+        match self.records.get_mut(runtime).and_then(Record::outputs_mut).map(|outputs| &mut outputs.values) {
+            Some(Outputs::HostedServer(serving)) if serving.object == *server => Some(serving),
+            _ => None,
+        }
+    }
+
     pub(crate) fn unfinished_copies(&self) -> impl Iterator<Item = Address> {
         self.all_records().filter(|(_, record)| record.open().is_some_and(|open| open.work_of::<ServerCopy>().is_some())).map(|(address, _)| address)
     }
@@ -267,10 +274,3 @@ impl Snapshot {
         }
     }
 }
-
-// --- [REMOVAL]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Rewrite)]
-pub struct Disposal;
-
-zirbana::Rewrite! { Infrastructure: CopyOrder, NamedPool, Source, Tls }

@@ -21,8 +21,6 @@ use crate::server::{identifier, literal};
 
 pub(super) const DIRECTORY: &str = "/tmp/postgres-snapshot";
 
-const MANIFEST: &str = "postgres-snapshot/manifest.json";
-
 pub(super) const TRANSFER_SETTINGS: &[(&str, &str)] = &[("lc_monetary", "C"), ("synchronous_commit", "local")];
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -55,9 +53,25 @@ pub struct ArchivedDatabase {
 }
 
 impl ArchivedDatabase {
-    pub fn comment(&self) -> Option<&str> { self.replica.comment.as_deref() }
+    const MANIFEST: &str = "postgres-snapshot/manifest.json";
 
-    // --- [EXTENSIONS]
+    pub async fn read(archive: &mut (impl AsyncRead + Unpin)) -> Result<Self, PostgresError> {
+        let absent = || PostgresError::refused("archive", "does not begin with a manifest");
+        let truncated = |source: io::Error| match source.kind() {
+            io::ErrorKind::UnexpectedEof => absent(),
+            _ => source.into(),
+        };
+        let mut header = Header::new_gnu();
+        archive.read_exact(header.as_mut_bytes()).await.map_err(truncated)?;
+        (header.path_bytes().as_ref() == Self::MANIFEST.as_bytes()).ok_or_else(absent)?;
+        let bytes = usize::try_from(header.size()?).map_err(io::Error::other)?;
+        let mut manifest = vec![0; bytes.next_multiple_of(header.as_bytes().len())];
+        archive.read_exact(&mut manifest).await.map_err(truncated)?;
+        manifest.truncate(bytes);
+        PostgresError::decode("archive manifest", Deserializer::from_slice(&manifest))
+    }
+
+    pub fn comment(&self) -> Option<&str> { self.replica.comment.as_deref() }
 
     pub(super) fn narrowed(self, server: &Capabilities) -> Result<Self, PostgresError> {
         let is_recent = server.major >= self.major;
@@ -77,8 +91,6 @@ impl ArchivedDatabase {
         let excluded = chain!(self.snapshot.excluded, excluded).collect();
         Self { snapshot: Snapshot { excluded, ..self.snapshot }, inventory: Inventory(self.inventory.0.into_iter().filter(|(object, _)| is_present(object)).collect()), ..self }
     }
-
-    // --- [CONTENTS]
 
     pub(super) async fn restore(&self, session: Session<'_>, jobs: usize, rows: Option<Session<'_>>) -> Result<VerifiedRestore, PostgresError> {
         let Self { snapshot: Snapshot { excluded, .. }, replica, inventory, .. } = self;
@@ -113,30 +125,12 @@ impl ArchivedDatabase {
         Ok(VerifiedRestore { excluded: excluded.clone(), ..verified })
     }
 
-    // --- [TRANSFER]
-
-    pub async fn read(archive: &mut (impl AsyncRead + Unpin)) -> Result<Self, PostgresError> {
-        let absent = || PostgresError::refused("archive", "does not begin with a manifest");
-        let truncated = |source: io::Error| match source.kind() {
-            io::ErrorKind::UnexpectedEof => absent(),
-            _ => source.into(),
-        };
-        let mut header = Header::new_gnu();
-        archive.read_exact(header.as_mut_bytes()).await.map_err(truncated)?;
-        (header.path_bytes().as_ref() == MANIFEST.as_bytes()).ok_or_else(absent)?;
-        let bytes = usize::try_from(header.size()?).map_err(io::Error::other)?;
-        let mut manifest = vec![0; bytes.next_multiple_of(header.as_bytes().len())];
-        archive.read_exact(&mut manifest).await.map_err(truncated)?;
-        manifest.truncate(bytes);
-        PostgresError::decode("archive manifest", Deserializer::from_slice(&manifest))
-    }
-
     pub(super) async fn write(&self, archive: &mut (impl AsyncWrite + Unpin)) -> Result<(), PostgresError> {
         let manifest = serde_json::to_vec(self).map_err(io::Error::from)?;
         let (mut header, mut entry) = (Header::new_gnu(), Builder::new(Vec::new()));
         header.set_size(u64::try_from(manifest.len()).map_err(io::Error::other)?);
         header.set_mode(0o600);
-        entry.append_data(&mut header, MANIFEST, manifest.as_slice())?;
+        entry.append_data(&mut header, Self::MANIFEST, manifest.as_slice())?;
         Ok(archive.write_all(&mem::take(entry.get_mut())).await?)
     }
 }
@@ -156,34 +150,6 @@ pub(super) struct Replica {
     comment: Option<String>,
     entries: Vec<String>,
     access: Vec<String>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub(super) struct ReplicaExtension {
-    pub(super) name: String,
-    pub(super) create: String,
-    version: String,
-    requires: BTreeSet<String>,
-    dependents: Vec<String>,
-    tables: BTreeSet<String>,
-    relations: BTreeSet<String>,
-    entries: BTreeSet<String>,
-}
-
-impl ReplicaExtension {
-    pub(super) fn is_creatable(&self, available: &BTreeSet<String>) -> bool { self.requires.is_subset(available) }
-
-    pub(super) fn needed(&self) -> Option<NeededExtension> {
-        let objects = NEVec::try_from_vec(self.dependents.clone())?;
-        Some(NeededExtension { name: self.name.clone(), version: self.version.clone(), objects })
-    }
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-pub(super) struct Role {
-    pub(super) comment: Option<String>,
-    create: String,
-    finish: Vec<String>,
 }
 
 impl Replica {
@@ -215,6 +181,34 @@ impl Replica {
     }
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct ReplicaExtension {
+    pub(super) name: String,
+    pub(super) create: String,
+    version: String,
+    requires: BTreeSet<String>,
+    dependents: Vec<String>,
+    tables: BTreeSet<String>,
+    relations: BTreeSet<String>,
+    entries: BTreeSet<String>,
+}
+
+impl ReplicaExtension {
+    pub(super) fn is_creatable(&self, available: &BTreeSet<String>) -> bool { self.requires.is_subset(available) }
+
+    pub(super) fn needed(&self) -> Option<NeededExtension> {
+        let objects = NEVec::try_from_vec(self.dependents.clone())?;
+        Some(NeededExtension { name: self.name.clone(), version: self.version.clone(), objects })
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct Role {
+    pub(super) comment: Option<String>,
+    create: String,
+    finish: Vec<String>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Session<'_> {
@@ -237,7 +231,6 @@ impl Session<'_> {
 }
 
 pub(super) fn exclusions<'names>(names: impl Iterator<Item = &'names String>) -> Vec<String> { names.map(|name| format!("--exclude-extension={}", identifier(name))).collect() }
-
 pub(super) fn transaction(exported: Option<&str>) -> String { format!("SET search_path = '';\nBEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n{};\n", adoption(exported)) }
 
 fn adoption(exported: Option<&str>) -> String { exported.map_or_default(|identity| format!("SET TRANSACTION SNAPSHOT {}", literal(identity))) }

@@ -16,26 +16,19 @@ use super::{Infrastructure, Rewrite};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [EXECUTABLES]
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Executable {
     Container(#[serde(serialize_with = "ContainerSpec::serialize", deserialize_with = "container")] Arc<ContainerSpec>),
     Daemon(Box<Daemon>),
 }
 
+zirbana::Rewrite! { Infrastructure: Executable }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Daemon {
     #[serde(with = "Service")]
     pub service: Service,
     pub program: Program,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Program {
-    Installed,
-    Uploaded,
-    Retained([u8; 32]),
 }
 
 impl Daemon {
@@ -49,7 +42,12 @@ impl Daemon {
     }
 }
 
-// --- [REGISTRATIONS]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Program {
+    Installed,
+    Uploaded,
+    Retained([u8; 32]),
+}
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, derive_more::Debug, Rewrite)]
 pub struct Registration {
@@ -77,13 +75,6 @@ impl Registration {
         Ok(Self { registered: Timestamp::now(), credentials: BTreeSet::new(), target, schedule: Some(schedule), timeout, executable })
     }
 
-    pub(crate) fn continued(self, former: Option<&Self>) -> Self {
-        let continued = former.filter(|former| former.schedule.as_ref().map(|schedule| &schedule.cron) == self.schedule.as_ref().map(|schedule| &schedule.cron));
-        Self { registered: continued.map_or(self.registered, |former| former.registered), ..self }
-    }
-
-    // --- [QUESTIONS]
-
     pub(crate) fn revision(&self) -> Option<&Digest> {
         match &self.executable {
             Executable::Container(spec) => spec.revision.as_ref().map(|revision| &revision.digest),
@@ -92,9 +83,12 @@ impl Registration {
     }
 
     pub(crate) fn overlap(&self) -> Overlap { self.schedule.as_ref().map_or(Overlap::Allow, |schedule| schedule.overlap) }
-}
 
-zirbana::Rewrite! { Infrastructure: Executable }
+    pub(crate) fn continued(self, former: Option<&Self>) -> Self {
+        let continued = former.filter(|former| former.schedule.as_ref().map(|schedule| &schedule.cron) == self.schedule.as_ref().map(|schedule| &schedule.cron));
+        Self { registered: continued.map_or(self.registered, |former| former.registered), ..self }
+    }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

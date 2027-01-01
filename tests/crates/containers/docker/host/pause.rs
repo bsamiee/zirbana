@@ -9,7 +9,7 @@ use zirbana_faults::{Failpoint, Fault, Pause};
 
 use super::{ENDING, Outcome, Shop};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn states(shop: &Shop, containers: &[String]) -> Outcome<Vec<Option<State>>> {
     let held = join_all(containers.iter().map(|id| shop.container(id))).await.into_iter().collect::<Result<Vec<_>, _>>()?;

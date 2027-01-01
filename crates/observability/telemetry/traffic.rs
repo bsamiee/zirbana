@@ -16,7 +16,6 @@ pub struct Outcomes {
 
 impl Outcomes {
     pub const fn total(self) -> u64 { self.succeeded.saturating_add(self.failed).saturating_add(self.unknown) }
-
     pub fn known(self) -> Option<Self> { (self.unknown == 0).then_some(self) }
 
     #[expect(clippy::cast_precision_loss, reason = "Error rates are fractions of request counts")]

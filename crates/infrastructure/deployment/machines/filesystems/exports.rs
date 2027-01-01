@@ -43,10 +43,6 @@ use crate::state::work::storage::MountedDisk;
 use crate::state::work::{Infrastructure, Work};
 use crate::{DeploymentError, FailureClass};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const SHARED: &str = "shared";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Served {
@@ -56,6 +52,7 @@ struct Served {
 
 impl Served {
     fn new(connectivity: &Connectivity<'_>, filesystem: &SharedFilesystem, disk: &Disk) -> Result<Self, DeploymentError> {
+        const SHARED: &str = "shared";
         let (state, address) = (connectivity.state, Address::from(&filesystem.id));
         let (_, MountedDisk { mount, .. }) = state.mounted_disk(&(&disk.id).into(), Some(disk.on.name()))?;
         let owner = mount.source.try_as_device_ref().map(|filesystem| filesystem.uuid).ok_or_else(|| refused(&address, format!("needs {}, whose filesystem is on no disk", disk.id)))?;
@@ -74,8 +71,15 @@ impl Served {
     }
 }
 
-impl From<&Identity> for TlsIdentity {
-    fn from(identity: &Identity) -> Self { Self { certificate: identity.certificate.fingerprint(), authorities: identity.authorities.clone() } }
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [IDENTITIES]
+
+pub(crate) fn identity(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Result<Identity, DeploymentError> {
+    let address = Address::from(machine);
+    let certified = state.certificate(&address).cloned().zip(state.trust.as_ref().map(Trust::bundle));
+    let (certificate, authorities) = certified.ok_or_else(|| refused(&address.child(Segment::Certificate), "is not issued yet, and files between machines without a mesh go over TLS alone"))?;
+    Ok(Identity { certificate, authorities })
 }
 
 impl TlsIdentity {
@@ -86,15 +90,8 @@ impl TlsIdentity {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [IDENTITIES]
-
-pub(crate) fn identity(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Result<Identity, DeploymentError> {
-    let address = Address::from(machine);
-    let certified = state.certificate(&address).cloned().zip(state.trust.as_ref().map(Trust::bundle));
-    let (certificate, authorities) = certified.ok_or_else(|| refused(&address.child(Segment::Certificate), "is not issued yet, and files between machines without a mesh go over TLS alone"))?;
-    Ok(Identity { certificate, authorities })
+impl From<&Identity> for TlsIdentity {
+    fn from(identity: &Identity) -> Self { Self { certificate: identity.certificate.fingerprint(), authorities: identity.authorities.clone() } }
 }
 
 // --- [DECLARATIONS]
@@ -258,11 +255,6 @@ pub(crate) async fn withdraw<'state>(host: &zirbana_machine::Machine, exports: i
 
 // --- [CLIENTS]
 
-fn clients<'state>(state: &'state Snapshot, server: &Name) -> impl Iterator<Item = (&'state Address, &'state Name)> {
-    let served = state.exports_on(server).map(|export| export.address).collect_vec();
-    state.mounts().filter_map(move |(mount, on, _)| Some((*served.iter().find(|filesystem| filesystem.contains(mount))?, on)))
-}
-
 impl Snapshot {
     pub(crate) fn earlier_clients(&self, server: &Address) -> BTreeSet<Address> {
         let clients = server.root().try_as_machine_ref().into_iter().flat_map(|server| clients(self, server));
@@ -274,6 +266,11 @@ impl Snapshot {
         let (filesystem, clients) = staying.into_iter().min()?;
         Some(format!("it serves {filesystem}, which {} still mounts. Move its disk to another machine first", clients.iter().format(", ")))
     }
+}
+
+fn clients<'state>(state: &'state Snapshot, server: &Name) -> impl Iterator<Item = (&'state Address, &'state Name)> {
+    let served = state.exports_on(server).map(|export| export.address).collect_vec();
+    state.mounts().filter_map(move |(mount, on, _)| Some((*served.iter().find(|filesystem| filesystem.contains(mount))?, on)))
 }
 
 // --- [ADMISSION]

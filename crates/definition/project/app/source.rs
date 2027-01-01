@@ -35,6 +35,65 @@ pub enum Source {
     Base(Base),
 }
 
+impl Source {
+    pub const fn default_port(&self) -> Option<NonZero<u16>> {
+        match self {
+            Self::Files(_) => NonZero::new(8787),
+            Self::Base(_) | Self::Dockerfile(_) | Self::Image(_) => None,
+        }
+    }
+
+    pub const fn base(&self) -> Option<&Base> {
+        match self {
+            Self::Base(base) | Self::Files(Files { from: Some(base), .. }) => Some(base),
+            Self::Files(Files { from: None, .. }) | Self::Dockerfile(_) | Self::Image(_) => None,
+        }
+    }
+
+    pub fn folder(&self) -> Option<Folder> {
+        match self {
+            Self::Files(Files { folder, from: None }) => Some(folder.clone()),
+            Self::Base(base) | Self::Files(Files { from: Some(base), .. }) => Some(base.folder()),
+            Self::Dockerfile(source) => source.context.clone().or_else(|| source.path.parent()),
+            Self::Image(_) => None,
+        }
+    }
+
+    pub(crate) const fn client(&self) -> Client {
+        match self {
+            Self::Files(_) => Client::Public,
+            Self::Base(_) | Self::Dockerfile(_) | Self::Image(_) => Client::Confidential,
+        }
+    }
+
+    pub(crate) const fn is_javascript(&self) -> bool { matches!(self, Self::Files(_) | Self::Base(Base::Node(_))) }
+
+    pub(crate) fn context_apps(&self) -> impl Iterator<Item = (&ContextName, &Id<{ Kind::App }>)> {
+        let contexts = if let Self::Dockerfile(source) = self { Some(&source.contexts) } else { None };
+        contexts.into_iter().flatten().filter_map(|(name, context)| Some((name, context.try_as_app_ref()?)))
+    }
+
+    pub(crate) fn build_values(&self, at: &Site) -> Option<(Site, &ProgramEnvironment, &ProgramEnvironment)> {
+        match self {
+            Self::Dockerfile(Dockerfile { env, secrets, .. }) => Some((at.key("dockerfile"), env, secrets)),
+            source => source.project(at).map(|(at, base)| (at, &base.package().env, &base.package().secrets)),
+        }
+    }
+
+    pub(crate) fn check(&self, at: &Site) -> Vec<Refusal> {
+        let own = match self {
+            Self::Dockerfile(source) => source.check(&at.key("dockerfile")),
+            source => source.project(at).map_or_default(|(at, base)| base.check(&at)),
+        };
+        own.into_iter().chain(self.build_values(at).map_or_default(|(at, env, secrets)| check_build_values(&at, env, secrets))).collect()
+    }
+
+    fn project(&self, at: &Site) -> Option<(Site, &Base)> {
+        let at = if matches!(self, Self::Files(_)) { at.keys(&["files", "from"]) } else { at.clone() };
+        self.base().map(|base| (at.key(<&str>::from(base)), base))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Tagged {
@@ -58,65 +117,6 @@ impl From<Tagged> for Source {
             Tagged::Dockerfile(dockerfile) => Self::Dockerfile(dockerfile),
             Tagged::Image(image) => Self::Image(image),
         }
-    }
-}
-
-impl Source {
-    pub const fn default_port(&self) -> Option<NonZero<u16>> {
-        match self {
-            Self::Files(_) => NonZero::new(8787),
-            Self::Base(_) | Self::Dockerfile(_) | Self::Image(_) => None,
-        }
-    }
-
-    pub(crate) const fn client(&self) -> Client {
-        match self {
-            Self::Files(_) => Client::Public,
-            Self::Base(_) | Self::Dockerfile(_) | Self::Image(_) => Client::Confidential,
-        }
-    }
-
-    pub(crate) const fn is_javascript(&self) -> bool { matches!(self, Self::Files(_) | Self::Base(Base::Node(_))) }
-
-    pub const fn base(&self) -> Option<&Base> {
-        match self {
-            Self::Base(base) | Self::Files(Files { from: Some(base), .. }) => Some(base),
-            Self::Files(Files { from: None, .. }) | Self::Dockerfile(_) | Self::Image(_) => None,
-        }
-    }
-
-    pub fn folder(&self) -> Option<Folder> {
-        match self {
-            Self::Files(Files { folder, from: None }) => Some(folder.clone()),
-            Self::Base(base) | Self::Files(Files { from: Some(base), .. }) => Some(base.folder()),
-            Self::Dockerfile(source) => source.context.clone().or_else(|| source.path.parent()),
-            Self::Image(_) => None,
-        }
-    }
-
-    pub(crate) fn context_apps(&self) -> impl Iterator<Item = (&ContextName, &Id<{ Kind::App }>)> {
-        let contexts = if let Self::Dockerfile(source) = self { Some(&source.contexts) } else { None };
-        contexts.into_iter().flatten().filter_map(|(name, context)| Some((name, context.try_as_app_ref()?)))
-    }
-
-    fn project(&self, at: &Site) -> Option<(Site, &Base)> {
-        let at = if matches!(self, Self::Files(_)) { at.keys(&["files", "from"]) } else { at.clone() };
-        self.base().map(|base| (at.key(<&str>::from(base)), base))
-    }
-
-    pub(crate) fn build_values(&self, at: &Site) -> Option<(Site, &ProgramEnvironment, &ProgramEnvironment)> {
-        match self {
-            Self::Dockerfile(Dockerfile { env, secrets, .. }) => Some((at.key("dockerfile"), env, secrets)),
-            source => source.project(at).map(|(at, base)| (at, &base.package().env, &base.package().secrets)),
-        }
-    }
-
-    pub(crate) fn check(&self, at: &Site) -> Vec<Refusal> {
-        let own = match self {
-            Self::Dockerfile(source) => source.check(&at.key("dockerfile")),
-            source => source.project(at).map_or_default(|(at, base)| base.check(&at)),
-        };
-        own.into_iter().chain(self.build_values(at).map_or_default(|(at, env, secrets)| check_build_values(&at, env, secrets))).collect()
     }
 }
 
@@ -282,7 +282,7 @@ macro_rules! located {
     )+};
 }
 
-located!(Package(path), NodePackage(package), Crate(package), Files(folder), Dockerfile(path));
+located!(Package(path), NodePackage(package), Crate(package), Files(folder));
 
 // --- [IMAGES]
 
@@ -309,6 +309,18 @@ pub struct Dockerfile {
     #[schemars(description = "What `up` builds and which source it keeps outside the image. By default each edit builds the image.")]
     pub develop: Option<Development> = None,
 }
+
+impl Dockerfile {
+    fn check(&self, at: &Site) -> Vec<Refusal> {
+        let Self { path, context, develop, .. } = self;
+        let context = context.as_ref().map(Folder::normalized_path).or_else(|| path.normalized_path().parent().map(Path::to_owned)).unwrap_or_default();
+        let sync = develop.iter().flat_map(|develop| &develop.sync);
+        let outside = sync.filter(|(source, _)| !source.normalized_path().starts_with(&context));
+        outside.map(|(source, _)| at.keys(&["develop", "sync"]).key(&source.to_string()).refuse(format!("is outside the build context `{}`", context.display()))).collect()
+    }
+}
+
+located!(Dockerfile(path));
 
 text! {
     ContextName(
@@ -338,16 +350,6 @@ pub struct Development {
             Manifests and lockfiles stay in the build, and an edit of one builds it again, as every other edit in the context does."
     )]
     pub sync: BTreeMap<Folder, MountPath>,
-}
-
-impl Dockerfile {
-    fn check(&self, at: &Site) -> Vec<Refusal> {
-        let Self { path, context, develop, .. } = self;
-        let context = context.as_ref().map(Folder::normalized_path).or_else(|| path.normalized_path().parent().map(Path::to_owned)).unwrap_or_default();
-        let sync = develop.iter().flat_map(|develop| &develop.sync);
-        let outside = sync.filter(|(source, _)| !source.normalized_path().starts_with(&context));
-        outside.map(|(source, _)| at.keys(&["develop", "sync"]).key(&source.to_string()).refuse(format!("is outside the build context `{}`", context.display()))).collect()
-    }
 }
 
 #[record(derive_more::From, derive_more::FromStr)]

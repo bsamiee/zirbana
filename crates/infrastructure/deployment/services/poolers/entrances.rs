@@ -45,8 +45,6 @@ use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SITES]
-
 pub(crate) struct Site {
     pub(crate) connection: Client,
     pub(crate) docker: ProjectClient,
@@ -66,8 +64,6 @@ impl Site {
         Ok(Self { connection, docker, gateway, home: services.home, version: Some(release.version) })
     }
 }
-
-// --- [ENTRANCES]
 
 pub(crate) struct Entrances<'run> {
     claimed: Claimed<'run>,
@@ -94,8 +90,6 @@ impl<'run> Entrances<'run> {
         let (state, name, project) = (connectivity.state, instance.name(), &claimed.project);
         let (stored, members) = (state.services.stored(name)?, Members::new(instance, connectivity));
 
-        // --- [ROUTES]
-
         let (reached, [pooled, asked]) = Self::reached(&members, on)?;
         let writer = state.writer_of(instance).ok_or_else(|| PlanError::unrecorded(name))?;
         let MemberAddress { address, .. } = reached.get(&members.name(writer.name())?).ok_or_else(|| refused(&instance.address(), format!("does not write on {writer} yet")))?;
@@ -105,16 +99,12 @@ impl<'run> Entrances<'run> {
         let databases = recorded_databases(stored.instance).map(|database| (database.to_owned(), None)).chain(strictest).collect::<BTreeMap<_, _>>();
         let routes = Routes { timeline, ..Routes::fixed(databases.keys().cloned(), &address.host, address.port) };
 
-        // --- [CONTAINER]
-
         let is_served = instance.hosting.runs_on(on.name());
         let addresses = is_served.then(|| connectivity.addresses(on)).into_iter().flatten().collect::<Vec<_>>();
         let client_tls = is_served.then(|| connectivity.server_tls(&instance.address(), on)).flatten().map(server_tls);
         let configuration = PoolerConfiguration { tls: pooled, client_tls, logins: logins.clone(), limits: limits.clone(), routes, renews_sessions: !stored.instance.leads_from(on) };
         let host = ServiceHost { gateway: site.gateway, addresses: &addresses, .. };
         let (console, id) = Opening { docker: &site.docker, stored, port, host, peers: connectivity.peers(instance, on) }.run(&configuration).await?;
-
-        // --- [ROUTER]
 
         let machine = Machine::from(site.connection.clone());
         match (timeline, state.is_replicated(instance)) {

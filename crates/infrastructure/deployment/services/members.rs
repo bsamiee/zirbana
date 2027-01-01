@@ -1,6 +1,7 @@
 use core::fmt::Display;
+use core::iter;
 use core::num::NonZero;
-use core::{iter, time::Duration};
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::path::{Path, PathBuf};
@@ -46,8 +47,6 @@ use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [MEMBERS]
-
 #[derive(Clone, Copy)]
 pub(crate) struct Members<'run> {
     instance: &'run Instance<Hosting>,
@@ -57,10 +56,6 @@ pub(crate) struct Members<'run> {
 impl<'run> Members<'run> {
     pub(crate) const fn new(instance: &'run Instance<Hosting>, connectivity: &'run Connectivity<'run>) -> Self { Self { instance, connectivity } }
 
-    const fn state(&self) -> &'run Snapshot { self.connectivity.state }
-
-    fn slot(&self, on: &Name) -> Option<&'run str> { self.state().services.member(self.instance.name(), Some(on)).ok()?.member.slot.as_deref() }
-
     pub(crate) fn has_data(&self, on: &Name) -> bool { self.state().services.has_data(self.instance.name(), on) }
 
     pub(crate) fn name(&self, on: &Name) -> Result<MemberName, DeploymentError> {
@@ -68,6 +63,9 @@ impl<'run> Members<'run> {
         let name = self.slot(on).map_or_else(|| MemberName::unused(on.as_ref(), |name| taken.contains(name.to_string().as_str())), str::parse);
         name.map_err(|error| DeploymentError::reported(FailureClass::Defect, error))
     }
+
+    const fn state(&self) -> &'run Snapshot { self.connectivity.state }
+    fn slot(&self, on: &Name) -> Option<&'run str> { self.state().services.member(self.instance.name(), Some(on)).ok()?.member.slot.as_deref() }
 
     // --- [POLICIES]
 
@@ -131,8 +129,6 @@ impl<'run> Members<'run> {
     }
 }
 
-// --- [DUTY]
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Attendance {
@@ -143,7 +139,12 @@ pub(crate) struct Attendance {
 impl Attendance {
     pub(crate) async fn read(machine: &Machine, project: &Project, instance: &Name) -> Result<Option<Self>, DeploymentError> { UnitName::Member(instance.to_string()).settings(machine, project).await }
 
-    fn unit_name(&self) -> UnitName { UnitName::Member(self.server.name.clone()) }
+    pub(crate) fn service(&self, version: &str) -> Result<Service, DeploymentError> { self.unit_name().lasting(self, &self.server.project, version) }
+
+    pub(crate) async fn install(&self, machine: Machine, home: &Path, version: &str) -> Result<Fingerprint, DeploymentError> {
+        manager(machine, home).install(&self.service(version)?).await?;
+        Ok(Fingerprint::of(self)?)
+    }
 
     pub(crate) async fn pause(&self, machine: Machine) -> Result<(), DeploymentError> {
         services_on(machine.clone()).await?.stop(&self.unit_name().id(&self.server.project, Scope::System)).await?;
@@ -156,12 +157,7 @@ impl Attendance {
         Ok(manager.control(&id, Control::Start).await?)
     }
 
-    pub(crate) fn service(&self, version: &str) -> Result<Service, DeploymentError> { self.unit_name().lasting(self, &self.server.project, version) }
-
-    pub(crate) async fn install(&self, machine: Machine, home: &Path, version: &str) -> Result<Fingerprint, DeploymentError> {
-        manager(machine, home).install(&self.service(version)?).await?;
-        Ok(Fingerprint::of(self)?)
-    }
+    fn unit_name(&self) -> UnitName { UnitName::Member(self.server.name.clone()) }
 }
 
 impl Duty for Attendance {
@@ -187,8 +183,6 @@ impl Duty for Attendance {
     }
 }
 
-// --- [REPORTS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Attended {
@@ -210,14 +204,6 @@ impl Attended {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [UNITS]
-
-fn path(project: &Project, instance: impl Display) -> PathBuf { settings_path(project, format_args!("{}.turn", UnitName::Member(instance.to_string()))) }
-
-// --- [PLACEMENT]
-
-fn declared(environment: &Environment, instance: &Instance<Hosting>) -> Option<Standbys> { environment.instances.find(instance.declared.as_ref()?)?.standbys }
 
 pub(crate) fn review(environment: &Environment, placement: &Placement, state: Option<&Snapshot>, domains: &BTreeMap<Name, FailureDomain>) -> (Vec<Note>, Vec<DeploymentError>) {
     let instances = placement.resources.instances.iter();
@@ -264,3 +250,6 @@ pub(crate) fn stored(environment: &Environment, state: &Snapshot, instance: &Nam
     let first = machines.sorted_by_key(|&on| (writer != Some(on), !state.services.has_data(instance, on), state.target(on).is_down(), on)).take(servers);
     first.map(|on| on.clone().into()).collect()
 }
+
+fn declared(environment: &Environment, instance: &Instance<Hosting>) -> Option<Standbys> { environment.instances.find(instance.declared.as_ref()?)?.standbys }
+fn path(project: &Project, instance: impl Display) -> PathBuf { settings_path(project, format_args!("{}.turn", UnitName::Member(instance.to_string()))) }

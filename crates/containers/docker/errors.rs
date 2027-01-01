@@ -44,6 +44,10 @@ pub struct ConnectionError {
     pub source: Arc<MachineError>,
 }
 
+impl From<ConnectionError> for io::Error {
+    fn from(failure: ConnectionError) -> Self { Self::new(failure.source.kind(), failure) }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DockerError {
@@ -94,19 +98,22 @@ pub enum DockerError {
 }
 
 impl DockerError {
-    pub(crate) fn answer(&self) -> Option<(u16, &str)> {
-        match self {
-            Self::Engine(source) | Self::Operation { source, .. } if let Error::DockerResponseServerError { status_code, message } = source => Some((*status_code, message)),
-            Self::Cleanup { failure, .. } => failure.answer(),
-            _ => None,
+    pub fn exited(container: &str) -> impl Fn(CommandError) -> Self { move |source| Self::Exited { container: container.to_owned(), source } }
+    pub fn missing(subject: impl fmt::Display) -> Self { Self::Missing { subject: subject.to_string() } }
+    pub(crate) fn malformed(subject: impl Into<String>, source: impl Into<Box<dyn core::error::Error + Send + Sync>>) -> Self { Self::Malformed { subject: subject.into(), source: source.into() } }
+
+    pub(crate) fn operation(operation: &'static str, subject: impl fmt::Display) -> impl FnOnce(Error) -> Self {
+        move |source| match Self::from(source) {
+            Self::Engine(source) => Self::Operation { operation, subject: subject.to_string(), source },
+            other => other,
         }
     }
 
     pub fn status(&self) -> Option<u16> { self.answer().map(|(status, _)| status) }
-
     pub fn allocated_port(&self) -> Option<NonZero<u16>> { self.answer().and_then(|(_, message)| ports::allocated(message)) }
-
     pub fn is_outdated(&self) -> bool { self.answer().is_some_and(|(status, message)| status == 400 && message.contains(" is too new")) }
+    pub fn is_transient(&self) -> bool { !is_lasting(self.kind()) }
+    pub fn is_stopped(&self) -> bool { self.failures().all(|failure| matches!(failure, Self::Unreachable(_)) && failure.kind() == ErrorKind::ConnectionRefused) }
 
     pub fn kind(&self) -> ErrorKind {
         match self {
@@ -132,10 +139,6 @@ impl DockerError {
         }
     }
 
-    pub fn is_transient(&self) -> bool { !is_lasting(self.kind()) }
-
-    pub fn is_stopped(&self) -> bool { self.failures().all(|failure| matches!(failure, Self::Unreachable(_)) && failure.kind() == ErrorKind::ConnectionRefused) }
-
     pub fn is_disconnected(&self) -> bool {
         self.failures().all(|failure| {
             matches!(
@@ -154,23 +157,18 @@ impl DockerError {
         })
     }
 
-    pub fn exited(container: &str) -> impl Fn(CommandError) -> Self { move |source| Self::Exited { container: container.to_owned(), source } }
-
-    pub fn missing(subject: impl fmt::Display) -> Self { Self::Missing { subject: subject.to_string() } }
-
-    pub(crate) fn malformed(subject: impl Into<String>, source: impl Into<Box<dyn core::error::Error + Send + Sync>>) -> Self { Self::Malformed { subject: subject.into(), source: source.into() } }
-
-    pub(crate) fn operation(operation: &'static str, subject: impl fmt::Display) -> impl FnOnce(Error) -> Self {
-        move |source| match Self::from(source) {
-            Self::Engine(source) => Self::Operation { operation, subject: subject.to_string(), source },
-            other => other,
-        }
-    }
-
     pub fn failures(&self) -> impl Iterator<Item = &Self> {
         match self {
             Self::Independent(failures) => Either::Left(failures.iter()),
             failure => Either::Right(iter::once(failure)),
+        }
+    }
+
+    pub(crate) fn answer(&self) -> Option<(u16, &str)> {
+        match self {
+            Self::Engine(source) | Self::Operation { source, .. } if let Error::DockerResponseServerError { status_code, message } = source => Some((*status_code, message)),
+            Self::Cleanup { failure, .. } => failure.answer(),
+            _ => None,
         }
     }
 
@@ -217,19 +215,15 @@ impl From<Conflict> for DockerError {
     fn from(conflict: Conflict) -> Self { Self::Conflict(NEVec::new(conflict)) }
 }
 
-impl From<DockerError> for io::Error {
-    fn from(failure: DockerError) -> Self { Self::new(failure.kind(), failure) }
-}
-
-impl From<ConnectionError> for io::Error {
-    fn from(failure: ConnectionError) -> Self { Self::new(failure.source.kind(), failure) }
-}
-
 impl From<io::Error> for DockerError {
     fn from(source: io::Error) -> Self {
         let own = source.downcast::<Self>().or_else(|other| other.downcast::<ConnectionError>().map(Self::Unreachable)).or_else(|other| other.downcast::<Error>().map(Self::from));
         own.unwrap_or_else(|err| Self::Engine(Error::IOError { err }))
     }
+}
+
+impl From<DockerError> for io::Error {
+    fn from(failure: DockerError) -> Self { Self::new(failure.kind(), failure) }
 }
 
 impl From<DockerError> for NEVec<DockerError> {
@@ -242,6 +236,21 @@ impl From<DockerError> for NEVec<DockerError> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn allow_missing<T>(answer: Result<T, Error>) -> Result<Option<T>, DockerError> {
+    match answer {
+        Err(Error::DockerResponseServerError { status_code: 404, .. }) => Ok(None),
+        answer => Ok(answer.map(Some)?),
+    }
+}
+
+pub(crate) fn reject_conflicts(conflicts: Vec<Conflict>) -> Result<(), DockerError> { NEVec::try_from_vec(conflicts).map_or(Ok(()), |conflicts| Err(DockerError::Conflict(conflicts))) }
+
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(subject: &str, bytes: &[u8]) -> Result<T, DockerError> {
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let value = serde_path_to_error::deserialize(&mut json).map_err(|source| DockerError::malformed(subject, source))?;
+    json.end().map(|()| value).map_err(|source| DockerError::malformed(subject, source))
+}
 
 const fn is_lasting(kind: ErrorKind) -> bool {
     matches!(kind, ErrorKind::AlreadyExists | ErrorKind::FileTooLarge | ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::NotFound | ErrorKind::PermissionDenied)
@@ -265,18 +274,3 @@ fn answered(source: &Error) -> ErrorKind {
 }
 
 fn appended(output: Option<&str>) -> String { output.map(str::trim_end).filter(|output| !output.is_empty()).map_or_default(|output| format!(": {output}")) }
-
-pub(crate) fn allow_missing<T>(answer: Result<T, Error>) -> Result<Option<T>, DockerError> {
-    match answer {
-        Err(Error::DockerResponseServerError { status_code: 404, .. }) => Ok(None),
-        answer => Ok(answer.map(Some)?),
-    }
-}
-
-pub(crate) fn reject_conflicts(conflicts: Vec<Conflict>) -> Result<(), DockerError> { NEVec::try_from_vec(conflicts).map_or(Ok(()), |conflicts| Err(DockerError::Conflict(conflicts))) }
-
-pub(crate) fn decode<T: serde::de::DeserializeOwned>(subject: &str, bytes: &[u8]) -> Result<T, DockerError> {
-    let mut json = serde_json::Deserializer::from_slice(bytes);
-    let value = serde_path_to_error::deserialize(&mut json).map_err(|source| DockerError::malformed(subject, source))?;
-    json.end().map(|()| value).map_err(|source| DockerError::malformed(subject, source))
-}

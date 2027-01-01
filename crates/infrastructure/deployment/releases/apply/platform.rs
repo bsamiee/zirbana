@@ -21,13 +21,9 @@ use crate::state::release::ReleaseVersion;
 
 impl Platform for Deploying<'_> {
     fn operator(&self) -> &Operator<'_> { &self.claimed }
-
     fn holds(&self, server: &Address) -> bool { self.claimed.claim.writes(server) }
-
     fn placement(&self) -> &Placement { &self.placement }
-
     fn evidence(&self, state: &Snapshot) -> Evidence { self.claimed.evidence(self.inventory, state) }
-
     fn reports(&self) -> Reports<'_> { Reports::from(self.inventory).refreshed(self.hosts.iter().filter_map(|(&name, host)| Some((name, host.facts()?)))) }
 
     fn addresses(&self) -> BTreeMap<Id<{ Kind::Machine }>, String> {

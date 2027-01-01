@@ -17,8 +17,6 @@ use super::key;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const DEADLINE: Duration = Duration::from_secs(10);
-
 pub(super) async fn start_agent(folder: &Path, identities: &[(PrivateKey, Option<Certificate>)]) -> Result<(PathBuf, Child), Box<dyn Error>> {
     let socket = folder.join("agent");
     let mut agent = Command::new("ssh-agent").arg("-D").arg("-a").arg(&socket).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
@@ -37,6 +35,7 @@ pub(super) async fn start_agent(folder: &Path, identities: &[(PrivateKey, Option
 
 #[tokio::test]
 async fn an_agent_gives_the_one_identity_that_matches_and_a_certificate_before_its_key() -> Result<(), Box<dyn Error>> {
+    const DEADLINE: Duration = Duration::from_secs(10);
     let folder = TempDir::new()?;
     let mut certificate = Builder::new([0; Builder::RECOMMENDED_NONCE_SIZE], key(2).public_key().key_data().clone(), 0, u64::from(u32::MAX))?;
     certificate.cert_type(CertType::User)?.valid_principal("fixture")?;

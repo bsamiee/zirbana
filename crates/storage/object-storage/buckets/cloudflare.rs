@@ -26,8 +26,6 @@ use crate::s3::{ObjectStorage, host};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PROVIDER: Provider = Provider::Cloudflare;
-
 pub(crate) const DOMAIN: &str = ".r2.cloudflarestorage.com";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -54,6 +52,8 @@ pub struct Buckets {
 }
 
 impl Buckets {
+    const PROVIDER: Provider = Provider::Cloudflare;
+
     pub async fn open(account: Account, jurisdiction: Jurisdiction, key: AccessKey<'_>) -> Result<Self, ProviderError> {
         let id = account.id().await?;
         let host = match jurisdiction {
@@ -68,9 +68,77 @@ impl Buckets {
 
     pub async fn at(account: Account, endpoint: &str, key: AccessKey<'_>) -> Result<Self, ProviderError> {
         let (id, jurisdiction) = self::account(endpoint)
-            .ok_or_else(|| PROVIDER.refuse(endpoint, Refusal::Invalid("an R2 endpoint is `https://<account>.r2.cloudflarestorage.com`, with the jurisdiction after the account")))?;
+            .ok_or_else(|| Self::PROVIDER.refuse(endpoint, Refusal::Invalid("an R2 endpoint is `https://<account>.r2.cloudflarestorage.com`, with the jurisdiction after the account")))?;
         Self::open(Account { id: Some(id), ..account }, jurisdiction, key).await
     }
+
+    async fn observe(&self, name: &str, native: impl Future<Output = Result<BucketRecord, ProviderError>>) -> Result<Option<Observation<Bucket>>, ProviderError> {
+        #[derive(Deserialize)]
+        struct Custom {
+            domains: Vec<Domain>,
+        }
+        let (managed, custom) = (self.api.get::<Domain>([name, "domains", "managed"], &[]), self.api.get::<Custom>([name, "domains", "custom"], &[]));
+        let (lifecycle, cors) = (Lifecycle::read(&self.storage, name), Vec::<CorsRule>::read(&self.storage, name));
+        let (native, managed, custom, locks, lifecycle, cors) = futures::join!(native, managed, custom, Locks::read(self, name), lifecycle, cors);
+        let Some(BucketRecord { creation_date, location, .. }) = present(native)? else { return Ok(None) };
+        let served = custom.map(|custom| custom.domains.into_iter().find(|custom| custom.enabled));
+        let access = served.and_then(|served| served.map_or_else(|| managed.map(|managed| PublicAccess::Switch(managed.enabled)), |served| Ok(PublicAccess::Served(served.name))));
+        let lacking = |setting| Self::PROVIDER.refuse(name, Refusal::Unsupported(setting));
+        let observed = Bucket {
+            access,
+            public_access_block: Err(lacking("R2 has no access block")),
+            versioning: Err(lacking("R2 keeps no versions")),
+            lifecycle,
+            cors,
+            retention: locks.map(|locks| locks.retention(Timestamp::now())),
+            encryption: Ok([ServerSideEncryption::Aes256.as_str().to_owned()].into()),
+        };
+        let location = Location { region: location.map(|location| location.to_ascii_lowercase()), zone: None };
+        Ok(Some(Observation { name: Some(name.to_owned()), location, ..Observation::new(name, creation_date, None, Condition::Ready, observed) }))
+    }
+
+    async fn change_bucket(&self, name: &str, change: &Change) -> Result<(), ProviderError> {
+        match &change.setting {
+            Setting::Public(is_public) => self.api.submit(Method::PUT, [name, "domains", "managed"], Some(&json!({ "enabled": is_public }))).await.map(drop),
+            Setting::Retention(days) => revise(self, name, |locks: &Locks| locks.merge(*days)).await,
+            Setting::Expiration(_) | Setting::Origins(_) | Setting::Versioning(_) | Setting::PublicAccessBlock(_) => self.storage.change_bucket(name, change).await,
+        }
+    }
+}
+
+#[async_trait]
+impl Scope for Buckets {
+    fn provider(&self) -> Provider { Self::PROVIDER }
+    async fn account(&self) -> Result<Option<String>, ProviderError> { self.account.account().await }
+}
+
+#[async_trait]
+impl Supplier<Bucket> for Buckets {
+    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Unrecorded, idempotency: Idempotency::Name } }
+    fn capabilities(&self) -> Capabilities { Capabilities { longest_retention_days: Some(36_500), ..Capabilities::of(Self::PROVIDER) } }
+
+    fn list(&self) -> Discovery<'_, Bucket> {
+        #[derive(Deserialize)]
+        struct Listing {
+            buckets: Vec<BucketRecord>,
+        }
+        let listed = self.api.pages([], [("per_page", "1000")], |Listing { buckets }| buckets);
+        let observed = listed.map_ok(async |native: BucketRecord| self.observe(&native.name.clone(), ready(Ok(native))).await).try_buffered(self.limits().concurrency.get());
+        observed.try_filter_map(async |bucket| Ok(bucket)).boxed()
+    }
+
+    async fn find_by_id(&self, name: &str) -> Result<Option<Observation<Bucket>>, ProviderError> { self.observe(name, self.api.get([name], &[])).await }
+
+    async fn create(&self, (name, _): <Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Submission, ProviderError> {
+        self.api.submit(Method::POST, [], Some(&json!({ "name": name }))).await.map(|operation| Submission::new(name, operation))
+    }
+
+    async fn apply(&self, bucket: &Observation<Bucket>, spec: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+        let changes = planned(self, bucket, spec)?;
+        Mutations::new().then_each(changes.iter().map(|change| self.change_bucket(&bucket.identity.id, change))).await
+    }
+
+    async fn delete(&self, bucket: &Observation<Bucket>, _: Uuid) -> Result<Operation, ProviderError> { self.api.delete([bucket.identity.id.as_str()]).await }
 }
 
 // --- [BUCKET]
@@ -91,23 +159,6 @@ struct Domain {
 
 // --- [LOCKS]
 
-#[derive(PartialEq, Deserialize, Serialize)]
-struct Locks {
-    #[serde(default)]
-    rules: Vec<LockRule>,
-}
-
-#[derive(Clone, PartialEq, Deserialize, Serialize)]
-struct LockRule {
-    id: String,
-    enabled: bool,
-    #[serde(default)]
-    prefix: String,
-    condition: LockCondition,
-    #[serde(flatten)]
-    others: Map<String, Value>,
-}
-
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 enum LockCondition {
@@ -121,6 +172,17 @@ enum LockCondition {
     Other(Value),
 }
 
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
+struct LockRule {
+    id: String,
+    enabled: bool,
+    #[serde(default)]
+    prefix: String,
+    condition: LockCondition,
+    #[serde(flatten)]
+    others: Map<String, Value>,
+}
+
 impl LockRule {
     fn days(&self) -> Option<u16> {
         match self.condition {
@@ -130,6 +192,12 @@ impl LockRule {
     }
 
     fn is_owned(&self) -> bool { ManagedRule::Retention.names(Some(&self.id)) && self.prefix.is_empty() && self.days().is_some() }
+}
+
+#[derive(PartialEq, Deserialize, Serialize)]
+struct Locks {
+    #[serde(default)]
+    rules: Vec<LockRule>,
 }
 
 impl Locks {
@@ -158,7 +226,6 @@ impl Locks {
 
 impl Document<Buckets> for Locks {
     async fn read(store: &Buckets, bucket: &str) -> Result<Self, ProviderError> { store.api.get([bucket, "lock"], &[]).await }
-
     async fn write(self, store: &Buckets, bucket: &str) -> Result<(), ProviderError> { store.api.submit(Method::PUT, [bucket, "lock"], Some(&self)).await.map(drop) }
 }
 
@@ -168,76 +235,4 @@ pub(crate) fn account(endpoint: &str) -> Option<(String, Jurisdiction)> {
     let host = host(endpoint)?;
     let (account, jurisdiction) = host.strip_suffix(DOMAIN).map(|name| name.split_once('.').unwrap_or((name, Jurisdiction::Default.into())))?;
     Some((account.to_owned(), jurisdiction.parse().ok()?))
-}
-
-impl Buckets {
-    async fn observe(&self, name: &str, native: impl Future<Output = Result<BucketRecord, ProviderError>>) -> Result<Option<Observation<Bucket>>, ProviderError> {
-        #[derive(Deserialize)]
-        struct Custom {
-            domains: Vec<Domain>,
-        }
-        let (managed, custom) = (self.api.get::<Domain>([name, "domains", "managed"], &[]), self.api.get::<Custom>([name, "domains", "custom"], &[]));
-        let (lifecycle, cors) = (Lifecycle::read(&self.storage, name), Vec::<CorsRule>::read(&self.storage, name));
-        let (native, managed, custom, locks, lifecycle, cors) = futures::join!(native, managed, custom, Locks::read(self, name), lifecycle, cors);
-        let Some(BucketRecord { creation_date, location, .. }) = present(native)? else { return Ok(None) };
-        let served = custom.map(|custom| custom.domains.into_iter().find(|custom| custom.enabled));
-        let access = served.and_then(|served| served.map_or_else(|| managed.map(|managed| PublicAccess::Switch(managed.enabled)), |served| Ok(PublicAccess::Served(served.name))));
-        let lacking = |setting| PROVIDER.refuse(name, Refusal::Unsupported(setting));
-        let observed = Bucket {
-            access,
-            public_access_block: Err(lacking("R2 has no access block")),
-            versioning: Err(lacking("R2 keeps no versions")),
-            lifecycle,
-            cors,
-            retention: locks.map(|locks| locks.retention(Timestamp::now())),
-            encryption: Ok([ServerSideEncryption::Aes256.as_str().to_owned()].into()),
-        };
-        let location = Location { region: location.map(|location| location.to_ascii_lowercase()), zone: None };
-        Ok(Some(Observation { name: Some(name.to_owned()), location, ..Observation::new(name, creation_date, None, Condition::Ready, observed) }))
-    }
-
-    async fn change_bucket(&self, name: &str, change: &Change) -> Result<(), ProviderError> {
-        match &change.setting {
-            Setting::Public(is_public) => self.api.submit(Method::PUT, [name, "domains", "managed"], Some(&json!({ "enabled": is_public }))).await.map(drop),
-            Setting::Retention(days) => revise(self, name, |locks: &Locks| locks.merge(*days)).await,
-            Setting::Expiration(_) | Setting::Origins(_) | Setting::Versioning(_) | Setting::PublicAccessBlock(_) => self.storage.change_bucket(name, change).await,
-        }
-    }
-}
-
-#[async_trait]
-impl Scope for Buckets {
-    fn provider(&self) -> Provider { PROVIDER }
-
-    async fn account(&self) -> Result<Option<String>, ProviderError> { self.account.account().await }
-}
-
-#[async_trait]
-impl Supplier<Bucket> for Buckets {
-    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Unrecorded, idempotency: Idempotency::Name } }
-
-    fn capabilities(&self) -> Capabilities { Capabilities { longest_retention_days: Some(36_500), ..Capabilities::of(PROVIDER) } }
-
-    fn list(&self) -> Discovery<'_, Bucket> {
-        #[derive(Deserialize)]
-        struct Listing {
-            buckets: Vec<BucketRecord>,
-        }
-        let listed = self.api.pages([], [("per_page", "1000")], |Listing { buckets }| buckets);
-        let observed = listed.map_ok(async |native: BucketRecord| self.observe(&native.name.clone(), ready(Ok(native))).await).try_buffered(self.limits().concurrency.get());
-        observed.try_filter_map(async |bucket| Ok(bucket)).boxed()
-    }
-
-    async fn find_by_id(&self, name: &str) -> Result<Option<Observation<Bucket>>, ProviderError> { self.observe(name, self.api.get([name], &[])).await }
-
-    async fn create(&self, (name, _): <Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Submission, ProviderError> {
-        self.api.submit(Method::POST, [], Some(&json!({ "name": name }))).await.map(|operation| Submission::new(name, operation))
-    }
-
-    async fn apply(&self, bucket: &Observation<Bucket>, spec: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
-        let changes = planned(self, bucket, spec)?;
-        Mutations::new().then_each(changes.iter().map(|change| self.change_bucket(&bucket.identity.id, change))).await
-    }
-
-    async fn delete(&self, bucket: &Observation<Bucket>, _: Uuid) -> Result<Operation, ProviderError> { self.api.delete([bucket.identity.id.as_str()]).await }
 }

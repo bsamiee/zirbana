@@ -29,13 +29,10 @@ const CAPABILITIES: Capabilities = Capabilities { transaction: Some(RequestLimit
 #[async_trait]
 impl Supplier<Zone> for Project {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name } }
-
     fn capabilities(&self) -> Capabilities { CAPABILITIES }
 
     fn list(&self) -> Discovery<'_, Zone> { zones(self, None) }
-
     async fn find_by_id(&self, name: &str) -> Result<Option<Observation<Zone>>, ProviderError> { read_zone(self, name).await?.map(|native| observed(self, &native)).transpose() }
-
     async fn find_order(&self, domain: &&str, owner: Uuid) -> Result<Option<Observation<Zone>>, ProviderError> { own_zone(self, domain, owner).await }
 
     async fn create(&self, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {

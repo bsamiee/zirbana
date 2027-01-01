@@ -89,8 +89,6 @@ pub enum Service {
     Google(crate::google::Client),
 }
 
-// --- [TRANSPORT]
-
 #[derive(Debug)]
 struct RedactingConnector;
 
@@ -113,8 +111,6 @@ impl HttpService for Redacting {
     }
 }
 
-// --- [CREDENTIALS]
-
 #[derive(Debug)]
 struct SdkCredentials {
     provider: Provider,
@@ -131,22 +127,6 @@ impl CredentialProvider for SdkCredentials {
         let held = self.issued.renewed("credentials", lasts, async || aws_sdk::credentials(self.provider, &self.config).await).await?;
         Ok(Arc::new(AwsCredential { key_id: held.access_key_id().to_owned(), secret_key: held.secret_access_key().to_owned(), token: held.session_token().map(str::to_owned) }))
     }
-}
-
-#[cfg(feature = "azure")]
-#[async_trait]
-impl CredentialProvider for crate::azure::Client {
-    type Credential = object_store::azure::AzureCredential;
-
-    async fn get_credential(&self) -> Result<Arc<Self::Credential>> { Ok(Arc::new(object_store::azure::AzureCredential::BearerToken(self.token(STORAGE_SCOPE).await?))) }
-}
-
-#[cfg(feature = "google")]
-#[async_trait]
-impl CredentialProvider for crate::google::Client {
-    type Credential = object_store::gcp::GcpCredential;
-
-    async fn get_credential(&self) -> Result<Arc<Self::Credential>> { Ok(Arc::new(object_store::gcp::GcpCredential { bearer: self.token().await? })) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -209,9 +189,25 @@ impl crate::azure::Client {
     }
 }
 
+#[cfg(feature = "azure")]
+#[async_trait]
+impl CredentialProvider for crate::azure::Client {
+    type Credential = object_store::azure::AzureCredential;
+
+    async fn get_credential(&self) -> Result<Arc<Self::Credential>> { Ok(Arc::new(object_store::azure::AzureCredential::BearerToken(self.token(STORAGE_SCOPE).await?))) }
+}
+
 #[cfg(feature = "google")]
 impl crate::google::Client {
     pub fn bucket(&self, name: &str) -> Bucket {
         Bucket { name: name.to_owned(), provider: Provider::Google, endpoint: "https://storage.googleapis.com".to_owned(), service: Service::Google(self.clone()), login: self.login.clone() }
     }
+}
+
+#[cfg(feature = "google")]
+#[async_trait]
+impl CredentialProvider for crate::google::Client {
+    type Credential = object_store::gcp::GcpCredential;
+
+    async fn get_credential(&self) -> Result<Arc<Self::Credential>> { Ok(Arc::new(object_store::gcp::GcpCredential { bearer: self.token().await? })) }
 }

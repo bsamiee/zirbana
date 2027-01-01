@@ -41,17 +41,6 @@ use crate::state::work::servers::{HostedServer, PublicEndpoint, ServerCopy};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, strum::IntoStaticStr, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-enum Part {
-    #[strum(serialize = "admits")]
-    Sources,
-    #[strum(serialize = "capacity.size")]
-    Capacity,
-    #[strum(serialize = "endpoint")]
-    Endpoint,
-}
-
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Change {
@@ -67,8 +56,6 @@ pub(crate) struct Change {
 }
 
 impl Change {
-    // --- [OBSERVATION]
-
     pub(crate) async fn observe(operator: &Operator<'_>, original: Option<Original<'_>>, connectivity: &Connectivity<'_>, instance: &Instance<Hosting>) -> Result<Self, DeploymentError> {
         let state = connectivity.state;
         let (name, address) = (instance.name(), instance.address().child(Segment::Runtime));
@@ -86,8 +73,6 @@ impl Change {
             DeploymentError::refused(name, "its supplier tells nobody the password of its administrator, so the engine signs in to servers it ordered alone. Leave out `existing` or `adopt`")
         })?;
 
-        // --- [OBJECT]
-
         let is_unfinished = state.open(&address).is_some();
         let object = state.acquired(&address, origin, Some(servers.provider()))?;
         let server = match (&object, origin.id()) {
@@ -102,8 +87,6 @@ impl Change {
         }
         let served = server.as_ref().filter(|server| object.is_some() && server.observed.endpoint(Route::Public).is_some());
         let trust = OptionFuture::from(served.map(|server| service.trust(server))).await.and_then(Result::ok).map(tls);
-
-        // --- [DIFFERENCES]
 
         let recorded = state.outputs::<HostedServer>(&address).map(|outputs| &outputs.details);
         let (size, sources) = (capacity(&configuration.provider), firewall.as_ref().and_then(Firewall::settled).map(SourceChange::Replace));
@@ -149,34 +132,6 @@ impl Change {
         }
     }
 
-    fn fields(&self, state: &Snapshot) -> Vec<Field> {
-        let (address, object, server) = (&self.address(), self.object.as_ref(), self.server.as_ref());
-        let recorded = state.work_of::<HostedServer>(address);
-        let details = state.outputs::<HostedServer>(address).map(|outputs| &outputs.details);
-        let (admitted, reached) = (details.and_then(|details| details.sources.as_ref()), details.and_then(|details| details.endpoint.as_ref()));
-        let observed = server.map(|server| &server.observed);
-        let [desired, before] = [Some(&self.configuration), recorded].map(|configuration| configuration.map(|configuration| capacity(&configuration.provider)));
-        let capacities = [desired.as_ref(), before.as_ref(), observed.and_then(|server| server.capacity.as_ref())];
-        let sizes = capacities.map(|capacity| capacity.map(|capacity| capacity.size.to_ascii_lowercase()).filter(|size| !size.is_empty()));
-        let authorities = [reached.map(|endpoint| &endpoint.tls), self.trust.as_ref()].map(|tls| Reading::known(tls.map(fingerprint)));
-        let [former_authority, authority] = authorities;
-        let fields = [
-            Field::compared("resource", [Reading::known(Some(true)), Reading::known(object.map(|_| true)), Reading::present(server.map(|_| true))]),
-            Field::of("engine", Engine::Postgres, recorded.map(|_| Engine::Postgres), observed.map(|server| &server.engine)),
-            Field::of("major", self.configuration.major, recorded.map(|recorded| recorded.major), observed.and_then(Server::major)),
-            Field::compared("capacity.size", sizes.map(Reading::known)),
-            Field::compared("capacity.suspendTimeout", capacities.map(|capacity| Reading::known(capacity.and_then(|capacity| capacity.suspend_timeout)))),
-            Field::of("admits", self.firewall.as_ref().and_then(Firewall::settled), admitted, observed.and_then(|server| server.sources.as_ref())),
-            Field::of("ready", true, recorded.map(|_| true), server.map(Observation::is_ready)),
-            Field::of("endpoint", (), reached.map(PublicEndpoint::socket).map(joined), server.and_then(socket).map(joined)),
-            Field::compared("endpoint.authority", [Reading::Unknown, former_authority, authority]),
-            Field::of("identity", (), object.map(|object| &object.identity), server.map(|server| &server.identity)),
-        ];
-        fields.into_iter().flatten().collect()
-    }
-
-    // --- [REVIEW]
-
     pub(crate) fn supported(&self) -> Result<(), DeploymentError> {
         let (configuration, address) = (&self.configuration, self.address());
         let Some(server) = &self.server else {
@@ -207,17 +162,62 @@ impl Change {
         let is_open = self.firewall.as_ref().map(|firewall| &firewall.sources).or(former).is_some_and(|sources| sources.contains(&Source::EVERYONE));
         iter::chain(listed.or_else(|| joins_default_group.then_some(notes::Admission::DefaultSecurityGroup)), is_open.then_some(notes::Admission::Everyone))
     }
+
+    fn fields(&self, state: &Snapshot) -> Vec<Field> {
+        let (address, object, server) = (&self.address(), self.object.as_ref(), self.server.as_ref());
+        let recorded = state.work_of::<HostedServer>(address);
+        let details = state.outputs::<HostedServer>(address).map(|outputs| &outputs.details);
+        let (admitted, reached) = (details.and_then(|details| details.sources.as_ref()), details.and_then(|details| details.endpoint.as_ref()));
+        let observed = server.map(|server| &server.observed);
+        let [desired, before] = [Some(&self.configuration), recorded].map(|configuration| configuration.map(|configuration| capacity(&configuration.provider)));
+        let capacities = [desired.as_ref(), before.as_ref(), observed.and_then(|server| server.capacity.as_ref())];
+        let sizes = capacities.map(|capacity| capacity.map(|capacity| capacity.size.to_ascii_lowercase()).filter(|size| !size.is_empty()));
+        let authorities = [reached.map(|endpoint| &endpoint.tls), self.trust.as_ref()].map(|tls| Reading::known(tls.map(fingerprint)));
+        let [former_authority, authority] = authorities;
+        let fields = [
+            Field::compared("resource", [Reading::known(Some(true)), Reading::known(object.map(|_| true)), Reading::present(server.map(|_| true))]),
+            Field::of("engine", Engine::Postgres, recorded.map(|_| Engine::Postgres), observed.map(|server| &server.engine)),
+            Field::of("major", self.configuration.major, recorded.map(|recorded| recorded.major), observed.and_then(Server::major)),
+            Field::compared("capacity.size", sizes.map(Reading::known)),
+            Field::compared("capacity.suspendTimeout", capacities.map(|capacity| Reading::known(capacity.and_then(|capacity| capacity.suspend_timeout)))),
+            Field::of("admits", self.firewall.as_ref().and_then(Firewall::settled), admitted, observed.and_then(|server| server.sources.as_ref())),
+            Field::of("ready", true, recorded.map(|_| true), server.map(Observation::is_ready)),
+            Field::of("endpoint", (), reached.map(PublicEndpoint::socket).map(joined), server.and_then(socket).map(joined)),
+            Field::compared("endpoint.authority", [Reading::Unknown, former_authority, authority]),
+            Field::of("identity", (), object.map(|object| &object.identity), server.map(|server| &server.identity)),
+        ];
+        fields.into_iter().flatten().collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, strum::IntoStaticStr, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+enum Part {
+    #[strum(serialize = "admits")]
+    Sources,
+    #[strum(serialize = "capacity.size")]
+    Capacity,
+    #[strum(serialize = "endpoint")]
+    Endpoint,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn socket(server: &Observation<Server>) -> Option<(&Host<String>, NonZero<u16>)> { server.observed.endpoint(Route::Public).map(|endpoint| (&endpoint.host, endpoint.port)) }
-
-fn joined((host, port): (&Host<String>, NonZero<u16>)) -> String { format!("{host}:{port}") }
-
-fn fingerprint(tls: &Tls) -> Option<String> { tls.authority().map(|certificates| hex::encode(Sha256::digest(certificates.as_bytes()))) }
+// --- [SERVERS]
 
 impl HostedServer {
+    pub(super) fn request<'order>(
+        &'order self,
+        capacity: &'order Capacity,
+        version: &'order str,
+        administrator: Option<&'order Login>,
+        sources: Option<&'order BTreeSet<Source>>,
+    ) -> servers::Request<'order> {
+        let empty = servers::Origin::Empty { engine: Engine::Postgres, version: Some(version), administrator };
+        let origin = self.branch.as_ref().map_or(empty, |branch| servers::Origin::Restored { server: &branch.archive.identity.id, point: &Point::Latest });
+        servers::Request { name: &self.resource, origin, capacity, network: None, sources, expires_at: self.branch.as_ref().map(|branch| branch.expires_at(Timestamp::now())) }
+    }
+
     fn declared(operator: &Operator<'_>, placement: &Placement, instance: &Instance<Hosting>, state: &Snapshot, branch: Option<ServerBranch>) -> Result<Self, DeploymentError> {
         let (name, backend, environment) = (instance.name(), &operator.document.backend, operator.environment);
         let refuse = |reason: &str| DeploymentError::refused(name, reason);
@@ -243,20 +243,6 @@ impl HostedServer {
         let served = Self { instance: name.clone().into(), resource, provider, major, consumers, origin: origin.clone(), branch };
         let collector = served.collector(environment).filter(|_| is_admitting).cloned().map(ComputeTarget::from);
         Ok(Self { consumers: served.consumers.into_iter().chain(collector).collect(), ..served })
-    }
-
-    // --- [ORDERS]
-
-    pub(super) fn request<'order>(
-        &'order self,
-        capacity: &'order Capacity,
-        version: &'order str,
-        administrator: Option<&'order Login>,
-        sources: Option<&'order BTreeSet<Source>>,
-    ) -> servers::Request<'order> {
-        let empty = servers::Origin::Empty { engine: Engine::Postgres, version: Some(version), administrator };
-        let origin = self.branch.as_ref().map_or(empty, |branch| servers::Origin::Restored { server: &branch.archive.identity.id, point: &Point::Latest });
-        servers::Request { name: &self.resource, origin, capacity, network: None, sources, expires_at: self.branch.as_ref().map(|branch| branch.expires_at(Timestamp::now())) }
     }
 
     async fn review_order(&self, servers: &dyn Supplier<Server>, operator: &Operator<'_>, instance: &Instance<Hosting>, firewall: Option<&Firewall>) -> Result<(), DeploymentError> {
@@ -287,6 +273,10 @@ impl HostedServer {
         })
     }
 }
+
+fn socket(server: &Observation<Server>) -> Option<(&Host<String>, NonZero<u16>)> { server.observed.endpoint(Route::Public).map(|endpoint| (&endpoint.host, endpoint.port)) }
+fn joined((host, port): (&Host<String>, NonZero<u16>)) -> String { format!("{host}:{port}") }
+fn fingerprint(tls: &Tls) -> Option<String> { tls.authority().map(|certificates| hex::encode(Sha256::digest(certificates.as_bytes()))) }
 
 // --- [ARCHIVES]
 

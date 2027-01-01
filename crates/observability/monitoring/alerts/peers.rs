@@ -26,7 +26,6 @@ use crate::thresholds::metrics::{Series, known_series, remember};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const EVENT: &str = "alert.state";
-const RECORD: &str = "alert.record";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -52,6 +51,8 @@ enum Record {
 }
 
 impl Record {
+    const RECORD: &str = "alert.record";
+
     fn transition(&self) -> (Uuid, Uuid) {
         let subject = match self {
             Self::Occurrence(occurrence) => return (occurrence.transition(), occurrence.id),
@@ -74,12 +75,12 @@ impl Record {
                 (SeverityNumber::Info, vec![KeyValue::new("alert.definition", definition.clone())]),
             Self::Checks { .. } => (SeverityNumber::Info, Vec::new()),
         };
-        let record = KeyValue::new(RECORD, serde_json::to_string(self)?);
+        let record = KeyValue::new(Self::RECORD, serde_json::to_string(self)?);
         Ok(log_record(at, severity, EVENT, self.to_string(), attributes.into_iter().chain([record])))
     }
 
     fn decode(record: &LogRecord) -> Option<serde_json::Result<Self>> {
-        let encoded = text(&record.attributes, RECORD).filter(|_| record.event_name == EVENT)?;
+        let encoded = text(&record.attributes, Self::RECORD).filter(|_| record.event_name == EVENT)?;
         Some(Self::deserialize(&mut serde_json::Deserializer::from_str(encoded)))
     }
 }
@@ -96,17 +97,6 @@ impl fmt::Display for Record {
     }
 }
 
-impl From<Severity> for SeverityNumber {
-    fn from(severity: Severity) -> Self {
-        match severity {
-            Severity::Info => Self::Info,
-            Severity::Warning => Self::Warn,
-            Severity::Error => Self::Error,
-            Severity::Critical => Self::Fatal,
-        }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl MonitoringStore {
@@ -114,8 +104,6 @@ impl MonitoringStore {
         self.merge(peers, now).await?;
         self.publish(peers, now).await
     }
-
-    // --- [WRITING]
 
     pub async fn forward<Evidence: Serialize>(&self, definition: &str, evaluation: &Evaluation<Evidence>, through: Timestamp) -> Result<(), StoreError> {
         let evaluation = evaluation.encode().map_err(|source| sqlx::Error::Encode(source.into()))?;
@@ -148,8 +136,6 @@ impl MonitoringStore {
         }
         mark_published(self.database.writer().await?, &told, now).await
     }
-
-    // --- [READING]
 
     async fn merge(&self, Peers { telemetry, origin, definitions, probes, receivers, wait, .. }: &Peers<'_>, now: Timestamp) -> Result<(), StoreError> {
         let store = telemetry.identity().await?.to_string();
@@ -194,6 +180,17 @@ impl MonitoringStore {
         mark_published(&mut *transaction, &told, now).await?;
         sqlx::query("INSERT OR REPLACE INTO monitoring_exchange (store, position) VALUES (?, ?)").bind(&store).bind(page.after).execute(&mut *transaction).await?;
         Ok(transaction.commit().await?)
+    }
+}
+
+impl From<Severity> for SeverityNumber {
+    fn from(severity: Severity) -> Self {
+        match severity {
+            Severity::Info => Self::Info,
+            Severity::Warning => Self::Warn,
+            Severity::Error => Self::Error,
+            Severity::Critical => Self::Fatal,
+        }
     }
 }
 

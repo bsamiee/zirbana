@@ -32,9 +32,8 @@ mod restoration;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const OBJECT: &str = "object";
-
 const DESCRIPTION: &str = "comment";
+const OBJECT: &str = "object";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -108,6 +107,31 @@ pub struct BucketSnapshot {
     storage: ObjectStorage,
     bucket: String,
     objects: BTreeMap<String, ObjectIdentifier>,
+}
+
+impl BucketSnapshot {
+    pub fn is_versioned(&self) -> bool { self.objects.values().all(|object| unique_version(object.version_id()).is_some()) }
+
+    pub async fn capture(self, destination: File) -> Result<BucketCapture, BucketError> {
+        let Self { storage, bucket, objects } = self;
+        let writer = blocking(move || Writer::create(destination)).await?;
+        let captured = stream::iter(objects.into_values()).map(async |listed| {
+            let object = Object { version: listed.version_id(), ..storage.object(&bucket, listed.key()) };
+            match object.capture(listed.e_tag()).await {
+                Err(BucketError::Changed(key)) => Ok(Either::Right(key)),
+                captured => captured.map(Either::Left),
+            }
+        });
+        let written = captured.buffered(storage.limits.concurrency.get()).try_fold((writer, Vec::new()), async |(writer, mut changed), captured| match captured {
+            Either::Left((object, contents)) => Ok((blocking(move || writer.write(&object, contents)).await?, changed)),
+            Either::Right(key) => {
+                changed.push(key);
+                Ok((writer, changed))
+            }
+        });
+        let (writer, changed) = written.await?;
+        Ok(BucketCapture { archive: blocking(|| writer.finish()).await?, changed })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,31 +237,6 @@ async fn blocking<T: Send + 'static, E: Into<BucketError> + Send + 'static>(work
 }
 
 // --- [CAPTURE]
-
-impl BucketSnapshot {
-    pub fn is_versioned(&self) -> bool { self.objects.values().all(|object| unique_version(object.version_id()).is_some()) }
-
-    pub async fn capture(self, destination: File) -> Result<BucketCapture, BucketError> {
-        let Self { storage, bucket, objects } = self;
-        let writer = blocking(move || Writer::create(destination)).await?;
-        let captured = stream::iter(objects.into_values()).map(async |listed| {
-            let object = Object { version: listed.version_id(), ..storage.object(&bucket, listed.key()) };
-            match object.capture(listed.e_tag()).await {
-                Err(BucketError::Changed(key)) => Ok(Either::Right(key)),
-                captured => captured.map(Either::Left),
-            }
-        });
-        let written = captured.buffered(storage.limits.concurrency.get()).try_fold((writer, Vec::new()), async |(writer, mut changed), captured| match captured {
-            Either::Left((object, contents)) => Ok((blocking(move || writer.write(&object, contents)).await?, changed)),
-            Either::Right(key) => {
-                changed.push(key);
-                Ok((writer, changed))
-            }
-        });
-        let (writer, changed) = written.await?;
-        Ok(BucketCapture { archive: blocking(|| writer.finish()).await?, changed })
-    }
-}
 
 impl ObjectStorage {
     pub async fn snapshot_bucket(&self, bucket: &str, omits: impl Fn(&[u8]) -> bool) -> Result<BucketSnapshot, BucketError> {

@@ -15,8 +15,6 @@ use crate::services::{Hosting, ServicePlacement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [STAGES]
-
 pub trait Located {
     fn places(&self) -> Assignment { Assignment::default() }
 }
@@ -24,31 +22,6 @@ pub trait Located {
 pub trait Stage: Located + fmt::Debug + Clone + Eq {
     type Program: Located + fmt::Debug + Clone + Eq;
     type Server: Located + ServicePlacement + fmt::Debug + Clone + Eq;
-}
-
-impl Located for () {}
-
-impl Stage for () {
-    type Program = Self;
-    type Server = ServiceEngine;
-}
-
-impl Located for ServiceEngine {}
-
-impl Located for Id<{ Kind::Machine }> {
-    fn places(&self) -> Assignment { iter::once((self.clone(), 1)).collect() }
-}
-
-impl Located for NEBTreeSet<Id<{ Kind::Machine }>> {
-    fn places(&self) -> Assignment { self.iter().map(|machine| (machine.clone(), 1)).collect() }
-}
-
-// --- [CANDIDATES]
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Candidates {
-    pub targets: NEBTreeSet<ComputeTarget>,
-    pub copies: Copies,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +53,12 @@ impl From<&Replicas> for Copies {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidates {
+    pub targets: NEBTreeSet<ComputeTarget>,
+    pub copies: Copies,
+}
+
 impl Candidates {
     pub(crate) fn on(target: impl Into<ComputeTarget>) -> Self { Self { targets: NEBTreeSet::new(target.into()), copies: Copies::ONE } }
 
@@ -102,23 +81,16 @@ impl Stage for Candidates {
     type Server = Hosting<Self>;
 }
 
-// --- [ASSIGNMENTS]
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, zirbana::Rewrite)]
 #[serde(transparent)]
 pub struct Assignment(pub BTreeMap<ComputeTarget, usize>);
 
 impl Assignment {
     pub fn copies(&self) -> usize { self.0.values().sum() }
-
     pub fn on(&self, target: &ComputeTarget) -> Option<NonZero<usize>> { self.0.get(target).copied().and_then(NonZero::new) }
-
     pub fn running(&self) -> impl Iterator<Item = (&ComputeTarget, NonZero<usize>)> + Clone { self.0.iter().filter_map(|(target, &copies)| Some((target, NonZero::new(copies)?))) }
-
     pub fn occupied(&self) -> BTreeMap<ComputeTarget, usize> { self.running().map(|(target, copies)| (target.clone(), copies.get())).collect() }
-
     pub fn machines(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> + Clone { self.0.keys().filter_map(ComputeTarget::try_as_machine_ref) }
-
     pub fn clusters(&self) -> impl Iterator<Item = &Id<{ Kind::Cluster }>> + Clone { self.0.keys().filter_map(ComputeTarget::try_as_cluster_ref) }
 }
 
@@ -144,6 +116,23 @@ impl Stage for Assignment {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Located for () {}
+
+impl Stage for () {
+    type Program = Self;
+    type Server = ServiceEngine;
+}
+
+impl Located for ServiceEngine {}
+
+impl Located for Id<{ Kind::Machine }> {
+    fn places(&self) -> Assignment { iter::once((self.clone(), 1)).collect() }
+}
+
+impl Located for NEBTreeSet<Id<{ Kind::Machine }>> {
+    fn places(&self) -> Assignment { self.iter().map(|machine| (machine.clone(), 1)).collect() }
+}
 
 pub(crate) fn candidates(environment: &Environment, workload: &impl fmt::Display, targets: Option<&ComputeTargets>, copies: Copies, takes: impl Fn(&Machine) -> bool) -> Result<Candidates, Refusal> {
     let reserved = environment.clusters.iter().flat_map(Cluster::members).collect::<BTreeSet<_>>();

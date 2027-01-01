@@ -21,8 +21,6 @@ use super::{Locks, Store, Stored, failed};
 
 const LOCK_FILE: &str = "~lock";
 
-const STAGED: &str = ".tmp";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, derive_more::Display)]
@@ -67,7 +65,6 @@ impl Store for Files {
     }
 
     async fn list(&self, prefix: &Path) -> Result<Vec<Path>> { self.with_file(prefix, |root, folder| keys(root, WalkDir::new(folder), |kind| !kind.is_dir())).await }
-
     async fn folders(&self, prefix: &Path) -> Result<BTreeSet<Path>> { self.with_file(prefix, |root, folder| keys(root, WalkDir::new(folder).max_depth(1), FileType::is_dir)).await }
 
     async fn remove(&self, key: &Path) -> Result<()> {
@@ -98,7 +95,6 @@ impl Store for Files {
     }
 
     async fn time(&self) -> Result<Option<Timestamp>> { Ok(Some(Timestamp::now())) }
-
     fn locks(&self) -> Option<&dyn Locks> { Some(self) }
 }
 
@@ -124,6 +120,7 @@ fn read_record(file: &std::path::Path) -> io::Result<Option<Stored>> {
 }
 
 fn keys<C: FromIterator<Path>>(root: &std::path::Path, tree: WalkDir, is_listed: fn(&FileType) -> bool) -> io::Result<C> {
+    const STAGED: &str = ".tmp";
     let entries = tree.min_depth(1).into_iter().filter(|entry| !matches!(entry, Err(absent) if absent.io_error().is_some_and(|source| source.kind() == ErrorKind::NotFound)));
     let listed = entries.filter(|entry| entry.as_ref().map_or(true, |entry| is_listed(&entry.file_type())));
     let keys = listed.filter_map(|entry| entry.map(|entry| Path::parse(entry.path().strip_prefix(root).ok()?.to_str()?).ok()).transpose());
@@ -132,5 +129,4 @@ fn keys<C: FromIterator<Path>>(root: &std::path::Path, tree: WalkDir, is_listed:
 }
 
 fn announce(root: &std::path::Path, key: &Path) { drop(fs_err::write(root.join(LOCK_FILE), key.as_ref())); }
-
 fn content_version(bytes: &Bytes) -> UpdateVersion { UpdateVersion { e_tag: Some(hex::encode(Sha256::digest(bytes))), version: None } }

@@ -11,12 +11,6 @@ use uuid::Uuid;
 use crate::errors::StateFailure;
 use crate::store::{Store, Stored};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const LONGEST_PAUSE: Duration = Duration::from_secs(1);
-
-const LOST_RACES: ExponentialBuilder = ExponentialBuilder::new().with_min_delay(Duration::from_millis(10)).with_max_delay(LONGEST_PAUSE).without_max_times().with_jitter();
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -74,6 +68,8 @@ impl<T: Serialize + DeserializeOwned> Object<T> {
     }
 
     pub(crate) async fn revise<R, E: From<StateFailure>>(&self, mut derive: impl AsyncFnMut(Option<(Timestamp, T)>) -> Result<Revision<T, R>, E>) -> Result<R, E> {
+        const LONGEST_PAUSE: Duration = Duration::from_secs(1);
+        const LOST_RACES: ExponentialBuilder = ExponentialBuilder::new().with_min_delay(Duration::from_millis(10)).with_max_delay(LONGEST_PAUSE).without_max_times().with_jitter();
         let (mut pauses, mut attempted) = (LOST_RACES.build(), None::<(Uuid, R)>);
         loop {
             let stored = self.store.read(&self.path).await.map_err(StateFailure::from)?;

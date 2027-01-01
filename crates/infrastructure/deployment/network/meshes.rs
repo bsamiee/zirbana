@@ -36,8 +36,6 @@ use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DECLARATIONS]
-
 #[derive(Debug, Clone)]
 pub(crate) struct DeclaredMesh {
     pub id: Uuid,
@@ -46,6 +44,98 @@ pub(crate) struct DeclaredMesh {
     pub members: BTreeSet<Id<{ Kind::Machine }>>,
     pub joining: BTreeSet<Id<{ Kind::Machine }>>,
 }
+
+impl DeclaredMesh {
+    pub(crate) const fn range(&self) -> IpNet {
+        const SHARED: IpNet = IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10));
+        match &self.configuration {
+            MeshConfiguration::Account(_) => SHARED,
+            MeshConfiguration::Wireguard(network) => IpNet::V4(network.range),
+        }
+    }
+
+    pub(crate) fn is_served(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> bool {
+        let joined = self.request(machine).zip(state.mesh(self.id).member(machine.name()));
+        joined.is_some_and(|(request, joined)| !request.addresses(&joined.membership).is_empty())
+    }
+
+    pub(crate) fn request(&self, machine: &Id<{ Kind::Machine }>) -> Option<MembershipRequest> {
+        match &self.configuration {
+            MeshConfiguration::Account(mesh) => self.members.contains(machine).then(|| MembershipRequest { mesh: mesh.clone(), .. }),
+            MeshConfiguration::Wireguard(WireguardNetwork { range, members, .. }) => {
+                let mesh = network::Wireguard { range: Some(*range), .. }.into();
+                members.get(machine).map(|&address| MembershipRequest { mesh, address: Some(address) })
+            }
+        }
+    }
+
+    async fn observe_rules(&self, network: Mesh, connections: Option<BTreeSet<Connection>>) -> Result<ObservedNetwork, DeploymentError> {
+        let rules = OptionFuture::from(connections.as_ref().map(|connections| network.compare(self.id, connections))).await.transpose()?.unwrap_or_default();
+        let differences = (!rules.is_current()).then_some("rules").into_iter().collect();
+        let wider = (!rules.wider.is_empty()).then(|| Note::WiderRules { mesh: self.mesh.to_string(), rules: rules.wider.clone() });
+        let notes = self.prerequisites(&network).await?.into_iter().chain(external(&self.mesh, rules)).chain(wider).collect();
+        Ok(ObservedNetwork { network, differences, notes })
+    }
+
+    async fn prerequisites(&self, network: &Mesh) -> Result<Option<Note>, DeploymentError> {
+        let needs = network.prerequisites().await?.iter().map(ToString::to_string).collect::<BTreeSet<_>>();
+        Ok((!needs.is_empty()).then(|| Note::MeshPrerequisites { mesh: self.mesh.to_string(), needs }))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Peers<'state> {
+    pub mesh: RecordedMesh<'state>,
+    pub declared: WireguardNetwork,
+    pub ranges: NEBTreeSet<Ipv4Net>,
+    pub hosts: BTreeMap<Id<{ Kind::Machine }>, MeshHost>,
+    pub machines: BTreeMap<Id<{ Kind::Machine }>, zirbana_machine::Machine>,
+}
+
+impl Peers<'_> {
+    pub(crate) fn among(self, is_member: impl Fn(&Id<{ Kind::Machine }>) -> bool) -> Self {
+        let members = self.declared.members.into_iter().filter(|(machine, _)| is_member(machine)).collect();
+        Self { declared: WireguardNetwork { members, ..self.declared }, ..self }
+    }
+
+    pub(crate) fn policies(&self) -> BTreeMap<String, HostPolicy> {
+        let admitted = wireguard::admissions(self.members(&BTreeMap::new()), self.declared.port);
+        admitted.into_iter().map(|(name, admissions)| (name, HostPolicy { admissions, ..HostPolicy::default() })).collect()
+    }
+
+    pub(crate) fn network(&self) -> Result<Network, DeploymentError> {
+        let Self { mesh, declared: WireguardNetwork { port, mtu, .. }, ranges, .. } = self;
+        let settings = Settings { id: mesh.id, ranges: ranges.clone(), port: *port, mtu: *mtu };
+        Network::new(settings, self.members(&mesh.keys()?), &mesh.assigned_addresses()).map_err(|full| DeploymentError::reported(FailureClass::Refused, full))
+    }
+
+    fn address(&self, member: &str) -> Option<Address> { self.declared.members.keys().find(|machine| machine.name().as_ref() == member).map(Address::from) }
+
+    fn members(&self, keys: &BTreeMap<&str, PublicKey>) -> impl Iterator<Item = Member> {
+        let Self { declared: WireguardNetwork { relay, members, .. }, hosts, machines, .. } = self;
+        members.keys().map(move |machine| {
+            let (name, known) = (machine.name().to_string(), hosts.get(machine));
+            let named = |host: Address| host.root().try_as_machine_ref().map_or_else(|| host.to_string(), Name::to_string);
+            Member {
+                key: keys.get(name.as_str()).copied(),
+                machine: machines.get(machine).cloned(),
+                relays: relay.as_ref() == Some(machine),
+                public: known.map_or_default(|known| known.public.clone()),
+                host: known.map_or(Host { id: name, .. }, |known| known.host.clone().identified(named)),
+            }
+        })
+    }
+}
+
+struct ObservedNetwork {
+    network: Mesh,
+    differences: Vec<&'static str>,
+    notes: Vec<Note>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [DECLARATIONS]
 
 impl Operator<'_> {
     pub(crate) fn declared_mesh(
@@ -97,118 +187,6 @@ impl Operator<'_> {
     }
 }
 
-impl DeclaredMesh {
-    pub(crate) fn request(&self, machine: &Id<{ Kind::Machine }>) -> Option<MembershipRequest> {
-        match &self.configuration {
-            MeshConfiguration::Account(mesh) => self.members.contains(machine).then(|| MembershipRequest { mesh: mesh.clone(), .. }),
-            MeshConfiguration::Wireguard(WireguardNetwork { range, members, .. }) => {
-                let mesh = network::Wireguard { range: Some(*range), .. }.into();
-                members.get(machine).map(|&address| MembershipRequest { mesh, address: Some(address) })
-            }
-        }
-    }
-
-    pub(crate) fn is_served(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> bool {
-        let joined = self.request(machine).zip(state.mesh(self.id).member(machine.name()));
-        joined.is_some_and(|(request, joined)| !request.addresses(&joined.membership).is_empty())
-    }
-
-    pub(crate) const fn range(&self) -> IpNet {
-        const SHARED: IpNet = IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10));
-        match &self.configuration {
-            MeshConfiguration::Account(_) => SHARED,
-            MeshConfiguration::Wireguard(network) => IpNet::V4(network.range),
-        }
-    }
-
-    async fn observe_rules(&self, network: Mesh, connections: Option<BTreeSet<Connection>>) -> Result<ObservedNetwork, DeploymentError> {
-        let rules = OptionFuture::from(connections.as_ref().map(|connections| network.compare(self.id, connections))).await.transpose()?.unwrap_or_default();
-        let differences = (!rules.is_current()).then_some("rules").into_iter().collect();
-        let wider = (!rules.wider.is_empty()).then(|| Note::WiderRules { mesh: self.mesh.to_string(), rules: rules.wider.clone() });
-        let notes = self.prerequisites(&network).await?.into_iter().chain(external(&self.mesh, rules)).chain(wider).collect();
-        Ok(ObservedNetwork { network, differences, notes })
-    }
-
-    async fn prerequisites(&self, network: &Mesh) -> Result<Option<Note>, DeploymentError> {
-        let needs = network.prerequisites().await?.iter().map(ToString::to_string).collect::<BTreeSet<_>>();
-        Ok((!needs.is_empty()).then(|| Note::MeshPrerequisites { mesh: self.mesh.to_string(), needs }))
-    }
-}
-
-struct ObservedNetwork {
-    network: Mesh,
-    differences: Vec<&'static str>,
-    notes: Vec<Note>,
-}
-
-// --- [PEERS]
-
-#[derive(Debug, Clone)]
-pub(crate) struct Peers<'state> {
-    pub mesh: RecordedMesh<'state>,
-    pub declared: WireguardNetwork,
-    pub ranges: NEBTreeSet<Ipv4Net>,
-    pub hosts: BTreeMap<Id<{ Kind::Machine }>, MeshHost>,
-    pub machines: BTreeMap<Id<{ Kind::Machine }>, zirbana_machine::Machine>,
-}
-
-impl Peers<'_> {
-    pub(crate) fn among(self, is_member: impl Fn(&Id<{ Kind::Machine }>) -> bool) -> Self {
-        let members = self.declared.members.into_iter().filter(|(machine, _)| is_member(machine)).collect();
-        Self { declared: WireguardNetwork { members, ..self.declared }, ..self }
-    }
-
-    fn address(&self, member: &str) -> Option<Address> { self.declared.members.keys().find(|machine| machine.name().as_ref() == member).map(Address::from) }
-
-    fn members(&self, keys: &BTreeMap<&str, PublicKey>) -> impl Iterator<Item = Member> {
-        let Self { declared: WireguardNetwork { relay, members, .. }, hosts, machines, .. } = self;
-        members.keys().map(move |machine| {
-            let (name, known) = (machine.name().to_string(), hosts.get(machine));
-            let named = |host: Address| host.root().try_as_machine_ref().map_or_else(|| host.to_string(), Name::to_string);
-            Member {
-                key: keys.get(name.as_str()).copied(),
-                machine: machines.get(machine).cloned(),
-                relays: relay.as_ref() == Some(machine),
-                public: known.map_or_default(|known| known.public.clone()),
-                host: known.map_or(Host { id: name, .. }, |known| known.host.clone().identified(named)),
-            }
-        })
-    }
-
-    pub(crate) fn policies(&self) -> BTreeMap<String, HostPolicy> {
-        let admitted = wireguard::admissions(self.members(&BTreeMap::new()), self.declared.port);
-        admitted.into_iter().map(|(name, admissions)| (name, HostPolicy { admissions, ..HostPolicy::default() })).collect()
-    }
-
-    pub(crate) fn network(&self) -> Result<Network, DeploymentError> {
-        let Self { mesh, declared: WireguardNetwork { port, mtu, .. }, ranges, .. } = self;
-        let settings = Settings { id: mesh.id, ranges: ranges.clone(), port: *port, mtu: *mtu };
-        Network::new(settings, self.members(&mesh.keys()?), &mesh.assigned_addresses()).map_err(|full| DeploymentError::reported(FailureClass::Refused, full))
-    }
-}
-
-impl<'state> RecordedMesh<'state> {
-    pub(crate) fn peers(self, declared: WireguardNetwork, hosts: BTreeMap<Id<{ Kind::Machine }>, MeshHost>) -> Peers<'state> {
-        let held = self.present().chain(self.behind(declared.range.into()));
-        let former = held.flat_map(|(_, joined)| &joined.membership.ranges).filter_map(|range| if let IpNet::V4(range) = range { Some(*range) } else { None });
-        let ranges = nonempty_collections::iter::once(declared.range).chain(former).collect();
-        Peers { mesh: self, declared, ranges, hosts, machines: BTreeMap::new() }
-    }
-
-    pub(crate) fn wireguard(self) -> Option<Peers<'state>> {
-        match self.connected()? {
-            (MeshConfiguration::Wireguard(network), hosts) => Some(self.peers(network.clone(), hosts.clone())),
-            (MeshConfiguration::Account(_), _) => None,
-        }
-    }
-
-    fn keys(self) -> Result<BTreeMap<&'state str, PublicKey>, DeploymentError> {
-        self.members().map(|(machine, joined)| Ok((machine.as_ref(), PublicKey::try_from(&joined.membership).map_err(|error| DeploymentError::reported(FailureClass::Defect, error))?))).collect()
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 // --- [OBSERVATION]
 
 impl Operator<'_> {
@@ -238,23 +216,6 @@ impl Operator<'_> {
         Ok((members.into_iter().chain([(Segment::Mesh(declared.id).into(), connected)]).collect(), notes.into_iter().chain(overlapping).collect()))
     }
 
-    async fn observe_peers(&self, declared: &DeclaredMesh, peers: Peers<'_>) -> Result<ObservedNetwork, DeploymentError> {
-        let recorded = peers.mesh.wireguard().map_or_default(|peers| peers.hosts);
-        let is_moved = peers.hosts.iter().any(|(machine, host)| recorded.get(machine) != Some(host));
-        let peers = Peers { hosts: recorded.into_iter().chain(peers.hosts).collect(), ..peers };
-        let network = peers.network()?;
-        let Evidence { outdated, unreached } = network.evidence(Duration::ZERO).await;
-        let differences = [("hosts", is_moved), ("peers", !outdated.is_empty()), ("connections", !unreached.is_empty())].into_iter().filter(|(_, differs)| *differs).map(|(field, _)| field);
-
-        let located = peers.clone().among(|machine| peers.hosts.contains_key(machine));
-        let addressed = located.network()?;
-        let pairs = addressed.relayed().filter_map(|(_, pair)| pair.try_map(|member| located.address(member))).collect_vec();
-        let relayed = peers.declared.relay.as_ref().filter(|_| !pairs.is_empty()).map(|relay| Note::RelayedTraffic { relay: relay.into(), pairs });
-        let closed = self.closed_ports(&located, &addressed, &unreached).await;
-        let notes = declared.prerequisites(&addressed.into()).await?.into_iter().chain(relayed).chain(closed).collect();
-        Ok(ObservedNetwork { network: network.into(), differences: differences.collect(), notes })
-    }
-
     pub(crate) async fn closed_ports(&self, peers: &Peers<'_>, network: &Network, unreached: &BTreeMap<&str, BTreeSet<&str>>) -> Vec<Note> {
         let joined = peers.mesh.members().map(|(machine, _)| machine.as_ref()).collect::<BTreeSet<&str>>();
         let dialed = peers.declared.members.keys().filter_map(|machine| {
@@ -270,6 +231,23 @@ impl Operator<'_> {
             is_closed.then(|| Note::ClosedPort { machine: machine.into(), port: peers.declared.port, callers, manager: manager.map(|manager| manager.to_string()) })
         });
         closed.await.into_iter().flatten().collect()
+    }
+
+    async fn observe_peers(&self, declared: &DeclaredMesh, peers: Peers<'_>) -> Result<ObservedNetwork, DeploymentError> {
+        let recorded = peers.mesh.wireguard().map_or_default(|peers| peers.hosts);
+        let is_moved = peers.hosts.iter().any(|(machine, host)| recorded.get(machine) != Some(host));
+        let peers = Peers { hosts: recorded.into_iter().chain(peers.hosts).collect(), ..peers };
+        let network = peers.network()?;
+        let Evidence { outdated, unreached } = network.evidence(Duration::ZERO).await;
+        let differences = [("hosts", is_moved), ("peers", !outdated.is_empty()), ("connections", !unreached.is_empty())].into_iter().filter(|(_, differs)| *differs).map(|(field, _)| field);
+
+        let located = peers.clone().among(|machine| peers.hosts.contains_key(machine));
+        let addressed = located.network()?;
+        let pairs = addressed.relayed().filter_map(|(_, pair)| pair.try_map(|member| located.address(member))).collect_vec();
+        let relayed = peers.declared.relay.as_ref().filter(|_| !pairs.is_empty()).map(|relay| Note::RelayedTraffic { relay: relay.into(), pairs });
+        let closed = self.closed_ports(&located, &addressed, &unreached).await;
+        let notes = declared.prerequisites(&addressed.into()).await?.into_iter().chain(relayed).chain(closed).collect();
+        Ok(ObservedNetwork { network: network.into(), differences: differences.collect(), notes })
     }
 }
 
@@ -303,9 +281,40 @@ impl Snapshot {
     }
 }
 
+impl<'state> RecordedMesh<'state> {
+    pub(crate) fn peers(self, declared: WireguardNetwork, hosts: BTreeMap<Id<{ Kind::Machine }>, MeshHost>) -> Peers<'state> {
+        let held = self.present().chain(self.behind(declared.range.into()));
+        let former = held.flat_map(|(_, joined)| &joined.membership.ranges).filter_map(|range| if let IpNet::V4(range) = range { Some(*range) } else { None });
+        let ranges = nonempty_collections::iter::once(declared.range).chain(former).collect();
+        Peers { mesh: self, declared, ranges, hosts, machines: BTreeMap::new() }
+    }
+
+    pub(crate) fn wireguard(self) -> Option<Peers<'state>> {
+        match self.connected()? {
+            (MeshConfiguration::Wireguard(network), hosts) => Some(self.peers(network.clone(), hosts.clone())),
+            (MeshConfiguration::Account(_), _) => None,
+        }
+    }
+
+    fn keys(self) -> Result<BTreeMap<&'state str, PublicKey>, DeploymentError> {
+        self.members().map(|(machine, joined)| Ok((machine.as_ref(), PublicKey::try_from(&joined.membership).map_err(|error| DeploymentError::reported(FailureClass::Defect, error))?))).collect()
+    }
+}
+
 // --- [MEMBERSHIPS]
 
 pub(crate) fn enrollment(address: &Address, client: &Client) -> Uuid { Uuid::new_v5(&Uuid::NAMESPACE_OID, format!("{address} {}", client.host_key().fingerprint(HashAlg::Sha256)).as_bytes()) }
+
+pub(crate) fn require_told(unheard: BTreeMap<String, MeshError>, changed: Option<&Name>) -> Result<BTreeSet<String>, DeploymentError> {
+    let is_required = |(member, error): &(String, MeshError)| match changed {
+        Some(changed) => changed.as_ref() == member.as_str(),
+        None => !matches!(error, MeshError::Unreachable { .. }),
+    };
+    let (failed, silent): (Vec<_>, Vec<_>) = unheard.into_iter().partition(is_required);
+    silent.iter().for_each(|(member, error)| tracing::warn!(%member, error = %Report::new(error), "does not know yet who is in its mesh, and hears it from the next apply that reaches it"));
+    DeploymentError::all(failed.into_iter().map(|(member, error)| DeploymentError::from(error).during(format!("tell `{member}` who is in its mesh"))))?;
+    Ok(silent.into_iter().map(|(member, _)| member).collect())
+}
 
 impl RecordedMesh<'_> {
     async fn presence(self, network: &Mesh, request: &MembershipRequest, machine: &Name, client: &Client) -> (Address, ObservedState) {
@@ -327,17 +336,6 @@ impl RecordedMesh<'_> {
         };
         (address, observed)
     }
-}
-
-pub(crate) fn require_told(unheard: BTreeMap<String, MeshError>, changed: Option<&Name>) -> Result<BTreeSet<String>, DeploymentError> {
-    let is_required = |(member, error): &(String, MeshError)| match changed {
-        Some(changed) => changed.as_ref() == member.as_str(),
-        None => !matches!(error, MeshError::Unreachable { .. }),
-    };
-    let (failed, silent): (Vec<_>, Vec<_>) = unheard.into_iter().partition(is_required);
-    silent.iter().for_each(|(member, error)| tracing::warn!(%member, error = %Report::new(error), "does not know yet who is in its mesh, and hears it from the next apply that reaches it"));
-    DeploymentError::all(failed.into_iter().map(|(member, error)| DeploymentError::from(error).during(format!("tell `{member}` who is in its mesh"))))?;
-    Ok(silent.into_iter().map(|(member, _)| member).collect())
 }
 
 // --- [ACCESS]

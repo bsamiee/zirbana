@@ -6,7 +6,7 @@ use zirbana_docker::ContainerSpec;
 
 use super::{Outcome, Shop, on, words};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn limits(host: &HostConfig) -> ([i64; 3], RestartPolicyNameEnum, i64) {
     let RestartPolicy { name, maximum_retry_count } = host.restart_policy.clone().unwrap_or_default();

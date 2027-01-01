@@ -107,9 +107,7 @@ impl Servers<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn unbracketed(host: &Host<String>) -> String { host.to_string().trim_matches(['[', ']']).to_owned() }
-
 pub fn authority(folder: &str, server: &Name) -> String { format!("{folder}{server}.pem") }
-
 pub fn shared_authority(folder: &str) -> String { format!("{folder}environment.crt") }
 
 fn certificate(transport: &Transport) -> Option<&str> {

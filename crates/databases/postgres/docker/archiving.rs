@@ -37,15 +37,25 @@ impl<'run> Program<'run> {
         Ok(Self { commands, stanza: &archiving.stanza })
     }
 
-    pub(super) async fn run(self, command: &'static str, arguments: &[&str]) -> Result<Vec<u8>, PostgresError> { self.reader(NonZero::<usize>::MIN).pgbackrest(command, arguments).await }
-
     pub(super) fn reader(self, concurrency: NonZero<usize>) -> Reader<'run, impl AsyncFn(&'static str, &[&str]) -> Result<Vec<u8>, PostgresError>> {
         Reader { stanza: self.stanza, concurrency, run: async move |command, words: &[&str]| self.execute(command, words).await }
     }
 
+    pub(super) async fn run(self, command: &'static str, arguments: &[&str]) -> Result<Vec<u8>, PostgresError> { self.reader(NonZero::<usize>::MIN).pgbackrest(command, arguments).await }
     pub(super) async fn clusters(self) -> Result<Vec<Cluster>, PostgresError> { self.reader(NonZero::<usize>::MIN).clusters().await }
 
-    // --- [STANZA]
+    pub(super) fn refused(self, command: &'static str, failure: DockerError) -> PostgresError {
+        match failure {
+            DockerError::Exited { source: CommandError { status: ExitStatus::Exited(code), diagnostic, .. }, .. } => ArchiveError::new(self.stanza, command, Some(code), diagnostic).into(),
+            failure => failure.into(),
+        }
+    }
+
+    fn as_postgres(self) -> Commands<'run> { self.commands.clone().with(ExecConfig { env: Some(vec!["TZ=UTC".to_owned()]), user: Some("postgres".to_owned()), ..ExecConfig::default() }) }
+
+    async fn execute(self, command: &'static str, words: &[impl AsRef<str>]) -> Result<Vec<u8>, PostgresError> {
+        self.as_postgres().within(Duration::MAX).exec(words).await.map_err(|failure| self.refused(command, failure))
+    }
 
     async fn prepare(self, source: &Source) -> Result<Vec<BaseBackup>, PostgresError> {
         const PATIENCE: Duration = Duration::from_secs(30);
@@ -85,21 +95,6 @@ exit "$status"
         let ended = copy(&mut *backup, &mut sink()).await;
         ended.map(drop).map_err(|failure| self.refused(COMMAND, failure.into()))
     }
-
-    // --- [EXECUTION]
-
-    async fn execute(self, command: &'static str, words: &[impl AsRef<str>]) -> Result<Vec<u8>, PostgresError> {
-        self.as_postgres().within(Duration::MAX).exec(words).await.map_err(|failure| self.refused(command, failure))
-    }
-
-    fn as_postgres(self) -> Commands<'run> { self.commands.clone().with(ExecConfig { env: Some(vec!["TZ=UTC".to_owned()]), user: Some("postgres".to_owned()), ..ExecConfig::default() }) }
-
-    pub(super) fn refused(self, command: &'static str, failure: DockerError) -> PostgresError {
-        match failure {
-            DockerError::Exited { source: CommandError { status: ExitStatus::Exited(code), diagnostic, .. }, .. } => ArchiveError::new(self.stanza, command, Some(code), diagnostic).into(),
-            failure => failure.into(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -115,6 +110,18 @@ impl ArchiveClient<'_> {
         self.with_pgbackrest(async |program| program.reader(self.archiving.processes.into()).archive(known, None).await).await
     }
 
+    pub async fn stanzas(&self) -> Result<Vec<Stanza>, PostgresError> { self.with_pgbackrest(async |program| program.reader(NonZero::<usize>::MIN).stanzas().await).await }
+
+    pub async fn verify(&self, backup: Option<&BaseBackup>) -> Result<(), PostgresError> {
+        const COMMAND: &str = "verify";
+        let set = backup.map(|backup| format!("--set={}", backup.label));
+        self.with_pgbackrest(async |program| {
+            let report = program.run(COMMAND, &chain!(["--output=text"], set.as_deref()).collect_vec()).await?;
+            report.trim_ascii().is_empty().ok_or_else(|| ArchiveError::damaged(program.stanza, COMMAND, String::from_utf8_lossy_owned(report)).into())
+        })
+        .await
+    }
+
     pub async fn expire(&self, lock: &impl StanzaLock) -> Result<Vec<BaseBackup>, PostgresError> {
         self.archiving.admit(lock)?;
         self.with_pgbackrest(async |program| {
@@ -126,23 +133,11 @@ impl ArchiveClient<'_> {
         .await
     }
 
-    pub async fn stanzas(&self) -> Result<Vec<Stanza>, PostgresError> { self.with_pgbackrest(async |program| program.reader(NonZero::<usize>::MIN).stanzas().await).await }
-
     pub async fn remove(&self, lock: &impl StanzaLock) -> Result<(), PostgresError> {
         self.archiving.admit(lock)?;
         self.with_pgbackrest(async |program| {
             program.run("stop", &[]).await?;
             program.run("stanza-delete", &[]).await.map(drop)
-        })
-        .await
-    }
-
-    pub async fn verify(&self, backup: Option<&BaseBackup>) -> Result<(), PostgresError> {
-        const COMMAND: &str = "verify";
-        let set = backup.map(|backup| format!("--set={}", backup.label));
-        self.with_pgbackrest(async |program| {
-            let report = program.run(COMMAND, &chain!(["--output=text"], set.as_deref()).collect_vec()).await?;
-            report.trim_ascii().is_empty().ok_or_else(|| ArchiveError::damaged(program.stanza, COMMAND, String::from_utf8_lossy_owned(report)).into())
         })
         .await
     }
@@ -188,6 +183,19 @@ impl Instance<'_> {
         self.back_up_if(archiving, lock, |backups, source| kind.or_else(|| archiving.policy.next_backup(backups, source.time))).await
     }
 
+    pub async fn archive_through(&self, instant: Timestamp, patience: Duration) -> Result<(), PostgresError> {
+        const CLOSE: &str = "SELECT pg_switch_wal() WHERE NOT pg_is_in_recovery()";
+        self.with_cluster(self.administrator.database, async |connection| {
+            execute(&mut *connection, CLOSE.to_owned()).await?;
+            let archiving = poll(patience, async || {
+                let through = replication::archived_through(&mut *connection).await?;
+                Ok(through.is_none_or(|through| through >= instant).ok_or(()))
+            });
+            archiving.await.map(drop)
+        })
+        .await
+    }
+
     pub(super) async fn back_up_if(
         &self,
         archiving: &Archiving,
@@ -209,19 +217,6 @@ impl Instance<'_> {
             taken.map(Some).ok_or_else(|| PostgresError::refused("archive", "does not list the base backup it took"))
         };
         self.program(&archiving.stanza, backing_up).await
-    }
-
-    pub async fn archive_through(&self, instant: Timestamp, patience: Duration) -> Result<(), PostgresError> {
-        const CLOSE: &str = "SELECT pg_switch_wal() WHERE NOT pg_is_in_recovery()";
-        self.with_cluster(self.administrator.database, async |connection| {
-            execute(&mut *connection, CLOSE.to_owned()).await?;
-            let archiving = poll(patience, async || {
-                let through = replication::archived_through(&mut *connection).await?;
-                Ok(through.is_none_or(|through| through >= instant).ok_or(()))
-            });
-            archiving.await.map(drop)
-        })
-        .await
     }
 
     pub(super) async fn date_end(&self) -> Result<(), PostgresError> {

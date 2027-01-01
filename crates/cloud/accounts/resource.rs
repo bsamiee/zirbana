@@ -14,25 +14,47 @@ use crate::provider::Provider;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [IDENTITIES]
+pub type Discovery<'scope, T> = BoxStream<'scope, Result<Observation<T>, ProviderError>>;
 
-#[derive(Debug, Clone)]
-pub struct SecretVersion<T> {
-    pub value: T,
-    pub version: Option<String>,
-}
+pub trait Resource: Debug + Send + Serialize + Sync + Sized + 'static {
+    type Request<'input>: Clone + Debug + Send + Sync;
+    type Change<'input>: Debug + Send + Serialize + Sync = !;
+    type Capabilities: Copy + Debug + Default + Send + Sync + 'static = ();
 
-#[cfg(any(feature = "aws-secrets", feature = "azure-key-vault", feature = "google-secrets"))]
-impl<T> SecretVersion<T> {
-    pub(crate) fn of(provider: Provider, name: &str, value: Option<T>, version: Option<String>) -> Result<Self, ProviderError> {
-        value.map(|value| Self { value, version }).ok_or_else(|| ProviderError::Unusable { provider, defect: "no secret value", resource: name.to_owned() })
+    const KIND: &'static str;
+    const MANAGED: &'static [&'static str] = &[];
+
+    fn native_account(&self) -> Option<&str> { None }
+    fn name<'input>(_: &Self::Request<'input>) -> Option<&'input str> { None }
+    fn review(_: &Self::Request<'_>, _: Provider, _: Self::Capabilities) -> Result<(), ProviderError> { Ok(()) }
+    fn completion<'input>(_: &Self::Request<'input>) -> Option<Self::Change<'input>> { None }
+    fn compare(_: &Observation<Self>, _: &Self::Change<'_>, _: Self::Capabilities) -> Comparison { Comparison::default() }
+
+    fn removal(found: &Observation<Self>) -> SyncStatus {
+        match found.condition {
+            Condition::Leaving => SyncStatus::Progressing,
+            Condition::Ready | Condition::Pending | Condition::Failed(_) => SyncStatus::OutOfSync,
+        }
     }
+
+    fn remainder(_: &Observation<Self>) -> Value { Value::Bool(true) }
 }
+
+// --- [IDENTITIES]
 
 #[derive(Debug, Clone, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Identity {
     pub id: String,
     pub immutable: String,
+}
+
+impl Identity {
+    pub fn has_id(&self, id: &str) -> bool { [&self.id, &self.immutable].into_iter().any(|native| native.eq_ignore_ascii_case(id)) }
+
+    pub fn confirm<T>(&self, provider: Provider, current: Option<Observation<T>>) -> Result<Observation<T>, ProviderError> {
+        let current = current.ok_or_else(|| provider.refuse(&self.id, Refusal::Absent))?;
+        (current.identity == *self).then_some(current).ok_or_else(|| provider.refuse(&self.id, Refusal::Replaced))
+    }
 }
 
 impl PartialEq for Identity {
@@ -48,15 +70,6 @@ impl Ord for Identity {
 
 impl PartialOrd for Identity {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
-}
-
-impl Identity {
-    pub fn has_id(&self, id: &str) -> bool { [&self.id, &self.immutable].into_iter().any(|native| native.eq_ignore_ascii_case(id)) }
-
-    pub fn confirm<T>(&self, provider: Provider, current: Option<Observation<T>>) -> Result<Observation<T>, ProviderError> {
-        let current = current.ok_or_else(|| provider.refuse(&self.id, Refusal::Absent))?;
-        (current.identity == *self).then_some(current).ok_or_else(|| provider.refuse(&self.id, Refusal::Replaced))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -95,7 +108,6 @@ pub struct NativeScope {
 
 impl NativeScope {
     pub fn contains(&self, provider: Provider, location: &Location) -> bool { self.provider == provider.name() && self.location.contains(location) }
-
     pub fn supplier(&self) -> String { Provider::deserialize(StrDeserializer::<Error>::new(&self.provider)).map_or_else(|_| self.provider.clone(), |provider| provider.to_string()) }
 }
 
@@ -108,11 +120,9 @@ pub enum Owner {
 
 impl Owner {
     pub const KEY: &str = "owning-request";
-
     pub const NOBODY: Uuid = Uuid::nil();
 
     pub fn parse(mark: &str) -> Option<Self> { Some(mark.parse().map_or_else(|_| Self::Other(mark.to_owned()), Self::Request)).filter(|owner| !owner.is_nobody()) }
-
     pub fn among<Key: AsRef<str>, Mark: AsRef<str>>(marks: impl IntoIterator<Item = (Key, Mark)>) -> Option<Self> { Self::among_or(marks, || None) }
 
     pub fn among_or<Key: AsRef<str>, Mark: AsRef<str>>(marks: impl IntoIterator<Item = (Key, Mark)>, unmarked: impl FnOnce() -> Option<Self>) -> Option<Self> {
@@ -121,6 +131,14 @@ impl Owner {
     }
 
     pub fn inscribed(text: &str) -> Option<Self> { Self::among(text.split_whitespace().filter_map(|word| word.split_once('='))) }
+    pub fn named(kind: &str, name: &str) -> Option<Self> { name.strip_prefix(kind)?.strip_prefix('-')?.parse().ok().map(Self::Request) }
+
+    pub const fn request(&self) -> Option<Uuid> {
+        match self {
+            Self::Request(request) => Some(*request),
+            Self::Other(_) => None,
+        }
+    }
 
     pub fn inscribe(text: Option<&str>, request: Uuid) -> String {
         let words = text.unwrap_or_default().split_whitespace().filter(|word| word.split_once('=').is_none_or(|(key, _)| key != Self::KEY));
@@ -129,16 +147,7 @@ impl Owner {
 
     pub fn name(kind: &str, request: Uuid) -> String { format!("{kind}-{}", request.simple()) }
 
-    pub fn named(kind: &str, name: &str) -> Option<Self> { name.strip_prefix(kind)?.strip_prefix('-')?.parse().ok().map(Self::Request) }
-
     fn is_nobody(&self) -> bool { *self == Self::Request(Self::NOBODY) }
-
-    pub const fn request(&self) -> Option<Uuid> {
-        match self {
-            Self::Request(request) => Some(*request),
-            Self::Other(_) => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +173,14 @@ pub enum Holder {
 }
 
 impl Holder {
+    pub const fn adoption(&self) -> SyncStatus {
+        match self {
+            Self::Project | Self::Unrecorded => SyncStatus::Synced,
+            Self::Nobody => SyncStatus::OutOfSync,
+            Self::Another(_) | Self::Other(_) => SyncStatus::Refused(Refusal::Foreign),
+        }
+    }
+
     pub(crate) fn of(owner: Option<&Owner>, ownership: Ownership, recorded: impl FnOnce(Option<Uuid>) -> bool) -> Self {
         match owner {
             Some(Owner::Other(mark)) => Self::Other(mark.clone()),
@@ -173,44 +190,6 @@ impl Holder {
             None => Self::Unrecorded,
         }
     }
-
-    pub const fn adoption(&self) -> SyncStatus {
-        match self {
-            Self::Project | Self::Unrecorded => SyncStatus::Synced,
-            Self::Nobody => SyncStatus::OutOfSync,
-            Self::Another(_) | Self::Other(_) => SyncStatus::Refused(Refusal::Foreign),
-        }
-    }
-}
-
-// --- [RESOURCES]
-
-pub trait Resource: Debug + Send + Serialize + Sync + Sized + 'static {
-    type Request<'input>: Clone + Debug + Send + Sync;
-    type Change<'input>: Debug + Send + Serialize + Sync = !;
-    type Capabilities: Copy + Debug + Default + Send + Sync + 'static = ();
-
-    const KIND: &'static str;
-    const MANAGED: &'static [&'static str] = &[];
-
-    fn native_account(&self) -> Option<&str> { None }
-
-    fn name<'input>(_: &Self::Request<'input>) -> Option<&'input str> { None }
-
-    fn review(_: &Self::Request<'_>, _: Provider, _: Self::Capabilities) -> Result<(), ProviderError> { Ok(()) }
-
-    fn completion<'input>(_: &Self::Request<'input>) -> Option<Self::Change<'input>> { None }
-
-    fn compare(_: &Observation<Self>, _: &Self::Change<'_>, _: Self::Capabilities) -> Comparison { Comparison::default() }
-
-    fn removal(found: &Observation<Self>) -> SyncStatus {
-        match found.condition {
-            Condition::Leaving => SyncStatus::Progressing,
-            Condition::Ready | Condition::Pending | Condition::Failed(_) => SyncStatus::OutOfSync,
-        }
-    }
-
-    fn remainder(_: &Observation<Self>) -> Value { Value::Bool(true) }
 }
 
 // --- [LOOKUPS]
@@ -250,8 +229,6 @@ impl Location {
 }
 
 // --- [OBSERVATIONS]
-
-pub type Discovery<'scope, T> = BoxStream<'scope, Result<Observation<T>, ProviderError>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[display(rename_all = "kebab-case")]
@@ -297,22 +274,31 @@ impl<T> Observation<T> {
         }
     }
 
+    pub const fn is_ready(&self) -> bool { matches!(self.condition, Condition::Ready) }
+    pub const fn is_pending(&self) -> bool { matches!(self.condition, Condition::Pending | Condition::Leaving) }
+    pub fn failure(&self) -> Option<&str> { if let Condition::Failed(reason) = &self.condition { Some(reason) } else { None } }
+    pub fn is_owned_by(&self, owner: Uuid) -> bool { self.owning_request() == Some(owner) }
+    pub fn owning_request(&self) -> Option<Uuid> { self.owner.as_ref()?.request() }
+
     pub fn map<U>(self, describe: impl FnOnce(T) -> U) -> Observation<U> { Observation { observed: describe(self.observed), ..self } }
 
     pub fn confirm<U>(&self, provider: Provider, current: Option<Observation<U>>) -> Result<Observation<U>, ProviderError> {
         let current = self.identity.confirm(provider, current)?;
         (current.owner == self.owner).then_some(current).ok_or_else(|| provider.refuse(&self.identity.id, Refusal::Foreign))
     }
+}
 
-    pub const fn is_ready(&self) -> bool { matches!(self.condition, Condition::Ready) }
+#[derive(Debug, Clone)]
+pub struct SecretVersion<T> {
+    pub value: T,
+    pub version: Option<String>,
+}
 
-    pub const fn is_pending(&self) -> bool { matches!(self.condition, Condition::Pending | Condition::Leaving) }
-
-    pub fn failure(&self) -> Option<&str> { if let Condition::Failed(reason) = &self.condition { Some(reason) } else { None } }
-
-    pub fn is_owned_by(&self, owner: Uuid) -> bool { self.owning_request() == Some(owner) }
-
-    pub fn owning_request(&self) -> Option<Uuid> { self.owner.as_ref()?.request() }
+#[cfg(any(feature = "aws-secrets", feature = "azure-key-vault", feature = "google-secrets"))]
+impl<T> SecretVersion<T> {
+    pub(crate) fn of(provider: Provider, name: &str, value: Option<T>, version: Option<String>) -> Result<Self, ProviderError> {
+        value.map(|value| Self { value, version }).ok_or_else(|| ProviderError::Unusable { provider, defect: "no secret value", resource: name.to_owned() })
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

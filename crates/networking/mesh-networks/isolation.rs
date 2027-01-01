@@ -9,10 +9,6 @@ use zirbana_firewall::{Family, FirewallError, Ruleset, Table};
 use zirbana_machine::facts::network::Interface;
 use zirbana_machine::{Machine, MachineError};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const NAMESPACE_LINKS: [&str; 2] = ["veth", "netkit"];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,13 +19,12 @@ pub struct Isolation {
 }
 
 impl Isolation {
-    pub async fn install(&self, machine: &Machine, owner: Uuid, within: Duration) -> Result<(), FirewallError> { self.ruleset(machine, owner).await?.install(machine, within).await }
-
     pub async fn is_installed(&self, machine: &Machine, owner: Uuid) -> Result<bool, FirewallError> { Ok(self.ruleset(machine, owner).await?.observe(machine).await?.is_current()) }
-
+    pub async fn install(&self, machine: &Machine, owner: Uuid, within: Duration) -> Result<(), FirewallError> { self.ruleset(machine, owner).await?.install(machine, within).await }
     pub async fn remove(machine: &Machine, owner: Uuid) -> Result<(), FirewallError> { Ruleset::remove(machine, &ruleset_name(owner)).await }
 
     async fn ruleset(&self, machine: &Machine, owner: Uuid) -> Result<Ruleset, MachineError> {
+        const NAMESPACE_LINKS: [&str; 2] = ["veth", "netkit"];
         let Self { interface, addresses, ranges } = self;
         let is_virtual = |interface: &Interface| interface.link.as_ref().and_then(|link| link.kind.as_deref()).is_some_and(|kind| NAMESPACE_LINKS.contains(&kind));
         let uplinks = Interface::observe(machine).await?.into_iter().filter(|interface| is_virtual(interface) && interface.routable_addresses().next().is_some());
@@ -73,7 +68,6 @@ impl Isolation {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn ruleset_name(owner: Uuid) -> String { format!("mesh-{}", owner.simple()) }
-
 fn quoted<'name>(names: impl IntoIterator<Item = &'name str>) -> String { names.into_iter().format_with(", ", |name, write| write(&format_args!("\"{name}\""))).to_string() }
 
 fn rules(field: &str, ranges: &BTreeSet<IpNet>, statement: impl Display) -> String {

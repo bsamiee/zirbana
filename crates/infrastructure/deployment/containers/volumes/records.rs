@@ -28,8 +28,6 @@ use crate::state::work::storage::MountedDisk;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DIRECTORIES]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Directory {
     pub(crate) owner: Address,
@@ -45,8 +43,6 @@ impl Directory {
         self.mount.volume(machine, self.id).await?.ok_or_else(lost)
     }
 }
-
-// --- [RECEIPTS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,8 +67,6 @@ pub(crate) struct Receipt {
 }
 
 impl Receipt {
-    fn path(volume: &str, home: EngineHome<'_>) -> PathBuf { home.path(Location::Volumes).join(volume) }
-
     pub(super) async fn read_all(machine: &Machine, home: EngineHome<'_>, volumes: impl IntoIterator<Item = &Volume>) -> Result<Vec<Self>, DeploymentError> {
         let volumes = volumes.into_iter().map(|volume| (Self::path(&volume.name, home), volume)).collect::<BTreeMap<_, _>>();
         let files = machine.with_privilege(home.scope().into()).contents::<Vec<u8>>(volumes.keys()).await?;
@@ -89,9 +83,9 @@ impl Receipt {
         machine.with_privilege(home.scope().into()).place([(Self::path(&self.volume, home), Content::file(serde_json::to_vec(self)?, 0o600))]).await?;
         Ok(())
     }
-}
 
-// --- [RECORDS]
+    fn path(volume: &str, home: EngineHome<'_>) -> PathBuf { home.path(Location::Volumes).join(volume) }
+}
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RecordedVolume {
@@ -119,9 +113,6 @@ impl RecordedVolume {
     }
 
     pub(crate) const fn entry(&self) -> VolumeEntry<'_> { VolumeEntry { key: &self.key, stored: &self.stored } }
-
-    // --- [PATHS]
-
     pub(crate) fn on_disk(&self) -> Option<&Directory> { self.directory.as_ref().filter(|_| self.stored.disk().is_some()) }
 
     pub(crate) fn paths(&self) -> impl Iterator<Item = PathBuf> {
@@ -133,17 +124,6 @@ impl RecordedVolume {
         let volume = self.entry();
         let is_recorded = volume.id().map_or_else(|| project.owns_volume(observed, None), |_| matches(project, observed, self.paths().last().as_deref()));
         volume.refusal(Some(observed)).or_else(|| (!is_recorded).then(|| format!("volume {} no longer has the owner or mount recorded for {volume}", volume.name())))
-    }
-
-    // --- [RECEIPTS]
-
-    fn require_receipt(&self, stored: Option<&Receipt>, recorded: Option<&Receipt>) -> Result<(), DeploymentError> {
-        (stored == recorded).ok_or_else(|| refused(&self.entry().owner(), format!("the receipt of volume {} differs from the one the deployment recorded", self.stored.volume)))
-    }
-
-    async fn require_docker_receipt(&self, docker: &Docker, home: EngineHome<'_>, volume: Option<&Volume>) -> Result<(), DeploymentError> {
-        let Some(receipt) = &self.receipt else { return Ok(()) };
-        self.require_receipt(Receipt::read_all(&docker.host().machine, home, volume).await?.first(), volume.map(|_| receipt))
     }
 
     pub(crate) async fn observe(&self, docker: &ProjectClient, home: EngineHome<'_>) -> Result<Option<Volume>, DeploymentError> {
@@ -163,8 +143,6 @@ impl RecordedVolume {
         };
         observing.await.map_err(|error: DeploymentError| error.at(owner.clone()))
     }
-
-    // --- [REMOVAL]
 
     pub(crate) async fn require_removable(&self, docker: &Docker, volume: Option<&Volume>) -> Result<(), DeploymentError> {
         let reviewing = async {
@@ -202,6 +180,15 @@ impl RecordedVolume {
             }
             (None, None) => unregistering.await,
         }
+    }
+
+    fn require_receipt(&self, stored: Option<&Receipt>, recorded: Option<&Receipt>) -> Result<(), DeploymentError> {
+        (stored == recorded).ok_or_else(|| refused(&self.entry().owner(), format!("the receipt of volume {} differs from the one the deployment recorded", self.stored.volume)))
+    }
+
+    async fn require_docker_receipt(&self, docker: &Docker, home: EngineHome<'_>, volume: Option<&Volume>) -> Result<(), DeploymentError> {
+        let Some(receipt) = &self.receipt else { return Ok(()) };
+        self.require_receipt(Receipt::read_all(&docker.host().machine, home, volume).await?.first(), volume.map(|_| receipt))
     }
 }
 

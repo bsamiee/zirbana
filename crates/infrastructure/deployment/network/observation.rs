@@ -49,9 +49,9 @@ pub struct Network {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Topology<'_> {
-    // --- [NETWORKS]
+// --- [NETWORKS]
 
+impl Topology<'_> {
     pub(crate) async fn observe(&self) -> Result<BTreeMap<Name, Result<Network, DeploymentError>>, DeploymentError> {
         let networks = self.operator.environment.networks.iter().filter(|network| network.provider.is_some() || network.subnets.iter().any(|subnet| !subnet.routes.is_empty()));
         let clients = join_all(networks.map(async |network| (network, self.client(network).await))).await;
@@ -82,9 +82,11 @@ impl Topology<'_> {
         let guarded = members.map(|member| (member.id.name().clone(), member.capacity.security_groups().to_vec())).filter(|(_, groups)| !groups.is_empty());
         Ok(Network { observed, changes, comparisons, internet_access, guarded: guarded.collect() })
     }
+}
 
-    // --- [ADDRESSES]
+// --- [ADDRESSES]
 
+impl Topology<'_> {
     pub(crate) async fn observations<'login>(&self, networks: &BTreeMap<Name, Network>, login: impl Fn(&Name) -> Option<&'login zirbana_ssh::Client>) -> BTreeMap<Address, ResourceObservation> {
         let gateways = self.next_hops().map(|(host, _)| host).unique().map(|host| (host, login(host)));
         let guests = stream::iter(gateways).map(async |(host, login)| (host, self.guest(host, login).await));
@@ -202,8 +204,6 @@ impl Topology<'_> {
         fields.into_iter().flatten().chain(identity).collect()
     }
 }
-
-// --- [EVIDENCE]
 
 fn routes_of(key: &ResourceKey, observed: &Observed, table: &RouteTable, declared: &BTreeMap<IpNet, RouteTarget>, recorded: Option<&BTreeMap<IpNet, RouteTarget>>) -> Vec<Option<Field>> {
     let Part::RouteTable(subnet) = key.part else { return Vec::new() };

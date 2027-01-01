@@ -61,16 +61,6 @@ pub struct Context<'run> {
     pub(crate) shared: Arc<Shared>,
 }
 
-impl fmt::Debug for Context<'_> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Context").field("project", &self.project).finish_non_exhaustive() }
-}
-
-impl<'run> Deref for Context<'run> {
-    type Target = View<'run>;
-
-    fn deref(&self) -> &View<'run> { &self.view }
-}
-
 impl<'run> Context<'run> {
     pub fn new(run: &'run Run, host: &'run Host, document: &'run Document) -> Self { Self::over(run, host, View::local(document), checkout(&document.backend, &host.root)) }
 
@@ -79,21 +69,25 @@ impl<'run> Context<'run> {
         Self { run, host, view, positions: None, project, secrets: Secrets::default(), accounts, shared: Arc::default() }
     }
 
-    // --- [PLACES]
+    pub(crate) const fn name(&self) -> &'run Name { self.view.environment.id.name() }
+    pub(crate) fn preview(&self) -> Option<&'run Name> { self.view.environment.preview.then(|| self.name()) }
+    pub(crate) fn entrance(&self) -> Cow<'_, Project> { self.preview().map_or(Cow::Borrowed(&self.project), |_| Cow::Owned(ownership::preview(&self.document.backend, "ingress"))) }
+    pub(crate) fn values(&self) -> Values<'_> { Values { view: &self.view, secrets: &self.secrets.names } }
+    pub(crate) fn home(&self) -> EngineHome<'_> { if self.environment.is_local() { EngineHome::User(&self.host.home) } else { EngineHome::System } }
 
     pub fn operator(&self, environment: &Name) -> Result<Operator<'run>, DeploymentError> { Ok(self.recorded(self.require::<Environment>(environment)?)) }
-
-    pub(crate) fn recorded<'other>(&self, environment: &'other Environment) -> Operator<'other>
-    where 'run: 'other {
-        let placed = Context::over(self.run, self.host, View::new(self.document, environment), declared_project(&self.document.backend, environment));
-        Operator { context: placed.with_positions(self.positions) }
-    }
 
     pub fn at(self, target: &Target) -> Result<Self, DeploymentError> {
         match target {
             Target::Local => Ok(self),
             Target::Named(environment) => Ok(self.operator(environment)?.context),
         }
+    }
+
+    pub(crate) fn recorded<'other>(&self, environment: &'other Environment) -> Operator<'other>
+    where 'run: 'other {
+        let placed = Context::over(self.run, self.host, View::new(self.document, environment), declared_project(&self.document.backend, environment));
+        Operator { context: placed.with_positions(self.positions) }
     }
 
     pub(crate) fn to_operator(&self) -> Option<Operator<'run>> { (!self.environment.is_local()).then(|| Operator { context: self.clone() }) }
@@ -104,22 +98,9 @@ impl<'run> Context<'run> {
     }
 
     pub(crate) fn with_positions(self, positions: Option<&'run SourceMap>) -> Self { Self { positions, ..self } }
-
     pub(crate) fn with_secrets(self, secrets: Secrets) -> Self { Self { secrets, ..self } }
-
     pub(crate) fn resuming(self, accounts: Accounts, shared: Arc<Shared>) -> Self { Self { accounts, shared, ..self } }
-
     pub(crate) fn with_project(self, project: Project, store: ClaimStore) -> Self { Self { project, shared: Arc::new(Shared { store: OnceCell::new_with(Some(store)), ..Shared::default() }), ..self } }
-
-    pub(crate) const fn name(&self) -> &'run Name { self.view.environment.id.name() }
-
-    pub(crate) fn preview(&self) -> Option<&'run Name> { self.view.environment.preview.then(|| self.name()) }
-
-    pub(crate) fn entrance(&self) -> Cow<'_, Project> { self.preview().map_or(Cow::Borrowed(&self.project), |_| Cow::Owned(ownership::preview(&self.document.backend, "ingress"))) }
-
-    pub(crate) fn values(&self) -> Values<'_> { Values { view: &self.view, secrets: &self.secrets.names } }
-
-    // --- [REGISTRY]
 
     pub(crate) fn registry(&self) -> Result<Arc<Client>, InvalidHost> {
         let opened = self.shared.registry.get_or_try_init(|| {
@@ -136,8 +117,6 @@ impl<'run> Context<'run> {
         self.shared.public_registry.get_or_try_init(|| Accounts::default().registry(self.document, self.host).map(Arc::new)).cloned()
     }
 
-    // --- [STATE]
-
     pub(crate) async fn store(&self) -> Result<&ClaimStore, DeploymentError> {
         let opening = async || match self.environment {
             local if local.is_local() => Ok(ClaimStore::local(self.document, self.host)),
@@ -147,7 +126,6 @@ impl<'run> Context<'run> {
     }
 
     pub(crate) async fn partition(&self) -> Result<Partition, DeploymentError> { Ok(self.store().await?.environment(self.name())) }
-
     pub(crate) async fn state(&self) -> Result<Snapshot, DeploymentError> { self.run.bounded(async || Ok(self.store().await?.read(self.name()).await?)).await }
 
     pub(crate) async fn claimed<T>(&self, scope: Scope, command: impl Display, work: impl AsyncFnOnce(&Claimed<'_, Self>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -159,14 +137,8 @@ impl<'run> Context<'run> {
         boxed(|| store.reviewed(self.run, name, scope, &holder, async |review| work(Review { at: self, pending: review }).await)).await
     }
 
-    // --- [ENGINES]
-
-    pub(crate) fn home(&self) -> EngineHome<'_> { if self.environment.is_local() { EngineHome::User(&self.host.home) } else { EngineHome::System } }
-
     pub(crate) fn engine(&self, connection: &zirbana_ssh::Client) -> Result<ProjectClient, DeploymentError> { self.client(Docker::connect(zirbana_machine::Machine::from(connection.clone()).into())?) }
-
     pub(crate) async fn local_docker(&self) -> Result<ProjectClient, DeploymentError> { self.client(LocalEngine::find(EngineHome::User(&self.host.home))?.connect().await?) }
-
     pub(crate) fn client(&self, docker: Docker) -> Result<ProjectClient, DeploymentError> { Ok(docker.with_registry(self.registry()?).project(&self.project, self.run.parallel)) }
 
     pub(crate) async fn docker(&self, machine: Option<&Name>, state: &Snapshot) -> Result<ProjectClient, DeploymentError> {
@@ -177,19 +149,19 @@ impl<'run> Context<'run> {
     }
 }
 
+impl fmt::Debug for Context<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Context").field("project", &self.project).finish_non_exhaustive() }
+}
+
+impl<'run> Deref for Context<'run> {
+    type Target = View<'run>;
+
+    fn deref(&self) -> &View<'run> { &self.view }
+}
+
 #[derive(Clone)]
 pub struct Operator<'run> {
     context: Context<'run>,
-}
-
-impl fmt::Debug for Operator<'_> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Operator").field("environment", &self.environment.id).finish_non_exhaustive() }
-}
-
-impl<'run> Deref for Operator<'run> {
-    type Target = Context<'run>;
-
-    fn deref(&self) -> &Context<'run> { &self.context }
 }
 
 impl<'run> Operator<'run> {
@@ -210,7 +182,6 @@ impl<'run> Operator<'run> {
     }
 
     pub(crate) fn with_secrets(self, secrets: Secrets) -> Self { Self { context: self.context.with_secrets(secrets) } }
-
     pub(crate) fn as_caller(&self) -> Self { Self { context: Context { accounts: Accounts::caller(self.run, self.host), ..self.context.clone() } } }
 
     pub(crate) fn require_own(&self, backend: &Name, environment: &Name) -> Result<(), DeploymentError> {
@@ -227,6 +198,16 @@ impl<'run> Operator<'run> {
     }
 }
 
+impl fmt::Debug for Operator<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Operator").field("environment", &self.environment.id).finish_non_exhaustive() }
+}
+
+impl<'run> Deref for Operator<'run> {
+    type Target = Context<'run>;
+
+    fn deref(&self) -> &Context<'run> { &self.context }
+}
+
 // --- [CLAIMS]
 
 pub(crate) struct Claimed<'claim, At = Operator<'claim>> {
@@ -234,21 +215,8 @@ pub(crate) struct Claimed<'claim, At = Operator<'claim>> {
     pub(crate) claim: &'claim Claim,
 }
 
-impl<At> Clone for Claimed<'_, At> {
-    fn clone(&self) -> Self { *self }
-}
-
-impl<At> Copy for Claimed<'_, At> {}
-
-impl<At> Deref for Claimed<'_, At> {
-    type Target = At;
-
-    fn deref(&self) -> &At { self.at }
-}
-
 impl<'claim, At> Claimed<'claim, At> {
     pub(crate) const fn new(at: &'claim At, claim: &'claim Claim) -> Self { Self { at, claim } }
-
     pub(crate) fn state(&self) -> Arc<Snapshot> { self.claim.state() }
 
     pub(crate) async fn while_held<T>(&self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -272,25 +240,35 @@ impl<'claim> Claimed<'claim> {
     }
 }
 
+impl<At> Clone for Claimed<'_, At> {
+    fn clone(&self) -> Self { *self }
+}
+
+impl<At> Copy for Claimed<'_, At> {}
+
+impl<At> Deref for Claimed<'_, At> {
+    type Target = At;
+
+    fn deref(&self) -> &At { self.at }
+}
+
 pub(crate) struct Review<'claim, At = Operator<'claim>> {
     at: &'claim At,
     pending: state::Review<'claim>,
+}
+
+impl<'claim, At> Review<'claim, At> {
+    pub(crate) fn at<Other>(self, at: &'claim Other) -> Review<'claim, Other> { Review { at, pending: self.pending } }
+    pub(crate) fn state(&self) -> Arc<Snapshot> { self.pending.state() }
+    pub(crate) const fn claim(&self) -> &'claim Claim { self.pending.claim }
+
+    pub(crate) async fn accept(self) -> Result<Claimed<'claim, At>, StateFailure> { Ok(Claimed { at: self.at, claim: self.pending.accept().await? }) }
 }
 
 impl<At> Deref for Review<'_, At> {
     type Target = At;
 
     fn deref(&self) -> &At { self.at }
-}
-
-impl<'claim, At> Review<'claim, At> {
-    pub(crate) fn at<Other>(self, at: &'claim Other) -> Review<'claim, Other> { Review { at, pending: self.pending } }
-
-    pub(crate) fn state(&self) -> Arc<Snapshot> { self.pending.state() }
-
-    pub(crate) const fn claim(&self) -> &'claim Claim { self.pending.claim }
-
-    pub(crate) async fn accept(self) -> Result<Claimed<'claim, At>, StateFailure> { Ok(Claimed { at: self.at, claim: self.pending.accept().await? }) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

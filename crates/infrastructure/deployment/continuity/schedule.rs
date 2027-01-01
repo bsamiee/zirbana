@@ -44,10 +44,6 @@ use crate::state::work::continuity::Data;
 use crate::state::work::duties::{ArchiveFolder, ArchiveSchedule, Assignment, StoreRetention};
 use crate::state::{Snapshot, sealed};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const REVIEWED_EVERY: Period = Period::from_mins(60).unwrap();
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize, Serialize)]
@@ -84,6 +80,10 @@ impl Duty for Scheduled {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [DUTIES]
+
 impl Duty for StoreRetention<ArchiveAccess> {
     const NAME: &'static str = HostDuty::BackupPrune.into_str();
 
@@ -103,8 +103,6 @@ fn answered<Done: Display, Failures: IntoIterator<Item = DeploymentError>>(done:
     let unprinted = output(&done).err();
     DeploymentError::all(unprinted.into_iter().chain(failures(done)))
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [PLACEMENT]
 
@@ -141,20 +139,6 @@ pub(crate) fn isolation(named: &Environment, placement: &Placement) -> Result<()
 // --- [ASSIGNMENTS]
 
 impl<'run> Operator<'run> {
-    async fn archived_on<'placed, P: ServicePlacement + 'placed>(
-        &self,
-        folder: ArchiveFolder,
-        machine: &Id<{ Kind::Machine }>,
-        instances: impl IntoIterator<Item = &'placed Instance<P>, IntoIter: Clone>,
-        placement: &Placement,
-        state: &Snapshot,
-    ) -> Result<Vec<ArchiveSource>, DeploymentError> {
-        let is_written = |instance: &&Instance<P>| {
-            folder == ArchiveFolder::Continuous || placement.resources.instances.iter().any(|placed| placed.name() == instance.name() && state.is_written_on(placed, machine))
-        };
-        self.sources(folder, instances.into_iter().filter(is_written), volumes(placement, machine), state, None).await.whole()
-    }
-
     pub(crate) async fn archive_assignments(&self, placement: &Placement, state: &Snapshot, key: &SecretString) -> Result<Vec<(&'run Id<{ Kind::Machine }>, Assignment)>, DeploymentError> {
         let (named, instances) = (self.environment, &placement.resources.instances);
         let writing = named.backup.as_ref().map(async |policy| {
@@ -178,6 +162,20 @@ impl<'run> Operator<'run> {
         let retention = OptionFuture::from(on.map(|_| self.recorded_retention(instances, state, key))).await.transpose()?.flatten();
         Ok(writing.into_iter().chain(on.zip(retention.map(Assignment::Prune))).collect())
     }
+
+    async fn archived_on<'placed, P: ServicePlacement + 'placed>(
+        &self,
+        folder: ArchiveFolder,
+        machine: &Id<{ Kind::Machine }>,
+        instances: impl IntoIterator<Item = &'placed Instance<P>, IntoIter: Clone>,
+        placement: &Placement,
+        state: &Snapshot,
+    ) -> Result<Vec<ArchiveSource>, DeploymentError> {
+        let is_written = |instance: &&Instance<P>| {
+            folder == ArchiveFolder::Continuous || placement.resources.instances.iter().any(|placed| placed.name() == instance.name() && state.is_written_on(placed, machine))
+        };
+        self.sources(folder, instances.into_iter().filter(is_written), volumes(placement, machine), state, None).await.whole()
+    }
 }
 
 // --- [SERVICES]
@@ -196,6 +194,7 @@ impl Operator<'_> {
         machine: &Id<{ Kind::Machine }>,
         state: &Snapshot,
     ) -> impl Iterator<Item = (HostDuty, Result<Option<Service>, DeploymentError>)> + use<> {
+        const REVIEWED_EVERY: Period = Period::from_mins(60).unwrap();
         let member = |instance: &Name| state.services.member(instance, Some(machine.name()));
         let archiving = async |folder: ArchiveFolder| -> Result<Option<Service>, DeploymentError> {
             let Some((policy, schedule)) = self.environment.backup.as_ref().and_then(|policy| Some((policy, folder.schedule(policy)?))) else { return Ok(None) };

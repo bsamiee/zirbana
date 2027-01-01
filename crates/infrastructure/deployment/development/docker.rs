@@ -81,30 +81,6 @@ impl Remedy<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<'home> LocalEngine<'home> {
-    // --- [CHANGES]
-
-    async fn examine(&self, declared: Option<&Context<'_>>) -> Result<(Option<Docker>, Option<Remedy<'home>>), DeploymentError> {
-        let remedy = match (self.provider, self.host().answer(Duration::ZERO).await) {
-            (Provider::Guest, Ok(docker)) if declared.is_some() => return Ok((Some(docker), Some(Remedy::Guest(Guest::new(self)?)))),
-            (_, Ok(docker)) => return Ok((Some(docker), None)),
-            (Provider::System, Err(refused)) => {
-                let installation = Installation::observe(&Machine::LOCAL).await?;
-                let release = installation.release.clone().unwrap_or(RELEASE);
-                match installation.membership {
-                    Membership::NextLogin if is_forbidden(&refused) => return Err(Regroup.into()),
-                    _ if installation.changes(&release).is_empty() => return Err(refused.into()),
-                    Membership::Effective | Membership::NextLogin | Membership::Absent => Remedy::Installation(installation, release),
-                }
-            }
-            (_, Err(refused)) if is_forbidden(&refused) => return Err(refused.into()),
-            (Provider::Guest, Err(_)) => Remedy::Guest(Guest::new(self)?),
-            (Provider::Desktop, Err(_)) => Remedy::Program(self.provider, &["docker", "desktop", "start"]),
-            (Provider::Rootless, Err(_)) => Remedy::Program(self.provider, &["systemctl", "--user", "start", "docker.service"]),
-            (Provider::Other, Err(refused)) => Remedy::Unknown(refused),
-        };
-        Ok((None, Some(remedy)))
-    }
-
     pub(crate) async fn plan(&self, context: &Context<'_>) -> Result<(Option<(Docker, Daemon)>, Vec<Effect>), DeploymentError> {
         let (docker, remedy) = self.examine(Some(context)).await?;
         let engine = OptionFuture::from(docker.map(identified)).await.transpose()?;
@@ -134,6 +110,28 @@ impl<'home> LocalEngine<'home> {
         }
     }
 
+    async fn examine(&self, declared: Option<&Context<'_>>) -> Result<(Option<Docker>, Option<Remedy<'home>>), DeploymentError> {
+        let remedy = match (self.provider, self.host().answer(Duration::ZERO).await) {
+            (Provider::Guest, Ok(docker)) if declared.is_some() => return Ok((Some(docker), Some(Remedy::Guest(Guest::new(self)?)))),
+            (_, Ok(docker)) => return Ok((Some(docker), None)),
+            (Provider::System, Err(refused)) => {
+                let installation = Installation::observe(&Machine::LOCAL).await?;
+                let release = installation.release.clone().unwrap_or(RELEASE);
+                match installation.membership {
+                    Membership::NextLogin if is_forbidden(&refused) => return Err(Regroup.into()),
+                    _ if installation.changes(&release).is_empty() => return Err(refused.into()),
+                    Membership::Effective | Membership::NextLogin | Membership::Absent => Remedy::Installation(installation, release),
+                }
+            }
+            (_, Err(refused)) if is_forbidden(&refused) => return Err(refused.into()),
+            (Provider::Guest, Err(_)) => Remedy::Guest(Guest::new(self)?),
+            (Provider::Desktop, Err(_)) => Remedy::Program(self.provider, &["docker", "desktop", "start"]),
+            (Provider::Rootless, Err(_)) => Remedy::Program(self.provider, &["systemctl", "--user", "start", "docker.service"]),
+            (Provider::Other, Err(refused)) => Remedy::Unknown(refused),
+        };
+        Ok((None, Some(remedy)))
+    }
+
     async fn while_locked<T>(&self, changing: impl Future<Output = Result<T, DeploymentError>>) -> Result<T, DeploymentError> {
         let (lock, privilege) = match self.provider {
             Provider::System => (EngineHome::System.path(Location::InstallLock), Privilege::Root),
@@ -141,8 +139,6 @@ impl<'home> LocalEngine<'home> {
         };
         Box::pin(Machine::LOCAL.with_privilege(privilege).while_locked(&lock, changing)).await?
     }
-
-    // --- [REGISTRIES]
 
     async fn missing_registries(&self, context: &Context<'_>) -> Result<Option<Remedy<'home>>, DeploymentError> {
         let registry = context.registry()?;

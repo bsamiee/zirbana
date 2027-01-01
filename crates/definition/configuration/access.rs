@@ -19,9 +19,7 @@ use crate::reader::{Inputs, Language, Reader};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const SIGNATURE: &str = "written by `zirbana generate`";
-
 pub(crate) const LIBRARY: &str = "Written by `cargo xtask generate` from `crates/definition/project/resource/connection.rs`. Change that file in place of this one.";
-
 pub(crate) const WHOLE: &str = "Every resource and setting at once. An error names each variable that is missing or malformed.";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -92,19 +90,7 @@ pub(crate) struct Lease {
     pub(crate) request: String,
 }
 
-pub(crate) struct Fixtures<'app> {
-    pub(crate) local: String,
-    pub(crate) processes: Vec<(&'app Name, Option<Interface>)>,
-}
-
 // --- [APPS]
-
-pub(crate) struct Client<'app> {
-    pub(crate) key: &'app Key,
-    pub(crate) process: &'app ProcessReference,
-    pub(crate) calls: &'app Calls,
-    pub(crate) stubs: &'app [(PathBuf, String)],
-}
 
 pub(crate) struct Access<'app> {
     pub(crate) app: &'app Name,
@@ -170,20 +156,31 @@ impl<'app> Access<'app> {
     }
 
     pub(crate) fn heading(&self, content: &str) -> String { format!("{content} of app `{}`, {SIGNATURE}. Change the app's definition in place of this file.", self.app) }
-
     pub(crate) fn description(&self) -> String { format!("Resources and settings of app `{}`.", self.app) }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn local_services(document: &Document) -> String {
-    let services = [("selfHosted", json!(document.local.environment.self_hosted)), ("postgres", json!(document.local.environment.postgres))];
-    let declared = services.into_iter().filter(|(_, services)| services != &json!([]) && services != &json!({})).map(|(name, services)| (name.to_owned(), services));
-    Value::Object(declared.collect::<Map<_, _>>()).to_string()
+pub(crate) struct Fixtures<'app> {
+    pub(crate) local: String,
+    pub(crate) processes: Vec<(&'app Name, Option<Interface>)>,
 }
+
+pub(crate) struct Client<'app> {
+    pub(crate) key: &'app Key,
+    pub(crate) process: &'app ProcessReference,
+    pub(crate) calls: &'app Calls,
+    pub(crate) stubs: &'app [(PathBuf, String)],
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn unions() -> impl Iterator<Item = (Capability, Vec<Interface>)> {
     Capability::VARIANTS.iter().map(|&capability| (capability, Interface::VARIANTS.iter().copied().filter(|interface| interface.capabilities().contains(&capability)).collect()))
 }
 
 pub(crate) fn request_words() -> impl Iterator<Item = (String, Interface)> { Interface::VARIANTS.iter().filter_map(|interface| Some((interface.request_word()?, interface.leased()))) }
+
+fn local_services(document: &Document) -> String {
+    let services = [("selfHosted", json!(document.local.environment.self_hosted)), ("postgres", json!(document.local.environment.postgres))];
+    let declared = services.into_iter().filter(|(_, services)| services != &json!([]) && services != &json!({})).map(|(name, services)| (name.to_owned(), services));
+    Value::Object(declared.collect::<Map<_, _>>()).to_string()
+}

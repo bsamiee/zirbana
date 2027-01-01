@@ -40,7 +40,6 @@ impl Mac {
     }
 
     fn file(&self, location: Location<'_>) -> PathBuf { EngineHome::User(self.home.path()).path(location) }
-
     fn agents(&self) -> PathBuf { self.path("Library/LaunchAgents") }
 
     async fn apply(&self, local: Local) -> Outcome {

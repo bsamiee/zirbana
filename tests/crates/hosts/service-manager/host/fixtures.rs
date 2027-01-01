@@ -19,12 +19,9 @@ use crate::fixtures::{HOURLY, PREFIX, first, folders};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const DEADLINE: Duration = Duration::from_secs(60);
-
 pub(super) const NOTHING: [[&str; 0]; 2] = [[]; 2];
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-// --- [HOST]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 pub(super) struct Host {
     pub(super) container: Container,
@@ -37,17 +34,12 @@ impl Host {
         Ok(Self { container, services: manager(client.into()).await? })
     }
 
-    pub(super) async fn login(&self) -> Result<ServiceManager, Box<dyn Error>> { Ok(manager(self.container.connect().await?.into()).await?) }
-
-    pub(super) fn sh(&self, script: &str) -> io::Result<String> { self.container.exec(&["sh", "-ec", script]) }
-
-    pub(super) async fn until(&self, condition: &str) -> Result<(), Box<dyn Error>> { settles(&true, async || Ok(self.sh(condition).is_ok())).await }
-
-    // --- [CHANGES]
-
     pub(super) const fn group(&self) -> ServiceGroup<'_> { self.services.group(PREFIX) }
-
+    pub(super) async fn login(&self) -> Result<ServiceManager, Box<dyn Error>> { Ok(manager(self.container.connect().await?.into()).await?) }
+    pub(super) fn sh(&self, script: &str) -> io::Result<String> { self.container.exec(&["sh", "-ec", script]) }
+    pub(super) async fn until(&self, condition: &str) -> Result<(), Box<dyn Error>> { settles(&true, async || Ok(self.sh(condition).is_ok())).await }
     pub(super) async fn apply(&self, declared: &[Service]) -> Result<(), ServiceError> { self.group().reconcile(declared).await.map_err(first) }
+    pub(super) async fn process(&self, id: &ServiceId) -> Result<ProcessState, ServiceError> { Ok(self.services.status(id).await?.unwrap_or_default().process) }
 
     pub(super) async fn cut(&self, group: ServiceGroup<'_>, declared: &[Service], moment: &str) -> Result<(), Box<dyn Error>> {
         tokio::select! {
@@ -55,10 +47,6 @@ impl Host {
             reached = self.until(moment) => reached,
         }
     }
-
-    // --- [PROCESSES]
-
-    pub(super) async fn process(&self, id: &ServiceId) -> Result<ProcessState, ServiceError> { Ok(self.services.status(id).await?.unwrap_or_default().process) }
 
     pub(super) async fn running(&self) -> Result<BTreeMap<ServiceId, (Option<NonZero<u32>>, String)>, Box<dyn Error>> {
         let commands = self.container.exec(&["ps", "-eo", "pid=,args="])?;
@@ -83,40 +71,6 @@ impl Host {
     }
 }
 
-pub(super) async fn manager(machine: Machine) -> Result<ServiceManager, MachineError> {
-    let home = machine.home().await?;
-    Ok(ServiceManager::new(machine, home.clone(), folders(home), folders("/var/lib".into())))
-}
-
-pub(super) fn goes_on(name: &str) -> (ServiceId, Option<String>) { (system(name), None) }
-
-pub(super) fn runs(name: &str, version: &str) -> (ServiceId, Option<String>) { (system(name), Some(version.to_owned())) }
-
-// --- [SERVICES]
-
-pub(super) fn system(name: &str) -> ServiceId { ServiceId::new(format!("{PREFIX}{name}"), Scope::System) }
-
-pub(super) fn sleeper(name: &str, scope: Scope, seconds: &str) -> Service {
-    Service {
-        id: ServiceId::new(format!("{PREFIX}{name}"), scope),
-        program: "/usr/bin/sleep".to_owned(),
-        arguments: vec![seconds.to_owned()],
-        working_directory: Some(PathBuf::from("/tmp")),
-        trigger: Trigger::Continuous { restart: Restart::Always, .. },
-        stop: Stop { signal: None, within: Duration::from_secs(5) },
-        ..
-    }
-}
-
-pub(super) fn scripted(name: &str, script: &str) -> Service { Service { program: "/bin/sh".to_owned(), arguments: vec!["-c".to_owned(), script.to_owned()], ..sleeper(name, Scope::System, "") } }
-
-pub(super) fn exporting(script: &str) -> Service { Service { trigger: Trigger::Schedule { schedule: HOURLY, .. }, ..scripted("export", script) } }
-
-pub(super) fn checked(script: &str, within: Duration) -> Trigger {
-    let check = Check::Command(nev!["sh".to_owned(), "-c".to_owned(), script.to_owned()]);
-    Trigger::Continuous { restart: Restart::Always, readiness: Some(Readiness::Check { check, within, .. }), .. }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn settles<T: Debug + PartialEq>(want: &T, observe: impl AsyncFn() -> Result<T, Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
@@ -134,3 +88,33 @@ pub(super) async fn pending(group: ServiceGroup<'_>, declared: &[Service]) -> Re
     let plan = group.plan(declared).await.map_err(first)?;
     Ok([plan.changes().map(|change| change.service.name.clone()).collect(), plan.interrupted().map(|id| id.name.clone()).collect()])
 }
+
+pub(super) async fn manager(machine: Machine) -> Result<ServiceManager, MachineError> {
+    let home = machine.home().await?;
+    Ok(ServiceManager::new(machine, home.clone(), folders(home), folders("/var/lib".into())))
+}
+
+pub(super) fn system(name: &str) -> ServiceId { ServiceId::new(format!("{PREFIX}{name}"), Scope::System) }
+
+pub(super) fn sleeper(name: &str, scope: Scope, seconds: &str) -> Service {
+    Service {
+        id: ServiceId::new(format!("{PREFIX}{name}"), scope),
+        program: "/usr/bin/sleep".to_owned(),
+        arguments: vec![seconds.to_owned()],
+        working_directory: Some(PathBuf::from("/tmp")),
+        trigger: Trigger::Continuous { restart: Restart::Always, .. },
+        stop: Stop { signal: None, within: Duration::from_secs(5) },
+        ..
+    }
+}
+
+pub(super) fn scripted(name: &str, script: &str) -> Service { Service { program: "/bin/sh".to_owned(), arguments: vec!["-c".to_owned(), script.to_owned()], ..sleeper(name, Scope::System, "") } }
+pub(super) fn exporting(script: &str) -> Service { Service { trigger: Trigger::Schedule { schedule: HOURLY, .. }, ..scripted("export", script) } }
+
+pub(super) fn checked(script: &str, within: Duration) -> Trigger {
+    let check = Check::Command(nev!["sh".to_owned(), "-c".to_owned(), script.to_owned()]);
+    Trigger::Continuous { restart: Restart::Always, readiness: Some(Readiness::Check { check, within, .. }), .. }
+}
+
+pub(super) fn goes_on(name: &str) -> (ServiceId, Option<String>) { (system(name), None) }
+pub(super) fn runs(name: &str, version: &str) -> (ServiceId, Option<String>) { (system(name), Some(version.to_owned())) }

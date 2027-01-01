@@ -51,40 +51,10 @@ pub struct Delivery {
     pub outcome: Option<String> = None,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
-#[display(rename_all = "lowercase")]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub enum DeliveryState {
-    #[display("sending until")]
-    Sending,
-    #[display("throttled until")]
-    Throttled,
-    Pending,
-    #[display("refused, offered again")]
-    Refused,
-    Accepted,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub enum Withheld {
-    #[display("acknowledged")]
-    Acknowledged,
-    #[display("ended in a silence")]
-    Silenced,
-    #[display("repeats {_0}")]
-    Repeats(Uuid),
-    #[display("ended after its refusal")]
-    Refused,
-}
-
 impl Delivery {
     pub const fn is_owed(&self) -> bool { self.withheld.is_none() && !matches!(self.state, DeliveryState::Accepted) }
 
     pub(super) const fn is_told(&self) -> bool { self.in_doubt || self.withheld.is_none() }
-
     pub(super) const fn is_heard(&self) -> bool { self.in_doubt || matches!(self.state, DeliveryState::Accepted) }
 
     const fn doubt(&self) -> &'static str { if self.in_doubt { " · it may have arrived" } else { "" } }
@@ -124,7 +94,34 @@ impl fmt::Display for Delivery {
     }
 }
 
-// --- [REPORTS]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+#[display(rename_all = "lowercase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum DeliveryState {
+    #[display("sending until")]
+    Sending,
+    #[display("throttled until")]
+    Throttled,
+    Pending,
+    #[display("refused, offered again")]
+    Refused,
+    Accepted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum Withheld {
+    #[display("acknowledged")]
+    Acknowledged,
+    #[display("ended in a silence")]
+    Silenced,
+    #[display("repeats {_0}")]
+    Repeats(Uuid),
+    #[display("ended after its refusal")]
+    Refused,
+}
 
 #[derive(Debug, Default)]
 pub struct DeliveryReport {
@@ -162,8 +159,6 @@ impl DeliveryFailure {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl MonitoringStore {
-    // --- [SENDING]
-
     pub async fn deliver_to(&self, definition: &str, receivers: &[Receiver], now: Timestamp) -> Result<DeliveryReport, StoreError> {
         let reports = join_all(receivers.iter().map(|receiver| self.deliver(definition, receiver, now))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         Ok(reports.into_iter().fold(DeliveryReport::default(), |DeliveryReport { accepted, resent, failures }, next| DeliveryReport {
@@ -239,8 +234,6 @@ impl MonitoringStore {
         Ok(settled)
     }
 
-    // --- [ACCEPTANCE]
-
     pub async fn accepted(&self, alerts: &[AlertIdentity]) -> Result<BTreeSet<AlertIdentity>, StoreError> {
         let accepted = sqlx::query_scalar(
             "
@@ -266,6 +259,15 @@ impl MonitoringStore {
         let asked = receivers.iter().map(|receiver| (receiver.id, latest(receiver))).collect::<BTreeMap<_, _>>();
         Ok(contents(unaccepted.bind(Json(asked)).fetch_all(&self.database.reader().await?).await?))
     }
+}
+
+pub(super) async fn hold_back(connection: &mut SqliteConnection, alerts: &[Occurrence]) -> Result<(), StoreError> {
+    let deliveries = alerts.iter().flat_map(|alert| &alert.recipients).flat_map(|(receiver, recipient)| recipient.deliveries().map(move |delivery| (receiver, delivery)));
+    let throttled = deliveries.filter(|(_, delivery)| delivery.state == DeliveryState::Throttled).map(|(receiver, delivery)| (receiver, UnixNanos::from(delivery.at))).into_grouping_map().max();
+    let throttle =
+        sqlx::query("INSERT INTO monitoring_throttle (receiver, until) SELECT key, value FROM json_each(?) WHERE TRUE ON CONFLICT (receiver) DO UPDATE SET until = max(until, excluded.until)");
+    throttle.bind(Json(throttled)).execute(connection).await?;
+    Ok(())
 }
 
 async fn due(connection: impl SqliteExecutor<'_>, definition: &str, receiver: &Receiver, now: Timestamp) -> Result<Option<Notification>, StoreError> {
@@ -300,13 +302,4 @@ async fn advance(
     let advanced = advanced.await?;
     hold_back(connection, &advanced).await?;
     Ok(advanced.iter().flat_map(Occurrence::deliveries).find(|current| current.id == delivery).cloned())
-}
-
-pub(super) async fn hold_back(connection: &mut SqliteConnection, alerts: &[Occurrence]) -> Result<(), StoreError> {
-    let deliveries = alerts.iter().flat_map(|alert| &alert.recipients).flat_map(|(receiver, recipient)| recipient.deliveries().map(move |delivery| (receiver, delivery)));
-    let throttled = deliveries.filter(|(_, delivery)| delivery.state == DeliveryState::Throttled).map(|(receiver, delivery)| (receiver, UnixNanos::from(delivery.at))).into_grouping_map().max();
-    let throttle =
-        sqlx::query("INSERT INTO monitoring_throttle (receiver, until) SELECT key, value FROM json_each(?) WHERE TRUE ON CONFLICT (receiver) DO UPDATE SET until = max(until, excluded.until)");
-    throttle.bind(Json(throttled)).execute(connection).await?;
-    Ok(())
 }

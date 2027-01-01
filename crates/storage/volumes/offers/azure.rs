@@ -22,8 +22,6 @@ use crate::throughput::Throughput;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ACTIONS]
-
 #[derive(Deserialize)]
 struct Offered {
     limits: BTreeMap<String, u64>,
@@ -40,8 +38,6 @@ struct Usage {
 struct LiveShares {
     file_share_count: u64,
 }
-
-// --- [METERS]
 
 struct Meters {
     products: Arc<[Product]>,
@@ -98,6 +94,12 @@ impl Offers for Subscription {
     }
 }
 
+async fn ask<T: DeserializeOwned>(subscription: &Subscription, action: &str, share: &FileShare) -> Result<T, ProviderError> {
+    let region = subscription.region()?;
+    let url = subscription.provider_url(FILE_SHARES, ["locations", region, action])?;
+    Ok(subscription.client.query(url.as_str(), &json!({ "properties": share })).await?.decode::<Resource<T>>()?.properties)
+}
+
 // --- [PRICES]
 
 async fn share(subscription: &Subscription, SharedFilesystem { redundancy, capacity, iops, throughput, .. }: SharedFilesystem, at: Timestamp) -> Result<Partial<Price>, ProviderError> {
@@ -149,10 +151,4 @@ async fn limits(subscription: &Subscription, observed: Timestamp) -> Result<Serv
     };
     let limits = subscription.client.cache.get(&format!("{}/{region}", subscription.id), read).await?;
     Ok(ServiceLimits { scope: QuotaScope { provider: PROVIDER, account: subscription.id.clone(), region: Some(region.to_owned()) }, limits, observed })
-}
-
-async fn ask<T: DeserializeOwned>(subscription: &Subscription, action: &str, share: &FileShare) -> Result<T, ProviderError> {
-    let region = subscription.region()?;
-    let url = subscription.provider_url(FILE_SHARES, ["locations", region, action])?;
-    Ok(subscription.client.query(url.as_str(), &json!({ "properties": share })).await?.decode::<Resource<T>>()?.properties)
 }

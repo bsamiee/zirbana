@@ -40,20 +40,20 @@ use crate::support::{BUSYBOX, Invocation, Variant, WITHIN, unique};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl<const MACHINES: usize> Deployment<MACHINES> {
-    fn destroy(&self, data: impl IntoIterator<Item: Display>) -> Command {
-        let mut command = self.engine(&["destroy", "production"]);
-        command.args(data.into_iter().map(|address| format!("--delete={address}")));
-        command
-    }
-}
-
 async fn stored(machine: &Machine) -> Outcome<BTreeMap<String, String>> {
     let stored = machine.docker.summaries().await?.into_iter().filter_map(|held| {
         let owner = Address::from(&Component::read(held.labels.as_ref())?);
         Some((owner.to_string(), held.mounts?.into_iter().find_map(|mount| mount.name)?))
     });
     Ok(stored.collect())
+}
+
+impl<const MACHINES: usize> Deployment<MACHINES> {
+    fn destroy(&self, data: impl IntoIterator<Item: Display>) -> Command {
+        let mut command = self.engine(&["destroy", "production"]);
+        command.args(data.into_iter().map(|address| format!("--delete={address}")));
+        command
+    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

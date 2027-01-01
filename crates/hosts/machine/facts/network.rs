@@ -27,6 +27,26 @@ pub struct Interface {
     pub link: Option<Link>,
 }
 
+impl Interface {
+    pub async fn observe(machine: &Machine) -> Result<Vec<Self>, MachineError> {
+        #[derive(Deserialize)]
+        struct Device {
+            flags: Vec<String>,
+            #[serde(flatten)]
+            interface: Interface,
+        }
+        let devices = machine.json::<Vec<Device>>("Linux network interfaces", ["ip", "-json", "-details", "address", "show"]).await?;
+        Ok(devices.into_iter().filter(|device| device.flags.iter().any(|flag| flag == "UP")).map(|device| device.interface).collect())
+    }
+
+    pub fn routable_addresses(&self) -> impl Iterator<Item = IpAddr> {
+        let addresses = self.addresses.iter().filter(|Address { scope, temporary, deprecated, duplicate_detection: DuplicateDetection { tentative, failed }, .. }| {
+            matches!(self.state, LinkState::Up | LinkState::Unknown) && matches!(scope, Some(Scope::Global | Scope::Site)) && !(*temporary || *deprecated || *tentative || *failed)
+        });
+        addresses.map(|address| address.ip).filter(|ip| !(ip.is_multicast() || matches!(ip, IpAddr::V4(ip) if ip.is_link_local())))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Link {
     #[serde(rename(deserialize = "info_kind"), skip_serializing_if = "Option::is_none")]
@@ -83,26 +103,6 @@ pub struct DuplicateDetection {
     pub tentative: bool,
     #[serde(default, rename(deserialize = "dadfailed", serialize = "dadFailed"), skip_serializing_if = "Not::not")]
     pub failed: bool,
-}
-
-impl Interface {
-    pub fn routable_addresses(&self) -> impl Iterator<Item = IpAddr> {
-        let addresses = self.addresses.iter().filter(|Address { scope, temporary, deprecated, duplicate_detection: DuplicateDetection { tentative, failed }, .. }| {
-            matches!(self.state, LinkState::Up | LinkState::Unknown) && matches!(scope, Some(Scope::Global | Scope::Site)) && !(*temporary || *deprecated || *tentative || *failed)
-        });
-        addresses.map(|address| address.ip).filter(|ip| !(ip.is_multicast() || matches!(ip, IpAddr::V4(ip) if ip.is_link_local())))
-    }
-
-    pub async fn observe(machine: &Machine) -> Result<Vec<Self>, MachineError> {
-        #[derive(Deserialize)]
-        struct Device {
-            flags: Vec<String>,
-            #[serde(flatten)]
-            interface: Interface,
-        }
-        let devices = machine.json::<Vec<Device>>("Linux network interfaces", ["ip", "-json", "-details", "address", "show"]).await?;
-        Ok(devices.into_iter().filter(|device| device.flags.iter().any(|flag| flag == "UP")).map(|device| device.interface).collect())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -37,38 +37,22 @@ use crate::support::{BUSYBOX, Invocation, WITHIN};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const SELL: &str = "app:shop/process:sell";
-
-const USUAL: u32 = 4;
-
-const PEAK: u32 = 10 * USUAL;
-
-const PER_COPY: u32 = 8;
-
-const PATIENCE: Duration = Duration::from_secs(1);
-
-const SERVED_PERCENT: u8 = 99;
-
 pub(super) const REGION: &str = "fra1";
-
 pub(super) const SIZE: &str = "s-8vcpu-16gb";
 
+const PER_COPY: u32 = 8;
+const PATIENCE: Duration = Duration::from_secs(1);
+const SERVED_PERCENT: u8 = 99;
 const PRICE: f64 = 0.142_86;
-
 const MONTHLY: f64 = 96.0;
-
 const MEMBERS: u16 = 3;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [REPORTS]
 
 #[derive(Debug, Deserialize)]
 struct Judged {
     measured: Availability,
 }
-
-// --- [VISITORS]
 
 #[derive(Debug)]
 struct Visit {
@@ -90,6 +74,12 @@ impl<'shop> Visitors<'shop> {
         Ok(Self { shop, supplier, client, visits: RefCell::default() })
     }
 
+    fn answering(&self) -> Option<usize> {
+        const RECENT: usize = 12;
+        let visits = self.visits.borrow();
+        visits.last_chunk::<RECENT>().map(|recent| recent.iter().filter_map(|visit| visit.answer.as_ref().ok()).unique().count())
+    }
+
     async fn visit(&self) {
         let asking = async { self.client.get(private_url(HOST, "/")).send().await?.error_for_status()?.text().await };
         let answer = asking.await;
@@ -107,12 +97,6 @@ impl<'shop> Visitors<'shop> {
         };
         visiting.collect::<()>().await;
         Ok((done?, self.visits.take()))
-    }
-
-    fn answering(&self) -> Option<usize> {
-        const RECENT: usize = 12;
-        let visits = self.visits.borrow();
-        visits.last_chunk::<RECENT>().map(|recent| recent.iter().filter_map(|visit| visit.answer.as_ref().ok()).unique().count())
     }
 
     async fn served_by(&self, copies: usize) -> Outcome {
@@ -206,6 +190,9 @@ async fn a_worker_wakes_for_a_job_while_the_docker_of_another_machine_hangs_and_
 
 #[test]
 fn a_tenfold_peak_gets_copies_and_the_one_machine_its_limit_on_cost_pays_for_and_both_leave_after_it_although_a_worker_there_never_starts() -> Outcome {
+    const SELL: &str = "app:shop/process:sell";
+    const USUAL: u32 = 4;
+    const PEAK: u32 = 10 * USUAL;
     const GROWTH: [u32; 3] = [USUAL, 12, 20];
     const FITTING: usize = 4;
     let systems = Runtime::new()?;

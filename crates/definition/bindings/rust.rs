@@ -13,12 +13,9 @@ use crate::types::{Body, Case, Declaration, Field, Mark, Others, Reading, Shape,
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const DERIVE: &str = "#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]\n";
-
 pub(crate) const JSON: &str = "serde_json::Value";
 
 const UNRECOGNIZED: &str = "Unrecognized";
-
 const UNTAGGED_VARIANT: &str = "    #[serde(untagged)]\n";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -35,6 +32,8 @@ struct Module<'types> {
 }
 
 impl<'types> Module<'types> {
+    const DERIVE: &str = "#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]\n";
+
     fn new(types: &'types Types, messages: BTreeSet<&'types str>) -> Self {
         let contents = types.declarations.iter().flat_map(|(name, declaration)| {
             let parts = declaration.body.annotations().into_iter().flat_map(contents);
@@ -57,6 +56,11 @@ impl<'types> Module<'types> {
         written.chain(&self.types.roots)
     }
 
+    fn contained(&self, owner: &str, annotation: &Type) -> String {
+        let is_holder = |name: &str| name <= owner && has_path_connecting(&self.contents, name, owner, None);
+        annotation.render(&|shape| spelled(shape, is_holder)).boxed
+    }
+
     // --- [DECLARATIONS]
 
     fn declaration(&self, name: &str, Declaration { description, body, .. }: &'types Declaration) -> Option<String> {
@@ -67,7 +71,7 @@ impl<'types> Module<'types> {
             Body::Words { words, is_open } => enumeration(name, words, *is_open),
             Body::Union(union) => self.union(name, union),
             Body::Alias(target) if !self.messages.contains(name) => format!("pub type {name} = {};\n", self.contained(name, target)),
-            Body::Alias(target) | Body::Recursive(target) => format!("{DERIVE}#[serde(transparent)]\npub struct {name}(pub {});\n", self.contained(name, target)),
+            Body::Alias(target) | Body::Recursive(target) => format!("{}#[serde(transparent)]\npub struct {name}(pub {});\n", Self::DERIVE, self.contained(name, target)),
         };
         Some(format!("{}{declared}", documentation("", description.as_deref())))
     }
@@ -101,9 +105,9 @@ impl<'types> Module<'types> {
         let untagged = if matches!(reading, Reading::Tag(_) | Reading::Key) { UNTAGGED_VARIANT } else { "" };
         let other = is_open.then(|| format!("{untagged}    {UNRECOGNIZED}({JSON}),\n"));
         let (head, reader) = match reading {
-            Reading::Tag(key) => (format!("{DERIVE}#[serde(tag = {key:?})]\n"), String::new()),
-            Reading::Key => return format!("{DERIVE}pub enum {name} {{\n{}}}\n", self.external(name, cases).into_iter().chain(other).format("")),
-            Reading::Type | Reading::Trial => (format!("{DERIVE}#[serde(untagged)]\n"), String::new()),
+            Reading::Tag(key) => (format!("{}#[serde(tag = {key:?})]\n", Self::DERIVE), String::new()),
+            Reading::Key => return format!("{}pub enum {name} {{\n{}}}\n", Self::DERIVE, self.external(name, cases).into_iter().chain(other).format("")),
+            Reading::Type | Reading::Trial => (format!("{}#[serde(untagged)]\n", Self::DERIVE), String::new()),
             Reading::Mark => ("#[derive(Debug, Clone, PartialEq, serde::Serialize)]\n#[serde(untagged)]\n".to_owned(), format!("\n{}", reader(name, iter::zip(cases, &names), *is_open))),
         };
         format!("{head}pub enum {name} {{\n{}}}\n{reader}", variants.chain(other).format(""))
@@ -127,16 +131,11 @@ impl<'types> Module<'types> {
         });
         variants.collect()
     }
-
-    // --- [CONTENTS]
-
-    fn contained(&self, owner: &str, annotation: &Type) -> String {
-        let is_holder = |name: &str| name <= owner && has_path_connecting(&self.contents, name, owner, None);
-        annotation.render(&|shape| spelled(shape, is_holder)).boxed
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [DECLARATIONS]
 
 pub fn declarations<'types>(types: &'types Types, messages: impl IntoIterator<Item = &'types str>) -> String {
     let module = Module::new(types, messages.into_iter().collect());
@@ -144,7 +143,7 @@ pub fn declarations<'types>(types: &'types Types, messages: impl IntoIterator<It
     declarations.chain(constants(module.annotations())).join("\n")
 }
 
-// --- [DECLARATIONS]
+pub fn documentation(indentation: &str, text: Option<&str>) -> String { text.unwrap_or_default().lines().map(|line| [format!("{indentation}/// {line}").trim_end(), "\n"].concat()).collect() }
 
 fn constants<'types>(types: impl Iterator<Item = &'types Type>) -> impl Iterator<Item = String> {
     let words = types.flat_map(Type::parts).filter_map(|part| if let Shape::Word { name, word } = &part.0 { Some((name, word)) } else { None });
@@ -204,11 +203,19 @@ fn literal(value: &Value) -> String {
     }
 }
 
-pub fn documentation(indentation: &str, text: Option<&str>) -> String { text.unwrap_or_default().lines().map(|line| [format!("{indentation}/// {line}").trim_end(), "\n"].concat()).collect() }
-
 // --- [ANNOTATIONS]
 
 pub fn annotation(annotation: &Type) -> String { annotation.render(&|shape| spelled(shape, |_| false)).plain }
+
+pub(crate) fn scalar_name(scalar: Scalar) -> &'static str {
+    match scalar {
+        Scalar::String => "String",
+        Scalar::Number => "f64",
+        Scalar::Integer(integer) => integer_name(integer),
+        Scalar::Boolean => "bool",
+        Scalar::Null => "()",
+    }
+}
 
 fn spelled(shape: Shape<Spelled>, is_holder: impl Fn(&str) -> bool) -> Spelled {
     let alike = |plain: String| Spelled { boxed: plain.clone(), plain };
@@ -237,16 +244,6 @@ fn contents(annotation: &Type) -> Vec<&str> {
         Shape::Nullable(value) => contents(value),
         Shape::Tuple { items, .. } => items.iter().flat_map(|item| contents(item)).collect(),
         _ => Vec::new(),
-    }
-}
-
-pub(crate) fn scalar_name(scalar: Scalar) -> &'static str {
-    match scalar {
-        Scalar::String => "String",
-        Scalar::Number => "f64",
-        Scalar::Integer(integer) => integer_name(integer),
-        Scalar::Boolean => "bool",
-        Scalar::Null => "()",
     }
 }
 

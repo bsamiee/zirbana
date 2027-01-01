@@ -37,7 +37,11 @@ use crate::plan::certified;
 use crate::provisioning::{Studio, studio, volume_path};
 use crate::{closed, server};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn settlements<'outcomes>(outcomes: &'outcomes [report::Outcome], of: &Address) -> Vec<&'outcomes Settlement> {
+    outcomes.iter().filter(|outcome| outcome.target == Target::from(of.clone())).map(|outcome| &outcome.settlement).collect()
+}
 
 impl Studio<'_> {
     async fn release(&self, declared: &Environment) -> Outcome {
@@ -89,18 +93,13 @@ impl Studio<'_> {
     }
 
     fn stands(&self, path: &str) -> bool { self.incus.change(|objects| objects.get(path).is_some()) }
-
     fn volumes(&self) -> usize { self.incus.change(|objects| objects.rows("storage-pools/default/volumes/custom").count()) }
 }
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 fn owned(addresses: &[&str]) -> BTreeSet<String> { addresses.iter().map(ToString::to_string).collect() }
-
-pub(crate) fn settlements<'outcomes>(outcomes: &'outcomes [report::Outcome], of: &Address) -> Vec<&'outcomes Settlement> {
-    outcomes.iter().filter(|outcome| outcome.target == Target::from(of.clone())).map(|outcome| &outcome.settlement).collect()
-}
-
 fn tools(production: Environment) -> Backend { backend("tools").environments(production) }
-
 fn retiring(server: &Machine, capacity: incus::Machine, id: &str) -> Environment { environment("production").retire_machines(retire_machine(server, capacity, id).storage(StorageDisposition::Delete)) }
 
 fn ordered() -> Outcome<Request<Infrastructure>> {

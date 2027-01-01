@@ -60,8 +60,6 @@ pub(crate) mod private_routes;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [PROBES]
-
 pub(crate) enum Probe<'run> {
     Container(&'run ProjectClient),
     Host(&'run zirbana_machine::Machine),
@@ -83,16 +81,6 @@ impl Probe<'_> {
     }
 }
 
-impl Classified for Unanswered {
-    fn class(&self) -> FailureClass { FailureClass::Unavailable }
-}
-
-impl Classified for Unreachable {
-    fn class(&self) -> FailureClass { FailureClass::Unavailable }
-}
-
-// --- [CONNECTIVITY]
-
 pub(crate) struct Connectivity<'run> {
     operator: &'run Operator<'run>,
     own: EnvironmentAddress,
@@ -101,28 +89,16 @@ pub(crate) struct Connectivity<'run> {
     pub hosts: Topology<Address>,
 }
 
-impl<'run> Deref for Connectivity<'run> {
-    type Target = Operator<'run>;
-
-    fn deref(&self) -> &Operator<'run> { self.operator }
-}
-
-impl Operator<'_> {
-    pub(crate) fn connectivity<'run>(&'run self, placement: &'run Placement, state: &'run Snapshot, reports: Reports<'run>) -> Connectivity<'run> {
-        let hosts = self.reported_hosts(reports, Some(state));
-        Connectivity { operator: self, own: self.own_address(), placement, state, hosts: Topology::new(hosts.into_values()) }
-    }
-}
-
 impl<'run> Connectivity<'run> {
     pub(crate) fn with_state<'other>(&self, state: &'other Snapshot) -> Connectivity<'other>
     where 'run: 'other {
         Connectivity { operator: self.operator, own: self.own.clone(), placement: self.placement, state, hosts: self.hosts.clone() }
     }
 
-    // --- [HOSTS]
+    const fn services(&self) -> &'run Record { &self.state.services }
+    fn proxy(&self, on: &Id<{ Kind::Machine }>) -> Option<&'run Instance<Hosting>> { self.placement.servers_on(on.name()).find(|instance| instance.category == ServiceKind::ReverseProxy) }
 
-    fn interfaces(&self, machine: &Id<{ Kind::Machine }>) -> &[Interface<Address>] { self.hosts.host(&machine.into()).map_or_default(|host| host.interfaces.as_slice()) }
+    // --- [HOSTS]
 
     pub(crate) fn addresses(&self, machine: &Id<{ Kind::Machine }>) -> BTreeSet<IpAddr> {
         let is_shared = self.hosts.hosts().nth(1).is_some() || self.state.leases().next().is_some();
@@ -141,11 +117,9 @@ impl<'run> Connectivity<'run> {
         networks.flat_map(|network| network.prefixes.iter().chain(network.peers.values().flat_map(|peer| &peer.prefixes))).copied()
     }
 
+    fn interfaces(&self, machine: &Id<{ Kind::Machine }>) -> &[Interface<Address>] { self.hosts.host(&machine.into()).map_or_default(|host| host.interfaces.as_slice()) }
+
     // --- [CERTIFICATES]
-
-    const fn services(&self) -> &'run Record { &self.state.services }
-
-    fn proxy(&self, on: &Id<{ Kind::Machine }>) -> Option<&'run Instance<Hosting>> { self.placement.servers_on(on.name()).find(|instance| instance.category == ServiceKind::ReverseProxy) }
 
     pub(crate) fn tls_server<'instance>(&self, instance: &'instance Instance<Hosting>, on: &Id<{ Kind::Machine }>) -> &'instance Instance<Hosting>
     where 'run: 'instance {
@@ -159,12 +133,6 @@ impl<'run> Connectivity<'run> {
 
     pub(crate) fn certificate(&self, instance: &Instance<Hosting>, on: &Id<{ Kind::Machine }>) -> Option<&'run Certificate> { self.state.certificate(&self.certified(instance, on)) }
 
-    fn trusts(&self, instance: &Instance<Hosting>, on: &Id<{ Kind::Machine }>) -> [Option<paths::Trust>; 2] {
-        let issued = self.certificate(instance, on).and_then(|_| self.state.authority());
-        let has_loaded = self.services().member(instance.name(), Some(on.name())).is_ok_and(|server| server.member.has_certificate);
-        [issued.clone().filter(|_| has_loaded), issued]
-    }
-
     pub(crate) fn server_tls(&self, server: &Address, on: &Id<{ Kind::Machine }>) -> Option<(&'run Certificate, BTreeSet<IpNet>)> {
         let instance = self.placement.instance(server)?;
         let (certificate, [_, issued]) = (self.certificate(instance, on)?, self.trusts(instance, on));
@@ -174,6 +142,12 @@ impl<'run> Connectivity<'run> {
         let own = self.dialed(instance, on, issued.as_ref(), |_| true).into_iter().chain(given).filter(is_plain).filter_map(|path| path.route.from);
         let lent = self.lent_paths(instance, on).into_iter().filter(is_plain).filter_map(|path| path.route.from);
         Some((certificate, own.chain(lent).flatten().collect()))
+    }
+
+    fn trusts(&self, instance: &Instance<Hosting>, on: &Id<{ Kind::Machine }>) -> [Option<paths::Trust>; 2] {
+        let issued = self.certificate(instance, on).and_then(|_| self.state.authority());
+        let has_loaded = self.services().member(instance.name(), Some(on.name())).is_ok_and(|server| server.member.has_certificate);
+        [issued.clone().filter(|_| has_loaded), issued]
     }
 
     // --- [SERVERS]
@@ -304,10 +278,6 @@ impl<'run> Connectivity<'run> {
 
     // --- [PATHS]
 
-    fn first_paths(&self, from: &ComputeTarget, server: &Server<Address, EnvironmentAddress>) -> Vec<Path<Address>> {
-        self.hosts.common_paths(&self.callers_on(from), server).ok().map(first).into_iter().flatten().collect()
-    }
-
     pub(crate) fn paths(&self, from: &NEVec<Caller<Address, EnvironmentAddress>>, instance: &Instance<Hosting>) -> Result<NEVec<Path<Address>>, DeploymentError> {
         Ok(self.hosts.common_paths(from, &self.answering(instance)?)?.into_nonempty_iter().map(first).collect())
     }
@@ -321,13 +291,6 @@ impl<'run> Connectivity<'run> {
         };
         let offered = paths.iter().flat_map(|path| iter::once(path.endpoints.clone()).chain(encrypted(path)));
         Ok(offered.filter_map(|endpoints| Endpoint::new(instance.category, &endpoints)?.try_as_database()).collect())
-    }
-
-    fn dialed(&self, instance: &Instance<Hosting>, on: &Id<{ Kind::Machine }>, trust: Option<&paths::Trust>, includes: impl Fn(&Address) -> bool) -> Vec<Path<Address>> {
-        let server = self.service(instance, on, trust);
-        let programs = self.clients(instance).into_iter().filter(|program| includes(program)).flat_map(|program| self.targets(&program));
-        let standbys = instance.hosting.machines().filter(|member| *member != on && includes(&instance.address())).cloned().map(ComputeTarget::from);
-        programs.chain(standbys).unique().flat_map(|from| self.first_paths(&from, &server)).collect()
     }
 
     pub(crate) fn is_exposed(&self, instance: &Instance<Hosting>) -> bool {
@@ -349,6 +312,17 @@ impl<'run> Connectivity<'run> {
             Ok(SocketAddr::new(addresses.first().copied().unwrap_or_else(|| socket.ip()), socket.port()))
         });
         sockets.collect()
+    }
+
+    fn first_paths(&self, from: &ComputeTarget, server: &Server<Address, EnvironmentAddress>) -> Vec<Path<Address>> {
+        self.hosts.common_paths(&self.callers_on(from), server).ok().map(first).into_iter().flatten().collect()
+    }
+
+    fn dialed(&self, instance: &Instance<Hosting>, on: &Id<{ Kind::Machine }>, trust: Option<&paths::Trust>, includes: impl Fn(&Address) -> bool) -> Vec<Path<Address>> {
+        let server = self.service(instance, on, trust);
+        let programs = self.clients(instance).into_iter().filter(|program| includes(program)).flat_map(|program| self.targets(&program));
+        let standbys = instance.hosting.machines().filter(|member| *member != on && includes(&instance.address())).cloned().map(ComputeTarget::from);
+        programs.chain(standbys).unique().flat_map(|from| self.first_paths(&from, &server)).collect()
     }
 
     // --- [OPENINGS]
@@ -416,8 +390,6 @@ impl<'run> Connectivity<'run> {
 
     // --- [CALLERS]
 
-    fn has_copies(&self, program: &Address) -> bool { self.state.replicas.contains_key(program) || self.placement.run(program).is_some_and(|run| !run.trigger.is_task()) }
-
     pub(crate) fn poolers(&self, instance: &Instance<Hosting>) -> BTreeSet<Id<{ Kind::Machine }>> {
         if instance.hosting.engine() != Some(ServiceEngine::Postgres) {
             return BTreeSet::new();
@@ -433,6 +405,19 @@ impl<'run> Connectivity<'run> {
         let servers = self.placement.resources.instances.iter().filter(|instance| instance.hosting.engine() == Some(ServiceEngine::Postgres));
         servers.filter(move |instance| self.placement.programs(instance).contains(program))
     }
+
+    pub(crate) fn caller(&self, host: Address, namespace: Namespace) -> Caller<Address, EnvironmentAddress> { Caller { host, namespace, project: self.own.clone() } }
+
+    pub(crate) fn callers_on(&self, target: &ComputeTarget) -> NEVec<Caller<Address, EnvironmentAddress>> {
+        let namespace = match target {
+            ComputeTarget::Machine(_) => Namespace::Container,
+            ComputeTarget::Cluster(id) => Namespace::Pod { range: self.cluster(id).and_then(Cluster::k3s).map_or_else(Ipv4Net::default, |k3s| k3s.pods).into() },
+        };
+        let hosts = self.machines(target).into_iter().map(|machine| self.caller(machine.into(), namespace));
+        NEVec::try_from_vec(hosts.collect()).unwrap_or_else(|| NEVec::new(self.caller(target.into(), namespace)))
+    }
+
+    fn has_copies(&self, program: &Address) -> bool { self.state.replicas.contains_key(program) || self.placement.run(program).is_some_and(|run| !run.trigger.is_task()) }
 
     fn clients(&self, instance: &Instance<Hosting>) -> BTreeSet<Address> {
         let relays = self.placement.relays_to(instance).into_iter().map(|on| Address::from(StepKind::Machine(on.name())).child(HostDuty::OutboxRelay.into()));
@@ -461,17 +446,6 @@ impl<'run> Connectivity<'run> {
         self.declared_targets(program).into_iter().chain(copies).collect()
     }
 
-    pub(crate) fn caller(&self, host: Address, namespace: Namespace) -> Caller<Address, EnvironmentAddress> { Caller { host, namespace, project: self.own.clone() } }
-
-    pub(crate) fn callers_on(&self, target: &ComputeTarget) -> NEVec<Caller<Address, EnvironmentAddress>> {
-        let namespace = match target {
-            ComputeTarget::Machine(_) => Namespace::Container,
-            ComputeTarget::Cluster(id) => Namespace::Pod { range: self.cluster(id).and_then(Cluster::k3s).map_or_else(Ipv4Net::default, |k3s| k3s.pods).into() },
-        };
-        let hosts = self.machines(target).into_iter().map(|machine| self.caller(machine.into(), namespace));
-        NEVec::try_from_vec(hosts.collect()).unwrap_or_else(|| NEVec::new(self.caller(target.into(), namespace)))
-    }
-
     fn machines<'target>(&self, target: &'target ComputeTarget) -> Vec<&'target Id<{ Kind::Machine }>>
     where 'run: 'target {
         match target {
@@ -494,15 +468,6 @@ impl<'run> Connectivity<'run> {
         located.collect()
     }
 
-    fn neighbors(&self, server: &Name, on: &Id<{ Kind::Machine }>) -> BTreeSet<EnvironmentAddress> {
-        let key = self.state.hosts.get(on);
-        self.state.leases_on(server).filter(|(_, lease)| lease.sources().any(|(_, host)| Some(&host.id) == key)).map(|(consumer, _)| consumer.clone()).collect()
-    }
-
-    fn lent_server(&self, instance: &Instance<Hosting>, on: &Id<{ Kind::Machine }>, trust: Option<&paths::Trust>) -> Option<Server<String, EnvironmentAddress>> {
-        Some(self.server_of(self.state.hosts.get(on)?.clone(), (instance, on), trust, self.neighbors(instance.name(), on), |alias| self.project.container_name(alias)))
-    }
-
     pub(crate) fn lending(&self, instance: &Instance<Hosting>, on: &Id<{ Kind::Machine }>, applied: &BTreeMap<SocketAddr, BTreeSet<Source>>) -> Option<Server<String, EnvironmentAddress>> {
         let admitted = |listener: Listener<EnvironmentAddress>| match listener.binding {
             Binding::Address { address, .. } => {
@@ -515,6 +480,22 @@ impl<'run> Connectivity<'run> {
         let [_, issued] = self.trusts(instance, on);
         let Server { host, listeners } = self.lent_server(instance, on, issued.as_ref())?;
         Some(Server { host, listeners: listeners.into_iter().map(admitted).collect() })
+    }
+
+    pub(crate) fn peers<P>(&self, instance: &Instance<P>, on: &Id<{ Kind::Machine }>) -> Vec<SharedNetwork> {
+        let answered = self.placement.servers_on(on.name()).filter(|served| self.tls_server(served, on).name() == instance.name());
+        let consumers = answered.flat_map(|served| self.neighbors(served.name(), on)).collect::<BTreeSet<_>>();
+        let projects = consumers.iter().map(|consumer| ownership::project(&consumer.backend, consumer.environment.name()));
+        projects.map(|peer| SharedNetwork { owner: self.project.name.clone(), peer: peer.name }).collect()
+    }
+
+    fn neighbors(&self, server: &Name, on: &Id<{ Kind::Machine }>) -> BTreeSet<EnvironmentAddress> {
+        let key = self.state.hosts.get(on);
+        self.state.leases_on(server).filter(|(_, lease)| lease.sources().any(|(_, host)| Some(&host.id) == key)).map(|(consumer, _)| consumer.clone()).collect()
+    }
+
+    fn lent_server(&self, instance: &Instance<Hosting>, on: &Id<{ Kind::Machine }>, trust: Option<&paths::Trust>) -> Option<Server<String, EnvironmentAddress>> {
+        Some(self.server_of(self.state.hosts.get(on)?.clone(), (instance, on), trust, self.neighbors(instance.name(), on), |alias| self.project.container_name(alias)))
     }
 
     fn lent_paths(&self, instance: &Instance<Hosting>, on: &Id<{ Kind::Machine }>) -> Vec<Path<String>> {
@@ -531,16 +512,30 @@ impl<'run> Connectivity<'run> {
         });
         paths.collect()
     }
+}
 
-    pub(crate) fn peers<P>(&self, instance: &Instance<P>, on: &Id<{ Kind::Machine }>) -> Vec<SharedNetwork> {
-        let answered = self.placement.servers_on(on.name()).filter(|served| self.tls_server(served, on).name() == instance.name());
-        let consumers = answered.flat_map(|served| self.neighbors(served.name(), on)).collect::<BTreeSet<_>>();
-        let projects = consumers.iter().map(|consumer| ownership::project(&consumer.backend, consumer.environment.name()));
-        projects.map(|peer| SharedNetwork { owner: self.project.name.clone(), peer: peer.name }).collect()
-    }
+impl<'run> Deref for Connectivity<'run> {
+    type Target = Operator<'run>;
+
+    fn deref(&self) -> &Operator<'run> { self.operator }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Operator<'_> {
+    pub(crate) fn connectivity<'run>(&'run self, placement: &'run Placement, state: &'run Snapshot, reports: Reports<'run>) -> Connectivity<'run> {
+        let hosts = self.reported_hosts(reports, Some(state));
+        Connectivity { operator: self, own: self.own_address(), placement, state, hosts: Topology::new(hosts.into_values()) }
+    }
+}
+
+impl Classified for Unanswered {
+    fn class(&self) -> FailureClass { FailureClass::Unavailable }
+}
+
+impl Classified for Unreachable {
+    fn class(&self) -> FailureClass { FailureClass::Unavailable }
+}
 
 fn bridged(port: NonZero<u16>) -> impl Iterator<Item = (SocketAddr, BTreeSet<Source>)> {
     const BRIDGES: &str = "br-*";
@@ -548,11 +543,7 @@ fn bridged(port: NonZero<u16>) -> impl Iterator<Item = (SocketAddr, BTreeSet<Sou
 }
 
 fn first<T>(items: NEVec<T>) -> T { items.into_nonempty_iter().next().0 }
-
 fn leaves<H>(path: &Path<H>) -> bool { path.route.reach() > Reach::Mesh }
-
 fn is_plain<H>(path: &Path<H>) -> bool { path.endpoints.values().any(|endpoint| endpoint.transport == Transport::Plain) }
-
 fn openings<H>(paths: &[Path<H>]) -> Vec<(SocketAddr, Source)> { paths.iter().flat_map(Path::openings).collect() }
-
 fn reasons(silent: BTreeMap<SocketAddr, impl Error>) -> BTreeMap<SocketAddr, String> { silent.into_iter().map(|(socket, error)| (socket, Report::new(error).to_string())).collect() }

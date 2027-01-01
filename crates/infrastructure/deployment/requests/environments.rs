@@ -25,6 +25,15 @@ pub struct BillingPeriod {
     pub until: Date,
 }
 
+#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display, derive_more::From)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum RotateReport {
+    Plan(Plan),
+    Rotated(Rotated),
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 choice! {
     Course {
         Withdraw { #[arg(long, help = "Return to the former logins and end the new ones, for as long as no former login has ended")] withdraw: bool } => Self::Withdraw,
@@ -33,13 +42,6 @@ choice! {
             addresses: Vec<Address>,
         } => Self::Renew(addresses.into_iter().collect()),
     }
-}
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display, derive_more::From)]
-#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
-pub enum RotateReport {
-    Plan(Plan),
-    Rotated(Rotated),
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

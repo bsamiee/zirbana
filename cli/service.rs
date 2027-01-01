@@ -28,8 +28,9 @@ use zirbana_terminal::program::Runtime;
 use zirbana_terminal::signals::Signals;
 use zirbana_terminal::standard_streams::{Reader, Writer};
 
-use crate::arguments::{ProjectOptions, RegisteredCommand, print_result};
+use crate::arguments::{ProjectOptions, RegisteredCommand};
 use crate::commands::{blocked, current_engine};
+use crate::output::print_result;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

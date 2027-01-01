@@ -34,7 +34,6 @@ pub struct Domain(String);
 
 impl Domain {
     pub fn covers(&self, name: &Self) -> bool { self == name || matches!((self.0.split_once('.'), name.0.split_once('.')), (Some(("*", zone)), Some((_, parent))) if zone == parent) }
-
     pub fn validation_name(&self) -> String { format!("_acme-challenge.{}", self.base()) }
 
     pub(crate) fn base(&self) -> &str { self.0.strip_prefix("*.").unwrap_or(&self.0) }

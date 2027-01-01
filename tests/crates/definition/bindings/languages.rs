@@ -14,7 +14,6 @@ use zirbana_project_tests::packages::nuget_config;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
-
 pub(crate) const SCRATCH: &str = env!("CARGO_TARGET_TMPDIR");
 
 const PYTHON_PACKAGES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../sdks/python/zirbana/python");
@@ -91,6 +90,8 @@ pub(crate) fn check(language: Language, folder: &Path, stems: &[&str]) -> Result
     }
 }
 
+pub(crate) fn printed(output: &Output) -> String { [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes).into_owned()).concat() }
+
 fn dotnet(folder: &Path, arguments: &[&OsStr]) -> Result<Output, Failure> {
     let project = TempDir::new_in(SCRATCH)?;
     let sources = fs_err::read_dir(folder)?.collect::<Result<Vec<_>, _>>()?.into_iter().filter(|entry| entry.path().extension().is_some_and(|extension| extension == "cs"));
@@ -108,5 +109,3 @@ fn cargo(folder: &Path, arguments: &[&OsStr]) -> Result<Output, Failure> {
     let command = [("CARGO_BUILD_BUILD_DIR", target.path().join("build")), ("CARGO_TARGET_DIR", target.path().join("target")), ("CARGO_RESOLVER_LOCKFILE_PATH", lockfile)];
     Ok(Command::new("cargo").arg("-Zscript").args(arguments).current_dir(folder).envs(command).env("CARGO_BUILD_WARNINGS", "warn").output()?)
 }
-
-pub(crate) fn printed(output: &Output) -> String { [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes).into_owned()).concat() }

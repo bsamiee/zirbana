@@ -25,7 +25,6 @@ impl Rules {
     }
 
     pub(super) const fn is_empty(&self) -> bool { self.0.is_empty() }
-
     pub(super) fn keeps(&self, file: &Path) -> bool { self.decide(|rule| rule.matches(file)) }
 
     pub(super) fn keeps_below(&self, folder: &Path) -> bool {

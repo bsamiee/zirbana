@@ -41,14 +41,14 @@ impl Computer {
         Ok(home)
     }
 
-    fn uses<T>(&self, work: impl FnOnce() -> T) -> T {
-        let programs = env::join_paths(iter::once(self.0.path().join("bin")).chain(env::split_paths(&env::var_os("PATH").unwrap_or_default()))).ok();
-        with_vars([("HOME", Some(OsString::from(self.0.path()))), ("PATH", programs)], work)
-    }
-
     fn scopes(&self) -> io::Result<Vec<String>> {
         let calls = fs_err::read_to_string(self.0.path().join("calls"))?;
         Ok(calls.lines().filter_map(|call| call.split_once("--scope ")).map(|(_, scope)| scope.to_owned()).collect())
+    }
+
+    fn uses<T>(&self, work: impl FnOnce() -> T) -> T {
+        let programs = env::join_paths(iter::once(self.0.path().join("bin")).chain(env::split_paths(&env::var_os("PATH").unwrap_or_default()))).ok();
+        with_vars([("HOME", Some(OsString::from(self.0.path()))), ("PATH", programs)], work)
     }
 }
 
@@ -60,10 +60,11 @@ async fn aws_credentials() -> Result<(), ProviderError> {
 }
 
 async fn azure_token() -> Result<(), ProviderError> { azure::Client::connect(azure::Credential::Environment, None)?.token(STORAGE).await.map(drop) }
-
 async fn google_token() -> Result<(), ProviderError> { google::Client::connect(google::Credential::ApplicationDefault)?.token().await.map(drop) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [CREDENTIALS]
 
 #[rstest]
 #[case::an_sso_session_that_is_gone(Failpoint::off(), aws_credentials, Some(Provider::Aws))]

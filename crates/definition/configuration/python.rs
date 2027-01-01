@@ -31,8 +31,6 @@ pub(crate) const LAYOUT: Layout = Layout {
     render,
 };
 
-const DIRECTIVES: &str = "# flake8: noqa\n# fmt: off";
-
 const SPELLING: Spelling = Spelling { json: "object", is_deferred: false, .. };
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -70,6 +68,8 @@ impl Names {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [FILES]
+
 fn render(file: &Path, access: &Access<'_>) -> Files {
     let connections = (access.library == Library::Embedded).then(|| connections(&access.heading("Connections"), &access.interfaces(), access.audience, iter::empty()));
     let messages = access.messages.declared().map(|types| module(access, "Messages", &blocks(SPELLING.declarations(types))));
@@ -96,10 +96,12 @@ fn library() -> String {
 
 // --- [TEXT]
 
-fn document(heading: &str, body: &str) -> String { format!("\"\"\"{heading}\"\"\"\n\n{DIRECTIVES}\n\n{body}") }
+fn document(heading: &str, body: &str) -> String {
+    const DIRECTIVES: &str = "# flake8: noqa\n# fmt: off";
+    format!("\"\"\"{heading}\"\"\"\n\n{DIRECTIVES}\n\n{body}")
+}
 
 fn module(access: &Access<'_>, content: &str, body: &python::Tokens) -> String { document(&access.heading(content), &format_source(body)) }
-
 fn raw_text(text: &str) -> String { format!(r#"r"""{text}""""#) }
 
 const fn scalar(encoding: Encoding) -> &'static str {

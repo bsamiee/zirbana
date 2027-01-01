@@ -30,41 +30,6 @@ pub(super) struct Comparison<'schema> {
     pub(super) taken: BTreeMap<&'schema Id, &'schema Id>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [OBJECTS]
-
-impl Sequence {
-    fn passes(&self, desired: &Self) -> bool {
-        let [least, most] = desired.bounds;
-        self.position.is_some_and(|position| !(least..=most).contains(&position))
-    }
-}
-
-impl Object {
-    fn change<'schema>(&'schema self, kind: Kind, desired: &'schema Self) -> Option<Change<'schema>> {
-        let alteration = desired.alter.as_ref().filter(|alteration| self.alter.as_ref().is_some_and(|held| alteration.within.starts_with(&held.within)));
-        let renaming = self.renaming.as_deref().map(Cow::Borrowed);
-        let is_restarted = matches!((&self.detail, &desired.detail), (Detail::Sequence(held), Detail::Sequence(sequence)) if held.is_unused || held.passes(sequence));
-        match (&self.detail, &desired.detail) {
-            _ if self.definition == desired.definition => {
-                let finished = if kind == Kind::Index { Change::Exchanged } else { Change::Validated };
-                let renamed = renaming.map(|statement| Change::Altered { statements: vec![statement], work: Work::Definition });
-                (self.is_unfinished && !desired.is_unfinished).then_some(finished).or(renamed)
-            }
-            (Detail::Type(Type::Enum(held)), Detail::Type(Type::Enum(labels))) if !held.is_empty() && labels.iter().filter(|label| held.contains(label)).eq(held) => None,
-            _ => Some(alteration.map_or(Change::Exchanged, |Alteration { statement, work, .. }| {
-                let statement = if is_restarted { format!("{statement} RESTART").into() } else { Cow::from(statement) };
-                Change::Altered { statements: renaming.into_iter().chain([statement]).collect(), work: *work }
-            })),
-        }
-    }
-
-    const fn is_made_with_its_parent(&self) -> bool { self.is_inline && self.create.is_none() }
-}
-
-// --- [CHANGES]
-
 impl<'schema> Comparison<'schema> {
     pub(super) fn new(live: &'schema Live<'schema>, desired: &'schema BTreeMap<&'schema Id, &'schema Object>, dispositions: BTreeMap<&'schema Id, Disposition>) -> Result<Self, Conflict> {
         let differing = live.objects.iter().merge_join_by(desired, |(held, _), (id, _)| (*held).cmp(id)).filter_map(|entry| match entry {
@@ -85,6 +50,38 @@ impl<'schema> Comparison<'schema> {
         compared.exchange_dependents()?;
         compared.prepare();
         Ok(compared)
+    }
+
+    pub(super) fn leaves(&self, id: &Id) -> bool { self.live.objects.contains_key(id) && self.is_exchanged(id) }
+    pub(super) fn arrives(&self, id: &Id) -> bool { self.desired.contains_key(id) && self.is_exchanged(id) }
+    pub(super) fn converts(&self, id: &Id) -> bool { matches!(id.kind, Kind::Column | Kind::Attribute) && matches!(self.changes.get(id), Some(Change::Altered { .. })) }
+    pub(super) fn is_given(&self, object: &Object) -> bool { !object.is_declared(|link| self.live.objects.contains_key(link)) }
+    pub(super) fn held_needs(&self, id: &Id) -> BTreeSet<&'schema Id> { self.needs(self.live.objects.get(id), |need| self.live.objects.get(need).filter(|_| self.is_inherited(need))) }
+    pub(super) fn desired_needs(&self, id: &Id) -> BTreeSet<&'schema Id> { self.needs(self.desired.get(id).copied(), |need| self.desired.get(need).copied()) }
+
+    pub(super) fn is_inherited(&self, id: &Id) -> bool {
+        let held = &self.live.objects[id];
+        matches!(held.origin, Origin::Inherited(_)) && !held.is_declared(|link| self.desired.contains_key(link))
+    }
+
+    pub(super) fn hazards(&self) -> BTreeSet<Hazard> {
+        let lost = self.changes.keys().filter(|id| self.leaves(id) && !self.is_inherited(id)).filter_map(|id| self.live.loss(id, self.desired.get(id).copied(), |held| self.leaves(held)));
+        let altered = self.changes.iter().filter(|(_, change)| matches!(change, Change::Altered { .. })).filter_map(|(id, _)| {
+            let kind = match (&self.live.objects.get(*id)?.detail, &self.desired.get(id)?.detail) {
+                (Detail::Sequence(held), Detail::Sequence(sequence)) if held.passes(sequence) => HazardKind::RestartSequence,
+                _ if self.converts(id) => HazardKind::AlterColumnType,
+                _ => return None,
+            };
+            Some(Hazard { kind, path: id.path.clone() })
+        });
+        chain!(lost, altered, self.dispositions.values().filter_map(Disposition::hazard).cloned(), self.exposures()).collect()
+    }
+
+    fn is_exchanged(&self, id: &Id) -> bool { matches!(self.changes.get(id), Some(Change::Exchanged | Change::Prepared)) }
+
+    fn needs(&self, object: Option<&'schema Object>, copy: impl Fn(&Id) -> Option<&'schema Object>) -> BTreeSet<&'schema Id> {
+        let givers = |need: &'schema Id| copy(need).filter(|_| !self.changes.contains_key(need)).into_iter().flat_map(Object::givers);
+        reach(object.into_iter().flat_map(Object::requirements), givers)
     }
 
     fn mark(&mut self, id: &'schema Id, change: Change<'schema>) {
@@ -179,8 +176,6 @@ impl<'schema> Comparison<'schema> {
         (disturbed != id && !self.leaves(disturbed) && !self.is_inherited(disturbed) && !is_released && !is_carried).then_some(disturbed)
     }
 
-    // --- [PREPARATION]
-
     fn prepare(&mut self) {
         let prepared = self.changes.iter().filter(|(id, change)| **change == Change::Exchanged && self.is_prepared(id)).map(|(&id, _)| id).collect::<Vec<_>>();
         let live = self.live;
@@ -200,45 +195,35 @@ impl<'schema> Comparison<'schema> {
             if self.live.objects.contains_key(id) { is_replaceable() } else { is_addable() }
         })
     }
+}
 
-    // --- [QUESTIONS]
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-    fn is_exchanged(&self, id: &Id) -> bool { matches!(self.changes.get(id), Some(Change::Exchanged | Change::Prepared)) }
-
-    pub(super) fn leaves(&self, id: &Id) -> bool { self.live.objects.contains_key(id) && self.is_exchanged(id) }
-
-    pub(super) fn arrives(&self, id: &Id) -> bool { self.desired.contains_key(id) && self.is_exchanged(id) }
-
-    pub(super) fn converts(&self, id: &Id) -> bool { matches!(id.kind, Kind::Column | Kind::Attribute) && matches!(self.changes.get(id), Some(Change::Altered { .. })) }
-
-    pub(super) fn is_inherited(&self, id: &Id) -> bool {
-        let held = &self.live.objects[id];
-        matches!(held.origin, Origin::Inherited(_)) && !held.is_declared(|link| self.desired.contains_key(link))
+impl Sequence {
+    fn passes(&self, desired: &Self) -> bool {
+        let [least, most] = desired.bounds;
+        self.position.is_some_and(|position| !(least..=most).contains(&position))
     }
+}
 
-    pub(super) fn is_given(&self, object: &Object) -> bool { !object.is_declared(|link| self.live.objects.contains_key(link)) }
+impl Object {
+    const fn is_made_with_its_parent(&self) -> bool { self.is_inline && self.create.is_none() }
 
-    pub(super) fn held_needs(&self, id: &Id) -> BTreeSet<&'schema Id> { self.needs(self.live.objects.get(id), |need| self.live.objects.get(need).filter(|_| self.is_inherited(need))) }
-
-    pub(super) fn desired_needs(&self, id: &Id) -> BTreeSet<&'schema Id> { self.needs(self.desired.get(id).copied(), |need| self.desired.get(need).copied()) }
-
-    fn needs(&self, object: Option<&'schema Object>, copy: impl Fn(&Id) -> Option<&'schema Object>) -> BTreeSet<&'schema Id> {
-        let givers = |need: &'schema Id| copy(need).filter(|_| !self.changes.contains_key(need)).into_iter().flat_map(Object::givers);
-        reach(object.into_iter().flat_map(Object::requirements), givers)
-    }
-
-    // --- [HAZARDS]
-
-    pub(super) fn hazards(&self) -> BTreeSet<Hazard> {
-        let lost = self.changes.keys().filter(|id| self.leaves(id) && !self.is_inherited(id)).filter_map(|id| self.live.loss(id, self.desired.get(id).copied(), |held| self.leaves(held)));
-        let altered = self.changes.iter().filter(|(_, change)| matches!(change, Change::Altered { .. })).filter_map(|(id, _)| {
-            let kind = match (&self.live.objects.get(*id)?.detail, &self.desired.get(id)?.detail) {
-                (Detail::Sequence(held), Detail::Sequence(sequence)) if held.passes(sequence) => HazardKind::RestartSequence,
-                _ if self.converts(id) => HazardKind::AlterColumnType,
-                _ => return None,
-            };
-            Some(Hazard { kind, path: id.path.clone() })
-        });
-        chain!(lost, altered, self.dispositions.values().filter_map(Disposition::hazard).cloned(), self.exposures()).collect()
+    fn change<'schema>(&'schema self, kind: Kind, desired: &'schema Self) -> Option<Change<'schema>> {
+        let alteration = desired.alter.as_ref().filter(|alteration| self.alter.as_ref().is_some_and(|held| alteration.within.starts_with(&held.within)));
+        let renaming = self.renaming.as_deref().map(Cow::Borrowed);
+        let is_restarted = matches!((&self.detail, &desired.detail), (Detail::Sequence(held), Detail::Sequence(sequence)) if held.is_unused || held.passes(sequence));
+        match (&self.detail, &desired.detail) {
+            _ if self.definition == desired.definition => {
+                let finished = if kind == Kind::Index { Change::Exchanged } else { Change::Validated };
+                let renamed = renaming.map(|statement| Change::Altered { statements: vec![statement], work: Work::Definition });
+                (self.is_unfinished && !desired.is_unfinished).then_some(finished).or(renamed)
+            }
+            (Detail::Type(Type::Enum(held)), Detail::Type(Type::Enum(labels))) if !held.is_empty() && labels.iter().filter(|label| held.contains(label)).eq(held) => None,
+            _ => Some(alteration.map_or(Change::Exchanged, |Alteration { statement, work, .. }| {
+                let statement = if is_restarted { format!("{statement} RESTART").into() } else { Cow::from(statement) };
+                Change::Altered { statements: renaming.into_iter().chain([statement]).collect(), work: *work }
+            })),
+        }
     }
 }

@@ -50,14 +50,18 @@ impl Records {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn read<P: ServicePlacement>(view: &View<'_>, app: &App, instances: &[Instance<P>], servers: &Servers<'_>) -> Result<BTreeMap<String, String>, Failure> {
+    let values = Bindings::new(instances).connect(view, app, servers).map_err(Failure::Bindings)?;
+    Ok(values.into_iter().map(|(variable, value)| (variable.to_string(), value.expose_secret().to_owned())).collect())
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn port(number: u16) -> NonZero<u16> { NonZero::new(number).unwrap_or(NonZero::<u16>::MIN) }
-
 fn named(host: &str) -> Host<String> { Host::Domain(host.to_owned()) }
-
 fn password(server: &Name, login: &str) -> String { format!("{server}.{login}.") }
-
 fn reached(transport: Transport, host: &str, port: NonZero<u16>) -> paths::Endpoint { paths::Endpoint { transport, server_name: None, socket: Some(Socket { host: named(host), port }) } }
 
 fn on_loopback<P: ServicePlacement>(instance: &Instance<P>) -> Option<Endpoint> {
@@ -85,11 +89,6 @@ fn here(declared: &Backend) -> Result<(Document, Vec<Instance>), Failure> {
     let document = document(declared)?;
     let instances = Intent::local(&document, Manager::LOCAL, &NativeNames::default()).map_err(PlanError::Refused)?.resources.instances;
     Ok((document, instances))
-}
-
-fn read<P: ServicePlacement>(view: &View<'_>, app: &App, instances: &[Instance<P>], servers: &Servers<'_>) -> Result<BTreeMap<String, String>, Failure> {
-    let values = Bindings::new(instances).connect(view, app, servers).map_err(Failure::Bindings)?;
-    Ok(values.into_iter().map(|(variable, value)| (variable.to_string(), value.expose_secret().to_owned())).collect())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

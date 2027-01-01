@@ -45,7 +45,6 @@ impl DnsError {
     }
 
     pub(crate) fn refused(subject: impl fmt::Display, reason: &'static str) -> Self { Self::Refused { subject: subject.to_string(), reason } }
-
     pub(crate) fn unsupported(key: &RecordKey) -> impl Fn(Unsupported) -> Self { move |reason| Self::Unsupported { key: key.clone(), reason, source: None } }
 
     pub const fn is_rejected(&self) -> bool {
@@ -68,7 +67,6 @@ impl DnsError {
     }
 
     pub fn status(&self) -> Option<Status> { self.provider_error().map(ProviderError::status) }
-
     pub fn retry_after(&self) -> Option<Duration> { self.provider_error()?.retry_after() }
 
     fn provider_error(&self) -> Option<&ProviderError> {

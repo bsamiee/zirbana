@@ -48,6 +48,28 @@ pub(crate) struct Base {
     pub cpus: Option<Cpus>,
 }
 
+impl Base {
+    pub(crate) fn finish(self, project: &Project, spec: ContainerSpec) -> Result<ContainerSpec, DeploymentError> {
+        let Self { component, gateway, networks, alias, shared, logs, memory, cpus } = self;
+        let body = spec.body.0;
+        let mut host = limits(body.host_config.unwrap_or_default(), memory, cpus, &Site::from(Address::from(&component)))?;
+        let gateway = match gateway {
+            Gateway::Bridge(address) => Some(format!("{HOST_ALIAS}:{address}")),
+            Gateway::Native => None,
+        };
+        let hosts = host.extra_hosts.take().into_iter().flatten().chain(gateway).collect::<Vec<_>>();
+        let endpoint = EndpointSettings { aliases: alias.map(|alias| vec![alias]), ..EndpointSettings::default() };
+        let endpoints = networks.iter().map(|network| (network.clone(), endpoint.clone())).collect();
+        let body = ContainerCreateBody {
+            labels: Some(body.labels.into_iter().flatten().chain([component.label()]).collect()),
+            networking_config: Some(NetworkingConfig { endpoints_config: Some(endpoints) }),
+            host_config: Some(HostConfig { log_config: Some(log_limits(logs)), network_mode: Some(networks.first().clone()), extra_hosts: (!hosts.is_empty()).then_some(hosts), ..host }),
+            ..body
+        };
+        Ok(ContainerSpec { identity: spec.name.clone(), body: body.into(), ..spec }.sharing(project, shared))
+    }
+}
+
 pub(crate) struct Program<'run> {
     pub name: String,
     pub component: Component,
@@ -60,43 +82,6 @@ pub(crate) struct Program<'run> {
     pub is_routed: bool,
     pub body: ContainerCreateBody,
 }
-
-impl From<&FileInput> for Upload {
-    fn from(FileInput { path, owner, mode, change, content }: &FileInput) -> Self {
-        let on_change = match change {
-            OnChange::Restart => UploadChange::Recreate,
-            OnChange::Reload => UploadChange::Reload,
-            OnChange::None => UploadChange::Replace,
-        };
-        let owner = owner.as_ref().map_or(FileOwner::Container, |owner| {
-            let (user, group) = owner.as_ref().split_once(':').map_or_else(|| (owner.as_ref(), None), |(user, group)| (user, Some(group.to_owned())));
-            FileOwner::Named { user: user.to_owned(), group }
-        });
-        Self { path: path.clone(), mode: *mode, owner, bytes: content.expose_secret().to_vec().into(), on_change, .. }
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Snapshot {
-    pub(crate) fn kept_units(&self, project: &Project, awaited: &BTreeSet<Name>, is_declared: impl Fn(&Address) -> bool) -> BTreeSet<String> {
-        let is_kept = |address: &Address| !is_declared(address) && self.protection(address).is_some();
-        let containers = self.records.keys().filter(|address| is_kept(address)).filter_map(|address| if let [Segment::Container(name)] = address.segments() { Some(name.clone()) } else { None });
-        let proxies = self.proxies(is_kept).into_iter().filter(|proxy| !is_declared(&Segment::Instance(proxy.clone()).into()));
-        let instances = self.services.instances.iter().filter(|(name, _)| awaited.contains::<Name>(name) || is_kept(&self.services.address(name)));
-        let servers = instances.clone().map(|(name, _)| ServiceRole::Server.container_name(project, name));
-        let declared = self.services.instances.iter().filter(|(name, _)| is_declared(&self.services.address(name)));
-        containers.chain(proxies).map(|name| project.container_name(name)).chain(servers).chain(poolers(project, instances.chain(declared))).collect()
-    }
-
-    pub(crate) fn pooler_units(&self, project: &Project) -> impl Iterator<Item = String> { poolers(project, &self.services.instances) }
-}
-
-fn poolers<'record>(project: &Project, instances: impl IntoIterator<Item = (&'record RecordedName, &'record Instance)>) -> impl Iterator<Item = String> {
-    instances.into_iter().filter(|(_, held)| !held.poolers.is_empty()).map(|(name, _)| ServiceRole::Pooler.container_name(project, name))
-}
-
-pub fn pinned(image: &ImageDigest) -> PinnedImage { PinnedImage::new(&image.reference, image.digest.clone()) }
 
 impl Program<'_> {
     pub(crate) fn spec<I>(self, project: &Project, gateway: Gateway, container: &Container<(), I>) -> Result<ContainerSpec, DeploymentError> {
@@ -147,32 +132,47 @@ impl Program<'_> {
     }
 }
 
-impl Base {
-    pub(crate) fn finish(self, project: &Project, spec: ContainerSpec) -> Result<ContainerSpec, DeploymentError> {
-        let Self { component, gateway, networks, alias, shared, logs, memory, cpus } = self;
-        let body = spec.body.0;
-        let mut host = limits(body.host_config.unwrap_or_default(), memory, cpus, &Site::from(Address::from(&component)))?;
-        let gateway = match gateway {
-            Gateway::Bridge(address) => Some(format!("{HOST_ALIAS}:{address}")),
-            Gateway::Native => None,
-        };
-        let hosts = host.extra_hosts.take().into_iter().flatten().chain(gateway).collect::<Vec<_>>();
-        let endpoint = EndpointSettings { aliases: alias.map(|alias| vec![alias]), ..EndpointSettings::default() };
-        let endpoints = networks.iter().map(|network| (network.clone(), endpoint.clone())).collect();
-        let body = ContainerCreateBody {
-            labels: Some(body.labels.into_iter().flatten().chain([component.label()]).collect()),
-            networking_config: Some(NetworkingConfig { endpoints_config: Some(endpoints) }),
-            host_config: Some(HostConfig { log_config: Some(log_limits(logs)), network_mode: Some(networks.first().clone()), extra_hosts: (!hosts.is_empty()).then_some(hosts), ..host }),
-            ..body
-        };
-        Ok(ContainerSpec { identity: spec.name.clone(), body: body.into(), ..spec }.sharing(project, shared))
-    }
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn pinned(image: &ImageDigest) -> PinnedImage { PinnedImage::new(&image.reference, image.digest.clone()) }
 
 pub(crate) fn limits(host: HostConfig, memory: Option<Size>, cpus: Option<Cpus>, at: &Site) -> Result<HostConfig, DeploymentError> {
     let memory = memory.map(|Size(bytes)| i64::try_from(bytes.get()).map_err(|_| at.key("memory").refuse("exceeds the memory Docker can represent"))).transpose()?;
     let nano_cpus = cpus.map(|cpus| i64::from(cpus.thousandths().get()) * 1_000_000);
     Ok(HostConfig { memory: memory.or(host.memory), nano_cpus: nano_cpus.or(host.nano_cpus), ..host })
+}
+
+impl Snapshot {
+    pub(crate) fn kept_units(&self, project: &Project, awaited: &BTreeSet<Name>, is_declared: impl Fn(&Address) -> bool) -> BTreeSet<String> {
+        let is_kept = |address: &Address| !is_declared(address) && self.protection(address).is_some();
+        let containers = self.records.keys().filter(|address| is_kept(address)).filter_map(|address| if let [Segment::Container(name)] = address.segments() { Some(name.clone()) } else { None });
+        let proxies = self.proxies(is_kept).into_iter().filter(|proxy| !is_declared(&Segment::Instance(proxy.clone()).into()));
+        let instances = self.services.instances.iter().filter(|(name, _)| awaited.contains::<Name>(name) || is_kept(&self.services.address(name)));
+        let servers = instances.clone().map(|(name, _)| ServiceRole::Server.container_name(project, name));
+        let declared = self.services.instances.iter().filter(|(name, _)| is_declared(&self.services.address(name)));
+        containers.chain(proxies).map(|name| project.container_name(name)).chain(servers).chain(poolers(project, instances.chain(declared))).collect()
+    }
+
+    pub(crate) fn pooler_units(&self, project: &Project) -> impl Iterator<Item = String> { poolers(project, &self.services.instances) }
+}
+
+impl From<&FileInput> for Upload {
+    fn from(FileInput { path, owner, mode, change, content }: &FileInput) -> Self {
+        let on_change = match change {
+            OnChange::Restart => UploadChange::Recreate,
+            OnChange::Reload => UploadChange::Reload,
+            OnChange::None => UploadChange::Replace,
+        };
+        let owner = owner.as_ref().map_or(FileOwner::Container, |owner| {
+            let (user, group) = owner.as_ref().split_once(':').map_or_else(|| (owner.as_ref(), None), |(user, group)| (user, Some(group.to_owned())));
+            FileOwner::Named { user: user.to_owned(), group }
+        });
+        Self { path: path.clone(), mode: *mode, owner, bytes: content.expose_secret().to_vec().into(), on_change, .. }
+    }
+}
+
+fn poolers<'record>(project: &Project, instances: impl IntoIterator<Item = (&'record RecordedName, &'record Instance)>) -> impl Iterator<Item = String> {
+    instances.into_iter().filter(|(_, held)| !held.poolers.is_empty()).map(|(name, _)| ServiceRole::Pooler.container_name(project, name))
 }
 
 fn log_limits(Logs { max_size: Size(size), max_files }: Logs<Size>) -> HostConfigLogConfig {

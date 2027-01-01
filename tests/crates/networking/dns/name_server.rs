@@ -10,8 +10,6 @@ use crate::container::Container;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [IMPAIRMENTS]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Symptom {
     Lag,
@@ -26,8 +24,6 @@ pub struct Impairment<'server>(&'server NameServer);
 impl Impairment<'_> {
     pub fn end(self) -> io::Result<()> { self.0.revise(|state| state.symptom = None) }
 }
-
-// --- [NAME_SERVERS]
 
 #[derive(Debug)]
 pub struct NameServer {
@@ -44,8 +40,6 @@ impl NameServer {
         Ok(Self { host: host.to_owned(), address: container.address, state: Mutex::new(State { container, zones: BTreeMap::new(), symptom: None }) })
     }
 
-    pub(crate) fn wait_running(&self) -> io::Result<()> { self.state.lock().container.wait("CoreDNS-") }
-
     pub fn serve(&self, apex: &str, records: &str) -> io::Result<()> {
         let host = &self.host;
         let zone = format!("$TTL 300\n@ SOA {host}. hostmaster.{host}. 1 3600 600 86400 60\n{records}\n");
@@ -53,8 +47,9 @@ impl NameServer {
     }
 
     pub fn forget(&self, apex: &str) -> io::Result<()> { self.revise(|state| state.zones.retain(|held, _| held != apex)) }
-
     pub fn impair(&self, symptom: Symptom) -> io::Result<Impairment<'_>> { self.revise(|state| state.symptom = Some(symptom)).map(|()| Impairment(self)) }
+
+    pub(crate) fn wait_running(&self) -> io::Result<()> { self.state.lock().container.wait("CoreDNS-") }
 
     fn revise(&self, change: impl FnOnce(&mut State)) -> io::Result<()> {
         let mut state = self.state.lock();

@@ -17,8 +17,6 @@ use crate::records::{Change, RawAddress, Snapshot};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Partition {
-    // --- [FOLDING]
-
     pub(crate) async fn succeed(&self, former: &Head, next: Head, written: Vec<(Path, Vec<u8>)>, seal: &Seal, clock: &Clock) -> Result<Revision<Head, Vec<Path>>, StateFailure> {
         if written.is_empty() && next.ended.is_empty() && seal.vault() == next.vault.as_ref() {
             return Ok(Revision::Replace(next, Vec::new()));
@@ -43,16 +41,6 @@ impl Partition {
         Ok(Some(Head { vault: seal.vault().cloned(), ended: BTreeMap::new(), contents, ..head.clone() }))
     }
 
-    async fn save(&self, changes: &[Change<RawAddress, Box<RawValue>>], seal: &Seal) -> Result<Option<Contents>, StateFailure> {
-        if changes.is_empty() {
-            return Ok(None);
-        }
-        let id = Uuid::new_v4();
-        let path = self.checkpoint(id);
-        self.store.write_confirmed(&path, None, &seal.seal(&path, serde_json::to_vec(changes)?)?.into()).await?.ok_or_else(|| self.altered(&path))?;
-        Ok(Some(Contents::Checkpoint(id)))
-    }
-
     pub(crate) async fn close_logs(&self, claims: &BTreeSet<Uuid>) -> Result<(), StateFailure> {
         let closing = stream::iter(claims.iter().copied()).map(async |claim| {
             let mut position = self.last_entry(claim, &self.store.list(&self.log(claim)).await?).max(1);
@@ -64,7 +52,15 @@ impl Partition {
         closing.buffer_unordered(MAX_CONCURRENT_REQUESTS).try_collect::<()>().await
     }
 
-    // --- [CLEANUP]
+    async fn save(&self, changes: &[Change<RawAddress, Box<RawValue>>], seal: &Seal) -> Result<Option<Contents>, StateFailure> {
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        let id = Uuid::new_v4();
+        let path = self.checkpoint(id);
+        self.store.write_confirmed(&path, None, &seal.seal(&path, serde_json::to_vec(changes)?)?.into()).await?.ok_or_else(|| self.altered(&path))?;
+        Ok(Some(Contents::Checkpoint(id)))
+    }
 
     pub(crate) async fn list(&self, folders: &[&str]) -> Result<Vec<Path>, StateFailure> {
         let folders = folders.iter().filter(|_| !self.is_document()).map(|name| self.folder(name)).collect::<Vec<_>>();

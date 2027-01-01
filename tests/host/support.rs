@@ -33,10 +33,9 @@ mod workers;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const ENGINE: &str = env!("CARGO_BIN_EXE_zirbana");
-
 pub(crate) const WITHIN: Duration = Duration::from_mins(2);
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn home() -> io::Result<TempDir> { TempDir::new_in("/tmp") }
 
@@ -50,8 +49,6 @@ pub(crate) fn unique(purpose: &str) -> String {
     let suffix = UnwrapErr(SysRng).random::<[u8; 6]>();
     format!("{purpose}-{}", hex::encode(suffix))
 }
-
-// --- [OWNERSHIP]
 
 pub(crate) fn own(docker: &Docker, objects: &[Object<'_>]) -> io::Result<()> {
     let Host { machine, socket, .. } = docker.host();

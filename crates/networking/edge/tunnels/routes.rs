@@ -12,8 +12,6 @@ use crate::zones::{EVERY, hostname};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ROUTES]
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display)]
 #[display("{hostname}{}", path.iter().format_with("", |path, line| line(&format_args!(" at {path}"))))]
 pub struct Route {
@@ -43,8 +41,6 @@ impl Routes {
         changes.filter(|(_, origin, current)| origin != current).map(|(host, origin, current)| Difference::new(format!("routes.{host}"), origin, current)).collect()
     }
 }
-
-// --- [RULES]
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub(super) struct Configuration {
@@ -95,17 +91,12 @@ impl Rule {
     }
 
     fn is_whole(&self) -> bool { self.path.as_deref().is_none_or(str::is_empty) }
-
     fn covers(&self, host: &str) -> bool { self.is_whole() && covers(&self.host(), host) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [HOSTNAMES]
-
 fn covers(wide: &str, host: &str) -> bool { wide.strip_prefix(EVERY).map_or(wide == host, |suffix| host.ends_with(suffix)) }
-
-// --- [CHANGES]
 
 fn service(origin: &Url) -> Result<String, ProviderError> {
     let is_connectable = matches!(origin.scheme(), "unix" | "unix+tls") || origin.has_host() && matches!(&origin[Position::BeforePath..], "" | "/");

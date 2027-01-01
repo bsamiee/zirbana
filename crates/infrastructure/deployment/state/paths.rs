@@ -16,18 +16,20 @@ use super::work::{Infrastructure, Rewrite, Work};
 pub(crate) struct CallerPaths(BTreeMap<Address, Vec<BTreeMap<Address, Path<Address>>>>);
 
 impl CallerPaths {
+    pub(crate) fn latest(&self, host: &Address, server: &Address) -> Option<&Path<Address>> { self.0.get(host)?.last()?.get(server) }
+
     pub(crate) fn add(&mut self, host: &Address, paths: &BTreeMap<Address, Path<Address>>) {
         let versions = self.0.entry(host.clone()).or_default();
         versions.extend((versions.last() != Some(paths)).then(|| paths.clone()));
     }
-
-    pub(crate) fn latest(&self, host: &Address, server: &Address) -> Option<&Path<Address>> { self.0.get(host)?.last()?.get(server) }
 
     fn settled(&self, runs_on: impl Fn(&Address) -> bool) -> Self {
         let settled = self.0.iter().filter(|(host, _)| runs_on(host)).map(|(host, versions)| (host.clone(), versions.last().cloned().into_iter().collect()));
         Self(settled.collect())
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Snapshot {
     pub(crate) fn caller_paths(&self) -> impl Iterator<Item = (&Address, Address, &Path<Address>)> {

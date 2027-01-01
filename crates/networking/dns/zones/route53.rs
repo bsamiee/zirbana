@@ -40,13 +40,10 @@ const CAPABILITIES: Capabilities = Capabilities { values: Some(400), value_chara
 #[async_trait]
 impl Supplier<Zone> for Account {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name } }
-
     fn capabilities(&self) -> Capabilities { CAPABILITIES }
 
     fn list(&self) -> Discovery<'_, Zone> { read_each(self, items(client(self).list_hosted_zones().into_paginator().items().send())) }
-
     async fn find_by_id(&self, id: &str) -> Result<Option<Observation<Zone>>, ProviderError> { Ok(read_zones(self, vec![identifier(id).to_owned()]).await?.pop()) }
-
     async fn find_order(&self, domain: &&str, owner: Uuid) -> Result<Option<Observation<Zone>>, ProviderError> { own_zone(self, domain, owner).await }
 
     async fn create(&self, domain: &str, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -110,9 +107,7 @@ fn observed(id: &str, answer: &GetHostedZoneOutput, tagged: &[ResourceTagSet]) -
 }
 
 fn visibility(zone: &HostedZone) -> Option<Visibility> { zone.config().map(|config| if config.private_zone() { Visibility::Private } else { Visibility::Public }) }
-
 fn is_name(name: &Name, text: &str) -> bool { PresentationFormat::OCTAL.parse_name(text, &Name::root()).is_ok_and(|read| read == *name) }
-
 fn identifier(id: &str) -> &str { id.strip_prefix("/hostedzone/").unwrap_or(id) }
 
 // --- [RECORDS]
@@ -211,7 +206,6 @@ fn described(set: &ResourceRecordSet) -> Result<Value, ProviderError> {
 // --- [REQUESTS]
 
 fn client(account: &Account) -> Client { Client::from_conf(paced(account).build()) }
-
 fn writer(account: &Account) -> Client { Client::from_conf(paced(account).retry_classifier(SafeMutationRetries).build()) }
 
 fn paced(account: &Account) -> Builder {

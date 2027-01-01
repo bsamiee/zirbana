@@ -46,7 +46,6 @@ impl Program {
     }
 
     fn capacity(&self) -> usize { self.declared.places.values().map(capacity).sum() }
-
     fn has_room(&self) -> bool { self.capacity() >= self.declared.desired }
 
     // --- [ROUNDS]
@@ -104,14 +103,10 @@ impl Program {
 
 fn capacity(place: &Place<u32>) -> usize { place.capacity().unwrap_or(100) }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
 fn percent(part: u8) -> Result<Weight, WeightError> { Weight::try_from(f64::from(part) / 100.0) }
 
 const fn member(state: State, id: u32) -> Member<u32> { Member { id, state, is_busy: id % 3 == 2, .. } }
-
 fn members(state: State, ids: impl IntoIterator<Item = u32>) -> Vec<Member<u32>> { ids.into_iter().map(|id| member(state, id)).collect() }
-
 fn serving(ids: impl IntoIterator<Item = u32>) -> Vec<Member<u32>> { members(State::Serving, ids) }
 
 const fn place(desired: usize, room: Option<usize>, candidate: Vec<Member<u32>>, stable: Vec<Member<u32>>) -> Place<u32> {

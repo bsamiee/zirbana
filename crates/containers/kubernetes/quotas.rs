@@ -15,12 +15,19 @@ use crate::errors::{KubernetesError, ObjectName};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[display("{copies} copies fit, as {object} {reason}")]
+pub struct Room {
+    pub copies: usize,
+    pub object: ObjectName,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, derive_more::Add, derive_more::Sub)]
 pub(crate) struct Amount(i128);
 
 impl Amount {
     pub(crate) const ONE: Self = Self(1_000_000_000);
-    const THOUSANDTH: i128 = Self::ONE.0 / 1000;
 
     pub(crate) fn divided_by(self, each: Self) -> usize { self.0.checked_div(each.0).map_or(usize::MAX, |times| usize::try_from(times.max(0)).unwrap_or(usize::MAX)) }
 
@@ -55,22 +62,17 @@ impl TryFrom<&Quantity> for Amount {
 
 impl fmt::Display for Amount {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const THOUSANDTH: i128 = Amount::ONE.0 / 1000;
         match self.0.rem_euclid(Self::ONE.0) {
             0 => write!(f, "{}", self.0 / Self::ONE.0),
-            _ => write!(f, "{}m", self.0 / Self::THOUSANDTH),
+            _ => write!(f, "{}m", self.0 / THOUSANDTH),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-#[display("{copies} copies fit, as {object} {reason}")]
-pub struct Room {
-    pub copies: usize,
-    pub object: ObjectName,
-    pub reason: String,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [LIMITS]
 
 impl Namespace {
     pub(crate) async fn quotas(&self, pod: &PodSpec, left: fn(Amount, Amount) -> Amount) -> Result<Vec<Room>, KubernetesError> {
@@ -98,6 +100,10 @@ pub(crate) fn requests(pod: &PodSpec) -> Result<BTreeMap<String, Amount>, Kubern
     Ok(requests.into_iter().chain([("pods".to_owned(), Amount::ONE)]).collect())
 }
 
+pub(crate) fn amounts(quantities: Option<&BTreeMap<String, Quantity>>) -> Result<BTreeMap<String, Amount>, KubernetesError> {
+    quantities.into_iter().flatten().map(|(resource, quantity)| Ok((resource.clone(), Amount::try_from(quantity)?))).collect()
+}
+
 fn demand(pod: &PodSpec) -> Result<BTreeMap<String, Amount>, KubernetesError> {
     let requested = requests(pod)?.into_iter().flat_map(|(resource, amount)| [(format!("requests.{resource}"), amount), (resource, amount)]);
     let limited = total(pod, |resources| resources.limits.as_ref())?.into_iter().map(|(resource, amount)| (format!("limits.{resource}"), amount));
@@ -111,10 +117,6 @@ fn total(pod: &PodSpec, part: impl Fn(&ResourceRequirements) -> Option<&BTreeMap
     let preparing = preparing.into_iter().map(read).collect::<Result<Vec<_>, _>>()?;
     let peak = running.into_iter().flatten().into_grouping_map().sum().into_iter().chain(preparing.into_iter().flatten()).into_grouping_map().max();
     Ok(peak.into_iter().chain(amounts(pod.overhead.as_ref())?).into_grouping_map().sum().into_iter().collect())
-}
-
-pub(crate) fn amounts(quantities: Option<&BTreeMap<String, Quantity>>) -> Result<BTreeMap<String, Amount>, KubernetesError> {
-    quantities.into_iter().flatten().map(|(resource, quantity)| Ok((resource.clone(), Amount::try_from(quantity)?))).collect()
 }
 
 // --- [SCOPES]

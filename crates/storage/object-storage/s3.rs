@@ -19,17 +19,6 @@ use crate::buckets::cloudflare;
 use crate::capabilities::Capabilities;
 use crate::endpoint::{ChecksumMode, Endpoint, REGION};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const DOMAINS: [(&str, Provider); 6] = [
-    (".amazonaws.com", Provider::Aws),
-    (".amazonaws.com.cn", Provider::Aws),
-    (".amazonaws.eu", Provider::Aws),
-    (".backblazeb2.com", Provider::Backblaze),
-    (".digitaloceanspaces.com", Provider::Digitalocean),
-    (cloudflare::DOMAIN, Provider::Cloudflare),
-];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -42,23 +31,6 @@ pub struct ObjectStorage {
     pub(crate) account: Option<String>,
     #[cfg(feature = "transfers")]
     pub(crate) transfers: crate::transfers::Transfers,
-}
-
-impl From<Client> for ObjectStorage {
-    fn from(s3: Client) -> Self {
-        let checksums = s3.config().request_checksum_calculation() != Some(&RequestChecksumCalculation::WhenRequired);
-        let region = s3.config().region().map(AsRef::as_ref).filter(|region| *region != Endpoint::AUTOMATIC_REGION).map(str::to_owned);
-        Self {
-            s3,
-            provider: Provider::S3Compatible,
-            capabilities: Capabilities { checksums, .. },
-            limits: Limits { .. },
-            location: Location { region, zone: None },
-            account: None,
-            #[cfg(feature = "transfers")]
-            transfers: crate::transfers::Transfers::default(),
-        }
-    }
 }
 
 impl ObjectStorage {
@@ -137,12 +109,35 @@ impl ObjectStorage {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+impl From<Client> for ObjectStorage {
+    fn from(s3: Client) -> Self {
+        let checksums = s3.config().request_checksum_calculation() != Some(&RequestChecksumCalculation::WhenRequired);
+        let region = s3.config().region().map(AsRef::as_ref).filter(|region| *region != Endpoint::AUTOMATIC_REGION).map(str::to_owned);
+        Self {
+            s3,
+            provider: Provider::S3Compatible,
+            capabilities: Capabilities { checksums, .. },
+            limits: Limits { .. },
+            location: Location { region, zone: None },
+            account: None,
+            #[cfg(feature = "transfers")]
+            transfers: crate::transfers::Transfers::default(),
+        }
+    }
+}
 
-// --- [ENDPOINTS]
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Endpoint {
     pub fn provider(&self) -> Provider {
+        const DOMAINS: [(&str, Provider); 6] = [
+            (".amazonaws.com", Provider::Aws),
+            (".amazonaws.com.cn", Provider::Aws),
+            (".amazonaws.eu", Provider::Aws),
+            (".backblazeb2.com", Provider::Backblaze),
+            (".digitaloceanspaces.com", Provider::Digitalocean),
+            (cloudflare::DOMAIN, Provider::Cloudflare),
+        ];
         let host = host(&self.url).unwrap_or_default();
         DOMAINS.iter().find(|(domain, _)| host.ends_with(domain)).map_or(Provider::S3Compatible, |(_, provider)| *provider)
     }
@@ -169,11 +164,11 @@ impl Endpoint {
     }
 }
 
+pub(crate) fn host(url: &str) -> Option<String> { Url::parse(url).ok()?.host_str().map(str::to_owned) }
+
 fn trust(bundle: &str) -> Result<TlsContext, BoxError> {
     let certificates = CertificateDer::pem_slice_iter(bundle.as_bytes()).collect::<Result<Vec<_>, _>>()?;
     (!certificates.is_empty()).ok_or("it holds no certificate")?;
     certificates.iter().try_for_each(|certificate| anchor_from_trusted_cert(certificate).map(drop))?;
     Ok(TlsContext::builder().with_trust_store(TrustStore::empty().with_pem_certificate(bundle)).build()?)
 }
-
-pub(crate) fn host(url: &str) -> Option<String> { Url::parse(url).ok()?.host_str().map(str::to_owned) }

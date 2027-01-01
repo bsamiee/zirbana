@@ -86,9 +86,7 @@ impl Collector<'_> {
 // --- [CONFIGURATION]
 
 pub(crate) fn configured(environment: &Environment) -> Option<Collection> { environment.is_observed().then(|| environment.collection.clone().unwrap_or_default()) }
-
 pub(crate) fn period(environment: &Environment) -> Duration { environment.collection.as_ref().map_or_else(|| Collection::default().every, |collection| collection.every).into() }
-
 pub(crate) fn stores(environment: &Environment) -> impl Iterator<Item = &ObservationStore> { environment.collection.iter().flat_map(|collection| &collection.stores) }
 
 // --- [INSTALLATION]
@@ -114,7 +112,7 @@ pub(super) async fn daemons(project: &Project, manager: &ServiceManager, beside:
     Ok(Daemons { home: manager.home.clone(), login, services: watched })
 }
 
-// --- [COLLECTION]
+// --- [RUNTIME]
 
 impl Monitor {
     pub(super) async fn collect(&self, run: &Run, collecting: &Collecting, turns: &Turns) -> Result<(), DeploymentError> {

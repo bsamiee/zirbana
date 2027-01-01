@@ -40,6 +40,28 @@ impl ObjectLock {
     }
 }
 
+impl Document<ObjectStorage> for ObjectLock {
+    async fn read(store: &ObjectStorage, bucket: &str) -> Result<Self, ProviderError> {
+        let answer = store.read(store.s3.get_object_lock_configuration().bucket(bucket).send()).await?;
+        let enabled = answer.and_then(|answer| answer.object_lock_configuration).filter(|lock| lock.object_lock_enabled == Some(ObjectLockEnabled::Enabled));
+        Ok(enabled.map_or_default(|lock| {
+            let retention = lock.rule.and_then(|rule| rule.default_retention).unwrap_or_else(|| DefaultRetention::builder().build());
+            let event_hold_days = retention.default_event_hold.and_then(|hold| Self::in_days(hold.days, hold.years));
+            Self { enabled: true, mode: retention.mode, days: Self::in_days(retention.days, retention.years), event_hold_days }
+        }))
+    }
+
+    async fn write(self, store: &ObjectStorage, bucket: &str) -> Result<(), ProviderError> {
+        let rule = self.retention_days().map(|_| {
+            let event_hold = self.event_hold_days.map(|days| EventHoldDuration::builder().days(days).build());
+            let retention = DefaultRetention::builder().set_mode(self.mode).set_days(self.days).set_default_event_hold(event_hold).build();
+            ObjectLockRule::builder().default_retention(retention).build()
+        });
+        let enabled = ObjectLockConfiguration::builder().object_lock_enabled(ObjectLockEnabled::Enabled).set_rule(rule).build();
+        store.write(store.s3.put_object_lock_configuration().bucket(bucket).object_lock_configuration(enabled).send()).await
+    }
+}
+
 #[serde_as]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -76,15 +98,8 @@ impl Retention {
     pub(super) fn read(provider: Provider, lock: ObjectLock, marks: &BTreeMap<String, String>) -> Result<Self, ProviderError> { provider.decode(json!(marks)).map(|recorded| Self { lock, recorded }) }
 
     pub(crate) fn is_recorded(&self) -> bool { self.recorded != RetentionRecord::default() }
-
     pub(super) fn is_settled(&self, days: Option<u16>) -> bool { self.merged(days).is_none() && self.recorded.version_days >= days }
-
     pub(super) fn held_days(&self) -> Option<u16> { self.lock.retention_days().min(self.recorded.version_days) }
-
-    fn owned_days(&self) -> Option<u16> {
-        let is_plain = self.lock.mode == Some(ObjectLockRetentionMode::Governance) && self.lock.event_hold_days.is_none();
-        self.lock.retention_days().filter(|days| is_plain && (self.recorded.version_days..=self.recorded.default_days).contains(&Some(*days)))
-    }
 
     pub(super) fn merged(&self, days: Option<u16>) -> Option<Self> {
         let Self { lock, recorded } = self;
@@ -104,31 +119,14 @@ impl Retention {
             recorded: RetentionRecord { default_days: days.filter(|_| !is_foreign), version_days: recorded.version_days.min(current).min(days), multipart_cutoff: None },
         })
     }
+
+    fn owned_days(&self) -> Option<u16> {
+        let is_plain = self.lock.mode == Some(ObjectLockRetentionMode::Governance) && self.lock.event_hold_days.is_none();
+        self.lock.retention_days().filter(|days| is_plain && (self.recorded.version_days..=self.recorded.default_days).contains(&Some(*days)))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Document<ObjectStorage> for ObjectLock {
-    async fn read(store: &ObjectStorage, bucket: &str) -> Result<Self, ProviderError> {
-        let answer = store.read(store.s3.get_object_lock_configuration().bucket(bucket).send()).await?;
-        let enabled = answer.and_then(|answer| answer.object_lock_configuration).filter(|lock| lock.object_lock_enabled == Some(ObjectLockEnabled::Enabled));
-        Ok(enabled.map_or_default(|lock| {
-            let retention = lock.rule.and_then(|rule| rule.default_retention).unwrap_or_else(|| DefaultRetention::builder().build());
-            let event_hold_days = retention.default_event_hold.and_then(|hold| Self::in_days(hold.days, hold.years));
-            Self { enabled: true, mode: retention.mode, days: Self::in_days(retention.days, retention.years), event_hold_days }
-        }))
-    }
-
-    async fn write(self, store: &ObjectStorage, bucket: &str) -> Result<(), ProviderError> {
-        let rule = self.retention_days().map(|_| {
-            let event_hold = self.event_hold_days.map(|days| EventHoldDuration::builder().days(days).build());
-            let retention = DefaultRetention::builder().set_mode(self.mode).set_days(self.days).set_default_event_hold(event_hold).build();
-            ObjectLockRule::builder().default_retention(retention).build()
-        });
-        let enabled = ObjectLockConfiguration::builder().object_lock_enabled(ObjectLockEnabled::Enabled).set_rule(rule).build();
-        store.write(store.s3.put_object_lock_configuration().bucket(bucket).object_lock_configuration(enabled).send()).await
-    }
-}
 
 impl ObjectStorage {
     pub async fn has_object_lock(&self, bucket: &str) -> Result<bool, ProviderError> { Ok(self.capabilities.longest_retention_days.is_some() && ObjectLock::read(self, bucket).await?.enabled) }

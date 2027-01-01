@@ -20,15 +20,15 @@ pub struct Limits {
 #[derive(Debug)]
 pub struct PollingBackoff(ExponentialBackoff);
 
-impl From<ExponentialBuilder> for PollingBackoff {
-    fn from(pauses: ExponentialBuilder) -> Self { Self(pauses.build()) }
-}
-
 impl PollingBackoff {
     pub fn within(&mut self, asked: Option<Duration>, left: Duration) -> Duration {
         let own = || self.0.next().unwrap_or_default().min((left / 2).max(Duration::from_secs(1)));
         asked.filter(|asked| !asked.is_zero()).unwrap_or_else(own)
     }
+}
+
+impl From<ExponentialBuilder> for PollingBackoff {
+    fn from(pauses: ExponentialBuilder) -> Self { Self(pauses.build()) }
 }
 
 #[derive(Debug)]
@@ -52,7 +52,6 @@ pub struct Deadline {
 
 impl Deadline {
     pub fn after(within: Duration) -> Self { Self::with(within, Limits::default().pauses) }
-
     pub fn with(within: Duration, pauses: ExponentialBuilder) -> Self { Self { end: Instant::now().checked_add(within), pauses } }
 
     pub fn left(self) -> Duration { self.end.map_or(Duration::MAX, |end| end.saturating_duration_since(Instant::now())) }

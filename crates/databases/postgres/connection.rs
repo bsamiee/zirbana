@@ -9,12 +9,6 @@ use url::{Host, ParseError, Url};
 
 use crate::installation::ADMINISTRATOR;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const LOOPBACK: &Host<String> = &Host::Ipv4(Ipv4Addr::LOCALHOST);
-
-const UNENCRYPTED: &Tls = &Tls::Disabled;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +70,8 @@ impl<'connection> Connection<'connection> {
         Ok((command, ("PGPASSWORD", self.password)))
     }
 
+    pub(crate) fn reached_port(&self) -> u16 { self.address.map_or(self.port.get(), |address| address.port()) }
+
     pub(crate) fn without_password(&self, authority_file: &str) -> Result<Url, ParseError> {
         let address = self.address.map(|address| address.ip().to_string());
         let parameters = [("sslmode", Some(self.tls.ssl_mode())), ("sslrootcert", self.tls.roots(authority_file)), ("hostaddr", address.as_deref())];
@@ -86,8 +82,6 @@ impl<'connection> Connection<'connection> {
         url.set_query(Some(&parameters));
         Ok(url)
     }
-
-    pub(crate) fn reached_port(&self) -> u16 { self.address.map_or(self.port.get(), |address| address.port()) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -102,6 +96,13 @@ pub enum Access {
 impl Access {
     pub const ALL: [Self; 3] = [Self::Session, Self::Transaction, Self::Reading];
 
+    pub fn parse(name: &str) -> (&str, Self) {
+        let suffixed = [Self::Transaction, Self::Reading].into_iter().find_map(|access| Some((name.strip_suffix(access.suffix())?, access)));
+        suffixed.unwrap_or((name, Self::Session))
+    }
+
+    pub fn name(self, database: &str) -> String { format!("{database}{}", self.suffix()) }
+
     const fn suffix(self) -> &'static str {
         match self {
             Self::Session => "",
@@ -109,13 +110,13 @@ impl Access {
             Self::Reading => "~ro",
         }
     }
+}
 
-    pub fn name(self, database: &str) -> String { format!("{database}{}", self.suffix()) }
-
-    pub fn parse(name: &str) -> (&str, Self) {
-        let suffixed = [Self::Transaction, Self::Reading].into_iter().find_map(|access| Some((name.strip_suffix(access.suffix())?, access)));
-        suffixed.unwrap_or((name, Self::Session))
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedPool {
+    pub host: Host<String>,
+    pub port: NonZero<u16>,
+    pub database: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,13 +125,6 @@ pub enum Pool {
     Shared { host: Host<String>, port: NonZero<u16> },
     Routed,
     Named(BTreeMap<String, BTreeMap<String, NamedPool>>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NamedPool {
-    pub host: Host<String>,
-    pub port: NonZero<u16>,
-    pub database: String,
 }
 
 impl Pool {
@@ -145,6 +139,11 @@ impl Pool {
         }
     }
 }
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const LOOPBACK: &Host<String> = &Host::Ipv4(Ipv4Addr::LOCALHOST);
+const UNENCRYPTED: &Tls = &Tls::Disabled;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

@@ -21,7 +21,11 @@ mod requests;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DESTINATIONS]
+#[derive(Debug, Clone)]
+pub struct Destination {
+    pub endpoint: Url,
+    pub protocol: Option<Protocol>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Destinations {
@@ -34,24 +38,36 @@ pub struct Destinations {
     pub identify_batches: bool = false,
 }
 
-#[derive(Debug, Clone)]
-pub struct Destination {
-    pub endpoint: Url,
-    pub protocol: Option<Protocol>,
+impl Destinations {
+    pub fn of_store(endpoint: Url) -> Self { Self { identify_batches: true, ..Destination { endpoint, protocol: None }.into() } }
 }
 
 impl From<Destination> for Destinations {
     fn from(base: Destination) -> Self { Self { base: Some(base), ..Self::default() } }
 }
 
-impl Destinations {
-    pub fn of_store(endpoint: Url) -> Self { Self { identify_batches: true, ..Destination { endpoint, protocol: None }.into() } }
-}
-
-// --- [EXPORTERS]
-
 #[derive(Clone)]
 pub struct OtlpExporter(Arc<[Route; 3]>);
+
+impl OtlpExporter {
+    pub fn new(destinations: &Destinations, environment: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self, DeliveryError> {
+        let settings = Settings::new(destinations, environment);
+        let mut clients = HashMap::new();
+        let mut route = |signal| Route::new(signal, destinations, &settings, &mut clients);
+        Ok(Self(Arc::new([route(Signal::Metrics)?, route(Signal::Logs)?, route(Signal::Traces)?])))
+    }
+
+    pub async fn send(&self, payload: &Payload) -> Result<Acceptance, DeliveryError> { self.route(payload.signal).deliver(payload).await }
+
+    pub(crate) fn route(&self, signal: Signal) -> &Route {
+        let [metrics, logs, traces] = &*self.0;
+        match signal {
+            Signal::Metrics => metrics,
+            Signal::Logs => logs,
+            Signal::Traces => traces,
+        }
+    }
+}
 
 impl fmt::Debug for OtlpExporter {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_struct("OtlpExporter").finish_non_exhaustive() }
@@ -144,28 +160,6 @@ impl DeliveryError {
             #[cfg(feature = "storage")]
             Self::Store(_) => Disposition::Waiting,
             Self::Answered { disposition, .. } => *disposition,
-        }
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl OtlpExporter {
-    pub fn new(destinations: &Destinations, environment: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self, DeliveryError> {
-        let settings = Settings::new(destinations, environment);
-        let mut clients = HashMap::new();
-        let mut route = |signal| Route::new(signal, destinations, &settings, &mut clients);
-        Ok(Self(Arc::new([route(Signal::Metrics)?, route(Signal::Logs)?, route(Signal::Traces)?])))
-    }
-
-    pub async fn send(&self, payload: &Payload) -> Result<Acceptance, DeliveryError> { self.route(payload.signal).deliver(payload).await }
-
-    pub(crate) fn route(&self, signal: Signal) -> &Route {
-        let [metrics, logs, traces] = &*self.0;
-        match signal {
-            Signal::Metrics => metrics,
-            Signal::Logs => logs,
-            Signal::Traces => traces,
         }
     }
 }

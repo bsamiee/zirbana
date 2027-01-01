@@ -18,10 +18,9 @@ use crate::{object_name, query, remaining};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const MISSING: (StatusCode, &str) = (StatusCode::NOT_FOUND, "BlobNotFound");
 const LOCKED_UNTIL: &str = "x-ms-immutability-policy-until-date";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 type Refused = (StatusCode, &'static str);
 
@@ -46,34 +45,9 @@ struct State {
     late_lock: Option<HeaderValue> = None,
 }
 
-#[derive(Debug, Clone)]
-struct Container(Arc<Mutex<State>>);
-
-fn declared(request: &Request<Bytes>) -> HeaderMap {
-    const DECLARED: [&str; 2] = ["x-ms-meta-", "x-ms-immutability-policy-"];
-    let declared = request.headers().iter().filter(|(name, _)| DECLARED.iter().any(|prefix| name.as_str().starts_with(prefix)));
-    declared.map(|(name, value)| (name.clone(), value.clone())).collect()
-}
-
-fn locked_until(headers: &HeaderMap) -> Option<Timestamp> { headers.get(LOCKED_UNTIL).and_then(|date| DateTimeParser::new().parse_timestamp(date).ok()) }
-
-fn etag(version: &str) -> String { format!("\"{version}\"") }
-
-fn built(answer: response::Builder, body: Bytes) -> Result<Reply, Refused> { answer.body(body).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "InternalError")) }
-
-fn partial(request: &Request<Bytes>, contents: &Bytes) -> Result<Reply, Refused> {
-    let range = request.headers().get(RANGE).and_then(|range| range.to_str().ok()?.strip_prefix("bytes=")?.split_once('-'));
-    match range.and_then(|(first, last)| Some((first.parse::<usize>().ok()?, last.parse::<usize>().ok()?))) {
-        None => Ok(reply(StatusCode::OK, contents.clone())),
-        Some((first, _)) if first >= contents.len() => Err((StatusCode::RANGE_NOT_SATISFIABLE, "InvalidRange")),
-        Some((first, last)) => {
-            let end = contents.len().min(last + 1);
-            built(Response::builder().status(StatusCode::PARTIAL_CONTENT).header(CONTENT_RANGE, format!("bytes {first}-{}/{}", end - 1, contents.len())), contents.slice(first..end))
-        }
-    }
-}
-
 impl State {
+    const MISSING: Refused = (StatusCode::NOT_FOUND, "BlobNotFound");
+
     fn store(&mut self, name: String, request: &Request<Bytes>, contents: Bytes) -> Result<Reply, Refused> {
         let blob = self.blobs.entry(name).or_default();
         (blob.current.is_none() || !request.headers().contains_key(IF_NONE_MATCH)).ok_or((StatusCode::CONFLICT, "BlobAlreadyExists"))?;
@@ -100,16 +74,16 @@ impl State {
     }
 
     fn delete(&mut self, name: &str, request: &Request<Bytes>, version: Option<&String>) -> Result<Reply, Refused> {
-        let blob = self.blobs.get_mut(name).ok_or(MISSING)?;
+        let blob = self.blobs.get_mut(name).ok_or(Self::MISSING)?;
         match version {
             Some(_) if !self.can_delete_versions => Err((StatusCode::FORBIDDEN, "AuthorizationPermissionMismatch")),
             Some(id) if blob.current.as_ref() == Some(id) => Err((StatusCode::FORBIDDEN, "OperationNotAllowedOnRootBlob")),
             Some(id) if blob.versions.get(id).is_some_and(|version| locked_until(&version.headers) > Some(Timestamp::now())) => Err((StatusCode::CONFLICT, "BlobImmutableDueToPolicy")),
-            Some(id) => blob.versions.remove(id).map(|_| reply(StatusCode::ACCEPTED, "")).ok_or(MISSING),
+            Some(id) => blob.versions.remove(id).map(|_| reply(StatusCode::ACCEPTED, "")).ok_or(Self::MISSING),
             None => {
-                let current = blob.current.as_deref().map(etag).ok_or(MISSING)?;
+                let current = blob.current.as_deref().map(etag).ok_or(Self::MISSING)?;
                 request.headers().get(IF_MATCH).is_none_or(|expected| *expected == current).ok_or((StatusCode::PRECONDITION_FAILED, "ConditionNotMet"))?;
-                let retired = blob.current.take().and_then(|id| blob.versions.get_mut(&id)).ok_or(MISSING)?;
+                let retired = blob.current.take().and_then(|id| blob.versions.get_mut(&id)).ok_or(Self::MISSING)?;
                 retired.headers.extend(self.late_lock.take().map(|until| (HeaderName::from_static(LOCKED_UNTIL), until)));
                 Ok(reply(StatusCode::ACCEPTED, ""))
             }
@@ -123,9 +97,9 @@ impl State {
             (_, Some("container")) => built(Response::builder().header("x-ms-immutable-storage-with-versioning-enabled", "true"), Bytes::new()),
             (_, Some("list")) => self.list(query.get("prefix").map_or("", String::as_str), query.get("include").is_some_and(|include| include.contains("versions"))),
             ("PUT", Some("immutabilityPolicies")) => {
-                let blob = self.blobs.get_mut(&name).ok_or(MISSING)?;
-                let id = version.or(blob.current.as_ref()).cloned().ok_or(MISSING)?;
-                let Version { headers, .. } = blob.versions.get_mut(&id).ok_or(MISSING)?;
+                let blob = self.blobs.get_mut(&name).ok_or(Self::MISSING)?;
+                let id = version.or(blob.current.as_ref()).cloned().ok_or(Self::MISSING)?;
+                let Version { headers, .. } = blob.versions.get_mut(&id).ok_or(Self::MISSING)?;
                 let policy = declared(request);
                 (locked_until(&policy) >= locked_until(headers)).ok_or((StatusCode::CONFLICT, "BlobImmutableDueToPolicy"))?;
                 headers.extend(policy);
@@ -138,15 +112,15 @@ impl State {
             }
             ("PUT", Some("blocklist")) => {
                 let listed = str::from_utf8(request.body()).unwrap_or_default().split("<Latest>").filter_map(|block| block.split_once("</Latest>"));
-                let blocks = self.blobs.get(&name).map(|blob| &blob.blocks).ok_or(MISSING)?;
+                let blocks = self.blobs.get(&name).map(|blob| &blob.blocks).ok_or(Self::MISSING)?;
                 let contents = listed.map(|(id, _)| blocks.get(id).map(AsRef::as_ref)).collect::<Option<Vec<&[u8]>>>().ok_or((StatusCode::BAD_REQUEST, "InvalidBlockList"))?.concat();
                 self.store(name, request, contents.into())
             }
             ("PUT", _) => self.store(name, request, request.body().clone()),
             ("DELETE", _) => self.delete(&name, request, version),
             (method, _) => {
-                let blob = self.blobs.get(&name).ok_or(MISSING)?;
-                let (id, Version { headers, contents }) = version.or(blob.current.as_ref()).and_then(|id| blob.versions.get_key_value(id)).ok_or(MISSING)?;
+                let blob = self.blobs.get(&name).ok_or(Self::MISSING)?;
+                let (id, Version { headers, contents }) = version.or(blob.current.as_ref()).and_then(|id| blob.versions.get_key_value(id)).ok_or(Self::MISSING)?;
                 let mut answer = match method {
                     "HEAD" => built(Response::builder().header(CONTENT_LENGTH, contents.len()), Bytes::new())?,
                     _ => partial(request, contents)?,
@@ -159,6 +133,9 @@ impl State {
         }
     }
 }
+
+#[derive(Debug, Clone)]
+struct Container(Arc<Mutex<State>>);
 
 #[async_trait]
 impl Cloud for Container {
@@ -175,6 +152,32 @@ impl Cloud for Container {
         Ok(())
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn declared(request: &Request<Bytes>) -> HeaderMap {
+    const DECLARED: [&str; 2] = ["x-ms-meta-", "x-ms-immutability-policy-"];
+    let declared = request.headers().iter().filter(|(name, _)| DECLARED.iter().any(|prefix| name.as_str().starts_with(prefix)));
+    declared.map(|(name, value)| (name.clone(), value.clone())).collect()
+}
+
+fn locked_until(headers: &HeaderMap) -> Option<Timestamp> { headers.get(LOCKED_UNTIL).and_then(|date| DateTimeParser::new().parse_timestamp(date).ok()) }
+fn etag(version: &str) -> String { format!("\"{version}\"") }
+fn built(answer: response::Builder, body: Bytes) -> Result<Reply, Refused> { answer.body(body).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "InternalError")) }
+
+fn partial(request: &Request<Bytes>, contents: &Bytes) -> Result<Reply, Refused> {
+    let range = request.headers().get(RANGE).and_then(|range| range.to_str().ok()?.strip_prefix("bytes=")?.split_once('-'));
+    match range.and_then(|(first, last)| Some((first.parse::<usize>().ok()?, last.parse::<usize>().ok()?))) {
+        None => Ok(reply(StatusCode::OK, contents.clone())),
+        Some((first, _)) if first >= contents.len() => Err((StatusCode::RANGE_NOT_SATISFIABLE, "InvalidRange")),
+        Some((first, last)) => {
+            let end = contents.len().min(last + 1);
+            built(Response::builder().status(StatusCode::PARTIAL_CONTENT).header(CONTENT_RANGE, format!("bytes {first}-{}/{}", end - 1, contents.len())), contents.slice(first..end))
+        }
+    }
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn at_azure(run: impl AsyncFnOnce(&Internet, Container, Store) -> Outcome) -> Outcome {
     let container = Container(Arc::new(Mutex::new(State { .. })));

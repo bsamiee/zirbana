@@ -24,7 +24,7 @@ use crate::support::{BUSYBOX, Invocation, signal_client};
 #[cfg(target_os = "linux")]
 use crate::support::{Report, succeeded};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
 fn without_groups(trial: &Checkout, (file, edit): (&str, &str), arguments: &[&str]) -> io::Result<Output> {

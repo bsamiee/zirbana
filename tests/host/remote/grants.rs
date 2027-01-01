@@ -25,7 +25,6 @@ const SHOP: &str = "app:shop/process:serve";
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn given(side: &Neighbor<'_>, program: &str, variable: &str) -> Outcome<Url> { Ok(side.docker.inside(program, &format!(r#"printf %s "${variable}""#)).await?.parse()?) }
-
 async fn let_go(side: &Neighbor<'_>) -> Outcome { side.deploy(&side.backend().environments(side.production())).await }
 
 async fn session(web: &Machine, port: NonZero<u16>, login: &Url) -> Outcome<Result<PgConnection, sqlx::Error>> {
@@ -67,8 +66,6 @@ async fn each_backend_uses_what_it_was_granted_by_logins_of_its_own_until_they_a
     elsewhere.obtains(studio, contracts(), borrowing(&elsewhere, 1)).await?;
     beside.obtains(studio, contracts(), borrowing(&beside, 2)).await?;
 
-    // --- [ACCESS]
-
     let state = studio.state().await?;
     let [own, foreign] = [Tenant::recorded(&state, "studio")?.through(web).await?, Tenant::recorded(&state, "desk")?.through(web).await?];
     let [writer, reader] = [own.lent_to(&beside.docker, SHOP).await?, own.lent_to(&elsewhere.docker, SHOP).await?];
@@ -92,8 +89,6 @@ async fn each_backend_uses_what_it_was_granted_by_logins_of_its_own_until_they_a
     let addresses = web.inside(owner.address(), "for address in $(hostname -i); do nc -z -w 2 $address 8080 || exit; done; hostname -i").await?;
     let entering = beside.docker.inside(SHOP, &format!("for address in {addresses}; do timeout 2 bash -c \"</dev/tcp/$address/8080\" && exit; done; exit 1")).await;
     assert_matches!(entering, Err(_), "a grant of the data opens the app of the producer too");
-
-    // --- [WITHDRAWALS]
 
     let [_, keys, _] = &lent;
     studio.engine(&["grant", "revoke", "production", keys, &elsewhere.environment(), "--apply"]).text().await?;

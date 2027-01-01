@@ -24,9 +24,11 @@ use self::Side::{Receiver, Sender};
 use super::{MAIL, code};
 use crate::{decode, seconds};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const TEXTS: &str = "texts";
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 enum Side {
@@ -100,11 +102,7 @@ impl Exchange {
     }
 }
 
-async fn pair() -> Result<(Jobs, Jobs), Box<dyn Error>> { Ok((Jobs::of(&[remote(MAIL)]).await?, Jobs::of(&[local(MAIL)]).await?)) }
-
-fn relaying(source: &Jobs, target: &Jobs, port: u16) -> OutboxRelay {
-    OutboxRelay::spawn(source.login().port(port).into(), [MAIL, "post"].map(|app| (app.to_owned(), target.login().port(port).into())))
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn delivered(source: &Jobs) -> Result<(), Box<dyn Error>> { until(source.pool(), "NOT EXISTS (SELECT FROM jobs.outbox WHERE acknowledged_at IS NULL AND conflicted_at IS NULL)").await }
 
@@ -114,6 +112,14 @@ async fn replace_destination(source: &Jobs, app: &str) -> Result<(), Box<dyn Err
     mail.forget(&mut *replacing, route).await?;
     source.schema().define(&mut *replacing, &relayed_to(app, MAIL)).await?;
     Ok(replacing.commit().await?)
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+async fn pair() -> Result<(Jobs, Jobs), Box<dyn Error>> { Ok((Jobs::of(&[remote(MAIL)]).await?, Jobs::of(&[local(MAIL)]).await?)) }
+
+fn relaying(source: &Jobs, target: &Jobs, port: u16) -> OutboxRelay {
+    OutboxRelay::spawn(source.login().port(port).into(), [MAIL, "post"].map(|app| (app.to_owned(), target.login().port(port).into())))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

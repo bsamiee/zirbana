@@ -30,13 +30,7 @@ use crate::{closed, server, supplied};
 
 const SINCE: Timestamp = Timestamp::UNIX_EPOCH;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn after(minutes: i64) -> Timestamp { SINCE + SignedDuration::from_mins(minutes) }
-
-fn takeover(cause: Cause, max_lag: u64) -> Takeover { Takeover { former: literal!(Id<Machine>, "web"), cause, max_lag } }
-
-fn lossless() -> Standbys { Standbys::new(1).synchronous(1) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn decided<'on>(standbys: Standbys, silent: Option<i64>, took_over: Option<i64>, operations: impl IntoIterator<Item = (&'on str, Request<Infrastructure>)>) -> Outcome<Vec<Option<Takeover>>> {
     let (mut state, server) = (Snapshot::default(), SERVER.parse::<Address>()?);
@@ -55,6 +49,12 @@ fn decided<'on>(standbys: Standbys, silent: Option<i64>, took_over: Option<i64>,
     };
     Ok(due.into_iter().map(taking_over).collect())
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn after(minutes: i64) -> Timestamp { SINCE + SignedDuration::from_mins(minutes) }
+fn takeover(cause: Cause, max_lag: u64) -> Takeover { Takeover { former: literal!(Id<Machine>, "web"), cause, max_lag } }
+fn lossless() -> Standbys { Standbys::new(1).synchronous(1) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

@@ -51,6 +51,27 @@ pub struct Applied {
     pub outcome: Outcome,
 }
 
+impl fmt::Display for Applied {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { plan, outcome: outcome @ Outcome { released, removed, machines, notes, .. } } = self;
+        write!(out, "{plan}")?;
+        for (machine, applied) in machines {
+            for PublishedService { instance, port, endpoint } in &applied.services {
+                writeln!(out, "{machine} {instance} port {port} at {endpoint} on {}", applied.host)?;
+            }
+            applied.processes.iter().try_for_each(|copy| writeln!(out, "{machine} {copy} on {}", applied.host))?;
+        }
+        released.iter().try_for_each(|app| writeln!(out, "app {app} released"))?;
+        removed.iter().try_for_each(|app| writeln!(out, "app {app} removed"))?;
+        notes.iter().filter(|note| !plan.inventory.notes.contains(note)).try_for_each(|note| writeln!(out, "note: {note}"))?;
+        outcome.rolling().try_for_each(|(address, rollout)| writeln!(out, "{address}: {rollout}"))?;
+        outcome.withheld().filter(|(address, _)| !plan.awaiting_restore.contains_key(*address)).try_for_each(|(address, needs)| match needs.first_key_value() {
+            Some(_) => writeln!(out, "{address} {}", waiting(needs)),
+            None => writeln!(out, "{address} is pending, as the run ended first"),
+        })
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Outcome {
@@ -69,14 +90,12 @@ impl Outcome {
     }
 
     pub const fn is_complete(&self) -> bool { self.unfinished.is_empty() && self.failures.is_empty() }
+    pub fn rolling(&self) -> impl Iterator<Item = (&Address, &OpenRollout)> { self.unfinished.iter().filter_map(|(address, unfinished)| Some((address, &**unfinished.try_as_rolling_ref()?))) }
+    pub fn errors(&self) -> impl Iterator<Item = &DeploymentError> { self.unfinished.values().filter_map(Unfinished::try_as_failed_ref).chain(&self.failures) }
 
     pub fn withheld(&self) -> impl Iterator<Item = (&Address, &BTreeMap<Producer, Wait>)> {
         self.unfinished.iter().filter_map(|(address, unfinished)| Some((address, unfinished.try_as_withheld_ref()?)))
     }
-
-    pub fn rolling(&self) -> impl Iterator<Item = (&Address, &OpenRollout)> { self.unfinished.iter().filter_map(|(address, unfinished)| Some((address, &**unfinished.try_as_rolling_ref()?))) }
-
-    pub fn errors(&self) -> impl Iterator<Item = &DeploymentError> { self.unfinished.values().filter_map(Unfinished::try_as_failed_ref).chain(&self.failures) }
 
     pub fn into_errors(self) -> impl Iterator<Item = DeploymentError> {
         let unfinished = self.unfinished.into_iter().filter_map(|(address, unfinished)| match unfinished {
@@ -121,27 +140,6 @@ pub struct PublishedService {
     pub endpoint: SocketAddr,
 }
 
-impl fmt::Display for Applied {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { plan, outcome: outcome @ Outcome { released, removed, machines, notes, .. } } = self;
-        write!(out, "{plan}")?;
-        for (machine, applied) in machines {
-            for PublishedService { instance, port, endpoint } in &applied.services {
-                writeln!(out, "{machine} {instance} port {port} at {endpoint} on {}", applied.host)?;
-            }
-            applied.processes.iter().try_for_each(|copy| writeln!(out, "{machine} {copy} on {}", applied.host))?;
-        }
-        released.iter().try_for_each(|app| writeln!(out, "app {app} released"))?;
-        removed.iter().try_for_each(|app| writeln!(out, "app {app} removed"))?;
-        notes.iter().filter(|note| !plan.inventory.notes.contains(note)).try_for_each(|note| writeln!(out, "note: {note}"))?;
-        outcome.rolling().try_for_each(|(address, rollout)| writeln!(out, "{address}: {rollout}"))?;
-        outcome.withheld().filter(|(address, _)| !plan.awaiting_restore.contains_key(*address)).try_for_each(|(address, needs)| match needs.first_key_value() {
-            Some(_) => writeln!(out, "{address} {}", waiting(needs)),
-            None => writeln!(out, "{address} is pending, as the run ended first"),
-        })
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Operator<'_> {
@@ -160,8 +158,6 @@ impl Operator<'_> {
             tracing::info!(environment = %self.name(), reason = %failure, "plans again, as nothing of the outdated plan has begun");
         }
     }
-
-    // --- [MACHINES]
 
     pub(crate) fn scope_of(&self, state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Scope {
         let recorded = state.records.keys().filter(|address| matches!(StepKind::of(address), Some(StepKind::Mesh(_))) || state.stands_on(address, machine)).map(claimed);

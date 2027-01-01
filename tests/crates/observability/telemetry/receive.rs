@@ -46,6 +46,12 @@ use zirbana_telemetry::{
 
 use crate::fixtures::{ACCEPTED, Failure, PROTOBUF, at, attributes, destinations, everything, exporter, gauge, line, listening, logs, metrics, replica, request, server, temporary_store, traces};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const LIMIT: usize = 4096;
+const TORN: &str = "caf~~";
+const JSON: &str = "application/json";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,11 +79,14 @@ impl Sink for Channel {
     }
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-const LIMIT: usize = 4096;
-const TORN: &str = "caf~~";
-const JSON: &str = "application/json";
+async fn stored_batches(store: &TelemetryStore) -> Result<Vec<String>, Failure> {
+    let page = store.read(&everything(BatchFilter::default()), jiff::Timestamp::now()).await?;
+    Ok(page.records.iter().rev().map(|held| format!("{:?}", held.batch)).collect())
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 const fn limits() -> Limits { Limits { body_bytes: const { NonZero::new(LIMIT as u64).unwrap() }, requests: NonZero::<u16>::MIN, timeout: Duration::from_secs(8) } }
 
@@ -90,11 +99,6 @@ async fn start_receiver(limits: Limits) -> Result<(TempDir, TelemetryStore, Stri
     let (folder, store) = temporary_store()?;
     let (endpoint, serving) = served(server(&store, limits, []).router()).await?;
     Ok((folder, store, endpoint, serving))
-}
-
-async fn stored_batches(store: &TelemetryStore) -> Result<Vec<String>, Failure> {
-    let page = store.read(&everything(BatchFilter::default()), jiff::Timestamp::now()).await?;
-    Ok(page.records.iter().rev().map(|held| format!("{:?}", held.batch)).collect())
 }
 
 fn signal_batch(signal: Signal, service: &str, torn: &str, records: &[(u64, Content)]) -> Batch {

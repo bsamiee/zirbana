@@ -20,18 +20,7 @@ use crate::machines::daemons::UnitName;
 use crate::state::record::{Engine, Member, MemberRecord};
 use crate::state::work::steps::operation_timeout;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const AWAITING_ARCHIVE: [&str; 3] = ["wal_level=logical", "archive_mode=on", "archive_command="];
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy)]
-enum Reach {
-    Answering,
-    Running,
-    Stopped,
-}
 
 #[derive(Debug)]
 pub(crate) struct Occupants {
@@ -43,11 +32,16 @@ impl Occupants {
     pub(crate) const fn is_running(&self) -> bool { !matches!(self.reach, Reach::Stopped) }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Reach {
+    Answering,
+    Running,
+    Stopped,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ServiceTarget<'_> {
-    // --- [OCCUPANTS]
-
     pub(crate) fn is_isolated(project: &Project, name: &Name, labels: Option<&HashMap<String, String>>) -> bool {
         project.owns_invocation(labels, &project.container_name(name)) && Component::read(labels) == Some(Component::Service { instance: name.clone(), role: ServiceRole::Server })
     }
@@ -84,18 +78,6 @@ impl ServiceTarget<'_> {
         Ok(Occupants { containers, reach })
     }
 
-    fn occupied(self, id: &str) -> DeploymentError { DeploymentError::refused(self.stored.name, format!("container {id} is using volume {}", self.volume())) }
-
-    async fn vacate(self, Occupants { containers, .. }: &Occupants) -> Result<(), DeploymentError> {
-        let units = [UnitName::Member, UnitName::Router].into_iter().filter(|_| self.stored.member.slot.is_some());
-        for unit in units {
-            unit(self.stored.name.to_string()).dismiss(self.docker.host().machine.clone(), &self.docker.project).await?;
-        }
-        Ok(self.docker.remove_owned(containers.iter().map(String::as_str)).await?)
-    }
-
-    // --- [CONTENTS]
-
     pub(crate) async fn reached<T>(self, occupants: &Occupants, work: impl AsyncFnOnce(ServiceTarget<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         match occupants.reach {
             Reach::Answering => work(self).await,
@@ -127,7 +109,15 @@ impl ServiceTarget<'_> {
         }
     }
 
-    // --- [ISOLATION]
+    fn occupied(self, id: &str) -> DeploymentError { DeploymentError::refused(self.stored.name, format!("container {id} is using volume {}", self.volume())) }
+
+    async fn vacate(self, Occupants { containers, .. }: &Occupants) -> Result<(), DeploymentError> {
+        let units = [UnitName::Member, UnitName::Router].into_iter().filter(|_| self.stored.member.slot.is_some());
+        for unit in units {
+            unit(self.stored.name.to_string()).dismiss(self.docker.host().machine.clone(), &self.docker.project).await?;
+        }
+        Ok(self.docker.remove_owned(containers.iter().map(String::as_str)).await?)
+    }
 
     async fn alone<T>(self, occupants: &Occupants, work: impl AsyncFnOnce(ServiceTarget<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let Self { docker, stored } = self;
@@ -141,6 +131,7 @@ impl ServiceTarget<'_> {
     }
 
     fn isolated(self, gateway: Gateway) -> Result<ContainerSpec, DeploymentError> {
+        const AWAITING_ARCHIVE: [&str; 3] = ["wal_level=logical", "archive_mode=on", "archive_command="];
         let Self { docker, stored } = self;
         let project = &docker.project;
         let engine = ServiceEngine::from(&stored.ownership()?.engine);

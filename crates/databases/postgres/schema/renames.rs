@@ -62,61 +62,6 @@ struct Transition<'schema> {
     needed: &'schema BTreeSet<String>,
 }
 
-struct Entry<'schema> {
-    path: &'schema str,
-    conversion: Option<Conversion>,
-    id: &'schema Id,
-    object: &'schema Object,
-}
-
-#[derive(Clone, Copy)]
-struct FormerView<'schema> {
-    id: &'schema Id,
-    view: &'schema View,
-    base: &'schema Id,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn column_id(table: &str, name: &str) -> Id { Id { kind: Kind::Column, path: format!("{table}.{name}") } }
-
-fn definitions(statements: Vec<String>) -> Option<Step> { (!statements.is_empty()).then_some(Step { mode: Mode::Transaction(Work::Definition), statements, .. }) }
-
-fn copied_privileges(source: &str, target: &str, columns: &[(&str, &str)]) -> String {
-    let columns = serde_json::json!(columns.iter().copied().collect::<BTreeMap<_, _>>()).to_string();
-    format!("CALL {}.copy_privileges({}::regclass, {}::regclass, {})", SCHEMA.name, literal(source), literal(target), literal(&columns))
-}
-
-fn refusal(entry: &str, reason: String) -> PostgresError { PostgresError::refused(format_args!("rename of `{entry}`"), reason) }
-
-impl Catalog {
-    fn held(&self, kind: Kind, path: &str) -> Option<(&Id, &Object)> { self.objects.get_key_value(&Id { kind, path: path.to_owned() }) }
-
-    fn held_column(&self, table: &str, name: &str) -> Option<(&Id, &Column)> { self.held(Kind::Column, &format!("{table}.{name}")).and_then(|(id, object)| Some((id, object.column()?))) }
-
-    fn renameable(&self, path: &str) -> Option<(&Id, &Object)> {
-        let kinds = [Kind::Table, Kind::Column, Kind::View, Kind::MaterializedView, Kind::Sequence, Kind::Type, Kind::Domain, Kind::Routine, Kind::Aggregate];
-        kinds.into_iter().find_map(|kind| self.held(kind, path))
-    }
-}
-
-impl Renames {
-    pub(crate) fn formers(&self, target: &str) -> impl Iterator<Item = &str> { self.pairs().filter(move |(former, renamed)| renamed.path(former).as_deref() == Some(target)).map(|(former, _)| former) }
-
-    fn extended(&self, others: Vec<(String, String)>) -> Self { Self(others.into_iter().map(|(former, to)| (former, Renamed::Same(to))).chain(self.0.clone()).collect()) }
-}
-
-impl Renamed {
-    fn conversion(&self) -> Option<Conversion> { if let Self::Converted { up, down, .. } = self { Some(Conversion { up: up.clone(), down: down.clone() }) } else { None } }
-}
-
-impl State {
-    pub fn due(&self, declared: &Catalog, renames: &Renames, needed: &BTreeSet<String>) -> Result<Due, PostgresError> {
-        let transition = Transition { live: &self.catalog, records: &self.records, declared, renames, needed };
-        Transition { renames: &renames.extended(transition.returning()), ..transition }.due()
-    }
-}
-
 impl<'schema> Transition<'schema> {
     fn due(&self) -> Result<Due, PostgresError> {
         let (led, misled): (Vec<_>, Vec<_>) = self.renames.pairs().map(|(entry, renamed)| self.led(entry, renamed).map_err(|reason| refusal(entry, reason))).partition_result();
@@ -198,4 +143,56 @@ impl<'schema> Transition<'schema> {
             is_former.then_some(FormerView { id, view, base })
         })
     }
+}
+
+struct Entry<'schema> {
+    path: &'schema str,
+    conversion: Option<Conversion>,
+    id: &'schema Id,
+    object: &'schema Object,
+}
+
+#[derive(Clone, Copy)]
+struct FormerView<'schema> {
+    id: &'schema Id,
+    view: &'schema View,
+    base: &'schema Id,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl State {
+    pub fn due(&self, declared: &Catalog, renames: &Renames, needed: &BTreeSet<String>) -> Result<Due, PostgresError> {
+        let transition = Transition { live: &self.catalog, records: &self.records, declared, renames, needed };
+        Transition { renames: &renames.extended(transition.returning()), ..transition }.due()
+    }
+}
+
+impl Renames {
+    pub(crate) fn formers(&self, target: &str) -> impl Iterator<Item = &str> { self.pairs().filter(move |(former, renamed)| renamed.path(former).as_deref() == Some(target)).map(|(former, _)| former) }
+
+    fn extended(&self, others: Vec<(String, String)>) -> Self { Self(others.into_iter().map(|(former, to)| (former, Renamed::Same(to))).chain(self.0.clone()).collect()) }
+}
+
+impl Renamed {
+    fn conversion(&self) -> Option<Conversion> { if let Self::Converted { up, down, .. } = self { Some(Conversion { up: up.clone(), down: down.clone() }) } else { None } }
+}
+
+impl Catalog {
+    fn held(&self, kind: Kind, path: &str) -> Option<(&Id, &Object)> { self.objects.get_key_value(&Id { kind, path: path.to_owned() }) }
+    fn held_column(&self, table: &str, name: &str) -> Option<(&Id, &Column)> { self.held(Kind::Column, &format!("{table}.{name}")).and_then(|(id, object)| Some((id, object.column()?))) }
+
+    fn renameable(&self, path: &str) -> Option<(&Id, &Object)> {
+        let kinds = [Kind::Table, Kind::Column, Kind::View, Kind::MaterializedView, Kind::Sequence, Kind::Type, Kind::Domain, Kind::Routine, Kind::Aggregate];
+        kinds.into_iter().find_map(|kind| self.held(kind, path))
+    }
+}
+
+fn column_id(table: &str, name: &str) -> Id { Id { kind: Kind::Column, path: format!("{table}.{name}") } }
+fn definitions(statements: Vec<String>) -> Option<Step> { (!statements.is_empty()).then_some(Step { mode: Mode::Transaction(Work::Definition), statements, .. }) }
+fn refusal(entry: &str, reason: String) -> PostgresError { PostgresError::refused(format_args!("rename of `{entry}`"), reason) }
+
+fn copied_privileges(source: &str, target: &str, columns: &[(&str, &str)]) -> String {
+    let columns = serde_json::json!(columns.iter().copied().collect::<BTreeMap<_, _>>()).to_string();
+    format!("CALL {}.copy_privileges({}::regclass, {}::regclass, {})", SCHEMA.name, literal(source), literal(target), literal(&columns))
 }

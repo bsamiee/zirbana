@@ -36,6 +36,13 @@ macro_rules! steps {
                 }
             }
 
+            pub(crate) const fn is_free(self) -> bool {
+                match self {
+                    $($(Self::$case { .. } => ${ignore($free)} true,)?)+
+                    _ => false,
+                }
+            }
+
             const fn minutes(self) -> u64 {
                 match self {
                     Self::Account | Self::Asset(Segment::Address(_)) => 5,
@@ -43,13 +50,6 @@ macro_rules! steps {
                     Self::Asset(_) => 60,
                     $($(Self::$case { .. } => $minutes,)?)+
                     _ => 0,
-                }
-            }
-
-            pub(crate) const fn is_free(self) -> bool {
-                match self {
-                    $($(Self::$case { .. } => ${ignore($free)} true,)?)+
-                    _ => false,
                 }
             }
         }
@@ -66,8 +66,6 @@ macro_rules! steps {
 }
 
 steps! {
-    // --- [ENVIRONMENT]
-
     Account = Ingress / Certificate;
     DataCopy = Backup;
 

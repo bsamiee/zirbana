@@ -12,14 +12,13 @@ use zirbana_accounts::{ProviderError, Scope};
 
 use crate::resources::{FirewallRequest, IngressRule, NativeRule, Verdict};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const API: &str = "https://www.googleapis.com/compute/v1";
-
-const BEFORE_NETWORK_RULES: i32 = i32::MIN;
-const AFTER_NETWORK_RULES: i32 = 1 << u16::BITS;
-
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+pub(super) struct EffectiveFirewall {
+    pub rules: Vec<model::Firewall>,
+    pub policies: Vec<NativeRule>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Level {
@@ -48,8 +47,11 @@ struct Policy {
 }
 
 impl Policy {
+    const BEFORE_NETWORK_RULES: i32 = i32::MIN;
+    const AFTER_NETWORK_RULES: i32 = 1 << u16::BITS;
+
     fn enforced(&self, network: &str, is_first: bool) -> impl Iterator<Item = NativeRule> {
-        let precedence = if is_first || self.level <= Level::System { BEFORE_NETWORK_RULES } else { AFTER_NETWORK_RULES };
+        let precedence = if is_first || self.level <= Level::System { Self::BEFORE_NETWORK_RULES } else { Self::AFTER_NETWORK_RULES };
         let applies = |rule: &&FirewallPolicyRule| {
             let is_ingress = rule.disabled != Some(true) && rule.direction != Some(Direction::Egress) && rule.target_type != Some(TargetType::InternalManagedLb);
             is_ingress && (rule.target_resources.is_empty() || rule.target_resources.iter().any(|link| resource_path(link) == network))
@@ -69,12 +71,6 @@ impl Policy {
     }
 }
 
-#[derive(Debug, Default)]
-pub(super) struct EffectiveFirewall {
-    pub rules: Vec<model::Firewall>,
-    pub policies: Vec<NativeRule>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 macro_rules! effective_firewall {
@@ -90,6 +86,7 @@ macro_rules! effective_firewall {
 }
 
 pub(super) async fn effective(project: &Project, request: &FirewallRequest<'_>) -> Result<Vec<EffectiveFirewall>, ProviderError> {
+    const API: &str = "https://www.googleapis.com/compute/v1";
     const READ: &str = "read the effective firewalls of the network";
     let network = request.network;
     let path = model::Network::path(project, project.location(), network)?;

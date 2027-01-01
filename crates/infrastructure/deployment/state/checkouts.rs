@@ -39,30 +39,6 @@ pub struct Checkout {
     pub databases: BTreeMap<Address, BranchedDatabase> = BTreeMap::new(),
 }
 
-#[stored(schemars::JsonSchema)]
-pub struct BranchedDatabase {
-    pub url: String,
-    pub environment: RecordedName,
-    #[schemars(with = "Option<String>")]
-    pub expires: Option<Timestamp>,
-}
-
-#[stored(schemars::JsonSchema)]
-pub struct CheckoutDocker {
-    pub daemon: String,
-    pub socket: PathBuf,
-}
-
-#[stored(Default, schemars::JsonSchema)]
-pub struct Writers {
-    pub containers: BTreeSet<String>,
-    pub daemons: BTreeSet<ServiceId>,
-}
-
-impl Writers {
-    pub(crate) const fn is_empty(&self) -> bool { self.containers.is_empty() && self.daemons.is_empty() }
-}
-
 impl Checkout {
     pub(crate) fn without_session(self) -> Self { Self { ports: self.ports.into_iter().chain(self.container_ports.clone()).collect(), ..self } }
 
@@ -88,7 +64,29 @@ impl Checkout {
     }
 }
 
-// --- [LISTENERS]
+#[stored(schemars::JsonSchema)]
+pub struct BranchedDatabase {
+    pub url: String,
+    pub environment: RecordedName,
+    #[schemars(with = "Option<String>")]
+    pub expires: Option<Timestamp>,
+}
+
+#[stored(schemars::JsonSchema)]
+pub struct CheckoutDocker {
+    pub daemon: String,
+    pub socket: PathBuf,
+}
+
+#[stored(Default, schemars::JsonSchema)]
+pub struct Writers {
+    pub containers: BTreeSet<String>,
+    pub daemons: BTreeSet<ServiceId>,
+}
+
+impl Writers {
+    pub(crate) const fn is_empty(&self) -> bool { self.containers.is_empty() && self.daemons.is_empty() }
+}
 
 #[derive(Debug)]
 pub(crate) struct Listening {
@@ -97,8 +95,6 @@ pub(crate) struct Listening {
     pub alias: String,
     pub port: NonZero<u16>,
 }
-
-// --- [RECORDS]
 
 #[derive(Default)]
 pub(crate) struct Records {
@@ -121,11 +117,9 @@ impl Records {
     }
 }
 
-zirbana::Rewrite! { Infrastructure: OsString }
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [LISTENERS]
+zirbana::Rewrite! { Infrastructure: OsString }
 
 pub(crate) fn listening(project: &Project, document: &Document) -> impl Iterator<Item = Listening> {
     let processes = document.apps.iter().flat_map(move |app| {
@@ -141,8 +135,6 @@ pub(crate) fn listening(project: &Project, document: &Document) -> impl Iterator
     });
     processes.chain(containers)
 }
-
-// --- [RECORDS]
 
 pub(crate) async fn recorded(home: EngineHome<'_>, project: &str) -> Result<Snapshot, DeploymentError> {
     let reading = ClaimStore::checkout(home, project).read(&literal!(Name, LOCAL)).await;

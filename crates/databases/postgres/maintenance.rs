@@ -24,7 +24,7 @@ use crate::server::{Server, execute, execute_formatted, milliseconds, poll};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [POLICY]
+// --- [POLICIES]
 
 #[derive(Debug, Clone, Copy)]
 pub struct Policy<'policy> {
@@ -39,7 +39,7 @@ pub struct Repacking {
     pub free_bytes: Option<u64> = None,
 }
 
-// --- [REPORT]
+// --- [REPORTS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case", rename_all_fields = "camelCase")]
@@ -114,6 +114,15 @@ pub enum Obstacle {
     InsufficientDisk { needed_bytes: u64, free_bytes: Option<u64> },
     #[display("which exceeds its threshold {times} times and waits for autovacuum")]
     Autovacuum { times: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, FromRow)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct OutdatedIndex {
+    pub name: String,
+    pub extensions: Vec<String>,
+    #[sqlx(try_from = "i64")]
+    pub bytes: u64,
 }
 
 // --- [TURNS]
@@ -197,8 +206,6 @@ impl<Proceed: AsyncFn(&Step, &Report) -> bool> Turn<'_, Proceed> {
         Ok(free_bytes.is_none_or(|free| free < needed_bytes).then_some(Obstacle::InsufficientDisk { needed_bytes, free_bytes }))
     }
 
-    // --- [PARTITIONS]
-
     async fn create_partitions(&mut self, session: &mut PgConnection) -> Result<(), Halt> {
         let Policy { partitions, lock_timeout, .. } = *self.policy;
         let mut tables = Vec::with_capacity(partitions.len());
@@ -211,8 +218,6 @@ impl<Proceed: AsyncFn(&Step, &Report) -> bool> Turn<'_, Proceed> {
         let creations = tables.iter().flat_map(|table| table.missing.iter().map(|missing| (missing.name.clone(), table.creation(missing, lock_timeout))));
         self.perform(session, creations.map(|(relation, creation)| Work { step: Step { action: Action::Create, relation }, statements: vec![creation], .. })).await
     }
-
-    // --- [BACKFILLS]
 
     async fn fill_columns(&mut self, connection: &mut PgConnection) -> Result<(), Halt> {
         const STANDSTILL: Duration = Duration::from_mins(1);
@@ -235,22 +240,9 @@ impl<Proceed: AsyncFn(&Step, &Report) -> bool> Turn<'_, Proceed> {
     }
 }
 
-// --- [INDEXES]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, FromRow)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct OutdatedIndex {
-    pub name: String,
-    pub extensions: Vec<String>,
-    #[sqlx(try_from = "i64")]
-    pub bytes: u64,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Server<'_> {
-    // --- [MAINTENANCE]
-
     pub async fn maintain(&self, database: &str, policy: &Policy<'_>, proceed: impl AsyncFn(&Step, &Report) -> bool) -> Result<Report, PostgresError> {
         let maintaining = self.turn(database, policy, proceed, async |turn, connection| {
             turn.create_partitions(&mut *connection).await?;
@@ -278,6 +270,55 @@ impl Server<'_> {
             turn.fill_columns(connection).await
         });
         advancing.await
+    }
+
+    pub async fn repack(&self, database: &str, table: &str, index: Option<&str>, lock_timeout: Duration) -> Result<(), PostgresError> {
+        let repacking = self.with_owner(database, lock_timeout, async |connection, _| {
+            for statement in sqlx::query_scalar::<_, String>(include_str!("maintenance/repack.sql")).bind(table).bind(index).fetch_all(&mut *connection).await? {
+                change(connection, database, &statement).await?;
+            }
+            Ok(())
+        });
+        repacking.await
+    }
+
+    pub async fn outdated_indexes(&self, database: &str, updates: &[ExtensionChange]) -> Result<Vec<OutdatedIndex>, PostgresError> {
+        const INDEXES: &str = concat!(
+            include_str!("maintenance/extension_indexes.sql"),
+            "select index::regclass::text as name, array_agg(name order by name) as extensions, bytes from dependent
+             group by index, bytes having bool_or(is_outdated or name = any($2)) order by bytes desc, name"
+        );
+        let updated = updates.iter().filter(|update| update.installed.is_some()).map(|update| update.name.as_str()).collect_vec();
+        self.with_cluster(database, async |connection| Ok(sqlx::query_as(INDEXES).bind(self.owner).bind(updated).fetch_all(connection).await?)).await
+    }
+
+    pub async fn rebuild_indexes(&self, database: &str, indexes: &[String]) -> Result<(), PostgresError> {
+        let rebuilding = self.with_owner(database, LOCK_TIMEOUT, async |connection, _| {
+            self.record_builds(&mut *connection).await?;
+            rebuild(connection, database, indexes).await
+        });
+        rebuilding.await
+    }
+
+    pub(crate) async fn free_bytes(&self) -> Result<Option<u64>, PostgresError> {
+        cfg_select! {
+            feature = "docker" => match self.container {
+                Some(container) => container.free_bytes().await,
+                None => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) async fn record_builds(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+        const BUILDS: &str = concat!(
+            include_str!("maintenance/extension_indexes.sql"),
+            "select format('COMMENT ON DATABASE %I IS %L', current_database(), mark || jsonb_build_object('extensions', builds)) from database cross join (
+                select jsonb_object_agg(oid, jsonb_build_object('version', extversion, 'outdated_files',
+                    array(select file from dependent where dependent.extension = oid and is_outdated order by file))) from pg_extension
+             ) recorded(builds) where coalesce(mark ->> 'owner', $1) = $1 and mark -> 'extensions' is distinct from builds"
+        );
+        execute_formatted(connection, sqlx::query_scalar(BUILDS).bind(self.owner)).await
     }
 
     async fn turn<Proceed: AsyncFn(&Step, &Report) -> bool>(
@@ -326,57 +367,13 @@ impl Server<'_> {
             drop(watching.await);
         }
     }
+}
 
-    pub(crate) async fn free_bytes(&self) -> Result<Option<u64>, PostgresError> {
-        cfg_select! {
-            feature = "docker" => match self.container {
-                Some(container) => container.free_bytes().await,
-                None => Ok(None),
-            },
-            _ => Ok(None),
-        }
-    }
-
-    // --- [REQUESTS]
-
-    pub async fn repack(&self, database: &str, table: &str, index: Option<&str>, lock_timeout: Duration) -> Result<(), PostgresError> {
-        let repacking = self.with_owner(database, lock_timeout, async |connection, _| {
-            for statement in sqlx::query_scalar::<_, String>(include_str!("maintenance/repack.sql")).bind(table).bind(index).fetch_all(&mut *connection).await? {
-                change(connection, database, &statement).await?;
-            }
-            Ok(())
-        });
-        repacking.await
-    }
-
-    pub async fn outdated_indexes(&self, database: &str, updates: &[ExtensionChange]) -> Result<Vec<OutdatedIndex>, PostgresError> {
-        const INDEXES: &str = concat!(
-            include_str!("maintenance/extension_indexes.sql"),
-            "select index::regclass::text as name, array_agg(name order by name) as extensions, bytes from dependent
-             group by index, bytes having bool_or(is_outdated or name = any($2)) order by bytes desc, name"
-        );
-        let updated = updates.iter().filter(|update| update.installed.is_some()).map(|update| update.name.as_str()).collect_vec();
-        self.with_cluster(database, async |connection| Ok(sqlx::query_as(INDEXES).bind(self.owner).bind(updated).fetch_all(connection).await?)).await
-    }
-
-    pub async fn rebuild_indexes(&self, database: &str, indexes: &[String]) -> Result<(), PostgresError> {
-        let rebuilding = self.with_owner(database, LOCK_TIMEOUT, async |connection, _| {
-            self.record_builds(&mut *connection).await?;
-            rebuild(connection, database, indexes).await
-        });
-        rebuilding.await
-    }
-
-    pub(crate) async fn record_builds(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-        const BUILDS: &str = concat!(
-            include_str!("maintenance/extension_indexes.sql"),
-            "select format('COMMENT ON DATABASE %I IS %L', current_database(), mark || jsonb_build_object('extensions', builds)) from database cross join (
-                select jsonb_object_agg(oid, jsonb_build_object('version', extversion, 'outdated_files',
-                    array(select file from dependent where dependent.extension = oid and is_outdated order by file))) from pg_extension
-             ) recorded(builds) where coalesce(mark ->> 'owner', $1) = $1 and mark -> 'extensions' is distinct from builds"
-        );
-        execute_formatted(connection, sqlx::query_scalar(BUILDS).bind(self.owner)).await
-    }
+pub(crate) async fn refresh_collations(connection: &mut PgConnection, database: &str) -> Result<(), PostgresError> {
+    let outdated = sqlx::query_as::<_, (Vec<String>, String)>(include_str!("maintenance/collations.sql")).fetch_one(&mut *connection);
+    let (indexes, refresh) = outdated.await?;
+    rebuild(connection, database, &indexes).await?;
+    Ok(execute(connection, refresh).await?)
 }
 
 async fn run(connection: &mut PgConnection, statements: Vec<String>, followed_within: Option<Duration>) -> Result<(), PostgresError> {
@@ -406,13 +403,6 @@ async fn unused_tables(connection: &mut PgConnection, owner: &str, allowed: Frac
     execute(&mut *connection, format!("CREATE EXTENSION IF NOT EXISTS pgstattuple SCHEMA {}", SCHEMA.name)).await?;
     sqlx::query(LOCATING).execute(&mut *connection).await?;
     Ok(sqlx::query_scalar(include_str!("maintenance/unused_space.sql")).bind(f64::from(allowed)).fetch_all(connection).await?)
-}
-
-pub(crate) async fn refresh_collations(connection: &mut PgConnection, database: &str) -> Result<(), PostgresError> {
-    let outdated = sqlx::query_as::<_, (Vec<String>, String)>(include_str!("maintenance/collations.sql")).fetch_one(&mut *connection);
-    let (indexes, refresh) = outdated.await?;
-    rebuild(connection, database, &indexes).await?;
-    Ok(execute(connection, refresh).await?)
 }
 
 async fn rebuild(connection: &mut PgConnection, database: &str, indexes: &[String]) -> Result<(), PostgresError> {

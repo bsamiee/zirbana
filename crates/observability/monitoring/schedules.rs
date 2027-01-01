@@ -14,10 +14,11 @@ use crate::alerts::AlertState;
 #[serde(try_from = "Duration")]
 pub(crate) struct Interval(Duration);
 
-impl TryFrom<Duration> for Interval {
-    type Error = InvalidSetting;
-
-    fn try_from(length: Duration) -> Result<Self, Self::Error> { (!length.is_zero()).then_some(Self(length)).ok_or_else(|| InvalidSetting::new("interval", "is zero")) }
+#[cfg(feature = "probes")]
+impl Interval {
+    pub(crate) fn start(self, time: Timestamp) -> Timestamp { self.begin(Timestamp::UNIX_EPOCH, self.slot(Timestamp::UNIX_EPOCH, time)) }
+    pub(crate) fn remaining(self, start: Timestamp, now: Timestamp) -> Option<Duration> { (self.start(now) == start).then(|| self.0.saturating_sub(now.duration_since(start).unsigned_abs())) }
+    pub(crate) fn count(self, window: Duration) -> u32 { u32::try_from(window.as_nanos() / self.0.as_nanos()).unwrap_or(u32::MAX) }
 }
 
 impl Interval {
@@ -28,16 +29,11 @@ impl Interval {
     }
 }
 
-#[cfg(feature = "probes")]
-impl Interval {
-    pub(crate) fn start(self, time: Timestamp) -> Timestamp { self.begin(Timestamp::UNIX_EPOCH, self.slot(Timestamp::UNIX_EPOCH, time)) }
+impl TryFrom<Duration> for Interval {
+    type Error = InvalidSetting;
 
-    pub(crate) fn remaining(self, start: Timestamp, now: Timestamp) -> Option<Duration> { (self.start(now) == start).then(|| self.0.saturating_sub(now.duration_since(start).unsigned_abs())) }
-
-    pub(crate) fn count(self, window: Duration) -> u32 { u32::try_from(window.as_nanos() / self.0.as_nanos()).unwrap_or(u32::MAX) }
+    fn try_from(length: Duration) -> Result<Self, Self::Error> { (!length.is_zero()).then_some(Self(length)).ok_or_else(|| InvalidSetting::new("interval", "is zero")) }
 }
-
-// --- [CAPTURES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureSchedule {
@@ -45,20 +41,6 @@ pub struct CaptureSchedule {
     every: Interval,
     within: Duration,
     keep: Duration,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Capture {
-    pub started: Timestamp,
-    pub completed: Timestamp,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CaptureReview {
-    pub schedule: CaptureSchedule,
-    pub state: AlertState,
-    pub missed: Option<Timestamp>,
-    next: Timestamp,
 }
 
 impl CaptureSchedule {
@@ -83,4 +65,18 @@ impl CaptureSchedule {
         });
         judged.unwrap_or(CaptureReview { state: AlertState::Undetermined, missed: unresolved, ..former })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capture {
+    pub started: Timestamp,
+    pub completed: Timestamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureReview {
+    pub schedule: CaptureSchedule,
+    pub state: AlertState,
+    pub missed: Option<Timestamp>,
+    next: Timestamp,
 }

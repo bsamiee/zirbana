@@ -34,107 +34,10 @@ use crate::state::{Snapshot, environment_scope};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [REPORT]
-
-impl Cleared {
-    fn of(RestoredCopy { verified, prepared, .. }: &RestoredCopy) -> Result<Self, DeploymentError> {
-        let Prepared { cleared, replies } = prepared.clone().unwrap_or_default();
-        let jobs = replies.iter().map(serde_path_to_error::deserialize::<_, BTreeMap<String, Discarded>>).process_results(|queues| queues.flatten().collect())?;
-        Ok(Self { database: cleared, excluded: verified.excluded.clone(), jobs })
-    }
-}
-
-impl fmt::Display for Cleared {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.database.iter().try_for_each(|cleared| writeln!(out, "    {cleared}"))?;
-        self.excluded.iter().try_for_each(|extension| writeln!(out, "    came without {extension}"))?;
-        self.jobs.iter().try_for_each(|(queue, Discarded { jobs, dead_letters, messages, records })| {
-            let counts = [(jobs, "jobs"), (dead_letters, "dead letters"), (messages, "unsent messages"), (records, "records")];
-            let dropped = counts.iter().filter(|(count, _)| **count > 0).format_with(", ", |(count, kind), write| write(&format_args!("{count} {kind}")));
-            writeln!(out, "    dropped {dropped} of {queue}")
-        })
-    }
-}
-
-// --- [LOADING]
-
 struct Loading<'held> {
     claimed: Claimed<'held, Context<'held>>,
     captured: BTreeMap<Address, Captured>,
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [ENTRY]
-
-impl Context<'_> {
-    pub(super) async fn finish_copy(&self) -> Result<(), DeploymentError> {
-        if unfinished(&self.state().await?).is_none() {
-            return Ok(());
-        }
-        self.claimed(environment_scope(), "finish an interrupted copy", async |claimed| claimed.settle_copy().await).await
-    }
-}
-
-impl Claimed<'_, Context<'_>> {
-    pub(crate) async fn load_copy(&self, copies: Vec<(Resource, Captured)>, published: DataCopy) -> Result<(), DeploymentError> {
-        self.settle_copy().await?;
-        let planning = stream::iter(copies).then(async |(resource, captured)| {
-            let planning = self.with_resource(&resource, async |opened| {
-                let database = if let Opened::Postgres { target, name } = opened { Some((target.postgres()?, name)) } else { None };
-                Ok(OptionFuture::from(database.map(async |(server, name)| Restoration::of(&server, name).await)).await.transpose()?)
-            });
-            let restoration = planning.await?;
-            Ok::<_, DeploymentError>(((resource.owner.clone(), captured), Resource { restoration, ..resource }))
-        });
-        let (captured, resources) = self.run.bounded(async || planning.try_collect::<Vec<_>>().await).await?.into_iter().unzip();
-        let (load, address) = (Load { resources, published }, Address::from(Segment::Backup).child(Segment::Order(Uuid::now_v7())));
-        let performed = Loading { claimed: *self, captured }.perform(self.state().change(address.clone(), Action::Run, load.clone().into())).await;
-        let state = self.state();
-        let ended = state.record(&address).and_then(Record::last).filter(|request| !request.is_open());
-        match (performed, ended.and_then(|request| request.receipt_of::<Load>())) {
-            (Err(error), Some(&LoadStage::Undoing { overwritten: overwritten @ 1.., .. })) => {
-                let emptied = load.overwritten().take(overwritten).map(|resource| &resource.owner).format(", ").to_string();
-                Err(error.during(format!("load the copy. What it had begun to write is empty now: {emptied}")))
-            }
-            (performed, _) => performed,
-        }
-    }
-
-    pub(crate) async fn settle_copy(&self) -> Result<(), DeploymentError> {
-        let state = self.state();
-        let Some((address, request, _)) = unfinished(&state) else { return Ok(()) };
-        let settled = Loading { claimed: *self, captured: BTreeMap::new() }.perform(request.resumed(address.clone())).await;
-        if unfinished(&self.state()).is_some() { settled } else { Ok(()) }
-    }
-
-    async fn with_resource<T>(&self, resource: &Resource, work: impl AsyncFnOnce(Opened<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let state = self.state();
-        let working = async {
-            let docker = self.claim.fenced(resource.data.docker(self, &state).await?);
-            self.claim.admit().await?;
-            work(resource.data.open(&docker, self.home(), &state).await?).await
-        };
-        working.await.map_err(|error: DeploymentError| error.at(resource.owner.clone()))
-    }
-
-    async fn with_database<T>(&self, resource: &Resource, work: impl AsyncFnOnce(&docker::Instance<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let working = self.with_resource(resource, async |opened| {
-            let Opened::Postgres { target, .. } = opened else { return Err(DeploymentError::refused(opened, "holds no database")) };
-            work(&target.postgres()?).await
-        });
-        Box::pin(working).await
-    }
-}
-
-fn unfinished(state: &Snapshot) -> Option<(&Address, &Request<Infrastructure>, &Load)> {
-    state.records.iter().find_map(|(address, record)| {
-        let request = record.open()?;
-        Some((address, request, request.work_of::<Load>()?))
-    })
-}
-
-pub(crate) fn interrupted(state: &Snapshot) -> impl Iterator<Item = Address> { unfinished(state).into_iter().flat_map(|(.., load)| &load.resources).map(|resource| resource.owner.clone()) }
 
 impl Loading<'_> {
     async fn perform(&self, load: Change<Infrastructure>) -> Result<(), DeploymentError> {
@@ -201,6 +104,79 @@ impl Loading<'_> {
             }
         }
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [ENTRY]
+
+impl Context<'_> {
+    pub(super) async fn finish_copy(&self) -> Result<(), DeploymentError> {
+        if unfinished(&self.state().await?).is_none() {
+            return Ok(());
+        }
+        self.claimed(environment_scope(), "finish an interrupted copy", async |claimed| claimed.settle_copy().await).await
+    }
+}
+
+impl Claimed<'_, Context<'_>> {
+    pub(crate) async fn load_copy(&self, copies: Vec<(Resource, Captured)>, published: DataCopy) -> Result<(), DeploymentError> {
+        self.settle_copy().await?;
+        let planning = stream::iter(copies).then(async |(resource, captured)| {
+            let planning = self.with_resource(&resource, async |opened| {
+                let database = if let Opened::Postgres { target, name } = opened { Some((target.postgres()?, name)) } else { None };
+                Ok(OptionFuture::from(database.map(async |(server, name)| Restoration::of(&server, name).await)).await.transpose()?)
+            });
+            let restoration = planning.await?;
+            Ok::<_, DeploymentError>(((resource.owner.clone(), captured), Resource { restoration, ..resource }))
+        });
+        let (captured, resources) = self.run.bounded(async || planning.try_collect::<Vec<_>>().await).await?.into_iter().unzip();
+        let (load, address) = (Load { resources, published }, Address::from(Segment::Backup).child(Segment::Order(Uuid::now_v7())));
+        let performed = Loading { claimed: *self, captured }.perform(self.state().change(address.clone(), Action::Run, load.clone().into())).await;
+        let state = self.state();
+        let ended = state.record(&address).and_then(Record::last).filter(|request| !request.is_open());
+        match (performed, ended.and_then(|request| request.receipt_of::<Load>())) {
+            (Err(error), Some(&LoadStage::Undoing { overwritten: overwritten @ 1.., .. })) => {
+                let emptied = load.overwritten().take(overwritten).map(|resource| &resource.owner).format(", ").to_string();
+                Err(error.during(format!("load the copy. What it had begun to write is empty now: {emptied}")))
+            }
+            (performed, _) => performed,
+        }
+    }
+
+    pub(crate) async fn settle_copy(&self) -> Result<(), DeploymentError> {
+        let state = self.state();
+        let Some((address, request, _)) = unfinished(&state) else { return Ok(()) };
+        let settled = Loading { claimed: *self, captured: BTreeMap::new() }.perform(request.resumed(address.clone())).await;
+        if unfinished(&self.state()).is_some() { settled } else { Ok(()) }
+    }
+
+    async fn with_resource<T>(&self, resource: &Resource, work: impl AsyncFnOnce(Opened<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let state = self.state();
+        let working = async {
+            let docker = self.claim.fenced(resource.data.docker(self, &state).await?);
+            self.claim.admit().await?;
+            work(resource.data.open(&docker, self.home(), &state).await?).await
+        };
+        working.await.map_err(|error: DeploymentError| error.at(resource.owner.clone()))
+    }
+
+    async fn with_database<T>(&self, resource: &Resource, work: impl AsyncFnOnce(&docker::Instance<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let working = self.with_resource(resource, async |opened| {
+            let Opened::Postgres { target, .. } = opened else { return Err(DeploymentError::refused(opened, "holds no database")) };
+            work(&target.postgres()?).await
+        });
+        Box::pin(working).await
+    }
+}
+
+pub(crate) fn interrupted(state: &Snapshot) -> impl Iterator<Item = Address> { unfinished(state).into_iter().flat_map(|(.., load)| &load.resources).map(|resource| resource.owner.clone()) }
+
+fn unfinished(state: &Snapshot) -> Option<(&Address, &Request<Infrastructure>, &Load)> {
+    state.records.iter().find_map(|(address, record)| {
+        let request = record.open()?;
+        Some((address, request, request.work_of::<Load>()?))
+    })
 }
 
 // --- [PREVIEWS]
@@ -285,4 +261,26 @@ fn empty_archive() -> io::Result<fs::File> {
     let archive = tempfile::tempfile()?;
     archive.set_len(END)?;
     Ok(archive)
+}
+
+// --- [REPORT]
+
+impl Cleared {
+    fn of(RestoredCopy { verified, prepared, .. }: &RestoredCopy) -> Result<Self, DeploymentError> {
+        let Prepared { cleared, replies } = prepared.clone().unwrap_or_default();
+        let jobs = replies.iter().map(serde_path_to_error::deserialize::<_, BTreeMap<String, Discarded>>).process_results(|queues| queues.flatten().collect())?;
+        Ok(Self { database: cleared, excluded: verified.excluded.clone(), jobs })
+    }
+}
+
+impl fmt::Display for Cleared {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.database.iter().try_for_each(|cleared| writeln!(out, "    {cleared}"))?;
+        self.excluded.iter().try_for_each(|extension| writeln!(out, "    came without {extension}"))?;
+        self.jobs.iter().try_for_each(|(queue, Discarded { jobs, dead_letters, messages, records })| {
+            let counts = [(jobs, "jobs"), (dead_letters, "dead letters"), (messages, "unsent messages"), (records, "records")];
+            let dropped = counts.iter().filter(|(count, _)| **count > 0).format_with(", ", |(count, kind), write| write(&format_args!("{count} {kind}")));
+            writeln!(out, "    dropped {dropped} of {queue}")
+        })
+    }
 }

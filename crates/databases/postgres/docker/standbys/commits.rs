@@ -12,41 +12,6 @@ use crate::errors::PostgresError;
 use crate::pgbackrest::Segment;
 use crate::replication::Lsn;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const COMMITS: &str = r#"
-TZ=UTC LC_ALL=C pg_waldump --path="$PGDATA/pg_wal" --timeline="$1" --start="$2" --end="$3" --rmgr=Transaction | gawk '
-    match($0, /tx: +([0-9]+), lsn: ([0-9A-F\/]+), .*desc: COMMIT(_PREPARED)? (([0-9]+): )?([0-9-]+) ([0-9:.]+) UTC/, commit) {
-        nested = match($0, /subxacts:(( [0-9]+)+)/, list) ? gensub(/ /, ",", "g", list[1]) : ""
-        printf "{\"transactions\":[%s%s],\"position\":\"%s\",\"at\":\"%sT%sZ\"}\n", commit[5] ? commit[5] : commit[1], nested, commit[2], commit[6], commit[7]
-    }'
-"#;
-
-const FIRST: &str = r#"
-cd "$PGDATA/pg_wal"
-first=
-for segment in $(ls --reverse | gawk -v last="$1" 'length == 24 && substr($0, 1, 8) == substr(last, 1, 8) && $0 <= last'); do
-    first=$segment
-    pg_waldump --path=. --rmgr=Standby "$segment" "$segment" 2>/dev/null | gawk -v oldest="$2" '
-        match($0, /nextXid ([0-9]+)/, next_one) && (oldest - next_one[1] + 4294967296) % 4294967296 < 2147483648 { is_earlier = 1 }
-        END { exit !is_earlier }' && break
-done
-echo "$first"
-"#;
-
-const CHANGES: &str = r#"
-exec 3<&0
-LC_ALL=C pg_waldump --path="$PGDATA/pg_wal" --timeline="$1" --start="$2" --end="$3" | gawk '
-    BEGIN { while ((getline wanted < "/dev/fd/3") > 0) is_wanted[wanted] }
-    match($0, /tx: +([0-9]+),/, transaction) && transaction[1] in is_wanted {
-        sub(/desc: CREATE base\//, "rel 1663/")
-        for (rest = $0; match(rest, /rel ([0-9]+)\/([0-9]+)\/([0-9]+)/, file); rest = substr(rest, RSTART + RLENGTH)) {
-            line = sprintf("{\"transaction\":%s,\"file\":{\"tablespace\":%s,\"database\":%s,\"node\":%s}}", transaction[1], file[1], file[2], file[3])
-            if (!is_printed[line]++) print line
-        }
-    }'
-"#;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +67,36 @@ struct Relation {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn within(session: Session<'_>, written: &[(u32, Range<Lsn>)]) -> Result<Vec<Commit>, PostgresError> {
+    const COMMITS: &str = r#"
+TZ=UTC LC_ALL=C pg_waldump --path="$PGDATA/pg_wal" --timeline="$1" --start="$2" --end="$3" --rmgr=Transaction | gawk '
+    match($0, /tx: +([0-9]+), lsn: ([0-9A-F\/]+), .*desc: COMMIT(_PREPARED)? (([0-9]+): )?([0-9-]+) ([0-9:.]+) UTC/, commit) {
+        nested = match($0, /subxacts:(( [0-9]+)+)/, list) ? gensub(/ /, ",", "g", list[1]) : ""
+        printf "{\"transactions\":[%s%s],\"position\":\"%s\",\"at\":\"%sT%sZ\"}\n", commit[5] ? commit[5] : commit[1], nested, commit[2], commit[6], commit[7]
+    }'
+"#;
+    const FIRST: &str = r#"
+cd "$PGDATA/pg_wal"
+first=
+for segment in $(ls --reverse | gawk -v last="$1" 'length == 24 && substr($0, 1, 8) == substr(last, 1, 8) && $0 <= last'); do
+    first=$segment
+    pg_waldump --path=. --rmgr=Standby "$segment" "$segment" 2>/dev/null | gawk -v oldest="$2" '
+        match($0, /nextXid ([0-9]+)/, next_one) && (oldest - next_one[1] + 4294967296) % 4294967296 < 2147483648 { is_earlier = 1 }
+        END { exit !is_earlier }' && break
+done
+echo "$first"
+"#;
+    const CHANGES: &str = r#"
+exec 3<&0
+LC_ALL=C pg_waldump --path="$PGDATA/pg_wal" --timeline="$1" --start="$2" --end="$3" | gawk '
+    BEGIN { while ((getline wanted < "/dev/fd/3") > 0) is_wanted[wanted] }
+    match($0, /tx: +([0-9]+),/, transaction) && transaction[1] in is_wanted {
+        sub(/desc: CREATE base\//, "rel 1663/")
+        for (rest = $0; match(rest, /rel ([0-9]+)\/([0-9]+)\/([0-9]+)/, file); rest = substr(rest, RSTART + RLENGTH)) {
+            line = sprintf("{\"transaction\":%s,\"file\":{\"tablespace\":%s,\"database\":%s,\"node\":%s}}", transaction[1], file[1], file[2], file[3])
+            if (!is_printed[line]++) print line
+        }
+    }'
+"#;
     let read = async |script: &str, timeline: u32, span: Range<Lsn>, input: &[u8]| {
         let [timeline, start, end] = [timeline.to_string(), span.start.to_string(), span.end.to_string()];
         session.run("bash", &["-o", "pipefail", "-ec", script, "bash", &timeline, &start, &end], Some(input)).await

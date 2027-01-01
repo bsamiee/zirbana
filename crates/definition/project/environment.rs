@@ -139,54 +139,6 @@ pub struct Environment {
 impl Environment {
     pub fn is_local(&self) -> bool { self.id.name().as_ref() == LOCAL }
 
-    pub fn alert_receivers(&self) -> impl Iterator<Item = &AlertReceiver> { self.receivers.iter().rev().unique_by(|receiver| &receiver.name) }
-
-    pub fn default_alerts(&self) -> BTreeSet<DefaultAlert> {
-        let is_disabled = |default: &DefaultAlert| self.monitoring.iter().any(|monitoring| monitoring.disabled.contains(default));
-        let is_replaced = |default: &DefaultAlert| self.alerts.iter().any(|alert| alert.rule.name == default.to_string());
-        DefaultAlert::VARIANTS.iter().copied().filter(|default| !is_disabled(default) && !is_replaced(default)).collect()
-    }
-
-    pub fn is_shared(&self, volume: &Id<{ Kind::Volume }>) -> bool { self.volumes.iter().any(|declared| declared.id == *volume && declared.access != Access::SingleMachine) }
-
-    pub fn is_observed(&self) -> bool {
-        let is_scaled = |rule: &Place| matches!(&rule.replicas, Replicas::Autoscale(policy) if policy.targets().into_iter().any(|target| !matches!(target, autoscaling::Target::QueueAge(_))));
-        let is_limited = |stated: &Override| {
-            let limits = stated.rollout.as_ref().and_then(|strategy| strategy.bake.as_ref()).map(Bake::limits);
-            limits.is_some_and(|Limits { errors, latency, restarts, .. }| errors.is_some() || latency.is_some() || restarts.is_some())
-        };
-        let is_counted = |objective: &Objective| matches!(objective.of, Indicator::Requests { .. });
-        let is_declared = self.collection.is_some() || self.monitoring.is_some() || !self.alerts.is_empty() || !self.receivers.is_empty();
-        is_declared || self.place.iter().any(is_scaled) || self.overrides.iter().any(is_limited) || self.objectives.iter().any(is_counted)
-    }
-
-    pub(crate) fn with_pool_members(self) -> Self {
-        let machines = self.machines.into_iter().filter(Machine::is_permanent).chain(self.machine_pools.iter().flat_map(MachinePool::members)).collect();
-        Self { machines, ..self }
-    }
-
-    pub fn assets(&self) -> impl Iterator<Item = Asset<'_>> {
-        let (disks, snapshots) = (self.disks.iter().map(Asset::Disk), self.snapshots.iter().map(Asset::Snapshot));
-        disks.chain(snapshots).chain(self.addresses.iter().map(Asset::Address)).chain(self.images.iter().map(Asset::Image))
-    }
-
-    pub fn asset(&self, address: &Address) -> Option<Asset<'_>> { self.assets().find(|asset| asset.address() == *address) }
-
-    pub fn asset_site<'environment>(&'environment self, asset: Asset<'environment>) -> Option<AssetSite<'environment>> {
-        let holder = if asset.machine().is_some() { asset } else { self.asset(&asset.dependency()?)? };
-        let AssetReferences { on, credential, placement, .. } = holder.references();
-        let machine = self.machines.find(on?.1)?;
-        let scope = machine.capacity.provider_scope()?;
-        Some(AssetSite { holder, machine, scope: ProviderScope { credential: credential.or(scope.credential), placement: placement.or(scope.placement), ..scope } })
-    }
-
-    pub fn zones(&self) -> impl Iterator<Item = (Site, &DnsZone)> {
-        let root = Site::from(&self.id);
-        let own = self.zone.as_ref().map(|zone| (root.key("zone"), zone));
-        let routed = root.rows("routes", &self.routes).filter_map(|(at, route)| Some((at.key("zone"), route.zone.as_ref()?)));
-        iter::chain(own, routed).chain(self.challenge_zone().map(|zone| (root.keys(&["ingress", "certificates", "challenge"]), zone)))
-    }
-
     pub(crate) fn parts(&self) -> impl Iterator<Item = Declaration<'_>> {
         let root = Site::from(&self.id);
         let subnets = root.rows("networks", &self.networks).flat_map(|(at, network)| {
@@ -214,8 +166,8 @@ impl Environment {
     // --- [APPS]
 
     pub fn runs(&self, app: &Id<{ Kind::App }>) -> bool { self.apps.as_ref().is_none_or(|runs| runs.contains(app)) }
-
     pub fn rollout(&self, app: &Id<{ Kind::App }>) -> Option<&Strategy<Duration>> { self.overrides.iter().find(|row| row.app == *app)?.rollout.as_ref() }
+    pub fn rule(&self, workload: &Workload) -> Option<&Place> { self.rules(workload).next() }
 
     pub fn sized(&self, reference: &ProcessReference, process: &Process) -> Process {
         match self.rule(&Workload::from(reference)) {
@@ -229,9 +181,9 @@ impl Environment {
         within.filter_map(|workload| self.place.iter().find(|rule| rule.workload == workload))
     }
 
-    pub fn rule(&self, workload: &Workload) -> Option<&Place> { self.rules(workload).next() }
-
     // --- [STORAGE]
+
+    pub fn is_shared(&self, volume: &Id<{ Kind::Volume }>) -> bool { self.volumes.iter().any(|declared| declared.id == *volume && declared.access != Access::SingleMachine) }
 
     pub fn filesystem_server(&self, id: &(impl Identifies<SharedFilesystem> + ?Sized)) -> Option<filesystem::Server> {
         Some(match &self.shared_filesystems.find(id)?.source {
@@ -241,12 +193,34 @@ impl Environment {
         })
     }
 
+    // --- [ASSETS]
+
+    pub fn assets(&self) -> impl Iterator<Item = Asset<'_>> {
+        let (disks, snapshots) = (self.disks.iter().map(Asset::Disk), self.snapshots.iter().map(Asset::Snapshot));
+        disks.chain(snapshots).chain(self.addresses.iter().map(Asset::Address)).chain(self.images.iter().map(Asset::Image))
+    }
+
+    pub fn asset(&self, address: &Address) -> Option<Asset<'_>> { self.assets().find(|asset| asset.address() == *address) }
+
+    pub fn asset_site<'environment>(&'environment self, asset: Asset<'environment>) -> Option<AssetSite<'environment>> {
+        let holder = if asset.machine().is_some() { asset } else { self.asset(&asset.dependency()?)? };
+        let AssetReferences { on, credential, placement, .. } = holder.references();
+        let machine = self.machines.find(on?.1)?;
+        let scope = machine.capacity.provider_scope()?;
+        Some(AssetSite { holder, machine, scope: ProviderScope { credential: credential.or(scope.credential), placement: placement.or(scope.placement), ..scope } })
+    }
+
     // --- [MACHINES]
 
     pub fn hosts(&self) -> impl Iterator<Item = &Machine> + Clone { self.machines.iter().filter(|machine| machine.reach() != Reach::Priced) }
 
     pub fn pool_members<'environment>(&'environment self, pool: &Id<{ Kind::MachinePool }>) -> impl Iterator<Item = &'environment Machine> {
         self.machines.iter().filter(move |machine| machine.pool.as_ref() == Some(pool))
+    }
+
+    pub(crate) fn with_pool_members(self) -> Self {
+        let machines = self.machines.into_iter().filter(Machine::is_permanent).chain(self.machine_pools.iter().flat_map(MachinePool::members)).collect();
+        Self { machines, ..self }
     }
 
     // --- [NETWORKS]
@@ -273,10 +247,6 @@ impl Environment {
         joined.chain(own).flatten()
     }
 
-    fn guarded<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = &'environment Machine> {
-        self.members(network, None).filter(|machine| machine.capacity.security_groups().is_empty())
-    }
-
     pub fn ingress_ports(&self, network: &Vpc, ingress: Option<&Ingress>) -> impl Iterator<Item = u16> + Clone + use<> {
         let entered = ingress.filter(|ingress| self.guarded(network).any(|machine| ingress.machines().contains(&machine.id)));
         entered.map(Ingress::ports).into_iter().flatten()
@@ -286,9 +256,20 @@ impl Environment {
         self.guarded(network).filter_map(|machine| Some((machine, machine.server().filter(|login| login.private != Some(true))?.port)))
     }
 
+    fn guarded<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = &'environment Machine> {
+        self.members(network, None).filter(|machine| machine.capacity.security_groups().is_empty())
+    }
+
     // --- [ROUTES]
 
     pub fn route_zone<'zone>(&'zone self, route: &'zone Route) -> Option<&'zone DnsZone> { route.zone.as_ref().or(self.zone.as_ref()) }
+
+    pub fn zones(&self) -> impl Iterator<Item = (Site, &DnsZone)> {
+        let root = Site::from(&self.id);
+        let own = self.zone.as_ref().map(|zone| (root.key("zone"), zone));
+        let routed = root.rows("routes", &self.routes).filter_map(|(at, route)| Some((at.key("zone"), route.zone.as_ref()?)));
+        iter::chain(own, routed).chain(self.challenge_zone().map(|zone| (root.keys(&["ingress", "certificates", "challenge"]), zone)))
+    }
 
     pub fn hostname(&self, route: &Route) -> Result<Option<Hostname>, InvalidValue> {
         let Some(zone) = self.route_zone(route) else { return Ok(None) };
@@ -333,4 +314,25 @@ impl Environment {
     }
 
     pub(crate) fn challenge_zone(&self) -> Option<&DnsZone> { self.ingress.as_ref()?.certificates.as_ref()?.challenge.as_ref()?.try_as_zone_ref() }
+
+    // --- [MONITORING]
+
+    pub fn alert_receivers(&self) -> impl Iterator<Item = &AlertReceiver> { self.receivers.iter().rev().unique_by(|receiver| &receiver.name) }
+
+    pub fn default_alerts(&self) -> BTreeSet<DefaultAlert> {
+        let is_disabled = |default: &DefaultAlert| self.monitoring.iter().any(|monitoring| monitoring.disabled.contains(default));
+        let is_replaced = |default: &DefaultAlert| self.alerts.iter().any(|alert| alert.rule.name == default.to_string());
+        DefaultAlert::VARIANTS.iter().copied().filter(|default| !is_disabled(default) && !is_replaced(default)).collect()
+    }
+
+    pub fn is_observed(&self) -> bool {
+        let is_scaled = |rule: &Place| matches!(&rule.replicas, Replicas::Autoscale(policy) if policy.targets().into_iter().any(|target| !matches!(target, autoscaling::Target::QueueAge(_))));
+        let is_limited = |stated: &Override| {
+            let limits = stated.rollout.as_ref().and_then(|strategy| strategy.bake.as_ref()).map(Bake::limits);
+            limits.is_some_and(|Limits { errors, latency, restarts, .. }| errors.is_some() || latency.is_some() || restarts.is_some())
+        };
+        let is_counted = |objective: &Objective| matches!(objective.of, Indicator::Requests { .. });
+        let is_declared = self.collection.is_some() || self.monitoring.is_some() || !self.alerts.is_empty() || !self.receivers.is_empty();
+        is_declared || self.place.iter().any(is_scaled) || self.overrides.iter().any(is_limited) || self.objectives.iter().any(is_counted)
+    }
 }

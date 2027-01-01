@@ -72,20 +72,6 @@ impl Context<'_> {
         Ok(self.clone().with_secrets(secrets))
     }
 
-    async fn refresh(&self, apps: &[&App]) -> Result<Vec<PathBuf>, DeploymentError> {
-        let supplied = self.with_settings(printing(apps, self.values()).any(|(_, program)| program.requirements().next().is_some())).await?;
-        let variables = printing(apps, supplied.values()).map(|(process, program)| {
-            let read = program.inputs().iter().map(|input| program.content(input, &Unstarted).map(|content| (input.name(), content)).map_err(|_| input.name()));
-            let (known, missing): (Vec<_>, _) = read.partition_result();
-            let supplied = known.into_iter().filter_map(|(name, content)| Some((name, str::from_utf8(content?.expose_secret()).ok()?.to_owned()))).collect();
-            (process, Variables { supplied, missing })
-        });
-        let variables = variables.collect::<BTreeMap<_, _>>();
-        let printed = source_tree(self.host, self.run.parallel).refresh_interfaces(apps.iter().copied(), |process| variables.get(process).cloned().unwrap_or_default()).await;
-        let refreshed = printed.into_iter().map(|(process, printed)| printed.map_err(|error| DeploymentError::from(error).at(&process)));
-        DeploymentError::collected(refreshed.flatten_ok())
-    }
-
     pub(super) async fn write_readers(&self, apps: &[&App], described: Vec<Result<(ProcessReference, Interface), DeploymentError>>, advise: impl Fn(&App, &Path)) -> Result<Written, DeploymentError> {
         let values = self.values();
         let mounts = apps.iter().filter(|app| discovery_secrets(app)).map(|app| {
@@ -106,6 +92,20 @@ impl Context<'_> {
             self.register().await?;
         }
         Ok(written)
+    }
+
+    async fn refresh(&self, apps: &[&App]) -> Result<Vec<PathBuf>, DeploymentError> {
+        let supplied = self.with_settings(printing(apps, self.values()).any(|(_, program)| program.requirements().next().is_some())).await?;
+        let variables = printing(apps, supplied.values()).map(|(process, program)| {
+            let read = program.inputs().iter().map(|input| program.content(input, &Unstarted).map(|content| (input.name(), content)).map_err(|_| input.name()));
+            let (known, missing): (Vec<_>, _) = read.partition_result();
+            let supplied = known.into_iter().filter_map(|(name, content)| Some((name, str::from_utf8(content?.expose_secret()).ok()?.to_owned()))).collect();
+            (process, Variables { supplied, missing })
+        });
+        let variables = variables.collect::<BTreeMap<_, _>>();
+        let printed = source_tree(self.host, self.run.parallel).refresh_interfaces(apps.iter().copied(), |process| variables.get(process).cloned().unwrap_or_default()).await;
+        let refreshed = printed.into_iter().map(|(process, printed)| printed.map_err(|error| DeploymentError::from(error).at(&process)));
+        DeploymentError::collected(refreshed.flatten_ok())
     }
 }
 

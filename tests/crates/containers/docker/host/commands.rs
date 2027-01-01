@@ -1,6 +1,7 @@
 use core::assert_matches;
+use std::env;
+use std::io;
 use std::os::fd::{AsFd, OwnedFd};
-use std::{env, io};
 
 use futures::future;
 use rstest::rstest;

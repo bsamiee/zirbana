@@ -59,6 +59,21 @@ impl FromStr for StateKey {
 #[derive(Debug, Clone, PartialEq, Eq, SerializeDisplay, DeserializeFromStr)]
 pub struct Readers(BTreeMap<String, pq::Recipient>);
 
+impl Readers {
+    pub fn iter(&self) -> impl Iterator<Item = &str> { self.0.keys().map(String::as_str) }
+    pub fn is_subset(&self, other: &Self) -> bool { self.0.keys().all(|reader| other.0.contains_key(reader)) }
+    pub fn shares(&self, key: &StateKey) -> bool { key.readers.iter().any(|reader| self.0.contains_key(reader)) }
+
+    pub fn seal(&self, contents: &[u8]) -> Result<Vec<u8>, StateFailure> {
+        let sealed = Encryptor::with_recipients(self.0.values().map(|reader| -> &dyn Recipient { reader })).and_then(|encryptor| {
+            let mut output = encryptor.wrap_output(Vec::new())?;
+            output.write_all(contents)?;
+            Ok(output.finish()?)
+        });
+        sealed.map_err(|source| StateFailure::Sealing(source.into()))
+    }
+}
+
 impl fmt::Display for Readers {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.iter().try_for_each(|reader| writeln!(out, "{reader}")) }
 }
@@ -78,23 +93,6 @@ impl BitOr for &Readers {
     type Output = Readers;
 
     fn bitor(self, other: Self) -> Readers { Readers(self.0.iter().chain(&other.0).map(|(name, reader)| (name.clone(), reader.clone())).collect()) }
-}
-
-impl Readers {
-    pub fn seal(&self, contents: &[u8]) -> Result<Vec<u8>, StateFailure> {
-        let sealed = Encryptor::with_recipients(self.0.values().map(|reader| -> &dyn Recipient { reader })).and_then(|encryptor| {
-            let mut output = encryptor.wrap_output(Vec::new())?;
-            output.write_all(contents)?;
-            Ok(output.finish()?)
-        });
-        sealed.map_err(|source| StateFailure::Sealing(source.into()))
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = &str> { self.0.keys().map(String::as_str) }
-
-    pub fn is_subset(&self, other: &Self) -> bool { self.0.keys().all(|reader| other.0.contains_key(reader)) }
-
-    pub fn shares(&self, key: &StateKey) -> bool { key.readers.iter().any(|reader| self.0.contains_key(reader)) }
 }
 
 #[serde_as]
@@ -127,12 +125,12 @@ impl<T: Value> Sealed<T> {
         (Fingerprint::of(&self.readers)? == readers).then_some(value).ok_or_else(|| StateFailure::altered("the list of readers"))
     }
 
+    pub(crate) fn is_shared_with(&self, key: &StateKey) -> bool { self.readers.as_ref().is_some_and(|readers| readers.shares(key)) }
+
     pub(crate) fn verified(self, key: Option<&StateKey>) -> Result<Option<Readers>, StateFailure> {
         key.filter(|key| self.is_shared_with(key)).map(|key| self.open(Some(key))).transpose()?;
         Ok(self.readers)
     }
-
-    pub(crate) fn is_shared_with(&self, key: &StateKey) -> bool { self.readers.as_ref().is_some_and(|readers| readers.shares(key)) }
 }
 
 #[serde_as]

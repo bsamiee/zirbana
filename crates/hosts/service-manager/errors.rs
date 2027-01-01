@@ -61,10 +61,6 @@ pub enum ServiceError {
     Machine(#[from] MachineError),
 }
 
-impl From<ServiceError> for NEVec<ServiceError> {
-    fn from(value: ServiceError) -> Self { Self::new(value) }
-}
-
 impl ServiceError {
     pub fn kind(&self) -> ErrorKind {
         match self {
@@ -108,6 +104,10 @@ impl ServiceError {
 
 impl From<io::Error> for ServiceError {
     fn from(value: io::Error) -> Self { Self::Machine(value.into()) }
+}
+
+impl From<ServiceError> for NEVec<ServiceError> {
+    fn from(value: ServiceError) -> Self { Self::new(value) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

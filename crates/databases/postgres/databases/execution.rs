@@ -57,8 +57,6 @@ impl Prepared<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Server<'_> {
-    // --- [RECONCILIATION]
-
     pub async fn reconcile(&self, spec: &ServerSpec<'_>) -> Result<(), PostgresError> {
         let mut plan = self.plan(spec).await?;
         let refused = mem::take(&mut plan.refused);
@@ -113,7 +111,53 @@ impl Server<'_> {
         failures.chain(failed_databases.into_iter().flatten()).collect()
     }
 
-    // --- [ROLES]
+    pub async fn drop_databases(&self, spec: &ServerSpec<'_>) -> Result<(), PostgresError> {
+        const HELD_ELSEWHERE: &str = "
+            SELECT coalesce(datname::text, current_database()), array_agg(DISTINCT rolname::text),
+                   string_agg(DISTINCT format('%I owns %s', rolname, CASE dbid WHEN 0 THEN pg_describe_object(classid, objid, 0) ELSE format('objects in database %I', datname) END), ', ')
+                       FILTER (WHERE deptype = 'o' AND classid NOT IN ('pg_catalog.pg_default_acl'::regclass, 'pg_catalog.pg_user_mapping'::regclass))
+            FROM pg_catalog.pg_shdepend JOIN pg_catalog.pg_roles role ON refclassid = 'pg_catalog.pg_authid'::regclass AND refobjid = role.oid LEFT JOIN pg_catalog.pg_database d ON d.oid = dbid
+            WHERE rolname = ANY($1) AND (datname = ANY($2)) IS NOT TRUE
+              AND NOT (classid = 'pg_catalog.pg_database'::regclass AND objid IN (SELECT oid FROM pg_catalog.pg_database WHERE datname = ANY($2))) GROUP BY 1";
+        const ENDABLE: &str = "
+            SELECT current_setting('is_superuser')::bool OR NOT EXISTS (
+                SELECT FROM pg_catalog.pg_stat_activity JOIN pg_catalog.pg_roles holder ON holder.oid = usesysid
+                WHERE datname = $1 AND (rolsuper OR NOT pg_has_role(usesysid, 'USAGE') AND NOT pg_has_role('pg_signal_backend', 'USAGE')))";
+        let tenancy = Tenancy::new(spec);
+        let databases = tenancy.databases.keys().copied().collect::<Vec<_>>();
+        let issued = spec.issued_logins().filter(|login| tenancy.databases.contains_key(login.database)).map(|login| login.user);
+        let roles = tenancy.roles.keys().copied().chain(issued).unique().collect::<Vec<_>>();
+        let subject = format!("database `{}`", databases.join("`, `"));
+        let dropping = self.with_cluster(self.administrator.database, async |connection| {
+            execute(&mut *connection, lock_names(databases.iter().chain(&roles).copied())).await?;
+            let cluster = self.catalog(&mut *connection, &databases, &roles, &[]).await?;
+            let (owned, unmarked): (Vec<_>, Vec<_>) = cluster.roles.iter().partition_map(|(role, entry)| match entry.claim {
+                Claim::Own => Either::Left(role.as_str()),
+                Claim::Nobody | Claim::Another => Either::Right(role.as_str()),
+            });
+            let is_used = |role: &str| spec.known().any(|(name, names)| cluster.databases.get(name).is_some_and(|entry| entry.owner == role || names.runtime().contains(&role)));
+            let withheld = unmarked.into_iter().filter(|role| is_used(role)).map(|role| unowned("role", role));
+            let foreign = spec.known().filter(|(name, names)| cluster.claim(name, names).is_some_and(|claim| claim != Claim::Own)).map(|(name, _)| unowned("database", name));
+            PostgresError::all(withheld.chain(foreign))?;
+            let elsewhere = async |session: &mut PgConnection| sqlx::query_as::<_, (String, Vec<String>, Option<String>)>(HELD_ELSEWHERE).bind(&owned).bind(&databases).fetch_all(session).await;
+            let unless = |obstacles: String| obstacles.is_empty().ok_or_else(|| PostgresError::refused(&subject, format_args!("cannot be dropped with its roles, as {obstacles}")));
+            let granted = elsewhere(&mut *connection).await?;
+            unless(granted.iter().filter_map(|(.., objects)| objects.as_deref()).join(", "))?;
+            roles::assume(&mut *connection, &owned).await?;
+            for (other, holders, _) in &granted {
+                let revoked = holders.iter().map(|role| format!("DROP OWNED BY {}", identifier(role))).join("; ");
+                self.with_cluster(other, async |session| Ok(execute(session, revoked).await?)).await?;
+            }
+            unless(elsewhere(&mut *connection).await?.iter().map(|(other, holders, _)| format!("{} hold privileges in database {other}", holders.iter().format(", "))).join(", "))?;
+            for database in cluster.databases.keys() {
+                let vacated = poll(self.drain, async || Ok(sqlx::query_scalar::<_, bool>(ENDABLE).bind(database).fetch_one(&mut *connection).await?.ok_or(())));
+                vacated.await?.map_err(|_| PostgresError::refused(format_args!("database `{database}`"), "stays, as a role whose sessions this administrator cannot end is still connected to it"))?;
+                execute(&mut *connection, format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", identifier(database))).await?;
+            }
+            Ok(execute(connection, owned.iter().map(|role| format!("DROP ROLE IF EXISTS {}", identifier(role))).join("; ")).await?)
+        });
+        dropping.await
+    }
 
     async fn change_roles<'plan>(
         &self,
@@ -134,8 +178,6 @@ impl Server<'_> {
         });
         changing.await.unwrap_or_else(|failure| vec![Err((first, failure))]).into_iter().partition_result()
     }
-
-    // --- [DATABASES]
 
     async fn prepare_database(&self, name: &str, changes: &[DatabaseChange<'_>]) -> Result<(), PostgresError> {
         let (creation, changes) = changes.split_at(changes.partition_point(DatabaseChange::creates));
@@ -191,55 +233,5 @@ impl Server<'_> {
             }
             DatabaseChange::RenewSessions => Ok(self.mark(connection, &[name], &[], &json!({ "owner": self.owner, "settings_pending": true })).await?),
         }
-    }
-
-    // --- [REMOVAL]
-
-    pub async fn drop_databases(&self, spec: &ServerSpec<'_>) -> Result<(), PostgresError> {
-        const HELD_ELSEWHERE: &str = "
-            SELECT coalesce(datname::text, current_database()), array_agg(DISTINCT rolname::text),
-                   string_agg(DISTINCT format('%I owns %s', rolname, CASE dbid WHEN 0 THEN pg_describe_object(classid, objid, 0) ELSE format('objects in database %I', datname) END), ', ')
-                       FILTER (WHERE deptype = 'o' AND classid NOT IN ('pg_catalog.pg_default_acl'::regclass, 'pg_catalog.pg_user_mapping'::regclass))
-            FROM pg_catalog.pg_shdepend JOIN pg_catalog.pg_roles role ON refclassid = 'pg_catalog.pg_authid'::regclass AND refobjid = role.oid LEFT JOIN pg_catalog.pg_database d ON d.oid = dbid
-            WHERE rolname = ANY($1) AND (datname = ANY($2)) IS NOT TRUE
-              AND NOT (classid = 'pg_catalog.pg_database'::regclass AND objid IN (SELECT oid FROM pg_catalog.pg_database WHERE datname = ANY($2))) GROUP BY 1";
-        const ENDABLE: &str = "
-            SELECT current_setting('is_superuser')::bool OR NOT EXISTS (
-                SELECT FROM pg_catalog.pg_stat_activity JOIN pg_catalog.pg_roles holder ON holder.oid = usesysid
-                WHERE datname = $1 AND (rolsuper OR NOT pg_has_role(usesysid, 'USAGE') AND NOT pg_has_role('pg_signal_backend', 'USAGE')))";
-        let tenancy = Tenancy::new(spec);
-        let databases = tenancy.databases.keys().copied().collect::<Vec<_>>();
-        let issued = spec.issued_logins().filter(|login| tenancy.databases.contains_key(login.database)).map(|login| login.user);
-        let roles = tenancy.roles.keys().copied().chain(issued).unique().collect::<Vec<_>>();
-        let subject = format!("database `{}`", databases.join("`, `"));
-        let dropping = self.with_cluster(self.administrator.database, async |connection| {
-            execute(&mut *connection, lock_names(databases.iter().chain(&roles).copied())).await?;
-            let cluster = self.catalog(&mut *connection, &databases, &roles, &[]).await?;
-            let (owned, unmarked): (Vec<_>, Vec<_>) = cluster.roles.iter().partition_map(|(role, entry)| match entry.claim {
-                Claim::Own => Either::Left(role.as_str()),
-                Claim::Nobody | Claim::Another => Either::Right(role.as_str()),
-            });
-            let is_used = |role: &str| spec.known().any(|(name, names)| cluster.databases.get(name).is_some_and(|entry| entry.owner == role || names.runtime().contains(&role)));
-            let withheld = unmarked.into_iter().filter(|role| is_used(role)).map(|role| unowned("role", role));
-            let foreign = spec.known().filter(|(name, names)| cluster.claim(name, names).is_some_and(|claim| claim != Claim::Own)).map(|(name, _)| unowned("database", name));
-            PostgresError::all(withheld.chain(foreign))?;
-            let elsewhere = async |session: &mut PgConnection| sqlx::query_as::<_, (String, Vec<String>, Option<String>)>(HELD_ELSEWHERE).bind(&owned).bind(&databases).fetch_all(session).await;
-            let unless = |obstacles: String| obstacles.is_empty().ok_or_else(|| PostgresError::refused(&subject, format_args!("cannot be dropped with its roles, as {obstacles}")));
-            let granted = elsewhere(&mut *connection).await?;
-            unless(granted.iter().filter_map(|(.., objects)| objects.as_deref()).join(", "))?;
-            roles::assume(&mut *connection, &owned).await?;
-            for (other, holders, _) in &granted {
-                let revoked = holders.iter().map(|role| format!("DROP OWNED BY {}", identifier(role))).join("; ");
-                self.with_cluster(other, async |session| Ok(execute(session, revoked).await?)).await?;
-            }
-            unless(elsewhere(&mut *connection).await?.iter().map(|(other, holders, _)| format!("{} hold privileges in database {other}", holders.iter().format(", "))).join(", "))?;
-            for database in cluster.databases.keys() {
-                let vacated = poll(self.drain, async || Ok(sqlx::query_scalar::<_, bool>(ENDABLE).bind(database).fetch_one(&mut *connection).await?.ok_or(())));
-                vacated.await?.map_err(|_| PostgresError::refused(format_args!("database `{database}`"), "stays, as a role whose sessions this administrator cannot end is still connected to it"))?;
-                execute(&mut *connection, format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", identifier(database))).await?;
-            }
-            Ok(execute(connection, owned.iter().map(|role| format!("DROP ROLE IF EXISTS {}", identifier(role))).join("; ")).await?)
-        });
-        dropping.await
     }
 }

@@ -13,11 +13,9 @@ use crate::programs::{Project, reader, run_command, shop};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const IMPORT: &str = concat!(include_str!("queries/import.sql"), "-- \u{85}\u{2028}\u{2029} \"\"\" ` ${x} \\\n");
-const STATEMENTS: [(&str, &str); 4] =
-    [("import", IMPORT), ("writeSample", include_str!("queries/writeSample.sql")), ("overlap", include_str!("queries/overlap.sql")), ("clear", include_str!("queries/clear.sql"))];
 const NPGSQL: &str = r#"<Project><ItemGroup><PackageReference Include="Npgsql" Version="11.0.0" /></ItemGroup></Project>"#;
 const SQLX: [&str; 6] = ["jiff-sqlx/postgres", "sqlx/bigdecimal", "sqlx/json", "sqlx/postgres", "sqlx/rust_decimal", "sqlx/uuid"];
+
 const MANIFEST: &str = r#"[workspace]
 
 [package]
@@ -43,6 +41,9 @@ tokio = { version = "1", features = ["macros", "rt"] }
 #[case::rust(Language::Rust, &SQLX, &[("shop/Cargo.toml", MANIFEST), ("shop/main.rs", include_str!("queries/carry.rs"))])]
 #[tokio::test]
 async fn rows_carried_by_generated_queries_equal_the_rows_postgresql_holds(#[case] language: Language, #[case] features: &[&str], #[case] files: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
+    const IMPORT: &str = concat!(include_str!("queries/import.sql"), "-- \u{85}\u{2028}\u{2029} \"\"\" ` ${x} \\\n");
+    const STATEMENTS: [(&str, &str); 4] =
+        [("import", IMPORT), ("writeSample", include_str!("queries/writeSample.sql")), ("overlap", include_str!("queries/overlap.sql")), ("clear", include_str!("queries/clear.sql"))];
     let own = OwnServer::start().await?;
     let mut observer = own.login(own.port, "postgres", "postgres").await?;
     sqlx::raw_sql(include_str!("queries/tables.sql")).execute(&mut observer).await?;

@@ -17,8 +17,6 @@ use crate::{DeploymentError, Failure};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [EVENTS]
-
 #[derive(strum::EnumTryAs)]
 pub(super) enum Event {
     Captured(String),
@@ -51,8 +49,6 @@ pub(super) enum ContainerState {
     Exited { exit: Exit, output: Vec<String>, at: Timestamp },
     Removed,
 }
-
-// --- [STATE]
 
 pub(super) struct Basis {
     pub(super) revision: Arc<Revision>,
@@ -90,6 +86,20 @@ impl State {
         Ok(mem::take(&mut self.commands))
     }
 
+    pub(super) fn refusal(&mut self) -> Result<(), DeploymentError> {
+        if self.session.components.iter().any(|(address, component)| matches!(component.current, Current::Serving(_)) && (self.builds.is_empty() || address.kind() == Kind::Process)) {
+            return Ok(());
+        }
+        let unread = self.reading.clone().and_then(Result::err);
+        let attempted = mem::take(&mut self.attempt.outcome).into_errors();
+        DeploymentError::all(unread.into_iter().chain(attempted).chain(self.builds.values().filter_map(Build::refusal).cloned()))
+    }
+
+    pub(super) fn end(self) -> (Box<Attempt>, Option<Arc<Basis>>) {
+        self.builds.values().for_each(|build| build.superseded.cancel());
+        (self.attempt, self.running)
+    }
+
     fn receive(&mut self, event: Event) -> Result<(), DeploymentError> {
         match event {
             Event::Progress(Progress::Change { address, phase: Phase::Withheld { needs } }) if needs.keys().any(|needed| self.awaits_build(needed)) =>
@@ -122,8 +132,6 @@ impl State {
         Ok(())
     }
 
-    // --- [REPORTS]
-
     fn fold(&mut self, event: &Progress) {
         let line = self.session.apply(event, self.now);
         if !event.is_live() {
@@ -137,28 +145,14 @@ impl State {
     }
 
     fn failure(&self, error: &DeploymentError) -> Failure { Failure::new(error, None).in_directory(self.directory.as_deref()) }
-
     fn fail(&mut self, error: &DeploymentError) { self.report(Progress::Failed { failure: self.failure(error) }); }
-
     fn change(&mut self, address: &Address, phase: Phase) { self.report(Progress::Change { address: address.clone(), phase }); }
-
     fn replace(&mut self, address: &Address, current: Current) { self.report(Progress::Current { address: address.clone(), current }); }
 
     fn leave(&mut self, address: &Address) {
         self.replace(address, Current::Absent);
         self.change(address, Phase::Completed);
     }
-
-    pub(super) fn refusal(&mut self) -> Result<(), DeploymentError> {
-        if self.session.components.iter().any(|(address, component)| matches!(component.current, Current::Serving(_)) && (self.builds.is_empty() || address.kind() == Kind::Process)) {
-            return Ok(());
-        }
-        let unread = self.reading.clone().and_then(Result::err);
-        let attempted = mem::take(&mut self.attempt.outcome).into_errors();
-        DeploymentError::all(unread.into_iter().chain(attempted).chain(self.builds.values().filter_map(Build::refusal).cloned()))
-    }
-
-    // --- [REVISIONS]
 
     fn read(&mut self, revision: &Arc<Revision>) {
         self.reading = Some(Ok(()));
@@ -178,8 +172,6 @@ impl State {
         self.basis.take_if(|_| self.attempt.outcome.errors().any(|failure| failure.class().is_transient()));
     }
 
-    // --- [BUILDS]
-
     fn report_builds(&mut self, app: &Id<{ Kind::App }>) {
         let builds = || self.builds.iter().filter(|(artifact, _)| artifact.app == *app).map(|(_, build)| build);
         let phase = match DeploymentError::all(builds().filter_map(Build::refusal).cloned()) {
@@ -195,8 +187,6 @@ impl State {
         *current = build;
         self.report_builds(&artifact.app);
     }
-
-    // --- [ATTEMPTS]
 
     fn awaits_build(&self, needed: &Producer) -> bool {
         let Producer::Declared(needed) = needed else { return false };
@@ -236,11 +226,6 @@ impl State {
         self.commands.push(Command::Attempt { basis, earlier });
     }
 
-    pub(super) fn end(self) -> (Box<Attempt>, Option<Arc<Basis>>) {
-        self.builds.values().for_each(|build| build.superseded.cancel());
-        (self.attempt, self.running)
-    }
-
     fn attempted(&mut self, attempt: Box<Attempt>) {
         attempt.outcome.failures.iter().for_each(|failure| self.fail(failure));
         self.basis = self.running.take().filter(|basis| !basis.inputs.superseded.is_cancelled());
@@ -255,8 +240,6 @@ impl State {
         }
         self.attempt = attempt;
     }
-
-    // --- [CONTAINERS]
 
     fn observe(&mut self, ContainerChange { component: address, container, state }: ContainerChange) {
         let Some(component) = self.session.components.get(&address).filter(|component| !component.update.as_ref().is_some_and(|update| update.phase.is_working())) else { return };

@@ -15,7 +15,7 @@ use zirbana_ssh_tests::{Container, Order};
 
 use super::start;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const FAILING: &str = "#cloud-config\nruncmd: ['false']\n";
 

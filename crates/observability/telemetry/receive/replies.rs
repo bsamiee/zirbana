@@ -37,12 +37,12 @@ pub enum Refusal {
     Storage(#[source] Box<dyn Error + Send + Sync>),
 }
 
-impl From<JoinError> for Refusal {
-    fn from(stopped: JoinError) -> Self { Self::Storage(stopped.into()) }
-}
-
 impl Refusal {
     pub(super) fn malformed(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self { Self::Content(excerpt(&source.into().to_string()).unwrap_or_default()) }
+}
+
+impl From<JoinError> for Refusal {
+    fn from(stopped: JoinError) -> Self { Self::Storage(stopped.into()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

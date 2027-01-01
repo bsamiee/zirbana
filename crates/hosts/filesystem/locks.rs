@@ -102,7 +102,6 @@ pub struct Lock {
 
 impl Lock {
     pub const fn file(&self) -> &fs_err::File { &self.file }
-
     pub fn path(&self) -> &Path { self.file.path() }
 }
 

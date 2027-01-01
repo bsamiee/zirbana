@@ -126,11 +126,8 @@ impl Works<'_> {
     }
 
     fn image(&self, reference: &Reference) -> Option<ImageDigest> { self.artifacts.images.get(reference).map(digest_of) }
-
     fn platform(&self, machine: &Name) -> Option<String> { self.inventory.platform(machine).map(|platform| platforms::display(&platform).to_string()) }
-
     fn journal(&self) -> bool { self.project.journal.is_some() }
-
     fn entrances(&self, program: &Address) -> BTreeSet<Id<{ Kind::Machine }>> { self.connectivity(&self.placement, self.state, self.inventory.into()).resolving_entrances(program) }
 
     // --- [APPLICATIONS]
@@ -283,6 +280,7 @@ pub(crate) fn declared<On: Stage>(
 }
 
 fn digest_of(image: &PinnedImage) -> ImageDigest { ImageDigest { reference: image.reference.clone(), digest: image.digest.clone() } }
+async fn digest(file: PathBuf) -> io::Result<[u8; 32]> { spawn_blocking(move || zirbana_filesystem::digest(fs_err::File::open(file)?)).await? }
 
 // --- [CONFLICTS]
 
@@ -290,12 +288,6 @@ impl Snapshot {
     pub(crate) fn service_image(&self, instance: &Instance<Hosting>) -> Option<ImageDigest> {
         let installed = self.postgres_installation(instance).ok().flatten().map(|installation| zirbana_placement::catalog::postgres_image(&installation).clone());
         installed.or_else(|| Some(instance.hosting.engine()?.image().clone()))
-    }
-
-    fn postgres_installation(&self, instance: &Instance<Hosting>) -> Result<Option<Installation>, DeploymentError> {
-        let stored = self.services.instances.get(instance.name()).and_then(|held| held.cluster()).map(|cluster| &cluster.installation);
-        let requested = instance.postgres_installation().and_then(|requested| requested.map(|requested| if stored.is_some() { requested.preserving(stored) } else { Ok(requested) }).transpose());
-        requested.map_err(crate::services::postgres::invalid(instance.name()))
     }
 
     pub(crate) fn placement_conflicts(&self, placement: &Placement, topology: &Topology<'_>) -> Vec<DeploymentError> {
@@ -337,6 +329,12 @@ impl Snapshot {
         let lasting = placement.resources.containers.iter().filter(|container| matches!(container.lifetime, Lifetime::Stable));
         copies.chain(servers).chain(lasting.map(|container| replica((&container.id).into(), &container.on))).collect()
     }
+
+    fn postgres_installation(&self, instance: &Instance<Hosting>) -> Result<Option<Installation>, DeploymentError> {
+        let stored = self.services.instances.get(instance.name()).and_then(|held| held.cluster()).map(|cluster| &cluster.installation);
+        let requested = instance.postgres_installation().and_then(|requested| requested.map(|requested| if stored.is_some() { requested.preserving(stored) } else { Ok(requested) }).transpose());
+        requested.map_err(crate::services::postgres::invalid(instance.name()))
+    }
 }
 
 // --- [SELECTION]
@@ -364,7 +362,3 @@ impl Planner<'_> {
 }
 
 fn is_needed(selection: &Selection, address: &Address) -> bool { matches!(selection.role(address), Some(Role::Included | Role::Required)) }
-
-// --- [FILES]
-
-async fn digest(file: PathBuf) -> io::Result<[u8; 32]> { spawn_blocking(move || zirbana_filesystem::digest(fs_err::File::open(file)?)).await? }

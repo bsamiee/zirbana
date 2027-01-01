@@ -16,26 +16,12 @@ use crate::{TerminalError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [STREAMS]
-
 #[derive(Debug)]
 pub struct Reader(Descriptor);
 
-#[derive(Debug)]
-pub struct Writer(Descriptor);
-
 impl Reader {
     pub fn stdin() -> Result<Self, TerminalError> { Self::from_fd(io::stdin().as_fd()).map_err(during("read standard input")) }
-
     pub fn from_fd(fd: BorrowedFd<'_>) -> io::Result<Self> { Descriptor::open(fd, OFlags::RDONLY, Interest::READABLE).map(Self) }
-}
-
-impl Writer {
-    pub fn stdout() -> Result<Self, TerminalError> { Self::from_fd(io::stdout().as_fd()).map_err(during("write standard output")) }
-
-    pub fn stderr() -> Result<Self, TerminalError> { Self::from_fd(io::stderr().as_fd()).map_err(during("write standard error")) }
-
-    pub fn from_fd(fd: BorrowedFd<'_>) -> io::Result<Self> { Descriptor::open(fd, OFlags::WRONLY, Interest::WRITABLE).map(Self) }
 }
 
 impl AsyncRead for Reader {
@@ -52,6 +38,15 @@ impl AsyncRead for Reader {
     }
 }
 
+#[derive(Debug)]
+pub struct Writer(Descriptor);
+
+impl Writer {
+    pub fn stdout() -> Result<Self, TerminalError> { Self::from_fd(io::stdout().as_fd()).map_err(during("write standard output")) }
+    pub fn stderr() -> Result<Self, TerminalError> { Self::from_fd(io::stderr().as_fd()).map_err(during("write standard error")) }
+    pub fn from_fd(fd: BorrowedFd<'_>) -> io::Result<Self> { Descriptor::open(fd, OFlags::WRONLY, Interest::WRITABLE).map(Self) }
+}
+
 impl AsyncWrite for Writer {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         match &self.0 {
@@ -65,11 +60,8 @@ impl AsyncWrite for Writer {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
-
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { self.poll_flush(cx) }
 }
-
-// --- [DESCRIPTORS]
 
 #[derive(Debug)]
 enum Descriptor {

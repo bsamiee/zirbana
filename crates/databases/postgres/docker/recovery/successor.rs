@@ -29,8 +29,6 @@ const RETIRE: &str = r#"for former do [ ! -e "$former/global/pg_control" ] || mv
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [OUTCOMES]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RecoveredServer {
@@ -57,8 +55,6 @@ struct Login {
     secret: Option<String>,
     until: String,
 }
-
-// --- [RECORDS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SuccessorProgress {
@@ -138,8 +134,6 @@ impl<'run> Observed<'run> {
     fn is_on(&self, directory: &str) -> bool { self.current.as_ref().is_some_and(|current| current.directory == directory) }
 }
 
-// --- [SUCCESSOR]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Successor {
     id: Uuid,
@@ -159,6 +153,10 @@ impl Successor {
         Ok(Self { id: Uuid::now_v7(), former, recovery })
     }
 
+    pub fn directory(&self) -> String { format!("{}/{}", parent(&self.former), self.id.simple()) }
+    pub fn former_directory(&self) -> &str { &self.former }
+    pub const fn recovery(&self) -> &Recovery { &self.recovery }
+
     pub async fn run(&self, server: &Instance<'_>, configuration: &Configuration, logins: &ValidLogins<'_>, lock: &impl StanzaLock) -> Result<RecoveredServer, PostgresError> {
         let archiving = configuration.archiving.as_ref().ok_or_else(|| self.refused("has no archive to come from"))?;
         (configuration.storage == Storage::Durable).ok_or_else(|| self.refused("needs a server that keeps its data on a volume"))?;
@@ -167,6 +165,8 @@ impl Successor {
         self.install(server, async |successor: &Instance<'_>| successor.run(configuration).await.map(drop)).await?;
         self.archive(server, archiving, lock).await.map(|()| recovered)
     }
+
+    fn record_path(&self) -> String { format!("{}.json", self.directory()) }
 
     // --- [RECOVERY]
 
@@ -233,8 +233,6 @@ impl Successor {
         is_free.ok_or_else(|| self.refused(format_args!("began timeline {timeline}, which another server has archived meanwhile. Undo it and recover again")))
     }
 
-    // --- [LOGINS]
-
     async fn current_logins(&self, server: &Instance<'_>) -> Result<Option<BTreeMap<String, Login>>, PostgresError> {
         const LOGINS: &str =
             "SELECT jsonb_object_agg(rolname, jsonb_build_object('secret', rolpassword, 'until', coalesce(rolvaliduntil::text, 'infinity'))) FROM pg_catalog.pg_authid WHERE rolcanlogin";
@@ -269,8 +267,6 @@ impl Successor {
         };
         postmaster.finish(setting).await
     }
-
-    // --- [SOURCE]
 
     async fn end_source(&self, server: &Instance<'_>, session: Session<'_>, archiving: &Archiving, unarchived: UnarchivedWal) -> Result<(), PostgresError> {
         const ENDED: &str = r#"
@@ -373,22 +369,10 @@ impl Successor {
         (!observed.is_on(&self.former)).ok_or_else(|| self.refused("gave its place back to its former data"))
     }
 
-    // --- [PATHS]
-
-    pub fn directory(&self) -> String { format!("{}/{}", parent(&self.former), self.id.simple()) }
-
-    pub fn former_directory(&self) -> &str { &self.former }
-
-    pub const fn recovery(&self) -> &Recovery { &self.recovery }
-
-    fn record_path(&self) -> String { format!("{}.json", self.directory()) }
-
     // --- [REFUSALS]
 
     fn refused(&self, reason: impl Display) -> PostgresError { PostgresError::refused(format_args!("server recovered to {}", self.recovery.target()), reason) }
-
     fn unstaged(&self) -> PostgresError { self.refused("is not recovered yet") }
-
     fn serving(&self) -> PostgresError { self.refused("already serves") }
 
     fn require_place(&self, observed: &Observed<'_>, directory: &str) -> Result<(), PostgresError> {

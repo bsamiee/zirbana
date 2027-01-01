@@ -73,14 +73,6 @@ impl Dataset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Rehearsal {
-    pub keys: u64,
-    pub used_memory: u64,
-    pub capacity: Capacity,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Capacity {
@@ -92,69 +84,12 @@ pub enum Capacity {
     Evicting { limit: NonZero<u64> },
 }
 
-impl Container<'_> {
-    pub async fn rehearse(&self, dataset: &Dataset, copy: File) -> Result<Rehearsal, ValkeyError> {
-        let (image, server) = (self.docker.image_of(self.name).await?.id.to_string(), self.docker.container(self.name).await?);
-        let inspection = server.ok_or_else(|| DockerError::missing(format!("container {}", self.name)))?.inspection;
-        let command = inspection.config.and_then(|config| config.cmd).unwrap_or_default();
-        let option = |name: &str| command.array_windows().find_map(|[option, value]| (option.strip_prefix("--")? == name).then_some(value.as_str()));
-        let HostConfig { memory, memory_swap, .. } = inspection.host_config.unwrap_or_default();
-        let limits = HostConfig { memory, memory_swap, ..HostConfig::default() };
-        let loaded = dataset.loaded(self.docker, &image, limits, copy, async |server, _| server.statistics().await).await;
-        let sample = loaded.map_err(|failure| match (failure, memory) {
-            (ValkeyError::Docker(ended), Some(limit @ 1..)) if matches!(*ended, DockerError::Exited { source: CommandError { status: ExitStatus::Exited(137), .. }, .. }) =>
-                ValkeyError::Memory { container: self.name.to_owned(), limit: limit.cast_unsigned(), source: ended },
-            (failure, _) => failure,
-        })?;
-        let used_memory = sample.info.get("used_memory").and_then(Reading::number).ok_or_else(|| DockerError::missing("memory use of the server that loaded the copy"))?;
-        let exceeded = option("maxmemory").and_then(|bytes| bytes.parse::<NonZero<u64>>().ok()).filter(|limit| used_memory > limit.get());
-        let capacity = match (exceeded, option("maxmemory-policy")) {
-            (None, _) => Capacity::Sufficient,
-            (Some(limit), None | Some(NO_EVICTION)) => Capacity::Exhausted { limit },
-            (Some(limit), Some(_)) => Capacity::Evicting { limit },
-        };
-        Ok(Rehearsal { keys: sample.keys(), used_memory, capacity })
-    }
-}
-
-// --- [VOLUMES]
-
-struct Datasets {
-    serving: NEVec<String>,
-    replaced: Vec<String>,
-}
-
-impl Datasets {
-    async fn read(server: Container<'_>) -> Result<Self, ValkeyError> {
-        let record = server.docker.read_file(server.name, &format!("{DATA}/datasets")).await?.unwrap_or_default();
-        let record = String::from_utf8_lossy(&record);
-        let mut lines = record.lines().map(|line| line.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>());
-        let serving = lines.next().and_then(NEVec::try_from_vec).ok_or_else(|| ValkeyError::NotDurable { container: server.name.to_owned() })?;
-        Ok(Self { serving, replaced: lines.next().unwrap_or_default() })
-    }
-
-    fn below(&self, dataset: &str) -> Vec<&String> { self.serving.iter().filter(|other| *other != dataset).collect() }
-}
-
-#[derive(Clone, Copy)]
-enum Position {
-    Absent,
-    Staged,
-    Serving,
-    Replaced,
-}
-
-struct DataVolume<'helper>(&'helper temporary::Container);
-
-impl DataVolume<'_> {
-    async fn run(&self, script: &str, argument: &str) -> Result<(), DockerError> { self.0.commands().within(Duration::MAX).exec(["sh", "-ec", script, "sh", argument]).await.map(drop) }
-
-    async fn record<'name>(&self, serving: impl IntoIterator<Item = &'name String>, replaced: impl IntoIterator<Item = &'name String>) -> Result<(), DockerError> {
-        let record = format!("{}\n{}\n", serving.into_iter().join(" "), replaced.into_iter().join(" "));
-        self.run(r#"printf %s "$1" > datasets.next; sync datasets.next; mv -- datasets.next datasets; sync ."#, &record).await
-    }
-
-    async fn discard(&self, dataset: &str) -> Result<(), DockerError> { self.run(r#"rm -rf -- "$1.next"; [ ! -d "$1" ] || mv -- "$1" "$1.next"; rm -rf -- "$1.next""#, dataset).await }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Rehearsal {
+    pub keys: u64,
+    pub used_memory: u64,
+    pub capacity: Capacity,
 }
 
 // --- [RESTORES]
@@ -183,10 +118,6 @@ impl Restoration {
 
     pub fn former_directory(&self) -> String { format!("{DATA}/{}", self.former) }
 
-    fn dataset(&self) -> String { format!("restore-{}", self.id) }
-
-    // --- [COPY]
-
     pub async fn stage(&self, server: Container<'_>, copy: File) -> Result<(), ValkeyError> {
         const PUBLISH: &str = r#"printf 'file appendonly.aof.1.base.rdb seq 1 type b\n' > "$1.next/appendonly.aof.manifest"
 sync "$1.next"/* "$1.next"
@@ -205,17 +136,6 @@ sync ."#;
     }
 
     pub async fn staged(&self, server: Container<'_>) -> Result<(), ValkeyError> { self.advance(server, async |_: DataVolume<'_>, datasets, position| self.require_copy(&datasets, position)).await }
-
-    fn require_copy(&self, datasets: &Datasets, position: Position) -> Result<(), ValkeyError> {
-        match position {
-            Position::Absent => Err(self.refused(Refusal::Unstaged)),
-            Position::Staged if *datasets.serving.first() == self.former => Ok(()),
-            Position::Serving => Ok(()),
-            Position::Staged | Position::Replaced => Err(self.changed(datasets)),
-        }
-    }
-
-    // --- [EXCHANGE]
 
     pub async fn install(&self, server: Container<'_>) -> Result<(), ValkeyError> {
         let dataset = self.dataset();
@@ -266,6 +186,17 @@ sync ."#;
         self.advance(server, forgetting).await
     }
 
+    fn dataset(&self) -> String { format!("restore-{}", self.id) }
+
+    fn require_copy(&self, datasets: &Datasets, position: Position) -> Result<(), ValkeyError> {
+        match position {
+            Position::Absent => Err(self.refused(Refusal::Unstaged)),
+            Position::Staged if *datasets.serving.first() == self.former => Ok(()),
+            Position::Serving => Ok(()),
+            Position::Staged | Position::Replaced => Err(self.changed(datasets)),
+        }
+    }
+
     async fn advance<T>(&self, server: Container<'_>, work: impl AsyncFnOnce(DataVolume<'_>, Datasets, Position) -> Result<T, ValkeyError>) -> Result<T, ValkeyError> {
         let (datasets, dataset) = (Datasets::read(server).await?, self.dataset());
         let image = server.docker.image_of(server.name).await?.id.to_string();
@@ -285,14 +216,74 @@ sync ."#;
         temporary::Container::start(server.docker, body, None).await?.scoped(working).await?
     }
 
-    // --- [REFUSALS]
-
     fn changed(&self, datasets: &Datasets) -> ValkeyError { self.refused(Refusal::Changed { serving: datasets.serving.first().clone() }) }
-
     const fn refused(&self, refusal: Refusal) -> ValkeyError { ValkeyError::Restore { id: self.id, refusal } }
 }
 
+struct Datasets {
+    serving: NEVec<String>,
+    replaced: Vec<String>,
+}
+
+impl Datasets {
+    async fn read(server: Container<'_>) -> Result<Self, ValkeyError> {
+        let record = server.docker.read_file(server.name, &format!("{DATA}/datasets")).await?.unwrap_or_default();
+        let record = String::from_utf8_lossy(&record);
+        let mut lines = record.lines().map(|line| line.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>());
+        let serving = lines.next().and_then(NEVec::try_from_vec).ok_or_else(|| ValkeyError::NotDurable { container: server.name.to_owned() })?;
+        Ok(Self { serving, replaced: lines.next().unwrap_or_default() })
+    }
+
+    fn below(&self, dataset: &str) -> Vec<&String> { self.serving.iter().filter(|other| *other != dataset).collect() }
+}
+
+#[derive(Clone, Copy)]
+enum Position {
+    Absent,
+    Staged,
+    Serving,
+    Replaced,
+}
+
+struct DataVolume<'helper>(&'helper temporary::Container);
+
+impl DataVolume<'_> {
+    async fn run(&self, script: &str, argument: &str) -> Result<(), DockerError> { self.0.commands().within(Duration::MAX).exec(["sh", "-ec", script, "sh", argument]).await.map(drop) }
+
+    async fn record<'name>(&self, serving: impl IntoIterator<Item = &'name String>, replaced: impl IntoIterator<Item = &'name String>) -> Result<(), DockerError> {
+        let record = format!("{}\n{}\n", serving.into_iter().join(" "), replaced.into_iter().join(" "));
+        self.run(r#"printf %s "$1" > datasets.next; sync datasets.next; mv -- datasets.next datasets; sync ."#, &record).await
+    }
+
+    async fn discard(&self, dataset: &str) -> Result<(), DockerError> { self.run(r#"rm -rf -- "$1.next"; [ ! -d "$1" ] || mv -- "$1" "$1.next"; rm -rf -- "$1.next""#, dataset).await }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 impl Container<'_> {
+    pub async fn rehearse(&self, dataset: &Dataset, copy: File) -> Result<Rehearsal, ValkeyError> {
+        let (image, server) = (self.docker.image_of(self.name).await?.id.to_string(), self.docker.container(self.name).await?);
+        let inspection = server.ok_or_else(|| DockerError::missing(format!("container {}", self.name)))?.inspection;
+        let command = inspection.config.and_then(|config| config.cmd).unwrap_or_default();
+        let option = |name: &str| command.array_windows().find_map(|[option, value]| (option.strip_prefix("--")? == name).then_some(value.as_str()));
+        let HostConfig { memory, memory_swap, .. } = inspection.host_config.unwrap_or_default();
+        let limits = HostConfig { memory, memory_swap, ..HostConfig::default() };
+        let loaded = dataset.loaded(self.docker, &image, limits, copy, async |server, _| server.statistics().await).await;
+        let sample = loaded.map_err(|failure| match (failure, memory) {
+            (ValkeyError::Docker(ended), Some(limit @ 1..)) if matches!(*ended, DockerError::Exited { source: CommandError { status: ExitStatus::Exited(137), .. }, .. }) =>
+                ValkeyError::Memory { container: self.name.to_owned(), limit: limit.cast_unsigned(), source: ended },
+            (failure, _) => failure,
+        })?;
+        let used_memory = sample.info.get("used_memory").and_then(Reading::number).ok_or_else(|| DockerError::missing("memory use of the server that loaded the copy"))?;
+        let exceeded = option("maxmemory").and_then(|bytes| bytes.parse::<NonZero<u64>>().ok()).filter(|limit| used_memory > limit.get());
+        let capacity = match (exceeded, option("maxmemory-policy")) {
+            (None, _) => Capacity::Sufficient,
+            (Some(limit), None | Some(NO_EVICTION)) => Capacity::Exhausted { limit },
+            (Some(limit), Some(_)) => Capacity::Evicting { limit },
+        };
+        Ok(Rehearsal { keys: sample.keys(), used_memory, capacity })
+    }
+
     async fn serve(&self, dataset: &str) -> Result<Result<(), DockerError>, DockerError> {
         let serving = async {
             match self.docker.commands(self.name).exec(self.engine.administrative(&["-e", "CONFIG", "GET", "appenddirname"])).await {

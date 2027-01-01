@@ -16,8 +16,6 @@ use crate::transfers::{Condition, Properties, Upload, Uploaded};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CHANGES]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 enum Operation {
@@ -42,8 +40,6 @@ impl BucketChanges {
         })
     }
 }
-
-// --- [CONDITIONS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -90,8 +86,6 @@ impl fmt::Display for RestoreConditions {
     }
 }
 
-// --- [PLANS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BucketRestore {
@@ -103,7 +97,6 @@ pub struct BucketRestore {
 
 impl BucketRestore {
     pub fn changes(&self) -> BucketChanges { BucketChanges::count(&self.operations) }
-
     pub const fn conditions(&self) -> &RestoreConditions { &self.conditions }
 
     pub fn covers(&self, remaining: &Self) -> Result<(), BucketError> {
@@ -151,9 +144,26 @@ impl Member {
 }
 
 impl ObjectStorage {
-    // --- [REVIEW]
-
     pub async fn stage_bucket(&self, bucket: &str, archive: &Path) -> Result<BucketRestore, BucketError> { self.review(bucket, archive).await.map(|(plan, ..)| plan) }
+
+    pub async fn install_bucket(&self, archive: &Path, plan: &BucketRestore) -> Result<BucketArchive, BucketError> {
+        let bucket = plan.bucket.as_str();
+        let (remaining, index, mut expected) = self.review(bucket, archive).await?;
+        plan.covers(&remaining)?;
+        let writes = index.members.iter().filter_map(|(key, member)| {
+            let reviewed = match remaining.operations.get(key)? {
+                Operation::Add { .. } => None,
+                Operation::Replace { current, .. } | Operation::Remove(current) => Some(current),
+            };
+            Some(self.object(bucket, key).restore(archive, member, reviewed))
+        });
+        expected.extend(write_objects(writes, self.limits.concurrency).await?);
+        let removals = remaining.operations.iter().filter_map(|(key, operation)| if let Operation::Remove(reviewed) = operation { Some(self.object(bucket, key).remove(reviewed)) } else { None });
+        write_objects(removals, self.limits.concurrency).await?;
+        expected.retain(|key, _| index.members.contains_key(key));
+        (self.visible_etags(bucket).await? == expected).ok_or_else(|| BucketError::Concurrent(bucket.to_owned()))?;
+        Ok(index.contents())
+    }
 
     async fn visible_etags(&self, bucket: &str) -> Result<BTreeMap<String, String>, BucketError> {
         Ok(self.visible_objects(bucket, false).await?.into_iter().filter_map(|(key, object)| Some((key, object.e_tag?))).collect())
@@ -186,27 +196,6 @@ impl ObjectStorage {
         let is_blocked = conditions.enforced().contains(&Some(Enforcement::Unsupported));
         let plan = BucketRestore { bucket: bucket.to_owned(), archive: index.fingerprint, conditions, operations };
         if is_blocked { Err(BucketError::Unsupported(Box::new(plan))) } else { Ok((plan, index, etags)) }
-    }
-
-    // --- [CHANGES]
-
-    pub async fn install_bucket(&self, archive: &Path, plan: &BucketRestore) -> Result<BucketArchive, BucketError> {
-        let bucket = plan.bucket.as_str();
-        let (remaining, index, mut expected) = self.review(bucket, archive).await?;
-        plan.covers(&remaining)?;
-        let writes = index.members.iter().filter_map(|(key, member)| {
-            let reviewed = match remaining.operations.get(key)? {
-                Operation::Add { .. } => None,
-                Operation::Replace { current, .. } | Operation::Remove(current) => Some(current),
-            };
-            Some(self.object(bucket, key).restore(archive, member, reviewed))
-        });
-        expected.extend(write_objects(writes, self.limits.concurrency).await?);
-        let removals = remaining.operations.iter().filter_map(|(key, operation)| if let Operation::Remove(reviewed) = operation { Some(self.object(bucket, key).remove(reviewed)) } else { None });
-        write_objects(removals, self.limits.concurrency).await?;
-        expected.retain(|key, _| index.members.contains_key(key));
-        (self.visible_etags(bucket).await? == expected).ok_or_else(|| BucketError::Concurrent(bucket.to_owned()))?;
-        Ok(index.contents())
     }
 }
 

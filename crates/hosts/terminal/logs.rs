@@ -13,6 +13,13 @@ use crate::console::OutputStream;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+pub trait Log: Send + 'static {
+    type Error: Error + Send;
+
+    fn open(&mut self, opening: Opening, unread: Selection) -> impl Future<Output = Result<Option<BoxStream<'static, Result<Line, Self::Error>>>, Self::Error>> + Send;
+    fn is_lost(&self, failure: &Self::Error) -> bool;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
     pub at: Timestamp,
@@ -33,6 +40,8 @@ pub struct Selection {
 }
 
 impl Selection {
+    pub fn left(&self) -> Duration { self.until.filter(|_| self.follow).map_or(Duration::MAX, |until| Duration::try_from(until.duration_since(Timestamp::now())).unwrap_or_default()) }
+
     pub fn read<L: Log>(self, log: L) -> impl Stream<Item = Result<Line, L::Error>> + Send {
         let reading = Reading {
             log,
@@ -45,8 +54,6 @@ impl Selection {
         };
         stream::try_unfold(Some(reading), Reading::next).map_ok(|lines| stream::iter(lines).map(Ok)).try_flatten()
     }
-
-    pub fn left(&self) -> Duration { self.until.filter(|_| self.follow).map_or(Duration::MAX, |until| Duration::try_from(until.duration_since(Timestamp::now())).unwrap_or_default()) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,14 +61,6 @@ pub enum Opening {
     First,
     Ended,
     Lost,
-}
-
-pub trait Log: Send + 'static {
-    type Error: Error + Send;
-
-    fn open(&mut self, opening: Opening, unread: Selection) -> impl Future<Output = Result<Option<BoxStream<'static, Result<Line, Self::Error>>>, Self::Error>> + Send;
-
-    fn is_lost(&self, failure: &Self::Error) -> bool;
 }
 
 #[derive(Debug, Clone, Copy)]

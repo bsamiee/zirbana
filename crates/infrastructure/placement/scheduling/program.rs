@@ -16,8 +16,6 @@ const RESOLUTION: i128 = 100_000;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [VARIABLES]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct Variable(usize);
 
@@ -29,11 +27,9 @@ pub(super) struct Range {
 
 impl Range {
     pub(super) const fn exactly(count: u32) -> Self { Self { least: count, most: count } }
-
     pub(super) const fn up_to(most: u32) -> Self { Self { least: 0, most } }
 
     fn map(self, count: impl Fn(u32) -> u32) -> Self { Self { least: count(self.least), most: count(self.most) } }
-
     fn join(self, other: Self, join: impl Fn(u32, u32) -> u32) -> Self { Self { least: join(self.least, other.least), most: join(self.most, other.most) } }
 }
 
@@ -44,6 +40,8 @@ struct Definition {
 }
 
 impl Definition {
+    const fn is_derived(&self) -> bool { !self.parts.is_empty() }
+
     fn range(&self, domain: &Domain) -> Range {
         let part = |(of, whole): &(Vec<Variable>, u32)| {
             let sum = of.iter().map(|variable| domain.range(*variable)).fold(Range::default(), |sum, next| sum.join(next, u32::saturating_add));
@@ -51,8 +49,6 @@ impl Definition {
         };
         self.parts.iter().map(part).fold(Range::exactly(self.most), |least, next| least.join(next, u32::min))
     }
-
-    const fn is_derived(&self) -> bool { !self.parts.is_empty() }
 
     fn rows(&self, index: usize, domain: &Domain) -> impl Iterator<Item = (Vec<(usize, f64)>, f64)> {
         let covering = self.parts.iter().map(move |(of, whole)| {
@@ -71,8 +67,6 @@ impl Domain {
     pub(super) fn range(&self, Variable(index): Variable) -> Range { self.0.get(index).copied().unwrap_or_default() }
 }
 
-// --- [ROWS]
-
 pub(super) struct Row<'held> {
     pub counts: Option<&'held Address>,
     terms: Vec<(Variable, i128)>,
@@ -89,21 +83,14 @@ impl<'held> Row<'held> {
     pub(super) fn stated(terms: impl IntoIterator<Item = (Variable, i128)>, bound: i128, conflict: PlacementConflict) -> Self { Self::new(terms, bound, move |_, _| conflict.clone()) }
 
     pub(super) fn counting(self, workload: &'held Address) -> Self { Self { counts: Some(workload), ..self } }
-
     pub(super) fn conflict(&self, domain: &Domain) -> PlacementConflict { (self.refusal)(domain, u64::try_from(self.least(domain) - self.bound).unwrap_or_default()) }
 
     fn sum(&self, count: impl Fn(Variable, i128) -> u32) -> i128 { self.terms.iter().map(|&(variable, weight)| weight * i128::from(count(variable, weight))).sum() }
-
     fn least(&self, domain: &Domain) -> i128 { self.sum(|variable, weight| if weight > 0 { domain.range(variable).least } else { domain.range(variable).most }) }
-
     fn most(&self, domain: &Domain) -> i128 { self.sum(|variable, weight| if weight > 0 { domain.range(variable).most } else { domain.range(variable).least }) }
-
     fn scale(&self) -> i128 { self.terms.iter().map(|(_, weight)| weight.abs()).chain([self.bound.abs(), 1]).max().unwrap_or(1) }
-
     fn room(&self, domain: &Domain) -> i128 { self.bound + self.scale() / RESOLUTION - self.least(domain) }
 }
-
-// --- [PROGRAMS]
 
 #[derive(Debug, Clone)]
 struct Node {
@@ -124,16 +111,6 @@ impl<'held> Program<'held> {
 
     // --- [VARIABLES]
 
-    fn define(&mut self, definition: Definition, range: Range) -> Variable {
-        let variable = Variable(self.nodes.len());
-        for Variable(index) in definition.parts.iter().flat_map(|(of, _)| of) {
-            self.nodes.get_mut(*index).into_iter().for_each(|node| node.dependents.push(variable));
-        }
-        self.nodes.push(Node { definition, .. });
-        self.domain.0.push(range);
-        variable
-    }
-
     pub(super) fn count(&mut self, range: Range) -> Variable { self.define(Definition::default(), range) }
 
     pub(super) fn least(&mut self, most: u32, parts: Vec<(Vec<Variable>, u32)>) -> Variable {
@@ -147,6 +124,16 @@ impl<'held> Program<'held> {
             [only] if self.domain.range(*only).most <= 1 => *only,
             _ => self.least(1, vec![(of, 1)]),
         }
+    }
+
+    fn define(&mut self, definition: Definition, range: Range) -> Variable {
+        let variable = Variable(self.nodes.len());
+        for Variable(index) in definition.parts.iter().flat_map(|(of, _)| of) {
+            self.nodes.get_mut(*index).into_iter().for_each(|node| node.dependents.push(variable));
+        }
+        self.nodes.push(Node { definition, .. });
+        self.domain.0.push(range);
+        variable
     }
 
     // --- [ROWS]
@@ -164,7 +151,6 @@ impl<'held> Program<'held> {
     // --- [EVALUATION]
 
     pub(super) const fn domain(&self) -> &Domain { &self.domain }
-
     pub(super) fn refuted(&self, domain: &Domain) -> impl Iterator<Item = &Row<'held>> { self.rows.iter().filter(|row| row.room(domain) < 0) }
 
     pub(super) fn narrowed(&self, domain: &Domain, ranges: impl IntoIterator<Item = (Variable, Range)>) -> (Domain, Option<&Row<'held>>) {
@@ -222,8 +208,6 @@ impl<'held> Program<'held> {
         self.narrowed(domain, counts.map(|(index, (_, value))| (Variable(index), Range::exactly(value.to_u32().unwrap_or_default())))).0
     }
 }
-
-// --- [RELAXATIONS]
 
 struct Relaxation {
     columns: Vec<(VarDomain, Range)>,

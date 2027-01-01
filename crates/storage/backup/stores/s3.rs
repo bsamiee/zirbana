@@ -27,10 +27,6 @@ impl S3 {
     }
 }
 
-impl Store {
-    pub fn s3(storage: ObjectStorage, bucket: String) -> Self { Self::new(S3 { storage, bucket }) }
-}
-
 #[async_trait]
 impl Backend for S3 {
     fn provider(&self) -> Provider { self.storage.provider() }
@@ -78,9 +74,7 @@ impl Backend for S3 {
     }
 
     async fn download(&self, key: &str, version: Option<&str>, file: File) -> Result<bool, ProviderError> { self.object(key, version).download(file).await.map(|written| written.is_some()) }
-
     async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> { self.object(key, version).delete().await }
-
     async fn has_object_lock(&self) -> Result<bool, ProviderError> { self.storage.has_object_lock(&self.bucket).await }
 
     async fn retain_until(&self, key: &str, version: Option<&str>, until: Timestamp) -> Result<(), ProviderError> {
@@ -96,5 +90,9 @@ impl Backend for S3 {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Store {
+    pub fn s3(storage: ObjectStorage, bucket: String) -> Self { Self::new(S3 { storage, bucket }) }
+}
 
 fn received(modified: DateTime) -> Option<Timestamp> { modified.to_jiff().ok() }

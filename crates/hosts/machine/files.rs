@@ -28,36 +28,7 @@ pub impl(crate) trait FileContent: Send + Sized + 'static {
     const READER: &'static str;
 
     fn read(path: &Path) -> io::Result<Self>;
-
     fn decode(printed: &[u8]) -> Result<Self, Box<dyn Error + Send + Sync>>;
-}
-
-impl FileContent for () {
-    const READER: &'static str = ":";
-
-    fn read(_: &Path) -> io::Result<Self> { Ok(()) }
-
-    fn decode(_: &[u8]) -> Result<Self, Box<dyn Error + Send + Sync>> { Ok(()) }
-}
-
-impl FileContent for Vec<u8> {
-    const READER: &'static str = "base64";
-
-    fn read(path: &Path) -> io::Result<Self> { fs_err::read(path) }
-
-    fn decode(printed: &[u8]) -> Result<Self, Box<dyn Error + Send + Sync>> { Ok(decode_base64(printed)?) }
-}
-
-impl FileContent for [u8; 32] {
-    const READER: &'static str = "sha256sum";
-
-    fn read(path: &Path) -> io::Result<Self> { digest(fs_err::File::open(path)?) }
-
-    fn decode(printed: &[u8]) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let mut digest = [0; 32];
-        hex::decode_to_slice(printed.get(..2 * digest.len()).unwrap_or(printed), &mut digest)?;
-        Ok(digest)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +48,16 @@ pub enum Node<T> {
     Folder,
     Link { target: PathBuf, node: Option<Box<Self>> },
     Other,
+}
+
+impl Node<[u8; 32]> {
+    pub fn matches(&self, content: &Content) -> bool {
+        match (self, content) {
+            (Self::File(file), Content::File { source: Source::Bytes(bytes), mode, owner }) => file.is(Sha256::digest(bytes.expose_secret()).0, *mode, owner.as_ref()),
+            (Self::Link { target, .. }, Content::Link(desired)) => target == desired,
+            (Self::File(_) | Self::Folder | Self::Link { .. } | Self::Other, Content::Absent | Content::File { .. } | Content::Link(_) | Content::Copy(_)) => false,
+        }
+    }
 }
 
 impl<T> Node<T> {
@@ -134,16 +115,6 @@ impl Node<Vec<u8>> {
     }
 }
 
-impl Node<[u8; 32]> {
-    pub fn matches(&self, content: &Content) -> bool {
-        match (self, content) {
-            (Self::File(file), Content::File { source: Source::Bytes(bytes), mode, owner }) => file.is(Sha256::digest(bytes.expose_secret()).0, *mode, owner.as_ref()),
-            (Self::Link { target, .. }, Content::Link(desired)) => target == desired,
-            (Self::File(_) | Self::Folder | Self::Link { .. } | Self::Other, Content::Absent | Content::File { .. } | Content::Link(_) | Content::Copy(_)) => false,
-        }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [READING]
@@ -168,11 +139,6 @@ impl Machine {
         files.filter_map(Result::transpose).collect()
     }
 
-    pub(crate) fn content<T>(&self, path: &Path, node: Node<T>) -> Result<Option<T>, MachineError> {
-        let file = node.into_file().map_err(|source| self.failed(format!("read `{}`", path.display()), Some(source.into())))?;
-        Ok(file.map(|file| file.content))
-    }
-
     pub async fn read_folders(&self, folders: impl IntoIterator<Item: AsRef<Path>>, prefix: &str) -> Result<BTreeMap<PathBuf, Content>, MachineError> {
         Ok(self.nodes(folders, Some(prefix)).await?.into_iter().filter_map(|(path, node)| Some((path, node.into_content().ok()?))).collect())
     }
@@ -183,6 +149,11 @@ impl Machine {
         let files = files.into_iter().collect::<Vec<_>>();
         let nodes = self.observe::<[u8; 32]>(files.iter().map(|(path, _)| path)).await?;
         Ok(files.iter().all(|(path, content)| nodes.get(path).map_or(matches!(content, Content::Absent), |node| node.matches(content))))
+    }
+
+    pub(crate) fn content<T>(&self, path: &Path, node: Node<T>) -> Result<Option<T>, MachineError> {
+        let file = node.into_file().map_err(|source| self.failed(format!("read `{}`", path.display()), Some(source.into())))?;
+        Ok(file.map(|file| file.content))
     }
 
     pub(crate) async fn nodes<T: FileContent>(&self, paths: impl IntoIterator<Item: AsRef<Path>>, prefix: Option<&str>) -> Result<BTreeMap<PathBuf, Node<T>>, MachineError> {
@@ -218,6 +189,32 @@ impl Machine {
             Ok(node.map(|node| (path.to_owned(), node)))
         });
         nodes.filter_map(Result::transpose).collect()
+    }
+}
+
+impl FileContent for () {
+    const READER: &'static str = ":";
+
+    fn read(_: &Path) -> io::Result<Self> { Ok(()) }
+    fn decode(_: &[u8]) -> Result<Self, Box<dyn Error + Send + Sync>> { Ok(()) }
+}
+
+impl FileContent for Vec<u8> {
+    const READER: &'static str = "base64";
+
+    fn read(path: &Path) -> io::Result<Self> { fs_err::read(path) }
+    fn decode(printed: &[u8]) -> Result<Self, Box<dyn Error + Send + Sync>> { Ok(decode_base64(printed)?) }
+}
+
+impl FileContent for [u8; 32] {
+    const READER: &'static str = "sha256sum";
+
+    fn read(path: &Path) -> io::Result<Self> { digest(fs_err::File::open(path)?) }
+
+    fn decode(printed: &[u8]) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let mut digest = [0; 32];
+        hex::decode_to_slice(printed.get(..2 * digest.len()).unwrap_or(printed), &mut digest)?;
+        Ok(digest)
     }
 }
 
@@ -348,7 +345,7 @@ impl Machine {
     }
 }
 
-// --- [ANSWERS]
+// --- [SHELL]
 
 impl Machine {
     fn answered(&self, operation: &str, output: CommandOutput) -> Result<Vec<u8>, MachineError> {
@@ -363,8 +360,6 @@ impl Machine {
         })
     }
 }
-
-// --- [SHELL_ARGUMENTS]
 
 fn arguments<'word>(words: impl IntoIterator<Item = &'word OsStr>) -> io::Result<Vec<u8>> { Ok([b"{ set -- ".as_slice(), &quoted(words)?, b"\n}"].concat()) }
 

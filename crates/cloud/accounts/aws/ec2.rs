@@ -25,13 +25,9 @@ pub trait Native: Clone + Send + Sync + 'static {
     const ID: &'static str;
 
     fn list(client: &Client, filters: &[Filter]) -> BoxStream<'static, Result<Self, ProviderError>>;
-
     fn id(&self) -> Option<&str>;
-
     fn marks(&self) -> &[Tag];
-
     fn zone(&self, _: &Account) -> Option<String> { None }
-
     fn delete(_: Client, id: String) -> BoxFuture<'static, Result<(), ProviderError>> { ready(Err(PROVIDER.unchangeable(&id))).boxed() }
 }
 
@@ -49,81 +45,12 @@ impl<N: Native> Regional<N> {
     }
 }
 
-macro_rules! paged {
-    ($describe:ident $(.$setting:ident($value:expr))*) => {
-        |client: &Client, filters: &[Filter]| {
-            items(client.$describe()$(.$setting(($value)(filters)))*.set_filters(Some(filters.to_vec())).into_paginator().items().send())
-        }
-    };
-}
-
-macro_rules! natives {
-    ($($native:ident $id:ident $tags:ident ($rows:expr) $([$delete:ident $named:ident $(.$option:ident($choice:expr))*])? $(except $gone:expr)? $(, at $placement:expr)?;)+) => {$(
-        impl Native for $native {
-            const ID: &'static str = stringify!($id);
-
-            fn list(client: &Client, filters: &[Filter]) -> BoxStream<'static, Result<Self, ProviderError>> {
-                let rows = ($rows)(client, filters);
-                $(let rows = rows.try_filter(|native| ready(!($gone)(native)));)?
-                rows.boxed()
-            }
-
-            fn id(&self) -> Option<&str> { self.$id() }
-
-            fn marks(&self) -> &[Tag] { self.$tags() }
-
-            $(fn zone(&self, account: &Account) -> Option<String> { ($placement)(self).and_then(|at| account.zone(at.availability_zone_id(), at.availability_zone())) })?
-
-            $(fn delete(client: Client, id: String) -> BoxFuture<'static, Result<(), ProviderError>> {
-                async move { client.$delete().$named(id)$(.$option($choice))*.send().await.map(drop).map_err(write_error) }.boxed()
-            })?
-        }
-    )+};
-}
-
-natives! {
-    Address allocation_id tags (|client: &Client, filters: &[Filter]| {
-        let answer = client.describe_addresses().set_filters(Some(filters.to_vec())).send().map_err(read_error);
-        answer.map_ok(|answer| stream::iter(answer.addresses.into_iter().flatten().map(Ok))).try_flatten_stream()
-    }) [release_address allocation_id];
-    Image image_id tags (paged!(describe_images.include_disabled(|_: &[Filter]| true).set_owners(self_owned_without_filters))) [deregister_image image_id.delete_associated_snapshots(true)]
-        except |held: &Self| held.state() == Some(&ImageState::Deregistered);
-    Instance instance_id tags (|client: &Client, filters: &[Filter]| {
-        paged!(describe_instances)(client, filters).map_ok(|reservation| stream::iter(reservation.instances.into_iter().flatten().map(Ok))).try_flatten()
-    }) [terminate_instances instance_ids] except is_ended, at Self::placement;
-    InternetGateway internet_gateway_id tags (paged!(describe_internet_gateways));
-    NatGateway nat_gateway_id tags (|client: &Client, filters: &[Filter]| {
-        items(client.describe_nat_gateways().set_filter(Some(filters.to_vec())).into_paginator().items().send())
-    }) [delete_nat_gateway nat_gateway_id];
-    NetworkAcl network_acl_id tags (paged!(describe_network_acls));
-    NetworkInterface network_interface_id tag_set (paged!(describe_network_interfaces));
-    RouteTable route_table_id tags (paged!(describe_route_tables)) [delete_route_table route_table_id];
-    SecurityGroup group_id tags (paged!(describe_security_groups));
-    SecurityGroupRule security_group_rule_id tags (paged!(describe_security_group_rules));
-    Snapshot snapshot_id tags (paged!(describe_snapshots.set_owner_ids(self_owned_without_filters))) [delete_snapshot snapshot_id];
-    Subnet subnet_id tags (paged!(describe_subnets)) [delete_subnet subnet_id], at Some;
-    Volume volume_id tags (paged!(describe_volumes)) [delete_volume volume_id] except |held: &Self| matches!(held.state(), Some(VolumeState::Deleted | VolumeState::Deleting)), at Some;
-    Vpc vpc_id tags (paged!(describe_vpcs)) [delete_vpc vpc_id];
-    VpcPeeringConnection vpc_peering_connection_id tags (paged!(describe_vpc_peering_connections)) [delete_vpc_peering_connection vpc_peering_connection_id]
-        except |held: &Self| matches!(held.status().and_then(|status| status.code()), Some(VpcPeeringConnectionStateReasonCode::Deleted | VpcPeeringConnectionStateReasonCode::Rejected |
-            VpcPeeringConnectionStateReasonCode::Expired));
-}
-
-fn self_owned_without_filters(filters: &[Filter]) -> Option<Vec<String>> { filters.is_empty().then(|| vec!["self".to_owned()]) }
-
-fn is_ended(native: &Instance) -> bool {
-    let by_request = |code: &str| ["Client.InstanceInitiatedShutdown", "Client.UserInitiatedShutdown", "Server.SpotInstanceTermination"].contains(&code);
-    let is_terminated = native.state().and_then(|state| state.name()) == Some(&InstanceStateName::Terminated);
-    is_terminated && native.state_reason().and_then(|reason| reason.code()).is_none_or(by_request)
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [ACCOUNTS]
 
 impl Account {
     pub fn writer(&self, location: &Location) -> Client { Client::from_conf(Builder::from(&self.at(location)).retry_classifier(SafeMutationRetries).build()) }
-
     pub fn located<N: Native>(&self, native: N) -> Result<Regional<N>, ProviderError> { Ok(Regional { region: self.region()?.to_owned(), zone: native.zone(self), native }) }
 
     pub fn discover<'scope, T: Send + 'scope>(&'scope self, list: impl Fn(SdkConfig) -> Discovery<'scope, T> + Send + 'scope) -> Discovery<'scope, T> {
@@ -202,6 +129,75 @@ impl<N: Native> Natives<Regional<N>> for Account {
     }
 }
 
+// --- [NATIVES]
+
+macro_rules! paged {
+    ($describe:ident $(.$setting:ident($value:expr))*) => {
+        |client: &Client, filters: &[Filter]| {
+            items(client.$describe()$(.$setting(($value)(filters)))*.set_filters(Some(filters.to_vec())).into_paginator().items().send())
+        }
+    };
+}
+
+macro_rules! natives {
+    ($($native:ident $id:ident $tags:ident ($rows:expr) $([$delete:ident $named:ident $(.$option:ident($choice:expr))*])? $(except $gone:expr)? $(, at $placement:expr)?;)+) => {$(
+        impl Native for $native {
+            const ID: &'static str = stringify!($id);
+
+            fn list(client: &Client, filters: &[Filter]) -> BoxStream<'static, Result<Self, ProviderError>> {
+                let rows = ($rows)(client, filters);
+                $(let rows = rows.try_filter(|native| ready(!($gone)(native)));)?
+                rows.boxed()
+            }
+
+            fn id(&self) -> Option<&str> { self.$id() }
+            fn marks(&self) -> &[Tag] { self.$tags() }
+
+            $(fn zone(&self, account: &Account) -> Option<String> { ($placement)(self).and_then(|at| account.zone(at.availability_zone_id(), at.availability_zone())) })?
+
+            $(fn delete(client: Client, id: String) -> BoxFuture<'static, Result<(), ProviderError>> {
+                async move { client.$delete().$named(id)$(.$option($choice))*.send().await.map(drop).map_err(write_error) }.boxed()
+            })?
+        }
+    )+};
+}
+
+natives! {
+    Address allocation_id tags (|client: &Client, filters: &[Filter]| {
+        let answer = client.describe_addresses().set_filters(Some(filters.to_vec())).send().map_err(read_error);
+        answer.map_ok(|answer| stream::iter(answer.addresses.into_iter().flatten().map(Ok))).try_flatten_stream()
+    }) [release_address allocation_id];
+    Image image_id tags (paged!(describe_images.include_disabled(|_: &[Filter]| true).set_owners(self_owned_without_filters))) [deregister_image image_id.delete_associated_snapshots(true)]
+        except |held: &Self| held.state() == Some(&ImageState::Deregistered);
+    Instance instance_id tags (|client: &Client, filters: &[Filter]| {
+        paged!(describe_instances)(client, filters).map_ok(|reservation| stream::iter(reservation.instances.into_iter().flatten().map(Ok))).try_flatten()
+    }) [terminate_instances instance_ids] except is_ended, at Self::placement;
+    InternetGateway internet_gateway_id tags (paged!(describe_internet_gateways));
+    NatGateway nat_gateway_id tags (|client: &Client, filters: &[Filter]| {
+        items(client.describe_nat_gateways().set_filter(Some(filters.to_vec())).into_paginator().items().send())
+    }) [delete_nat_gateway nat_gateway_id];
+    NetworkAcl network_acl_id tags (paged!(describe_network_acls));
+    NetworkInterface network_interface_id tag_set (paged!(describe_network_interfaces));
+    RouteTable route_table_id tags (paged!(describe_route_tables)) [delete_route_table route_table_id];
+    SecurityGroup group_id tags (paged!(describe_security_groups));
+    SecurityGroupRule security_group_rule_id tags (paged!(describe_security_group_rules));
+    Snapshot snapshot_id tags (paged!(describe_snapshots.set_owner_ids(self_owned_without_filters))) [delete_snapshot snapshot_id];
+    Subnet subnet_id tags (paged!(describe_subnets)) [delete_subnet subnet_id], at Some;
+    Volume volume_id tags (paged!(describe_volumes)) [delete_volume volume_id] except |held: &Self| matches!(held.state(), Some(VolumeState::Deleted | VolumeState::Deleting)), at Some;
+    Vpc vpc_id tags (paged!(describe_vpcs)) [delete_vpc vpc_id];
+    VpcPeeringConnection vpc_peering_connection_id tags (paged!(describe_vpc_peering_connections)) [delete_vpc_peering_connection vpc_peering_connection_id]
+        except |held: &Self| matches!(held.status().and_then(|status| status.code()), Some(VpcPeeringConnectionStateReasonCode::Deleted | VpcPeeringConnectionStateReasonCode::Rejected |
+            VpcPeeringConnectionStateReasonCode::Expired));
+}
+
+fn self_owned_without_filters(filters: &[Filter]) -> Option<Vec<String>> { filters.is_empty().then(|| vec!["self".to_owned()]) }
+
+fn is_ended(native: &Instance) -> bool {
+    let by_request = |code: &str| ["Client.InstanceInitiatedShutdown", "Client.UserInitiatedShutdown", "Server.SpotInstanceTermination"].contains(&code);
+    let is_terminated = native.state().and_then(|state| state.name()) == Some(&InstanceStateName::Terminated);
+    is_terminated && native.state_reason().and_then(|reason| reason.code()).is_none_or(by_request)
+}
+
 // --- [RESOURCES]
 
 pub fn is_named(zone: &types::AvailabilityZone, name: &str) -> bool { [zone.zone_id(), zone.zone_name()].contains(&Some(name)) }
@@ -216,12 +212,9 @@ pub fn made(id: Option<String>, owner: Uuid) -> Result<Submission, ProviderError
     id.map(|id| Submission::new(id, ())).ok_or_else(|| ProviderError::incomplete(PROVIDER, format_args!("the resource created for {owner}")).unconfirmed())
 }
 
-fn marks(tags: &[Tag]) -> impl Iterator<Item = (&str, &str)> { tags.iter().filter_map(|tag| tag.key().zip(tag.value())) }
-
 pub fn owner(tags: &[Tag]) -> Option<Owner> { Owner::among(marks(tags)) }
-
 pub fn filter(name: &str, value: impl Into<String>) -> Filter { Filter::builder().name(name).values(value).build() }
-
 pub fn tag(key: &str, value: impl Into<String>) -> Tag { Tag::builder().key(key).value(value).build() }
-
 pub fn owner_tags(resource: ResourceType, owner: Uuid) -> TagSpecification { TagSpecification::builder().resource_type(resource).tags(tag(Owner::KEY, owner)).build() }
+
+fn marks(tags: &[Tag]) -> impl Iterator<Item = (&str, &str)> { tags.iter().filter_map(|tag| tag.key().zip(tag.value())) }

@@ -29,6 +29,8 @@ use crate::state::work::routes;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Process<'_> {
+    pub(super) fn is_published(&self, operator: &Operator<'_>) -> bool { self.unpublished(operator, None).is_none() }
+
     fn routes(&self, version: Version, operator: &Operator<'_>) -> routes::Routes {
         let own = [version, Version::Stable, Version::Candidate].into_iter().find(|version| self.declared[*version].is_some());
         let leading = if self.is_unchanged { Either::Left(self.split.versions().iter().copied()) } else { Either::Right(own.into_iter()) };
@@ -47,8 +49,6 @@ impl Process<'_> {
         let unpublished = self.unpublished(operator, None).filter(|_| !self.status.is_down).unwrap_or_default();
         unpublished.values().filter(|version| !version.backends.is_empty()).any(|version| version.routes.led().any(|led| is_meant(led) && is_free(led)))
     }
-
-    pub(super) fn is_published(&self, operator: &Operator<'_>) -> bool { self.unpublished(operator, None).is_none() }
 
     fn unpublished(&self, operator: &Operator<'_>, names: Option<&BTreeMap<Id<{ Kind::Cluster }>, Names>>) -> Option<BTreeMap<Revision, routes::Version>> {
         let publication = self.state.publication(&self.address);

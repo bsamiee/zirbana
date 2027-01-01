@@ -17,22 +17,12 @@ use zirbana_service_manager::{Field, Manager, Schedule, Service, ServiceError, T
 
 use super::fixtures::{home, property_list, service, services};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const STARTS: usize = 6;
-
 const DAYS: usize = (STARTS + 1) * 366;
 
-fn export(timing: Timing) -> Service {
-    Service { trigger: Trigger::Schedule { schedule: Schedule { timing, within: Duration::from_mins(5) }, .. }, ..service("export", Scope::User, &["/opt/bin/export"]) }
-}
-
-fn calendar(pattern: &str, zone: Option<TimeZone>) -> Result<Timing, Box<dyn Error>> { Ok(Timing::Calendar { patterns: nev![pattern.parse()?], zone }) }
-
-fn job(timing: Timing) -> Result<Value, Box<dyn Error>> {
-    let files = services(Manager::Launchd, Path::new("/Users/dev")).files(&export(timing))?;
-    property_list(&files, "/Users/dev/Library/LaunchAgents/example.export.plist")
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn starts(job: &Value, from: DateTime) -> Result<Vec<DateTime>, Box<dyn Error>> {
     let rows = job.get("StartCalendarInterval").and_then(Value::as_array).ok_or("the job has no calendar")?;
@@ -74,6 +64,19 @@ fn compared(patterns: &[String], from: DateTime) -> Result<[Vec<DateTime>; 2], B
     let expected = expected.sorted().dedup().take(STARTS).collect::<Vec<_>>();
     let timing = Timing::Calendar { patterns: NEVec::try_from_vec(crons).ok_or("a calendar has a pattern")?, zone: None };
     Ok([starts(&job(timing)?, from)?, expected])
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn export(timing: Timing) -> Service {
+    Service { trigger: Trigger::Schedule { schedule: Schedule { timing, within: Duration::from_mins(5) }, .. }, ..service("export", Scope::User, &["/opt/bin/export"]) }
+}
+
+fn calendar(pattern: &str, zone: Option<TimeZone>) -> Result<Timing, Box<dyn Error>> { Ok(Timing::Calendar { patterns: nev![pattern.parse()?], zone }) }
+
+fn job(timing: Timing) -> Result<Value, Box<dyn Error>> {
+    let files = services(Manager::Launchd, Path::new("/Users/dev")).files(&export(timing))?;
+    property_list(&files, "/Users/dev/Library/LaunchAgents/example.export.plist")
 }
 
 fn patterns() -> impl Strategy<Value = Vec<String>> {

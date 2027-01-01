@@ -42,6 +42,8 @@ pub struct Launch {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [MACHINES]
+
 impl Kind<Account> for Machine {
     type Native = Regional<types::Instance>;
     type Related = BTreeMap<[String; 2], Result<InstanceTypeInfo, ProviderError>>;
@@ -219,6 +221,14 @@ fn interface(request: &Request<'_>) -> Result<InstanceNetworkInterfaceSpecificat
     Ok(interface.set_groups(Some(security_groups.clone())).delete_on_termination(true).build())
 }
 
+fn assigned(cards: &[&types::InstanceNetworkInterface]) -> Result<[Vec<IpAddr>; 2], ProviderError> {
+    let (ipv4, ipv6) = cards.iter().map(|card| (card.private_ip_addresses(), card.ipv6_addresses())).collect::<(Vec<_>, Vec<_>)>();
+    let public = addresses(PROVIDER, ipv4.iter().copied().flatten().filter_map(|ip| ip.association()?.public_ip()))?;
+    let private = addresses(PROVIDER, ipv4.iter().copied().flatten().filter_map(types::InstancePrivateIpAddress::private_ip_address))?;
+    let (global, local): (Vec<_>, Vec<_>) = addresses(PROVIDER, ipv6.into_iter().flatten().filter_map(types::InstanceIpv6Address::ipv6_address))?.into_iter().partition(IpAddr::is_global);
+    Ok([[public, global], [private, local]].map(|parts| parts.concat()))
+}
+
 // --- [ACCOUNTS]
 
 #[async_trait]
@@ -271,17 +281,9 @@ fn health<'details>(status: Option<&SummaryStatus>, impairments: impl Iterator<I
 
 fn moment(at: &DateTime) -> Option<Timestamp> { at.to_jiff().ok() }
 
-// --- [CONVERSIONS]
+// --- [DISKS]
 
 pub(crate) fn performance(kind: Option<&DiskKind>) -> (VolumeType, Option<i32>, Option<i32>) {
     let count = |rate: NonZero<u32>| rate.get().try_into().unwrap_or(i32::MAX);
     (kind.map_or(VolumeType::Gp3, |kind| kind.name.as_str().into()), kind.and_then(|kind| kind.iops).map(count), kind.and_then(|kind| kind.throughput).map(count))
-}
-
-fn assigned(cards: &[&types::InstanceNetworkInterface]) -> Result<[Vec<IpAddr>; 2], ProviderError> {
-    let (ipv4, ipv6) = cards.iter().map(|card| (card.private_ip_addresses(), card.ipv6_addresses())).collect::<(Vec<_>, Vec<_>)>();
-    let public = addresses(PROVIDER, ipv4.iter().copied().flatten().filter_map(|ip| ip.association()?.public_ip()))?;
-    let private = addresses(PROVIDER, ipv4.iter().copied().flatten().filter_map(types::InstancePrivateIpAddress::private_ip_address))?;
-    let (global, local): (Vec<_>, Vec<_>) = addresses(PROVIDER, ipv6.into_iter().flatten().filter_map(types::InstanceIpv6Address::ipv6_address))?.into_iter().partition(IpAddr::is_global);
-    Ok([[public, global], [private, local]].map(|parts| parts.concat()))
 }

@@ -14,9 +14,11 @@ use zirbana_managed_databases::{ServerClient, Trust};
 
 use crate::scenarios::{CLUSTER, LIMIT, OWNER, REMOVAL, TAKEN, capacity, clusters, flexible_servers, instances, opened, order, range, service, supplied};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const HOUR: NonZero<u64> = NonZero::new(3_600).unwrap();
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn completed(internet: &Internet, order: &CopyOrder, copy: &ServerClient, password: Option<&SecretString>) -> Outcome<Copied> {
     let copied = order.complete(copy.clone(), password, REMOVAL, LIMIT).await?;

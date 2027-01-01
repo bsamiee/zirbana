@@ -30,7 +30,6 @@ struct VpcFirewall {
 
 impl VpcFirewall {
     fn attached(&self) -> Option<&InternetGateway> { self.gateways.iter().find(|gateway| !gateway.attachments().is_empty()) }
-
     fn acl(&self, subnet: &Subnet) -> Option<&NetworkAcl> { self.acls.iter().find(|acl| acl.associations().iter().any(|held| held.subnet_id() == subnet.subnet_id())) }
 
     fn covers(&self, subnet: &Subnet, prefix: IpNet, private: &BTreeSet<IpNet>) -> bool {
@@ -124,6 +123,11 @@ async fn vpc_firewall(client: &Client, network: &str) -> Result<Option<VpcFirewa
     Ok(Some(VpcFirewall { network: network.to_owned(), id, subnets: subnets?, gateways: gateways?, acls: acls?, rules }))
 }
 
+fn public_ip_assignment_change(subnet: &Subnet, private: &BTreeSet<IpNet>) -> Option<bool> {
+    let is_addressed = subnet.cidr_block().and_then(|range| range.parse::<IpNet>().ok()).is_some_and(|range| !private.contains(&range));
+    (subnet.map_public_ip_on_launch().unwrap_or_default() != is_addressed).then_some(is_addressed)
+}
+
 // --- [INTERNET_GATEWAYS]
 
 async fn attach(client: &Client, boundary: &VpcFirewall, owner: Uuid) -> Result<(), ProviderError> {
@@ -145,11 +149,6 @@ async fn detach(client: &Client, boundary: &VpcFirewall, gateway: &InternetGatew
 }
 
 fn marked(gateway: &InternetGateway) -> Option<Uuid> { ec2::owner(gateway.tags())?.request() }
-
-fn public_ip_assignment_change(subnet: &Subnet, private: &BTreeSet<IpNet>) -> Option<bool> {
-    let is_addressed = subnet.cidr_block().and_then(|range| range.parse::<IpNet>().ok()).is_some_and(|range| !private.contains(&range));
-    (subnet.map_public_ip_on_launch().unwrap_or_default() != is_addressed).then_some(is_addressed)
-}
 
 // --- [RULES]
 

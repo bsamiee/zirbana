@@ -26,15 +26,6 @@ pub struct Member {
 impl Member {
     pub const fn is_writer(&self) -> bool { matches!(self.role, Role::Writer { .. }) }
 
-    pub(crate) const fn replayed(&self) -> Lsn {
-        match &self.role {
-            Role::Writer { .. } => self.position.lsn,
-            Role::Standby(Standby { replayed, .. }) => *replayed,
-        }
-    }
-
-    pub(crate) const fn precedence(&self) -> (u32, bool, Lsn) { (self.position.timeline, self.is_writer(), self.position.lsn) }
-
     pub fn silence(&self) -> Option<Duration> {
         let Role::Standby(Standby { heard_at, .. }) = &self.role else { return None };
         heard_at.map(|heard| Duration::try_from(self.time.duration_since(heard)).unwrap_or_default())
@@ -54,7 +45,14 @@ impl Member {
         }
     }
 
-    // --- [TIMELINES]
+    pub(crate) const fn replayed(&self) -> Lsn {
+        match &self.role {
+            Role::Writer { .. } => self.position.lsn,
+            Role::Standby(Standby { replayed, .. }) => *replayed,
+        }
+    }
+
+    pub(crate) const fn precedence(&self) -> (u32, bool, Lsn) { (self.position.timeline, self.is_writer(), self.position.lsn) }
 
     pub(super) fn end_of(&self, timeline: u32) -> Option<Lsn> { (timeline == self.position.timeline).then_some(self.position.lsn).or_else(|| self.ancestors.get(&timeline).copied()) }
 

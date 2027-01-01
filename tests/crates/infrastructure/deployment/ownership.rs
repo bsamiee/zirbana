@@ -50,15 +50,13 @@ use crate::{closed, supplied, unprivileged};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const BUCKET: &str = "app:shop/bucket:media";
-
-const DATABASE: &str = "app:shop/database:db";
-
 pub(crate) const SERVER: &str = "instance:store";
 
+const BUCKET: &str = "app:shop/bucket:media";
+const DATABASE: &str = "app:shop/database:db";
 const ZONE: &str = "zone:example.com";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) struct Stored<'server> {
     pub data: &'server str = DATABASE,
@@ -96,9 +94,27 @@ impl Stored<'_> {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn slots(state: &Snapshot) -> BTreeMap<String, Option<String>> {
+    let members = state.services.instances.values().flat_map(|server| &server.members);
+    members.map(|(location, member)| (location.to_string(), member.slot.clone())).collect()
+}
+
+const fn is_protected(reason: &Reason) -> bool { matches!(reason, Reason::Protected(_)) }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 pub(crate) fn share(owner: &str, name: &str, origin: Origin, kind: ShareKind) -> Outcome<Share> {
     let declared = services::Share { owner: owner.parse()?, kind, native_name: name.to_owned(), origin, replicas: 0 };
     Ok(Share { declared, schema: None })
+}
+
+pub(crate) fn archives() -> Outcome<Withheld<Store>> { Ok(Store::Aws(aws::S3 { bucket: "archives".parse()?, .. }).into()) }
+
+pub(crate) fn archive(service: &str, name: &str) -> Archive {
+    let subject = zirbana_backup::Subject { service: service.to_owned(), name: name.to_owned() };
+    Archive { subject, id: Uuid::nil().into(), captured: Timestamp::UNIX_EPOCH, expiry: Expiry::Scheduled, bytes: 1024, sha256: [0; 32], hold: None, description: json!({}) }
 }
 
 fn volume_on(state: &mut Snapshot, machine: &Id<{ Kind::Machine }>, owner: &str) -> Outcome {
@@ -114,13 +130,6 @@ fn named(volume: &str, storage: Storage, layout: Layout, machines: &[&str]) -> S
 
 fn shared(volume: &str, machines: &[&str]) -> StoredVolume { named(volume, literal!(Id<SharedFilesystem>, "media").into(), Layout::Files { folder: Uuid::from_u128(2), several: true }, machines) }
 
-pub(crate) fn archives() -> Outcome<Withheld<Store>> { Ok(Store::Aws(aws::S3 { bucket: "archives".parse()?, .. }).into()) }
-
-pub(crate) fn archive(service: &str, name: &str) -> Archive {
-    let subject = zirbana_backup::Subject { service: service.to_owned(), name: name.to_owned() };
-    Archive { subject, id: Uuid::nil().into(), captured: Timestamp::UNIX_EPOCH, expiry: Expiry::Scheduled, bytes: 1024, sha256: [0; 32], hold: None, description: json!({}) }
-}
-
 fn awaiting(owner: &str) -> Outcome<Condition> {
     let awaited = AwaitedArchive { reservation: Uuid::nil(), store: archives()?, source: AwaitedSource::Archive(archive("store", "shop")), owners: BTreeSet::from([owner.parse()?]) };
     let lost = continuity::Data::Database(continuity::Database { instance: literal!(Name, "store").into(), name: "shop".to_owned() });
@@ -128,24 +137,14 @@ fn awaiting(owner: &str) -> Outcome<Condition> {
 }
 
 fn shop() -> App { app("shop", image(unserved("shop"))) }
-
 fn on(machine: &str) -> Environment { environment("production").machines(closed(machine)) }
-
+fn store() -> zirbana_declarations::Instance { instance(ResourceKind::Postgres, "store") }
 fn with_media(production: Environment, media: Bucket) -> Backend { backend("tools").apps(shop().resources("media", media)).environments(production) }
 
 fn with_rows(production: Environment, store: zirbana_declarations::Instance) -> Backend {
     let shop = shop().resources("db", postgres());
     backend("tools").environments(production.instances(store.serves(&shop))).apps(shop)
 }
-
-fn store() -> zirbana_declarations::Instance { instance(ResourceKind::Postgres, "store") }
-
-fn slots(state: &Snapshot) -> BTreeMap<String, Option<String>> {
-    let members = state.services.instances.values().flat_map(|server| &server.members);
-    members.map(|(location, member)| (location.to_string(), member.slot.clone())).collect()
-}
-
-const fn is_protected(reason: &Reason) -> bool { matches!(reason, Reason::Protected(_)) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

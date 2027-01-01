@@ -15,13 +15,7 @@ use crate::support::examples::{self, ROOT};
 use crate::support::fixtures::home_of_run;
 use crate::support::{ENGINE, succeeded};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const CRATES: [(&str, &str); 3] = [("zirbana-fixtures", "definition/fixtures"), ("zirbana-jobs", "messaging/jobs"), ("zirbana-resources", "definition/resources")];
-
-const RELEASED: &str = r#"git = "https://github.com/bsamiee/zirbana", rev = "<revision>""#;
-
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Example {
     folder: TempDir,
@@ -69,6 +63,8 @@ async fn a_csharp_team_defines_and_tests_a_typed_queue_that_a_library_sends_to_w
 
 #[tokio::test]
 async fn a_rust_team_defines_and_tests_a_typed_queue() -> Result<(), Box<dyn Error>> {
+    const CRATES: [(&str, &str); 3] = [("zirbana-fixtures", "definition/fixtures"), ("zirbana-jobs", "messaging/jobs"), ("zirbana-resources", "definition/resources")];
+    const RELEASED: &str = r#"git = "https://github.com/bsamiee/zirbana", rev = "<revision>""#;
     let receipts = Example::new("receipts")?;
     let channel = |folder: &Path| {
         Ok::<_, Box<dyn Error>>(fs_err::read_to_string(folder.join("rust-toolchain.toml"))?.lines().find_map(|line| Some(line.strip_prefix("channel")?.trim_start_matches([' ', '=']).to_owned())))

@@ -48,21 +48,6 @@ pub enum RegistryError {
 }
 
 impl RegistryError {
-    pub(crate) fn malformed(subject: impl Into<String>, source: impl Into<Box<dyn Error + Send + Sync>>) -> Self { Self::Malformed { subject: subject.into(), source: source.into() } }
-
-    pub(crate) fn refused(subject: &impl Display) -> impl Fn(OciDistributionError) -> Self {
-        move |source| {
-            let source = match source {
-                OciDistributionError::TransportError(broken) => match broken.downcast::<Self>() {
-                    Ok(raised) => return *raised,
-                    Err(broken) => broken.downcast::<reqwest::Error>().map_or_else(OciDistributionError::TransportError, |broken| OciDistributionError::RequestError(*broken)),
-                },
-                answered => answered,
-            };
-            Self::Request { reference: subject.to_string(), source: Box::new(source) }
-        }
-    }
-
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Io(source) => source.kind(),
@@ -77,6 +62,21 @@ impl RegistryError {
             Self::Unauthorized { .. } => ErrorKind::PermissionDenied,
             Self::Content { .. } | Self::Malformed { .. } => ErrorKind::InvalidData,
             Self::DuplicatePlatform { .. } | Self::Platform { .. } | Self::Reference { .. } | Self::UnencryptedTokenService { .. } => ErrorKind::InvalidInput,
+        }
+    }
+
+    pub(crate) fn malformed(subject: impl Into<String>, source: impl Into<Box<dyn Error + Send + Sync>>) -> Self { Self::Malformed { subject: subject.into(), source: source.into() } }
+
+    pub(crate) fn refused(subject: &impl Display) -> impl Fn(OciDistributionError) -> Self {
+        move |source| {
+            let source = match source {
+                OciDistributionError::TransportError(broken) => match broken.downcast::<Self>() {
+                    Ok(raised) => return *raised,
+                    Err(broken) => broken.downcast::<reqwest::Error>().map_or_else(OciDistributionError::TransportError, |broken| OciDistributionError::RequestError(*broken)),
+                },
+                answered => answered,
+            };
+            Self::Request { reference: subject.to_string(), source: Box::new(source) }
         }
     }
 }

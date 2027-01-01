@@ -81,11 +81,6 @@ impl Context<'_> {
 // --- [SAMPLES]
 
 impl Sampler<'_> {
-    fn database(&self, instance: &Name, name: &str, server: Option<String>) -> Subject {
-        let identity = ServiceIdentity { name: Some(instance.to_string()), instance: Some(name.to_owned()), ..self.identity.clone() };
-        Subject::new(identity, chain!(system(&Engine::Postgres(None)), [KeyValue::new(DB_NAMESPACE, name.to_owned())], server.map(|address| KeyValue::new(SERVER_ADDRESS, address))))
-    }
-
     pub(super) async fn queues(&self, docker: &ProjectClient, servers: &Record, queues: &BTreeSet<Database>) -> Vec<Reading> {
         let sampling = each(queues, self.parallel, async |Database { instance, name }| {
             let subject = self.database(instance, name, None);
@@ -139,6 +134,11 @@ impl Sampler<'_> {
         };
         let online = online.filter(|_| source == Source::HostedPostgres);
         chain!(online.map(|is_online| subject.online(is_online)), [subject.reading(source, measured)]).collect()
+    }
+
+    fn database(&self, instance: &Name, name: &str, server: Option<String>) -> Subject {
+        let identity = ServiceIdentity { name: Some(instance.to_string()), instance: Some(name.to_owned()), ..self.identity.clone() };
+        Subject::new(identity, chain!(system(&Engine::Postgres(None)), [KeyValue::new(DB_NAMESPACE, name.to_owned())], server.map(|address| KeyValue::new(SERVER_ADDRESS, address))))
     }
 }
 

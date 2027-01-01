@@ -1,5 +1,6 @@
+use core::assert_matches;
 use core::error::Error;
-use core::{assert_matches, time::Duration};
+use core::time::Duration;
 
 use jiff::Timestamp;
 use nonempty_collections::nev;
@@ -17,9 +18,7 @@ use crate::{Program, fleet, percent, place, serving};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const TIME: Duration = Duration::from_mins(10);
-
 const WITHIN: Duration = Duration::from_mins(60);
-
 const EVERY: Duration = Duration::from_mins(1);
 
 const RESTARTS: Measure = Measure::Restarts { candidate: 3, limit: 1 };
@@ -102,6 +101,37 @@ impl Environment {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn step_after(strategy: &Strategy, program: &Program, split: Split) -> Option<Split> {
+    let workload = program.workload();
+    strategy.steps.weights().map(Split::Both).find(|&step| step > split && workload.outlook(step) != workload.outlook(split))
+}
+
+fn is_promised(strategy: &Strategy, stage: &Rollout, program: &Program, stood: Option<Duration>, verdict: Option<&Verdict>, hold: Option<Hold>, next: &Next) -> bool {
+    let (split, workload) = (stage.split(), program.workload());
+    let Some(rollback) = stage.rollback() else {
+        let is_over = |cause: &Cause| *stage == Rollout::Returning(cause.clone()) && workload.serving().candidate == 0 && program.round(split).0 == 0;
+        return *next == Next::Wait { stage: stage.clone(), until: Until::Change } || matches!(next, Next::Undone(cause) if is_over(cause));
+    };
+    let (is_passed, is_compared) = (matches!(stage, Rollout::Advancing { progress: Progress::Promoted, .. }), stage.since().is_some());
+    let is_open = matches!(verdict, Some(Verdict::Inconclusive(_))) && workload.outlook(split).copies.candidate > 0;
+    let time = if is_open && verdict == Some(&undecided()) { WITHIN } else { TIME };
+    let is_due = is_compared && verdict.is_some() && stood >= Some(time);
+    let may_pass = hold.is_none() && program.has_room() && (is_passed || is_due && !is_open);
+    match (verdict, next) {
+        (Some(Verdict::Exceeded(measures)), _) if is_compared && *rollback == Rollback::Possible => *next == Next::Stage(Rollout::Returning(Cause::Exceeded(measures.clone()))),
+        (Some(Verdict::Exceeded(_)), _) if is_compared => matches!(next, Next::Wait { stage: held, until: Until::Person } if matches!(held.pause(), Some(Pause::Irreversible { .. }))),
+        _ if matches!(stage.pause(), Some(Pause::Irreversible { .. })) => *next == Next::Wait { stage: stage.clone(), until: Until::Person },
+        (_, Next::Undone(_) | Next::Stage(Rollout::Returning(_))) => false,
+        (_, Next::Complete) => may_pass && step_after(strategy, program, split).is_none(),
+        (_, Next::Stage(later)) => later.split() == split || may_pass && step_after(strategy, program, split) == Some(later.split()),
+        (_, Next::Wait { stage: same, until: Until::Change }) => same == stage || is_compared && (hold == Some(Hold::Obstructed) || stood.is_none()),
+        (_, Next::Wait { until: Until::Time(left), .. }) => !is_due && stood.is_some_and(|stood| [TIME, WITHIN].contains(&(stood + *left))),
+        (_, Next::Wait { stage: held, until: Until::Person }) => is_due && is_open && held.pause().is_some(),
+    }
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn strategy(steps: &[u8]) -> Result<Strategy, Box<dyn Error>> {
@@ -115,11 +145,8 @@ fn whole() -> Workload<&'static str, u32> {
 }
 
 fn asleep() -> Workload<&'static str, u32> { Workload { only: Some(Version::Candidate), ..fleet(0, 0, []) } }
-
 fn undecided() -> Verdict { Verdict::Inconclusive(nev![Gap::Undecided(RESTARTS)]) }
-
 fn requested() -> Cause { Cause::Requested("wrong prices".to_owned()) }
-
 fn blocked() -> Rollback { Rollback::Blocked(nev!["column `email` is gone".to_owned()]) }
 
 fn verdicts() -> impl proptest::strategy::Strategy<Value = Verdict> {
@@ -168,37 +195,6 @@ fn a_plan_can_name_the_steps_that_get_too_few_requests() -> Result<(), Box<dyn E
     let named = strategy.undecidable(&[fleet(20, 20, [("web", place(20, None, vec![], serving(0..20)))])], &[stable], EVERY);
     assert_matches!(&*named, [(weight, Some(needed))] if *weight == percent(5)? && *needed > WITHIN);
     Ok(())
-}
-
-// --- [LAWS]
-
-fn step_after(strategy: &Strategy, program: &Program, split: Split) -> Option<Split> {
-    let workload = program.workload();
-    strategy.steps.weights().map(Split::Both).find(|&step| step > split && workload.outlook(step) != workload.outlook(split))
-}
-
-fn is_promised(strategy: &Strategy, stage: &Rollout, program: &Program, stood: Option<Duration>, verdict: Option<&Verdict>, hold: Option<Hold>, next: &Next) -> bool {
-    let (split, workload) = (stage.split(), program.workload());
-    let Some(rollback) = stage.rollback() else {
-        let is_over = |cause: &Cause| *stage == Rollout::Returning(cause.clone()) && workload.serving().candidate == 0 && program.round(split).0 == 0;
-        return *next == Next::Wait { stage: stage.clone(), until: Until::Change } || matches!(next, Next::Undone(cause) if is_over(cause));
-    };
-    let (is_passed, is_compared) = (matches!(stage, Rollout::Advancing { progress: Progress::Promoted, .. }), stage.since().is_some());
-    let is_open = matches!(verdict, Some(Verdict::Inconclusive(_))) && workload.outlook(split).copies.candidate > 0;
-    let time = if is_open && verdict == Some(&undecided()) { WITHIN } else { TIME };
-    let is_due = is_compared && verdict.is_some() && stood >= Some(time);
-    let may_pass = hold.is_none() && program.has_room() && (is_passed || is_due && !is_open);
-    match (verdict, next) {
-        (Some(Verdict::Exceeded(measures)), _) if is_compared && *rollback == Rollback::Possible => *next == Next::Stage(Rollout::Returning(Cause::Exceeded(measures.clone()))),
-        (Some(Verdict::Exceeded(_)), _) if is_compared => matches!(next, Next::Wait { stage: held, until: Until::Person } if matches!(held.pause(), Some(Pause::Irreversible { .. }))),
-        _ if matches!(stage.pause(), Some(Pause::Irreversible { .. })) => *next == Next::Wait { stage: stage.clone(), until: Until::Person },
-        (_, Next::Undone(_) | Next::Stage(Rollout::Returning(_))) => false,
-        (_, Next::Complete) => may_pass && step_after(strategy, program, split).is_none(),
-        (_, Next::Stage(later)) => later.split() == split || may_pass && step_after(strategy, program, split) == Some(later.split()),
-        (_, Next::Wait { stage: same, until: Until::Change }) => same == stage || is_compared && (hold == Some(Hold::Obstructed) || stood.is_none()),
-        (_, Next::Wait { until: Until::Time(left), .. }) => !is_due && stood.is_some_and(|stood| [TIME, WITHIN].contains(&(stood + *left))),
-        (_, Next::Wait { stage: held, until: Until::Person }) => is_due && is_open && held.pause().is_some(),
-    }
 }
 
 #[property_test(config = ProptestConfig::with_cases(1_024))]

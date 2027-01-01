@@ -72,10 +72,7 @@ pub enum KubernetesError {
 
 impl KubernetesError {
     pub fn status(&self) -> Option<&Status> { if let Self::Status(status) = self { Some(status) } else { None } }
-
     pub fn is_transient(&self) -> bool { matches!(self.kind(), ErrorKind::ConnectionAborted | ErrorKind::ResourceBusy | ErrorKind::TimedOut | ErrorKind::Other) }
-
-    pub(crate) fn denied(self) -> Result<Self, Self> { if self.kind() == ErrorKind::PermissionDenied { Ok(self) } else { Err(self) } }
 
     pub fn kind(&self) -> ErrorKind {
         match self {
@@ -111,6 +108,8 @@ impl KubernetesError {
             Self::Api(_) => ErrorKind::Other,
         }
     }
+
+    pub(crate) fn denied(self) -> Result<Self, Self> { if self.kind() == ErrorKind::PermissionDenied { Ok(self) } else { Err(self) } }
 }
 
 impl From<kube::Error> for KubernetesError {

@@ -29,10 +29,6 @@ impl Object {
     }
 }
 
-pub(super) fn with_declared_names<'schema>(live: &'schema Objects, declared: &Objects) -> Cow<'schema, Objects> {
-    iter::successors(Some(Cow::Borrowed(live)), |live| renamed_parts(live, declared).map(Cow::Owned)).last().unwrap_or(Cow::Borrowed(live))
-}
-
 pub(in crate::schema) fn renames(live: &Objects, declared: &Objects, is_part: impl Fn(&Object) -> bool) -> Vec<Rename> {
     let is_changed = |id: &Id, object: &Object| live.get(id).is_none_or(|held| held.definition != object.definition);
     let places = declared.iter().filter_map(|(id, object)| Some((&object.beside.as_ref()?.place, (id, object)))).collect::<BTreeMap<_, _>>();
@@ -47,6 +43,10 @@ pub(in crate::schema) fn renames(live: &Objects, declared: &Objects, is_part: im
     let pairs = adopted.chain(own).into_group_map().into_iter().filter_map(|(part, arriving)| Some(iter::zip(leaving.get(&part)?.clone(), arriving))).flatten();
     let renames = pairs.map(|((former, statement), (id, name))| Rename { former: former.clone(), id: id.clone(), statement: format!("{statement}{name}") });
     renames.sorted_unstable_by(|one, other| one.id.cmp(&other.id)).collect()
+}
+
+pub(super) fn with_declared_names<'schema>(live: &'schema Objects, declared: &Objects) -> Cow<'schema, Objects> {
+    iter::successors(Some(Cow::Borrowed(live)), |live| renamed_parts(live, declared).map(Cow::Owned)).last().unwrap_or(Cow::Borrowed(live))
 }
 
 fn renamed_parts(live: &Objects, declared: &Objects) -> Option<Objects> {

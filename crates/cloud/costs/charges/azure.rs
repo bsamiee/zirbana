@@ -48,8 +48,6 @@ struct Row {
 
 #[async_trait]
 impl Billing for Subscription {
-    async fn billing_account_id(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.id.clone())) }
-
     fn charges(&self, period: Range<Date>, _: Timestamp) -> BoxStream<'_, Result<Charge, ProviderError>> {
         let is_asked = !period.is_empty();
         let read = async move {
@@ -69,6 +67,8 @@ impl Billing for Subscription {
         };
         stream::iter(is_asked.then(|| read.try_flatten_stream())).flatten().map(Result::flatten).boxed()
     }
+
+    async fn billing_account_id(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.id.clone())) }
 }
 
 async fn page(subscription: &Subscription, link: String, query: Value) -> Result<(Vec<Result<Charge, ProviderError>>, Option<String>), ProviderError> {

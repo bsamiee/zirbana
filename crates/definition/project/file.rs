@@ -48,31 +48,6 @@ impl From<FileContent> for ProgramFile {
     }
 }
 
-#[derive(JsonSchema)]
-#[schemars(untagged, description = "Contents of a file a program reads, alone or beside its owner, its mode and what the program needs when they change.")]
-pub(crate) enum FileContent {
-    Content(Expression),
-    File(ProgramFile),
-}
-
-impl<'de> Deserialize<'de> for FileContent {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        UntaggedEnumVisitor::new()
-            .expecting("contents, such as text or `secret`, or an object with `content`")
-            .string(|text| Ok(Self::Content(text.into())))
-            .i64(|number| Ok(Self::Content(number.into())))
-            .bool(|flag| Ok(Self::Content(flag.into())))
-            .map(|mut rest| {
-                let first = rest.next_key::<String>()?;
-                let form = first.clone().filter(|key| Derived::VARIANTS.contains(&key.as_str()));
-                let value = form.map(|form| Expression::deserialize(MapAccessDeserializer::new(Peeked { first: Some(form), rest: &mut rest }))).transpose()?;
-                let content = value.map(|value| rest.next_key::<IgnoredAny>().map(|more| more.is_none().then_some(value))).transpose()?.flatten();
-                content.map_or_else(|| ProgramFile::deserialize(MapAccessDeserializer::new(Peeked { first, rest })).map(Self::File), |content| Ok(Self::Content(content)))
-            })
-            .deserialize(deserializer)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, crate::Rewrite)]
 #[display("{_0:04o}")]
 #[schemars(with = "String", description = "POSIX permission bits in octal, such as `0640`.", extend("pattern" = "^0?[0-7]{3}$"))]
@@ -103,6 +78,31 @@ text! {
         where |text: &str| FilePath::check(text.strip_prefix('~').unwrap_or(text)).is_ok();
     FileOwner(withheld "an owner such as `mosquitto` or `mosquitto:tls`: a user and an optional group, each by name or number", r"[^\x00-\x20\x7F:/]+(?::[^\x00-\x20\x7F:/]+)?");
     MountPath(named "an absolute directory other than the container's root, such as `/data`", ABSOLUTE) where |path: &str| path.parse::<FilePath>().is_ok();
+}
+
+#[derive(JsonSchema)]
+#[schemars(untagged, description = "Contents of a file a program reads, alone or beside its owner, its mode and what the program needs when they change.")]
+pub(crate) enum FileContent {
+    Content(Expression),
+    File(ProgramFile),
+}
+
+impl<'de> Deserialize<'de> for FileContent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        UntaggedEnumVisitor::new()
+            .expecting("contents, such as text or `secret`, or an object with `content`")
+            .string(|text| Ok(Self::Content(text.into())))
+            .i64(|number| Ok(Self::Content(number.into())))
+            .bool(|flag| Ok(Self::Content(flag.into())))
+            .map(|mut rest| {
+                let first = rest.next_key::<String>()?;
+                let form = first.clone().filter(|key| Derived::VARIANTS.contains(&key.as_str()));
+                let value = form.map(|form| Expression::deserialize(MapAccessDeserializer::new(Peeked { first: Some(form), rest: &mut rest }))).transpose()?;
+                let content = value.map(|value| rest.next_key::<IgnoredAny>().map(|more| more.is_none().then_some(value))).transpose()?.flatten();
+                content.map_or_else(|| ProgramFile::deserialize(MapAccessDeserializer::new(Peeked { first, rest })).map(Self::File), |content| Ok(Self::Content(content)))
+            })
+            .deserialize(deserializer)
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

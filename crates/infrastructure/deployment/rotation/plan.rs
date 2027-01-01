@@ -75,9 +75,9 @@ impl Plan {
         }
     }
 
-    pub(super) fn interrupted(&self) -> impl Iterator<Item = Address> { self.programs.iter().filter(|(_, interruption)| **interruption == Interruption::Service).map(|(address, _)| address.clone()) }
-
     pub fn failures(&self) -> impl Iterator<Item = DeploymentError> { self.refusals.iter().map(|(address, reason)| refused(address, reason.as_str())) }
+
+    pub(super) fn interrupted(&self) -> impl Iterator<Item = Address> { self.programs.iter().filter(|(_, interruption)| **interruption == Interruption::Service).map(|(address, _)| address.clone()) }
 }
 
 impl fmt::Display for Plan {
@@ -107,11 +107,6 @@ impl fmt::Display for Plan {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn programs(report: &report::Plan) -> impl Iterator<Item = (&Address, Interruption)> {
-    let programs = report.changes.iter().flat_map(Graph::changes).filter(|change| matches!(StepKind::of(&change.address), Some(StepKind::Process(..) | StepKind::Container(_) | StepKind::Daemon(_))));
-    programs.map(|change| (&change.address, change.interruption))
-}
-
 pub(super) fn refusals(report: &report::Plan, named: &Environment, may_stop: impl Fn(&Address) -> bool) -> BTreeMap<Address, String> {
     let is_kept = |address: &Address| named.containers.find(address).is_some_and(|container| container.keep_running);
     let is_server = |address: &Address| matches!(StepKind::of(address), Some(StepKind::Runtime(_) | StepKind::ServerRuntime(_)));
@@ -124,4 +119,9 @@ pub(super) fn refusals(report: &report::Plan, named: &Environment, may_stop: imp
         (false, true) => None,
     });
     servers.chain(stopping).map(|(address, reason)| (address.clone(), reason.to_owned())).collect()
+}
+
+fn programs(report: &report::Plan) -> impl Iterator<Item = (&Address, Interruption)> {
+    let programs = report.changes.iter().flat_map(Graph::changes).filter(|change| matches!(StepKind::of(&change.address), Some(StepKind::Process(..) | StepKind::Container(_) | StepKind::Daemon(_))));
+    programs.map(|change| (&change.address, change.interruption))
 }

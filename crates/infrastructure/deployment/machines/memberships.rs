@@ -30,18 +30,6 @@ impl Operator<'_> {
         join_all(opening).await.into_iter().flatten().collect()
     }
 
-    async fn mesh_without(&self, machine: &Name, mesh: RecordedMesh<'_>, request: &MembershipRequest, goes: impl Fn(&Name) -> bool) -> Result<Mesh, DeploymentError> {
-        match &request.mesh {
-            &network::Mesh::Wireguard(Wireguard { range: Some(range), port, mtu, .. }) => {
-                let unconnected = || mesh.peers(WireguardNetwork { range, port, mtu, .. }, BTreeMap::new());
-                let staying = mesh.wireguard().unwrap_or_else(unconnected).among(|member| member.name() != machine && mesh.is_member(member.name()));
-                let machines = self.reach(staying.declared.members.keys().filter(|member| !goes(member.name())), mesh.state).await;
-                Ok(Peers { machines, ..staying }.network()?.into())
-            }
-            account => Ok(self.accounts.mesh(account).await?),
-        }
-    }
-
     pub(crate) async fn answers_outside_meshes(&self, machine: &Machine, state: &Snapshot) -> bool {
         let own = state.joined_meshes().filter(|(member, ..)| *member == machine.id.name()).flat_map(|(.., joined)| joined.membership.addresses.iter().copied()).collect::<BTreeSet<_>>();
         match machine.reach() {
@@ -53,9 +41,58 @@ impl Operator<'_> {
             Reach::Priced => false,
         }
     }
+
+    async fn mesh_without(&self, machine: &Name, mesh: RecordedMesh<'_>, request: &MembershipRequest, goes: impl Fn(&Name) -> bool) -> Result<Mesh, DeploymentError> {
+        match &request.mesh {
+            &network::Mesh::Wireguard(Wireguard { range: Some(range), port, mtu, .. }) => {
+                let unconnected = || mesh.peers(WireguardNetwork { range, port, mtu, .. }, BTreeMap::new());
+                let staying = mesh.wireguard().unwrap_or_else(unconnected).among(|member| member.name() != machine && mesh.is_member(member.name()));
+                let machines = self.reach(staying.declared.members.keys().filter(|member| !goes(member.name())), mesh.state).await;
+                Ok(Peers { machines, ..staying }.network()?.into())
+            }
+            account => Ok(self.accounts.mesh(account).await?),
+        }
+    }
 }
 
 impl Claimed<'_> {
+    pub(crate) async fn leave_meshes(&self, machine: &Name, client: Option<&Client>, goes: impl Fn(&Name) -> bool) -> Result<(), DeploymentError> {
+        let (state, own) = (self.state(), Address::from(StepKind::Machine(machine)));
+        if state.enrollments(machine).next().is_none() {
+            return Ok(());
+        }
+        let meshes = state.enrollments(machine).map(|enrollment| Address::from(Segment::Mesh(enrollment.mesh)));
+        let leaving = async |beside: &Claimed<'_>| {
+            let writer = if beside.claim.writes(&own) { beside } else { self };
+            writer.end_memberships(machine, client, goes).await
+        };
+        self.briefly(meshes.chain([own.clone()]), leaving).await
+    }
+
+    pub(crate) async fn end_membership(&self, member: (&Name, Option<&Client>), enrollment: MeshEnrollment<'_>, goes: impl Fn(&Name) -> bool) -> Result<(), DeploymentError> {
+        let _turn = self.shared.meshes.lock().await;
+        self.withdraw_member(&*self.claim.current().await?, member, enrollment, goes).await
+    }
+
+    pub(crate) async fn shut_out(&self, machine: &Machine) -> Result<bool, DeploymentError> {
+        let (name, state) = (machine.id.name(), self.state());
+        let is_out = state.enrollments(name).next().is_none();
+        let may_leave = is_out || self.answers_outside_meshes(machine, &state).await;
+        if may_leave && !is_out {
+            self.leave_meshes(name, None, |member| state.is_departing(member)).await?;
+        }
+        Ok(may_leave)
+    }
+
+    async fn end_memberships(&self, machine: &Name, client: Option<&Client>, goes: impl Fn(&Name) -> bool) -> Result<(), DeploymentError> {
+        let _turn = self.shared.meshes.lock().await;
+        let state = self.claim.current().await?;
+        let ending = state.enrollments(machine).map(async |enrollment| self.withdraw_member(&state, (machine, client), enrollment, &goes).await.map_err(|error| (enrollment.mesh, error)));
+        let (left_open, failures): (BTreeSet<_>, Vec<_>) = join_all(ending).await.into_iter().filter_map(Result::err).unzip();
+        self.claim.update(|draft| draft.forget_memberships(machine, |mesh| !left_open.contains(&mesh))).await?;
+        DeploymentError::all(failures)
+    }
+
     async fn withdraw_member(
         &self,
         state: &Snapshot,
@@ -78,42 +115,5 @@ impl Claimed<'_> {
             self.admit_members(mesh.id, declared, |member| member != machine).await?;
         }
         Ok(())
-    }
-
-    pub(crate) async fn leave_meshes(&self, machine: &Name, client: Option<&Client>, goes: impl Fn(&Name) -> bool) -> Result<(), DeploymentError> {
-        let (state, own) = (self.state(), Address::from(StepKind::Machine(machine)));
-        if state.enrollments(machine).next().is_none() {
-            return Ok(());
-        }
-        let meshes = state.enrollments(machine).map(|enrollment| Address::from(Segment::Mesh(enrollment.mesh)));
-        let leaving = async |beside: &Claimed<'_>| {
-            let writer = if beside.claim.writes(&own) { beside } else { self };
-            writer.end_memberships(machine, client, goes).await
-        };
-        self.briefly(meshes.chain([own.clone()]), leaving).await
-    }
-
-    pub(crate) async fn end_membership(&self, member: (&Name, Option<&Client>), enrollment: MeshEnrollment<'_>, goes: impl Fn(&Name) -> bool) -> Result<(), DeploymentError> {
-        let _turn = self.shared.meshes.lock().await;
-        self.withdraw_member(&*self.claim.current().await?, member, enrollment, goes).await
-    }
-
-    async fn end_memberships(&self, machine: &Name, client: Option<&Client>, goes: impl Fn(&Name) -> bool) -> Result<(), DeploymentError> {
-        let _turn = self.shared.meshes.lock().await;
-        let state = self.claim.current().await?;
-        let ending = state.enrollments(machine).map(async |enrollment| self.withdraw_member(&state, (machine, client), enrollment, &goes).await.map_err(|error| (enrollment.mesh, error)));
-        let (left_open, failures): (BTreeSet<_>, Vec<_>) = join_all(ending).await.into_iter().filter_map(Result::err).unzip();
-        self.claim.update(|draft| draft.forget_memberships(machine, |mesh| !left_open.contains(&mesh))).await?;
-        DeploymentError::all(failures)
-    }
-
-    pub(crate) async fn shut_out(&self, machine: &Machine) -> Result<bool, DeploymentError> {
-        let (name, state) = (machine.id.name(), self.state());
-        let is_out = state.enrollments(name).next().is_none();
-        let may_leave = is_out || self.answers_outside_meshes(machine, &state).await;
-        if may_leave && !is_out {
-            self.leave_meshes(name, None, |member| state.is_departing(member)).await?;
-        }
-        Ok(may_leave)
     }
 }

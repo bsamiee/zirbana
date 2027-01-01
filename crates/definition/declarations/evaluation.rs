@@ -13,8 +13,6 @@ use crate::declaration::{Body, Content, Declaration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [PLACES]
-
 #[derive(Clone, Default)]
 struct Place<'backend> {
     path: Vec<Value>,
@@ -24,7 +22,6 @@ struct Place<'backend> {
 
 impl<'backend> Place<'backend> {
     fn at(&self, step: impl Into<Value>) -> Self { Self { path: self.path.iter().cloned().chain([step.into()]).collect(), ..self.clone() } }
-
     fn within(&self, declaration: &'backend Declaration) -> Self { Self { site: Some(declaration.site), above: self.above.iter().copied().chain([declaration]).collect(), ..self.clone() } }
 
     fn owners(&self, identity: u64) -> Vec<&'backend Declaration> {
@@ -36,7 +33,6 @@ impl<'backend> Place<'backend> {
     }
 
     fn output(&self, producer: Result<String, String>, field: &str) -> Part { self.written(producer.map(|from| json!({ "output": { "from": from, "field": field } }))) }
-
     fn written(&self, content: Result<Value, String>) -> Part { content.map_or_else(|reason| self.refuse(&reason), Part::from) }
 
     fn refuse(&self, content: &str) -> Part {
@@ -46,17 +42,11 @@ impl<'backend> Place<'backend> {
     }
 }
 
-// --- [PARTS]
-
 #[derive(Default)]
 struct Part {
     content: Value,
     positions: Vec<Value>,
     refusals: Vec<String>,
-}
-
-impl From<Value> for Part {
-    fn from(content: Value) -> Self { Self { content, ..Self::default() } }
 }
 
 impl Part {
@@ -74,11 +64,43 @@ impl Part {
     }
 
     fn tagged(self, tag: &str) -> Self { Self { content: iter::once((tag.to_owned(), self.content)).collect(), ..self } }
-
     fn located(self, place: &Place<'_>, site: &Location<'_>) -> Self { Self { positions: iter::once(json!([place.path, site.file(), site.line()])).chain(self.positions).collect(), ..self } }
 }
 
-// --- [VALUES]
+impl From<Value> for Part {
+    fn from(content: Value) -> Self { Self { content, ..Self::default() } }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Termination for Backend {
+    #[expect(clippy::print_stderr, reason = "The engine reads why a definition failed from standard error")]
+    #[expect(clippy::disallowed_methods, reason = "The engine passes the folder for the document as the only argument")]
+    fn report(self) -> ExitCode {
+        self.0.evaluate().and_then(|(content, positions)| write(env::args_os().nth(1).map(PathBuf::from), &content, &positions)).map_or_else(
+            |error| {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            },
+            |()| ExitCode::SUCCESS,
+        )
+    }
+}
+
+impl<Mark> Body<Mark> {
+    pub(crate) fn document(&self) -> io::Result<Value> { self.evaluate().map(|(content, _)| content) }
+    pub(crate) fn address(&self) -> String { self.0.addressed(|declaration| declaration.address().ok_or_else(|| declaration.name())).unwrap_or_else(|name| name) }
+
+    pub(crate) fn requested_address(&self) -> io::Result<String> {
+        let address = self.0.addressed(|declaration| declaration.reference().map_or_else(|| declaration.requested(&declaration.name(), &Place::default()), Ok));
+        address.map_err(|reason| io::Error::other(format!("no single address belongs to {reason}")))
+    }
+
+    fn evaluate(&self) -> io::Result<(Value, Vec<Value>)> {
+        let Part { content, positions, refusals } = self.0.write(&Place::default());
+        if refusals.is_empty() { Ok((content, positions)) } else { Err(io::Error::other(refusals.join("\n"))) }
+    }
+}
 
 impl Content {
     fn write<'backend>(&'backend self, place: &Place<'backend>) -> Part {
@@ -109,8 +131,6 @@ impl Content {
 }
 
 impl Declaration {
-    // --- [PARTS]
-
     fn rows(&self) -> impl Iterator<Item = (&str, &Self)> {
         let fields = self.content.rows().flat_map(|(_, field)| field.rows());
         fields.filter_map(|(key, row)| Some((key, row.declaration()?)))
@@ -122,8 +142,6 @@ impl Declaration {
         let lists = self.content.rows().filter_map(|(_, field)| if let Content::List(items) = field { Some(items) } else { None });
         lists.flatten().filter_map(Content::declaration)
     }
-
-    // --- [VALUES]
 
     fn write<'backend>(&'backend self, place: &Place<'backend>) -> Part {
         let place = place.within(self);
@@ -144,8 +162,6 @@ impl Declaration {
         place.written(address.map(Value::from))
     }
 
-    // --- [ADDRESSES]
-
     fn requested(&self, name: &str, place: &Place<'_>) -> Result<String, String> {
         let owners = self.owner.as_deref().map_or_else(|| place.owners(self.identity), |owner| vec![owner]);
         let segment = self.segment.unwrap_or_default();
@@ -162,38 +178,6 @@ impl Declaration {
         self.address().filter(|_| self.tag.is_none()).map_or_else(|| self.requested(&format!("{}.{field}", self.name()), place), Ok)
     }
 }
-
-impl<Mark> Body<Mark> {
-    pub(crate) fn document(&self) -> io::Result<Value> { self.evaluate().map(|(content, _)| content) }
-
-    pub(crate) fn address(&self) -> String { self.0.addressed(|declaration| declaration.address().ok_or_else(|| declaration.name())).unwrap_or_else(|name| name) }
-
-    pub(crate) fn requested_address(&self) -> io::Result<String> {
-        let address = self.0.addressed(|declaration| declaration.reference().map_or_else(|| declaration.requested(&declaration.name(), &Place::default()), Ok));
-        address.map_err(|reason| io::Error::other(format!("no single address belongs to {reason}")))
-    }
-
-    fn evaluate(&self) -> io::Result<(Value, Vec<Value>)> {
-        let Part { content, positions, refusals } = self.0.write(&Place::default());
-        if refusals.is_empty() { Ok((content, positions)) } else { Err(io::Error::other(refusals.join("\n"))) }
-    }
-}
-
-impl Termination for Backend {
-    #[expect(clippy::print_stderr, reason = "The engine reads why a definition failed from standard error")]
-    #[expect(clippy::disallowed_methods, reason = "The engine passes the folder for the document as the only argument")]
-    fn report(self) -> ExitCode {
-        self.0.evaluate().and_then(|(content, positions)| write(env::args_os().nth(1).map(PathBuf::from), &content, &positions)).map_or_else(
-            |error| {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            },
-            |()| ExitCode::SUCCESS,
-        )
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn under(keys: &[&str], advice: &str) -> String { if keys.is_empty() { "under no key".to_owned() } else { format!("as {}. {advice}", keys.join(" and ")) } }
 

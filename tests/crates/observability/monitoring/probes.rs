@@ -27,9 +27,11 @@ use zirbana_monitoring::probes::{FailureKind, HttpRequest, Target, Validity};
 
 use crate::{Failure, PROBE, at};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const PATIENCE: Duration = Duration::from_secs(8);
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn answers() -> Router {
     let stalled = || Body::from_stream(stream::once(async { Ok::<_, io::Error>(Bytes::from_static(b"begun")) }).chain(stream::once(pending())));

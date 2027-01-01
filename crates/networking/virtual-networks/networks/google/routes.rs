@@ -27,6 +27,17 @@ const PRIORITY: u32 = 0;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+async fn member(project: &Project, Machine { identity, zone, .. }: &Machine, subnet: &str) -> Result<Observation<Instance>, ProviderError> {
+    let location = Location { region: None, zone: zone.clone() };
+    let path = Instance::path(project, &location, &identity.id)?;
+    let found = identity.confirm(PROVIDER, identified::<Instance>(project, path).await?)?;
+    let inside = found.observed.network_interfaces.iter().filter(|held| held.subnetwork.as_deref().is_some_and(|link| resource_path(link) == subnet));
+    let interface = inside.exactly_one().map_err(|_| PROVIDER.refuse(&identity.id, "it needs one network interface in the subnet"))?.clone();
+    Ok(found.map(|native| native.set_network_interfaces([interface])))
+}
+
+// --- [ROUTE_TABLES]
+
 #[async_trait]
 impl Supplier<RouteTable> for Project {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
@@ -88,6 +99,27 @@ async fn write(project: &Project, request: &RouteTableRequest<'_>, owner: Uuid, 
     }
 }
 
+async fn assign(project: &Project, machine: &Machine, subnet: &str, tag: &str) -> Result<Operation, ProviderError> {
+    let send = async || match tagging(project, machine, subnet, tag).await? {
+        Some(call) => call.submit(project).await,
+        None => Ok(Operation::default()),
+    };
+    uncontended(project.limits(), zirbana_accounts::Status::Changed, send).await
+}
+
+async fn tagging(project: &Project, machine: &Machine, subnet: &str, tag: &str) -> Result<Option<SetTagsRequest>, ProviderError> {
+    let found = member(project, machine, subnet).await?;
+    let Instance { name, zone, tags, .. } = found.observed;
+    let mut tags = tags.unwrap_or_default();
+    if tags.items.iter().any(|item| item == tag) {
+        return Ok(None);
+    }
+    (found.owner == machine.owner.map(Owner::Request)).then_some(()).ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::Foreign))?;
+    tags.items.push(tag.to_owned());
+    let call = SetTagsRequest::new().set_zone(last(zone.as_deref()).unwrap_or_default()).set_instance(name.unwrap_or_default());
+    Ok(Some(call.set_body(tags)))
+}
+
 fn table(network: &str, natives: &[model::Route], owner: Option<Uuid>, now: Timestamp) -> Observation<RouteTable> {
     let is_own = |native: &model::Route| mark(native.description.as_deref()) == owner;
     let read = |native: &model::Route| {
@@ -109,7 +141,6 @@ fn table(network: &str, natives: &[model::Route], owner: Option<Uuid>, now: Time
 }
 
 fn destination(native: &model::Route) -> Option<IpNet> { native.dest_range.as_deref()?.parse().ok() }
-
 fn priority(native: &model::Route) -> u32 { native.priority.unwrap_or(1_000) }
 
 fn next_hop(native: &model::Route) -> Option<NextHop> {
@@ -118,11 +149,12 @@ fn next_hop(native: &model::Route) -> Option<NextHop> {
     address.or_else(|| links.into_iter().find_map(|(link, hop)| link.as_deref().map(|link| hop(resource_path(link).to_owned()))))
 }
 
+// --- [IP_FORWARDING]
+
 impl Kind<Project> for IpForwarding {
     type Native = Instance;
 
     fn guarantees() -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
-
     fn rows<'scope>(project: &'scope Project, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Instance, ProviderError>> { Instance::list(project, Some("canIpForward = true".to_owned())) }
 
     fn observe(_: &Project, native: Instance, (): &()) -> Result<Observation<Self>, ProviderError> {
@@ -146,9 +178,7 @@ impl Kind<Project> for IpForwarding {
     }
 
     async fn apply(project: &Project, found: &Observation<Self>, _: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> { forward(project, found, true).await }
-
     async fn check_removal(project: &Project, found: &Observation<Self>) -> Result<(), ProviderError> { check_unused(project, found).await }
-
     async fn delete(project: &Project, found: &Observation<Self>, _: Uuid) -> Result<Operation, ProviderError> { forward(project, found, false).await }
 }
 
@@ -160,34 +190,4 @@ async fn forward(project: &Project, found: &Observation<IpForwarding>, enabled: 
         call.set_body(native.set_disks(disks).set_can_ip_forward(enabled)).submit(project).await
     };
     project.revise(found, update).await
-}
-
-async fn assign(project: &Project, machine: &Machine, subnet: &str, tag: &str) -> Result<Operation, ProviderError> {
-    let send = async || match tagging(project, machine, subnet, tag).await? {
-        Some(call) => call.submit(project).await,
-        None => Ok(Operation::default()),
-    };
-    uncontended(project.limits(), zirbana_accounts::Status::Changed, send).await
-}
-
-async fn tagging(project: &Project, machine: &Machine, subnet: &str, tag: &str) -> Result<Option<SetTagsRequest>, ProviderError> {
-    let found = member(project, machine, subnet).await?;
-    let Instance { name, zone, tags, .. } = found.observed;
-    let mut tags = tags.unwrap_or_default();
-    if tags.items.iter().any(|item| item == tag) {
-        return Ok(None);
-    }
-    (found.owner == machine.owner.map(Owner::Request)).then_some(()).ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::Foreign))?;
-    tags.items.push(tag.to_owned());
-    let call = SetTagsRequest::new().set_zone(last(zone.as_deref()).unwrap_or_default()).set_instance(name.unwrap_or_default());
-    Ok(Some(call.set_body(tags)))
-}
-
-async fn member(project: &Project, Machine { identity, zone, .. }: &Machine, subnet: &str) -> Result<Observation<Instance>, ProviderError> {
-    let location = Location { region: None, zone: zone.clone() };
-    let path = Instance::path(project, &location, &identity.id)?;
-    let found = identity.confirm(PROVIDER, identified::<Instance>(project, path).await?)?;
-    let inside = found.observed.network_interfaces.iter().filter(|held| held.subnetwork.as_deref().is_some_and(|link| resource_path(link) == subnet));
-    let interface = inside.exactly_one().map_err(|_| PROVIDER.refuse(&identity.id, "it needs one network interface in the subnet"))?.clone();
-    Ok(found.map(|native| native.set_network_interfaces([interface])))
 }

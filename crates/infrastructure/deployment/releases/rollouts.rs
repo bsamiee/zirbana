@@ -56,8 +56,6 @@ use crate::{Classified, DeploymentError, FailureClass, SuggestedCall};
 
 const LOOK: Duration = Duration::from_secs(5);
 
-const HANDOVER: Duration = Duration::from_secs(30);
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [REPORTS]
@@ -70,6 +68,27 @@ pub struct Status {
     pub places: BTreeMap<ComputeTarget, Vec<CopyStatus>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub unread: BTreeMap<ComputeTarget, DeploymentError>,
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(out, "Releases of {}", self.environment)?;
+        self.apps.iter().try_for_each(|(app, AppStatus { release, rollout, returned, verdict, unmet })| {
+            match release {
+                Some(release) => writeln!(out, "  {app} runs release {release}"),
+                None => writeln!(out, "  {app} has no finished release"),
+            }?;
+            rollout.iter().try_for_each(|rollout| writeln!(out, "    {rollout}"))?;
+            returned.iter().try_for_each(|returned| writeln!(out, "    {returned}"))?;
+            verdict.iter().try_for_each(|verdict| writeln!(out, "    {verdict}"))?;
+            unmet.iter().try_for_each(|(process, unmet)| writeln!(out, "    {process} is short {unmet}"))
+        })?;
+        self.places.iter().try_for_each(|(on, copies)| {
+            writeln!(out, "  {on}")?;
+            copies.iter().try_for_each(|copy| writeln!(out, "    {copy}"))
+        })?;
+        self.unread.iter().try_for_each(|(on, failure)| writeln!(out, "  {on} could not be read: {failure}"))
+    }
 }
 
 #[skip_serializing_none]
@@ -145,20 +164,6 @@ pub struct OpenRollout {
     pub waiting: Option<Waiting>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
-#[display("release {release} went back at {at}: {reason}")]
-pub struct Returned {
-    pub release: Uuid,
-    #[schemars(with = "String")]
-    pub at: Timestamp,
-    pub reason: String,
-}
-
-impl Returned {
-    fn read(request: &Request<Infrastructure>) -> Option<Self> { Some(Self { release: release_id(request), at: request.ended()?, reason: request.rejection()?.to_owned() }) }
-}
-
 impl OpenRollout {
     pub(crate) fn new(request: &Request<Infrastructure>, RolloutStage { rollout, .. }: &RolloutStage) -> Self {
         Self { release: release_id(request), stage: rollout.clone(), waiting: request.waiting() }
@@ -181,25 +186,18 @@ impl fmt::Display for OpenRollout {
     }
 }
 
-impl fmt::Display for Status {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(out, "Releases of {}", self.environment)?;
-        self.apps.iter().try_for_each(|(app, AppStatus { release, rollout, returned, verdict, unmet })| {
-            match release {
-                Some(release) => writeln!(out, "  {app} runs release {release}"),
-                None => writeln!(out, "  {app} has no finished release"),
-            }?;
-            rollout.iter().try_for_each(|rollout| writeln!(out, "    {rollout}"))?;
-            returned.iter().try_for_each(|returned| writeln!(out, "    {returned}"))?;
-            verdict.iter().try_for_each(|verdict| writeln!(out, "    {verdict}"))?;
-            unmet.iter().try_for_each(|(process, unmet)| writeln!(out, "    {process} is short {unmet}"))
-        })?;
-        self.places.iter().try_for_each(|(on, copies)| {
-            writeln!(out, "  {on}")?;
-            copies.iter().try_for_each(|copy| writeln!(out, "    {copy}"))
-        })?;
-        self.unread.iter().try_for_each(|(on, failure)| writeln!(out, "  {on} could not be read: {failure}"))
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+#[display("release {release} went back at {at}: {reason}")]
+pub struct Returned {
+    pub release: Uuid,
+    #[schemars(with = "String")]
+    pub at: Timestamp,
+    pub reason: String,
+}
+
+impl Returned {
+    fn read(request: &Request<Infrastructure>) -> Option<Self> { Some(Self { release: release_id(request), at: request.ended()?, reason: request.rejection()?.to_owned() }) }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -208,15 +206,10 @@ pub(super) struct Paused(pub OpenRollout);
 
 impl Classified for Paused {
     fn class(&self) -> FailureClass { FailureClass::Paused }
-
     fn next(&self, environment: Option<&Name>) -> Option<SuggestedCall> { Some(SuggestedCall::ReleaseStatus(environment?.clone().into())) }
 }
 
-// --- [TAKEOVERS]
-
-impl copies::Awaited {
-    fn until(self) -> Until { if self <= Self::Removal { Until::After(LOOK) } else { Until::NextRun } }
-}
+// --- [EXECUTION]
 
 pub(crate) struct Takeover<'run, P> {
     pub claimed: Claimed<'run>,
@@ -225,8 +218,6 @@ pub(crate) struct Takeover<'run, P> {
 }
 
 impl<P: Platform> Takeover<'_, P> {
-    // --- [STEPS]
-
     pub(crate) async fn proceed(&self, first: RolloutStage, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let ingress = Address::from(self.app).child(Segment::Ingress);
         let command = async |step: &mut Step<'_, Infrastructure, DeploymentError>, stage: RolloutStage| {
@@ -324,8 +315,6 @@ impl<P: Platform> Takeover<'_, P> {
         Ok(Next::Wait { reason: waiting.unwrap_or_else(|| rollout.to_string()), stage: RolloutStage { rollout: Some(rollout), ..stage }, until })
     }
 
-    // --- [COPIES]
-
     const fn convergence<'step>(&'step self, processes: &'step BTreeSet<ProcessReference>, placed: &'step BTreeMap<Address, Placed>) -> Convergence<'step, P> {
         Convergence { platform: self.platform, processes, placed: Some(placed), .. }
     }
@@ -350,6 +339,7 @@ impl<P: Platform> Takeover<'_, P> {
     }
 
     async fn leave(&self, processes: &BTreeSet<ProcessReference>, placed: &BTreeMap<Address, Placed>) -> Result<(), DeploymentError> {
+        const HANDOVER: Duration = Duration::from_secs(30);
         let (end, recorded, owners) = (Instant::now() + HANDOVER, BTreeMap::new(), processes.iter().map(Address::from).collect::<BTreeSet<_>>());
         let mut placed = placed;
         loop {
@@ -418,14 +408,6 @@ impl<P: Platform> Takeover<'_, P> {
 // --- [VERSIONS]
 
 impl Snapshot {
-    fn processes_of(&self, app: &Id<{ Kind::App }>) -> BTreeSet<ProcessReference> {
-        let (_, versions) = self.versions(app);
-        let declared = versions.both().into_iter().flatten().flat_map(|version| version.contents.app.processes()).filter(|(_, process)| !process.run.is_task());
-        let declared = declared.map(|(name, _)| ProcessReference { app: app.clone(), process: name.clone() }).collect::<BTreeSet<_>>();
-        let recorded = self.processes().map(|(process, _)| process).filter(|process| process.app == *app);
-        declared.into_iter().chain(recorded).collect()
-    }
-
     pub(super) fn copy_statuses(&self, includes: impl Fn(&Id<{ Kind::App }>, Service) -> bool) -> BTreeMap<ComputeTarget, Vec<CopyStatus>> {
         grouped(self.processes().flat_map(|(reference, _)| {
             let read = self.process(&reference).into_iter().flat_map(|process| {
@@ -452,6 +434,14 @@ impl Snapshot {
             });
             read.collect_vec()
         }))
+    }
+
+    fn processes_of(&self, app: &Id<{ Kind::App }>) -> BTreeSet<ProcessReference> {
+        let (_, versions) = self.versions(app);
+        let declared = versions.both().into_iter().flatten().flat_map(|version| version.contents.app.processes()).filter(|(_, process)| !process.run.is_task());
+        let declared = declared.map(|(name, _)| ProcessReference { app: app.clone(), process: name.clone() }).collect::<BTreeSet<_>>();
+        let recorded = self.processes().map(|(process, _)| process).filter(|process| process.app == *app);
+        declared.into_iter().chain(recorded).collect()
     }
 
     fn unfinished(&self, app: &Id<{ Kind::App }>, release: Uuid, is_led: bool) -> Option<Unfinished> {
@@ -521,25 +511,6 @@ impl Claimed<'_> {
 
 // --- [LOOKS]
 
-impl Fleet<'_> {
-    async fn advance(&self, app: &Id<{ Kind::App }>) -> Result<(), DeploymentError> {
-        let owner = Address::from(app);
-        let advancing = self.claimed(Scope::write([&owner]), format!("release {app}"), async |claimed| {
-            let address = owner.child(Segment::Release);
-            let Some(change) = claimed.state().open(&address).map(|open| open.resumed(address)) else { return Ok(()) };
-            let takeover = Takeover { claimed: *claimed, platform: self, app };
-            Executor { claimed: claimed.context(), patience: Some(Duration::ZERO), .. }.perform(change, async |step| takeover.resume(step).await).await.map(drop)
-        });
-        match Box::pin(advancing).await {
-            Err(error) if matches!(error.find::<ChangeError<Address>>(), Some(ChangeError { fault: Fault::Rejected { .. }, .. })) => {
-                tracing::warn!(%app, %error, "a release went back to its former version");
-                Ok(())
-            }
-            advanced => advanced,
-        }
-    }
-}
-
 impl Operator<'_> {
     pub(crate) async fn advance_rollouts(&self, includes: impl Fn(&Id<{ Kind::App }>) -> bool) -> Result<(), DeploymentError> {
         let state = self.state().await?;
@@ -555,6 +526,32 @@ impl Operator<'_> {
         let looked = OptionFuture::from((!apps.is_empty()).then(|| Box::pin(self.fleet(&state, Selection::Apps(&apps), looking)))).await;
         let concluded = OptionFuture::from(state.releases.rolling().next().map(|_| self.conclude_releases())).await;
         both(looked.unwrap_or(Ok(())), concluded.unwrap_or(Ok(()))).map(drop)
+    }
+
+    pub(super) async fn follow_rollouts(&self, mut outcome: Outcome) -> Outcome {
+        let apps = outcome.rolling().filter_map(|(address, _)| Id::try_from(&address.parent()?).ok()).collect::<BTreeSet<Id<{ Kind::App }>>>();
+        if let Some(release) = outcome.release.as_ref().map(|release| release.revision.id).filter(|_| !apps.is_empty()) {
+            let is_led = self.is_led().await;
+            let attended = self.attend(&apps, is_led).await;
+            for (app, state) in apps.iter().cartesian_product(attended.iter()) {
+                let address = Address::from(app).child(Segment::Release);
+                if let Some(unfinished) = state.unfinished(app, release, is_led) {
+                    outcome.unfinished.insert(address, unfinished);
+                    continue;
+                }
+                outcome.unfinished.remove(&address);
+                outcome.released.insert(app.name().clone());
+                for (on, copies) in state.copy_statuses(|known, service| known == app && service == Service::Serving) {
+                    if let Some(machine) = on.try_as_machine_ref().and_then(|on| outcome.machines.get_mut(on.name())) {
+                        machine.processes.extend(copies);
+                    }
+                }
+            }
+            outcome.failures.extend(attended.err());
+        }
+        let ended = self.advance_rollouts(|app| outcome.removed.contains(app.name())).await;
+        ended.unwrap_or_else(|error| tracing::warn!(%error, "copies of an app that was removed can run until the next `apply`"));
+        outcome
     }
 
     async fn conclude_releases(&self) -> Result<(), DeploymentError> {
@@ -597,32 +594,29 @@ impl Operator<'_> {
             self.run.pause(LOOK).await?;
         }
     }
+}
 
-    pub(super) async fn follow_rollouts(&self, mut outcome: Outcome) -> Outcome {
-        let apps = outcome.rolling().filter_map(|(address, _)| Id::try_from(&address.parent()?).ok()).collect::<BTreeSet<Id<{ Kind::App }>>>();
-        if let Some(release) = outcome.release.as_ref().map(|release| release.revision.id).filter(|_| !apps.is_empty()) {
-            let is_led = self.is_led().await;
-            let attended = self.attend(&apps, is_led).await;
-            for (app, state) in apps.iter().cartesian_product(attended.iter()) {
-                let address = Address::from(app).child(Segment::Release);
-                if let Some(unfinished) = state.unfinished(app, release, is_led) {
-                    outcome.unfinished.insert(address, unfinished);
-                    continue;
-                }
-                outcome.unfinished.remove(&address);
-                outcome.released.insert(app.name().clone());
-                for (on, copies) in state.copy_statuses(|known, service| known == app && service == Service::Serving) {
-                    if let Some(machine) = on.try_as_machine_ref().and_then(|on| outcome.machines.get_mut(on.name())) {
-                        machine.processes.extend(copies);
-                    }
-                }
+impl Fleet<'_> {
+    async fn advance(&self, app: &Id<{ Kind::App }>) -> Result<(), DeploymentError> {
+        let owner = Address::from(app);
+        let advancing = self.claimed(Scope::write([&owner]), format!("release {app}"), async |claimed| {
+            let address = owner.child(Segment::Release);
+            let Some(change) = claimed.state().open(&address).map(|open| open.resumed(address)) else { return Ok(()) };
+            let takeover = Takeover { claimed: *claimed, platform: self, app };
+            Executor { claimed: claimed.context(), patience: Some(Duration::ZERO), .. }.perform(change, async |step| takeover.resume(step).await).await.map(drop)
+        });
+        match Box::pin(advancing).await {
+            Err(error) if matches!(error.find::<ChangeError<Address>>(), Some(ChangeError { fault: Fault::Rejected { .. }, .. })) => {
+                tracing::warn!(%app, %error, "a release went back to its former version");
+                Ok(())
             }
-            outcome.failures.extend(attended.err());
+            advanced => advanced,
         }
-        let ended = self.advance_rollouts(|app| outcome.removed.contains(app.name())).await;
-        ended.unwrap_or_else(|error| tracing::warn!(%error, "copies of an app that was removed can run until the next `apply`"));
-        outcome
     }
+}
+
+impl copies::Awaited {
+    fn until(self) -> Until { if self <= Self::Removal { Until::After(LOOK) } else { Until::NextRun } }
 }
 
 // --- [ANSWERS]
@@ -665,9 +659,11 @@ impl Operator<'_> {
         };
         self.run.bounded(reading).await
     }
+}
 
-    // --- [DECISIONS]
+// --- [DECISIONS]
 
+impl Operator<'_> {
     pub(crate) async fn continue_release(&self, app: &Id<{ Kind::App }>) -> Result<(Status, Option<DeploymentError>), DeploymentError> {
         let promoting = self.decide(app, async |claimed, address| {
             let promoted = |stage: RolloutStage| {

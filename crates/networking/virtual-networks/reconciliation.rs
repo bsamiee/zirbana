@@ -81,8 +81,6 @@ impl Topology {
         declared.observe(declared.keys()).await
     }
 
-    // --- [CHANGES]
-
     fn claim(&self, key: &ResourceKey) -> Option<(usize, &Origin, Uuid)> {
         let Declaration { origin, owner, .. } = self.declaration(key, Observed::NOTHING)?;
         Some((Arc::as_ptr(&self.networks.get(&key.network)?.account).addr(), origin, owner))

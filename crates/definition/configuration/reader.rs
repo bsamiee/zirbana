@@ -12,6 +12,8 @@ use crate::{csharp, python, rust, typescript};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+pub(crate) type Files = Result<Vec<(PathBuf, String)>, NEVec<RenderError>>;
+
 // --- [LANGUAGES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +26,8 @@ pub enum Language {
 }
 
 impl Language {
+    pub fn library(self) -> Vec<(&'static str, String)> { (self.layout().sources)() }
+
     pub(crate) const fn layout(self) -> &'static Layout {
         match self {
             Self::TypeScript | Self::JavaScript => &typescript::LAYOUT,
@@ -32,11 +36,7 @@ impl Language {
             Self::CSharp => &csharp::LAYOUT,
         }
     }
-
-    pub fn library(self) -> Vec<(&'static str, String)> { (self.layout().sources)() }
 }
-
-pub(crate) type Files = Result<Vec<(PathBuf, String)>, NEVec<RenderError>>;
 
 pub(crate) struct Layout {
     pub(crate) folder: &'static str,

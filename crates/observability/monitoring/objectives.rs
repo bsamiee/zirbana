@@ -31,75 +31,6 @@ pub struct ServiceLevelObjective {
     rules: Vec<Rule<BurnRate>>,
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
-#[display("{budget}:{}:{}", format_duration(*short), format_duration(*long))]
-pub struct BurnRate {
-    #[serde(serialize_with = "rust_decimal::serde::float::serialize")]
-    #[cfg_attr(feature = "schema", schemars(with = "f64"))]
-    pub budget: Decimal,
-    pub short: Duration,
-    pub long: Duration,
-}
-
-impl FromStr for BurnRate {
-    type Err = InvalidSetting;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let read = |[budget, short, long]: [&str; 3]| Some(Self { budget: budget.parse().ok()?, short: parse_duration(short)?, long: parse_duration(long)? });
-        let fields = text.split(':').collect_array().and_then(read);
-        fields.ok_or_else(|| InvalidSetting::new("alert", format!("`{text}` is no condition such as `0.02:5m:1h`: a share of the error budget, then a short and a long window")))
-    }
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ObjectiveReport<'objective> {
-    pub probe: ProbeIdentity<'objective>,
-    pub objective: &'objective ServiceLevelObjective,
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
-    pub through: Timestamp,
-    pub measured: Availability,
-    pub availability: Option<f64>,
-    pub state: AlertState,
-    pub budget_consumed: f64,
-    pub outages: Vec<Outage>,
-    pub alerts: Vec<BurnRateState>,
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct BurnRateState {
-    pub rule: Rule<BurnRate>,
-    pub limit: f64,
-    pub burn_rate: f64,
-    pub long: Availability,
-    pub short: Availability,
-    pub state: AlertState,
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Availability {
-    pub available: u64,
-    pub failed: u64,
-    pub unobserved: u64,
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Outage {
-    #[cfg_attr(feature = "schema", schemars(with = "String"))]
-    pub began: Timestamp,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
-    pub recovered: Option<Timestamp>,
-    pub measured: Availability,
-    #[cfg_attr(feature = "schema", schemars(with = "BTreeSet<String>"))]
-    pub causes: BTreeSet<FailureKind>,
-}
-
-// --- [EVALUATION]
-
 impl ServiceLevelObjective {
     pub fn new(name: String, target: Decimal, window: Duration, interval: Duration, rules: impl IntoIterator<Item = Rule<BurnRate>>) -> Result<Self, InvalidSetting> {
         let objective = Self { name, target, window, interval: interval.try_into()?, rules: rules.into_iter().collect() };
@@ -180,13 +111,41 @@ impl ServiceLevelObjective {
     }
 }
 
-impl Availability {
-    pub const fn expected(self) -> u64 { self.available + self.failed + self.unobserved }
-
-    fn exceeds(self, allowed: Decimal) -> AlertState { AlertState::decided(Decimal::from(self.failed) > allowed, Decimal::from(self.failed + self.unobserved) > allowed) }
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[display("{budget}:{}:{}", format_duration(*short), format_duration(*long))]
+pub struct BurnRate {
+    #[serde(serialize_with = "rust_decimal::serde::float::serialize")]
+    #[cfg_attr(feature = "schema", schemars(with = "f64"))]
+    pub budget: Decimal,
+    pub short: Duration,
+    pub long: Duration,
 }
 
-// --- [REPORTS]
+impl FromStr for BurnRate {
+    type Err = InvalidSetting;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let read = |[budget, short, long]: [&str; 3]| Some(Self { budget: budget.parse().ok()?, short: parse_duration(short)?, long: parse_duration(long)? });
+        let fields = text.split(':').collect_array().and_then(read);
+        fields.ok_or_else(|| InvalidSetting::new("alert", format!("`{text}` is no condition such as `0.02:5m:1h`: a share of the error budget, then a short and a long window")))
+    }
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ObjectiveReport<'objective> {
+    pub probe: ProbeIdentity<'objective>,
+    pub objective: &'objective ServiceLevelObjective,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub through: Timestamp,
+    pub measured: Availability,
+    pub availability: Option<f64>,
+    pub state: AlertState,
+    pub budget_consumed: f64,
+    pub outages: Vec<Outage>,
+    pub alerts: Vec<BurnRateState>,
+}
 
 impl ObjectiveReport<'_> {
     pub fn definition(&self) -> String { format!("{} · {}", self.probe, self.objective.name) }
@@ -220,4 +179,41 @@ impl fmt::Display for ObjectiveReport<'_> {
             writeln!(out, "Alert {} over {} and {} · {state} · burn {burn_rate:.2}×", rule.name, format_duration(rule.condition.short), format_duration(rule.condition.long))
         })
     }
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BurnRateState {
+    pub rule: Rule<BurnRate>,
+    pub limit: f64,
+    pub burn_rate: f64,
+    pub long: Availability,
+    pub short: Availability,
+    pub state: AlertState,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Availability {
+    pub available: u64,
+    pub failed: u64,
+    pub unobserved: u64,
+}
+
+impl Availability {
+    pub const fn expected(self) -> u64 { self.available + self.failed + self.unobserved }
+
+    fn exceeds(self, allowed: Decimal) -> AlertState { AlertState::decided(Decimal::from(self.failed) > allowed, Decimal::from(self.failed + self.unobserved) > allowed) }
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Outage {
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub began: Timestamp,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
+    pub recovered: Option<Timestamp>,
+    pub measured: Availability,
+    #[cfg_attr(feature = "schema", schemars(with = "BTreeSet<String>"))]
+    pub causes: BTreeSet<FailureKind>,
 }

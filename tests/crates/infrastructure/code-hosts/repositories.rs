@@ -10,12 +10,6 @@ use zirbana_accounts_tests::{Bytes, Outcome, Reply, Request, reply};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn command() -> Command {
-    let mut git = Command::new("git");
-    git.env_clear().envs(env::var_os("PATH").map(|path| ("PATH", path)));
-    git
-}
-
 pub fn git(folder: &Path, arguments: &[&str]) -> Outcome<String> {
     fs_err::create_dir_all(folder)?;
     let identity = ["-c", "user.name=Acme", "-c", "user.email=team@acme.example", "-c", "init.defaultBranch=main"];
@@ -65,4 +59,10 @@ pub(super) async fn http_backend(root: &Path, host: &str, request: &Request<Byte
     let mut response = reply(status, output.slice(4..));
     response.headers_mut().extend(header("Content-Type: ").and_then(|value| Some((CONTENT_TYPE, value.parse().ok()?))));
     Ok(response)
+}
+
+fn command() -> Command {
+    let mut git = Command::new("git");
+    git.env_clear().envs(env::var_os("PATH").map(|path| ("PATH", path)));
+    git
 }

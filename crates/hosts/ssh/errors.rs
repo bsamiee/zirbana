@@ -45,6 +45,7 @@ pub enum SshError {
     PeerDisconnect(RemoteDisconnectInfo),
     #[error(transparent)]
     Ssh(Box<russh::Error>),
+
     #[error("SSH cannot send `{}`", found.escape_debug())]
     Argument { found: String },
     #[error("a command on `{host}` failed")]
@@ -60,6 +61,7 @@ pub enum SshError {
     },
     #[error(transparent)]
     Terminal(#[from] TerminalError),
+
     #[error(
         "`{host}` opened no SSH {}: {}{}",
         target.as_ref().map_or_else(|| "session".to_owned(), |target| format!("channel to {target}")),
@@ -69,6 +71,7 @@ pub enum SshError {
     ChannelOpen { host: String, target: Option<Endpoint>, reason: ChannelOpenFailure },
     #[error("`{host}` refused the SSH forward at {address}")]
     Forward { host: String, address: Endpoint },
+
     #[error("no SSH algorithm of its kind is named `{name}`")]
     Algorithm { name: String },
     #[error("the SSH agent did not list its identities")]
@@ -79,18 +82,6 @@ pub enum SshError {
     Decode { subject: String, source: Box<russh::keys::Error> },
     #[error("line {line} of `{}` can speak of this host and cannot be read. Correct or remove it", path.display())]
     KnownHostsLine { path: PathBuf, line: usize, source: Box<russh::keys::ssh_key::Error> },
-}
-
-impl From<russh::Error> for SshError {
-    fn from(error: russh::Error) -> Self { Self::Ssh(Box::new(error)) }
-}
-
-impl From<io::Error> for SshError {
-    fn from(error: io::Error) -> Self { error.downcast().unwrap_or_else(|error| russh::Error::from(error).into()) }
-}
-
-impl From<SshError> for io::Error {
-    fn from(failure: SshError) -> Self { Self::new(failure.kind(), failure) }
 }
 
 impl SshError {
@@ -129,4 +120,16 @@ impl SshError {
     pub fn is_retryable(&self) -> bool {
         matches!(self.kind(), ErrorKind::ConnectionAborted | ErrorKind::ConnectionRefused | ErrorKind::HostUnreachable | ErrorKind::ResourceBusy | ErrorKind::TimedOut)
     }
+}
+
+impl From<russh::Error> for SshError {
+    fn from(error: russh::Error) -> Self { Self::Ssh(Box::new(error)) }
+}
+
+impl From<io::Error> for SshError {
+    fn from(error: io::Error) -> Self { error.downcast().unwrap_or_else(|error| russh::Error::from(error).into()) }
+}
+
+impl From<SshError> for io::Error {
+    fn from(failure: SshError) -> Self { Self::new(failure.kind(), failure) }
 }

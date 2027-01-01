@@ -40,16 +40,11 @@ pub enum Obstacle {
     Starting,
 }
 
-impl From<String> for Obstacle {
-    fn from(words: String) -> Self { Self::Waiting(words) }
-}
-
 impl Obstacle {
-    const RETRY: Duration = Duration::from_secs(15);
-
     pub(crate) const fn patience(&self) -> Option<Duration> {
+        const RETRY: Duration = Duration::from_secs(15);
         match self {
-            Self::Refused(_) | Self::Container(_) | Self::Exited { .. } | Self::Interrupted => Some(Self::RETRY),
+            Self::Refused(_) | Self::Container(_) | Self::Exited { .. } | Self::Interrupted => Some(RETRY),
             Self::Unhealthy(_) | Self::Unschedulable(_) | Self::Ending(_) | Self::Waiting(_) | Self::Starting => None,
         }
     }
@@ -81,6 +76,10 @@ impl Obstacle {
     }
 }
 
+impl From<String> for Obstacle {
+    fn from(words: String) -> Self { Self::Waiting(words) }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Delay {
     pub limit: Option<Duration>,
@@ -106,29 +105,9 @@ pub(crate) struct Reading<'pod> {
     pub is_ended: bool,
 }
 
-impl<'pod> From<&'pod Pod> for Reading<'pod> {
-    fn from(pod: &'pod Pod) -> Self {
-        let status = pod.status.as_ref();
-        let containers = status.and_then(|status| status.container_statuses.as_deref()).unwrap_or_default();
-        let is_over = matches!(status.and_then(|status| status.phase.as_deref()), Some("Succeeded" | "Failed"));
-        let once = pod.spec.as_ref().filter(|spec| spec.restart_policy.as_deref() == Some("Never"));
-        let has_stopped = |container: &ContainerStatus| container.state.as_ref().is_some_and(|state| state.terminated.is_some());
-        Self {
-            object: pod,
-            program: containers.iter().find(|container| container.name == Program::CONTAINER),
-            node: pod.spec.as_ref().and_then(|spec| spec.node_name.as_deref()),
-            is_leaving: pod.metadata.deletion_timestamp.is_some(),
-            is_over,
-            is_ended: is_over || once.is_some_and(|spec| containers.len() == spec.containers.len()) && containers.iter().all(has_stopped),
-        }
-    }
-}
-
 impl<'pod> Reading<'pod> {
     pub(crate) fn condition(self, kind: &str) -> Option<&'pod PodCondition> { self.object.status.as_ref()?.conditions.iter().flatten().find(|condition| condition.type_ == kind) }
-
     pub(crate) fn is_ready(self) -> bool { self.condition("Ready").is_some_and(|condition| condition.status == "True") }
-
     pub(crate) fn started(self) -> Option<Timestamp> { self.program?.state.as_ref()?.running.as_ref()?.started_at.as_ref().map(instant) }
 
     pub(crate) fn served_for(self) -> Option<Duration> {
@@ -161,10 +140,7 @@ impl<'pod> Reading<'pod> {
         Some(Delay::new(obstacle, since))
     }
 
-    // --- [LIMITS]
-
     pub(crate) fn expires(self) -> Option<Timestamp> { after(self.object.status.as_ref()?.start_time.as_ref()?, self.object.spec.as_ref()?.active_deadline_seconds?) }
-
     pub(crate) fn deleted(self) -> Option<Timestamp> { after(self.object.metadata.deletion_timestamp.as_ref()?, -self.object.metadata.deletion_grace_period_seconds?) }
 
     pub(crate) fn silence(self) -> Duration {
@@ -182,8 +158,6 @@ impl<'pod> Reading<'pod> {
         let bound = i64::from(seconds(limit.saturating_add(waited))).saturating_add(1);
         self.object.spec.as_ref()?.active_deadline_seconds.is_none_or(|current| current > bound).then_some(bound)
     }
-
-    // --- [CONTAINERS]
 
     fn containers(self) -> impl Iterator<Item = &'pod ContainerStatus> {
         self.object.status.iter().flat_map(|status| status.init_container_statuses.iter().chain(&status.container_statuses).flatten())
@@ -206,21 +180,37 @@ impl<'pod> Reading<'pod> {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn following(words: &str, text: Option<&str>) -> impl fmt::Display { fmt::from_fn(move |out| text.iter().try_for_each(|text| write!(out, "{words}{text}"))) }
-
-fn has_lasted(since: Option<Timestamp>, limit: Option<Duration>, at: Timestamp) -> bool {
-    since.zip(limit).is_some_and(|(since, limit)| Duration::try_from(at.duration_since(since)).is_ok_and(|lasted| lasted > limit))
+impl<'pod> From<&'pod Pod> for Reading<'pod> {
+    fn from(pod: &'pod Pod) -> Self {
+        let status = pod.status.as_ref();
+        let containers = status.and_then(|status| status.container_statuses.as_deref()).unwrap_or_default();
+        let is_over = matches!(status.and_then(|status| status.phase.as_deref()), Some("Succeeded" | "Failed"));
+        let once = pod.spec.as_ref().filter(|spec| spec.restart_policy.as_deref() == Some("Never"));
+        let has_stopped = |container: &ContainerStatus| container.state.as_ref().is_some_and(|state| state.terminated.is_some());
+        Self {
+            object: pod,
+            program: containers.iter().find(|container| container.name == Program::CONTAINER),
+            node: pod.spec.as_ref().and_then(|spec| spec.node_name.as_deref()),
+            is_leaving: pod.metadata.deletion_timestamp.is_some(),
+            is_over,
+            is_ended: is_over || once.is_some_and(|spec| containers.len() == spec.containers.len()) && containers.iter().all(has_stopped),
+        }
+    }
 }
 
-fn states(container: &ContainerStatus) -> impl Iterator<Item = &ContainerState> { container.state.iter().chain(&container.last_state) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn observed(event: &Event) -> Option<k8s_openapi::jiff::Timestamp> {
     let repeated = event.series.as_ref().and_then(|series| series.last_observed_time.as_ref());
     [event.last_timestamp.as_ref().map(|time| time.0), event.event_time.as_ref().map(|time| time.0), repeated.map(|time| time.0)].into_iter().flatten().max()
 }
 
+pub(crate) fn instant(time: &Time) -> Timestamp { Timestamp::new(time.0.as_second(), time.0.subsec_nanosecond()).unwrap_or(Timestamp::UNIX_EPOCH) }
+
+fn following(words: &str, text: Option<&str>) -> impl fmt::Display { fmt::from_fn(move |out| text.iter().try_for_each(|text| write!(out, "{words}{text}"))) }
+fn states(container: &ContainerStatus) -> impl Iterator<Item = &ContainerState> { container.state.iter().chain(&container.last_state) }
 fn after(time: &Time, seconds: i64) -> Option<Timestamp> { instant(time).checked_add(SignedDuration::from_secs(seconds)).ok() }
 
-pub(crate) fn instant(time: &Time) -> Timestamp { Timestamp::new(time.0.as_second(), time.0.subsec_nanosecond()).unwrap_or(Timestamp::UNIX_EPOCH) }
+fn has_lasted(since: Option<Timestamp>, limit: Option<Duration>, at: Timestamp) -> bool {
+    since.zip(limit).is_some_and(|(since, limit)| Duration::try_from(at.duration_since(since)).is_ok_and(|lasted| lasted > limit))
+}

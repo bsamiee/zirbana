@@ -14,9 +14,7 @@ use crate::fixtures::{ControlPlane, NETBIRD, ROUTER, TAILSCALE, peer, rule};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const EXIT: IpNet = range([0, 0, 0, 0], 0);
-
 const OFFICE: IpNet = range([10, 9, 0, 0], 16);
-
 const SHOP: [IpNet; 2] = [range([10, 0, 3, 7], 16), range([10, 1, 0, 0], 16)];
 
 const PRINTERS: &str = "networks/office/resources/printers";
@@ -24,7 +22,6 @@ const PRINTERS: &str = "networks/office/resources/printers";
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const fn range([first, second, third, fourth]: [u8; 4], length: u8) -> IpNet { IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(first, second, third, fourth)), length) }
-
 fn routes(ranges: &[IpNet], are_enabled: bool) -> Change { Change::Routes(ranges.iter().map(|range| (*range, are_enabled)).collect()) }
 
 fn delete_network(request: &Request<Bytes>) -> Option<Request<Bytes>> {

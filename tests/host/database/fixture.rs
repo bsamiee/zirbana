@@ -39,27 +39,29 @@ use crate::support::stores::{Answer, Bucket, Tenant, call, holding};
 
 const DB: Resource<RelationalDatabase, Request> = shop("ZIRBANA_DB", "db", r#"{"postgres":{}}"#);
 
-const ABSENT: Resource<RelationalDatabase, Request> = shop("ZIRBANA_DB", "db", r#"{"postgres":{"structure":"absent"}}"#);
-
-const NOTES: Resource<RelationalDatabase, Request> = shop("ZIRBANA_NOTES", "notes", r#"{"postgres":{"extensions":["vector"],"structure":"sql","settings":{"statement_timeout":"1137ms"}}}"#);
-
-const STOCK: Resource<RelationalDatabase, Request> = shop("ZIRBANA_STOCK", "stock", r#"{"postgres":{"structure":"sql"}}"#);
-
 const RECEIPTS: Resource<Queue, Request> = shop("ZIRBANA_RECEIPTS", "receipts", r#"{"queue":{"database":"db"}}"#);
-
 const SENT: Resource<QueueSender, Request> = shop("ZIRBANA_SENT", "sent", r#"{"queue":{"name":"receipts","database":"db"}}"#);
-
 const RECEIVED: Resource<QueueReceiver, Request> = shop("ZIRBANA_RECEIVED", "received", r#"{"receive":{"queue":{"name":"receipts"},"database":"db"}}"#);
-
-const EVENTS: Resource<Stream, Request> = shop("ZIRBANA_EVENTS", "events", r#"{"stream":{}}"#);
-
-const PAGES: Resource<Cache, Request> = shop("ZIRBANA_PAGES", "pages", r#"{"cache":{}}"#);
 
 const CARTS: Resource<KeyValue, Request> = shop("ZIRBANA_CARTS", "carts", r#"{"kv":{}}"#);
 
 const PHOTOS: Resource<ObjectStorage, Request> = shop("ZIRBANA_PHOTOS", "photos", r#"{"bucket":{}}"#);
-
 const CONTRACTS: Resource<ObjectStorage, Request> = shop("ZIRBANA_CONTRACTS", "contracts", r#"{"bucket":{"lock":true}}"#);
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn containers(trial: &Checkout) -> Outcome<BTreeSet<String>> { Ok(trial.objects().await?.into_iter().filter_map(|(kind, name)| (kind == Kind::Container).then_some(name)).collect()) }
+
+async fn server_and_pooler(trial: &Checkout) -> Outcome<[String; 2]> {
+    let suffix = format!("-{POOLER}");
+    let (poolers, servers) = containers(trial).await?.into_iter().partition::<Vec<_>, _>(|name| name.ends_with(&suffix));
+    match (<[String; 1]>::try_from(servers), <[String; 1]>::try_from(poolers)) {
+        (Ok([server]), Ok([pooler])) => Ok([server, pooler]),
+        others => Err(format!("one server and its pooler were expected: {others:?}").into()),
+    }
+}
+
+async fn keys(url: &str) -> RedisResult<MultiplexedConnection> { redis::Client::open(url)?.get_multiplexed_async_connection().await }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -78,25 +80,15 @@ fn declaring(tables: impl IntoIterator<Item = (String, String)>) -> Outcome<Temp
 
 fn database(instance: &str) -> Value { json!({ "resources": [{ "key": "db", "request": { "postgres": {} } }], "instance": instance }) }
 
-async fn containers(trial: &Checkout) -> Outcome<BTreeSet<String>> { Ok(trial.objects().await?.into_iter().filter_map(|(kind, name)| (kind == Kind::Container).then_some(name)).collect()) }
-
-async fn server_and_pooler(trial: &Checkout) -> Outcome<[String; 2]> {
-    let suffix = format!("-{POOLER}");
-    let (poolers, servers) = containers(trial).await?.into_iter().partition::<Vec<_>, _>(|name| name.ends_with(&suffix));
-    match (<[String; 1]>::try_from(servers), <[String; 1]>::try_from(poolers)) {
-        (Ok([server]), Ok([pooler])) => Ok([server, pooler]),
-        others => Err(format!("one server and its pooler were expected: {others:?}").into()),
-    }
-}
-
-async fn keys(url: &str) -> RedisResult<MultiplexedConnection> { redis::Client::open(url)?.get_multiplexed_async_connection().await }
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [CONTENTS]
 
 #[tokio::test]
 async fn two_fixtures_on_the_same_servers_have_the_rights_of_their_app_and_none_on_each_other() -> Outcome {
+    const NOTES: Resource<RelationalDatabase, Request> = shop("ZIRBANA_NOTES", "notes", r#"{"postgres":{"extensions":["vector"],"structure":"sql","settings":{"statement_timeout":"1137ms"}}}"#);
+    const EVENTS: Resource<Stream, Request> = shop("ZIRBANA_EVENTS", "events", r#"{"stream":{}}"#);
+    const PAGES: Resource<Cache, Request> = shop("ZIRBANA_PAGES", "pages", r#"{"cache":{}}"#);
     const FIRST: &str = "INSERT INTO note (body, place) VALUES ('mine', '[1,2,3]') RETURNING id, place <-> '[1,2,7]', current_setting('statement_timeout')";
     let project = declaring([("note".to_owned(), "CREATE TABLE note (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body text NOT NULL, place vector(3));".to_owned())])?;
     let engine = engine(project.path())?;
@@ -169,6 +161,7 @@ async fn a_message_commits_with_the_rows_of_its_database_and_reaches_the_test_of
 
 #[tokio::test]
 async fn twenty_four_fixtures_at_once_each_get_a_copy_of_a_schema_with_three_hundred_tables() -> Outcome {
+    const STOCK: Resource<RelationalDatabase, Request> = shop("ZIRBANA_STOCK", "stock", r#"{"postgres":{"structure":"sql"}}"#);
     let project = declaring((0..300).map(|index| (format!("{index:03}"), format!("CREATE TABLE stock_{index} (id bigint PRIMARY KEY, name text NOT NULL);"))))?;
     let engine = engine(project.path())?;
     let counting = (0..24).map(async |_| {
@@ -184,6 +177,7 @@ async fn twenty_four_fixtures_at_once_each_get_a_copy_of_a_schema_with_three_hun
 
 #[tokio::test]
 async fn a_lease_reads_the_schema_of_the_nearest_project() -> Outcome {
+    const ABSENT: Resource<RelationalDatabase, Request> = shop("ZIRBANA_DB", "db", r#"{"postgres":{"structure":"absent"}}"#);
     let trial = Checkout::new("nearest").await?;
     let registered = trial.beside()?;
     trial.declare(&trial.backend().apps(site("api", "open")))?;
@@ -264,7 +258,7 @@ async fn a_shared_server_that_lost_its_pooler_gets_another_and_one_that_died_a_s
     Ok(last.release().await?)
 }
 
-// --- [WITHDRAWALS]
+// --- [WITHDRAWAL]
 
 #[tokio::test]
 async fn a_server_withdrawn_before_it_is_granted_leaves_nothing_however_far_it_got() -> Outcome {

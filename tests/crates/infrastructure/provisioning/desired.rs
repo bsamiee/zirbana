@@ -8,15 +8,15 @@ use zirbana_provisioning::record::{Record, Request};
 
 use crate::{TestResources, Work};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const DECLARED: Work = Work { .. };
 const FORMER: Work = Work { seconds: 2, .. };
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 fn fields<const COUNT: usize>(names: [&str; COUNT]) -> BTreeSet<String> { names.map(str::to_owned).into() }
-
 fn disk(management: Management) -> Desired<TestResources<String, Work>> { Desired { address: "disk/data".to_owned(), management, work: DECLARED, .. } }
-
 fn open(work: Work) -> Record<TestResources<String, Work>> { Record { latest: Some(Request::new(Action::Create, work)), .. } }
 
 fn completed(work: Work) -> Record<TestResources<String, Work>> {

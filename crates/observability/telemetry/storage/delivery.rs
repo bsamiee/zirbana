@@ -59,15 +59,6 @@ pub struct Export<E = DeliveryError> {
     pub failures: BTreeMap<Signal, E>,
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RefusedBatch {
-    pub sequence: i64,
-    pub signal: Signal,
-    pub records: u64,
-    pub reason: String,
-}
-
 impl<E> Export<E> {
     pub const fn is_complete(&self) -> bool { self.pending == 0 && self.refused.is_empty() && self.failures.is_empty() }
 
@@ -77,6 +68,15 @@ impl<E> Export<E> {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RefusedBatch {
+    pub sequence: i64,
+    pub signal: Signal,
+    pub records: u64,
+    pub reason: String,
+}
+
 // --- [QUEUES]
 
 struct Queue<'delivery> {
@@ -84,63 +84,6 @@ struct Queue<'delivery> {
     exporter: &'delivery OtlpExporter,
     destination: &'delivery str,
     signal: Signal,
-}
-
-struct Claim {
-    owner: Uuid,
-    batch: i64,
-    is_history: bool,
-    provenance: Provenance,
-    payload: Bytes,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl TelemetryStore {
-    pub async fn subscribe(
-        &self,
-        subscriptions: impl IntoIterator<Item = (String, Subscription)>,
-        environment: impl IntoIterator<Item = (OsString, OsString)>,
-        now: Timestamp,
-    ) -> Result<Forwarding, DeliveryError> {
-        let environment = environment.into_iter().collect::<Vec<_>>();
-        let exporter = |destinations: &Destinations| OtlpExporter::new(destinations, environment.iter().cloned());
-        let declared = subscriptions.into_iter().map(|(name, subscription)| {
-            let (endpoint, destinations) = match subscription {
-                Subscription::Arrivals(destinations) => (None, destinations),
-                Subscription::History(endpoint) => (Some(endpoint.to_string()), Destinations::of_store(endpoint)),
-            };
-            Ok::<_, DeliveryError>(((name.clone(), endpoint), (name, exporter(&destinations)?)))
-        });
-        let (declared, destinations) = declared.collect::<Result<(Vec<_>, BTreeMap<_, _>), _>>()?;
-        let former = self.declare(&declared, now).await?.into_iter().map(|(name, Text(endpoint))| Ok::<_, DeliveryError>((name, exporter(&Destinations::of_store(endpoint))?)));
-        Ok(Forwarding { destinations, former: former.collect::<Result<_, _>>()?, .. })
-    }
-
-    async fn declare(&self, declared: &[(String, Option<String>)], now: Timestamp) -> Result<Vec<(String, Text<Url>)>, StoreError> {
-        let mut transaction = self.begin().await?;
-        let former = sqlx::query_as(include_str!("subscriptions.sql")).bind(Json(declared)).bind(Json(Signal::VARIANTS)).fetch_all(&mut *transaction).await?;
-        expire_and_commit(transaction, now).await?;
-        Ok(former)
-    }
-
-    pub async fn deliver(&self, exporter: &OtlpExporter, destination: &str, now: Timestamp) -> Result<Export, StoreError> { self.deliver_while(exporter, destination, now, &|| true).await }
-
-    pub(crate) async fn deliver_while(&self, exporter: &OtlpExporter, destination: &str, now: Timestamp, running: &(dyn Fn() -> bool + Sync)) -> Result<Export, StoreError> {
-        let owed = async || {
-            let owed = sqlx::query_as::<_, (Text<Signal>, u64)>("SELECT signal, count(*) FROM telemetry_owed WHERE destination = ? GROUP BY signal");
-            owed.bind(destination).fetch_all(&self.database.reader().await?).await.map_err(StoreError::from)
-        };
-        let active = owed().await?;
-        if !active.is_empty() {
-            self.expire(now).await?;
-        }
-        let queues = active.into_iter().map(async |(Text(signal), count)| Queue { store: self, exporter, destination, signal }.deliver(count, now, running).await);
-        let (answers, failures): (Vec<_>, Vec<_>) = join_all(queues).await.into_iter().unzip();
-        let (accepted, refused): (Vec<_>, Vec<_>) = answers.into_iter().flatten().partition_result();
-        let pending = owed().await?.iter().map(|(_, count)| count).sum();
-        Ok(Export { accepted: accepted.len() as u64, pending, warnings: accepted.into_iter().flatten().collect(), refused, failures: failures.into_iter().flatten().collect() })
-    }
 }
 
 impl Queue<'_> {
@@ -208,5 +151,62 @@ impl Queue<'_> {
         let settled = settling.bind(claim.batch).bind(claim.provenance.received.is_some()).bind(claim.is_history).fetch_all(&mut *transaction).await?;
         transaction.commit().await?;
         (!settled.is_empty()).ok_or(StoreError::Displaced { sequence: claim.batch })
+    }
+}
+
+struct Claim {
+    owner: Uuid,
+    batch: i64,
+    is_history: bool,
+    provenance: Provenance,
+    payload: Bytes,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl TelemetryStore {
+    pub async fn subscribe(
+        &self,
+        subscriptions: impl IntoIterator<Item = (String, Subscription)>,
+        environment: impl IntoIterator<Item = (OsString, OsString)>,
+        now: Timestamp,
+    ) -> Result<Forwarding, DeliveryError> {
+        let environment = environment.into_iter().collect::<Vec<_>>();
+        let exporter = |destinations: &Destinations| OtlpExporter::new(destinations, environment.iter().cloned());
+        let declared = subscriptions.into_iter().map(|(name, subscription)| {
+            let (endpoint, destinations) = match subscription {
+                Subscription::Arrivals(destinations) => (None, destinations),
+                Subscription::History(endpoint) => (Some(endpoint.to_string()), Destinations::of_store(endpoint)),
+            };
+            Ok::<_, DeliveryError>(((name.clone(), endpoint), (name, exporter(&destinations)?)))
+        });
+        let (declared, destinations) = declared.collect::<Result<(Vec<_>, BTreeMap<_, _>), _>>()?;
+        let former = self.declare(&declared, now).await?.into_iter().map(|(name, Text(endpoint))| Ok::<_, DeliveryError>((name, exporter(&Destinations::of_store(endpoint))?)));
+        Ok(Forwarding { destinations, former: former.collect::<Result<_, _>>()?, .. })
+    }
+
+    pub async fn deliver(&self, exporter: &OtlpExporter, destination: &str, now: Timestamp) -> Result<Export, StoreError> { self.deliver_while(exporter, destination, now, &|| true).await }
+
+    pub(crate) async fn deliver_while(&self, exporter: &OtlpExporter, destination: &str, now: Timestamp, running: &(dyn Fn() -> bool + Sync)) -> Result<Export, StoreError> {
+        let owed = async || {
+            let owed = sqlx::query_as::<_, (Text<Signal>, u64)>("SELECT signal, count(*) FROM telemetry_owed WHERE destination = ? GROUP BY signal");
+            owed.bind(destination).fetch_all(&self.database.reader().await?).await.map_err(StoreError::from)
+        };
+        let active = owed().await?;
+        if !active.is_empty() {
+            self.expire(now).await?;
+        }
+        let queues = active.into_iter().map(async |(Text(signal), count)| Queue { store: self, exporter, destination, signal }.deliver(count, now, running).await);
+        let (answers, failures): (Vec<_>, Vec<_>) = join_all(queues).await.into_iter().unzip();
+        let (accepted, refused): (Vec<_>, Vec<_>) = answers.into_iter().flatten().partition_result();
+        let pending = owed().await?.iter().map(|(_, count)| count).sum();
+        Ok(Export { accepted: accepted.len() as u64, pending, warnings: accepted.into_iter().flatten().collect(), refused, failures: failures.into_iter().flatten().collect() })
+    }
+
+    async fn declare(&self, declared: &[(String, Option<String>)], now: Timestamp) -> Result<Vec<(String, Text<Url>)>, StoreError> {
+        let mut transaction = self.begin().await?;
+        let former = sqlx::query_as(include_str!("subscriptions.sql")).bind(Json(declared)).bind(Json(Signal::VARIANTS)).fetch_all(&mut *transaction).await?;
+        expire_and_commit(transaction, now).await?;
+        Ok(former)
     }
 }

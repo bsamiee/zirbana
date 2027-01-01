@@ -156,20 +156,6 @@ pub struct Listing {
     pub versions: BTreeMap<VersionId, Version>,
 }
 
-#[skip_serializing_none]
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Version {
-    pub files: usize,
-    pub bytes: u64,
-    #[schemars(with = "String")]
-    pub published: Timestamp,
-    pub selected: bool,
-    pub readers: BTreeSet<Address>,
-    #[schemars(with = "Option<String>")]
-    pub kept_until: Option<Timestamp>,
-}
-
 impl fmt::Display for Listing {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { volume, versions } = self;
@@ -185,6 +171,22 @@ impl fmt::Display for Listing {
         })
     }
 }
+
+#[skip_serializing_none]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Version {
+    pub files: usize,
+    pub bytes: u64,
+    #[schemars(with = "String")]
+    pub published: Timestamp,
+    pub selected: bool,
+    pub readers: BTreeSet<Address>,
+    #[schemars(with = "Option<String>")]
+    pub kept_until: Option<Timestamp>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [VOLUMES]
 
@@ -209,6 +211,17 @@ impl<'run> SharedVolume<'run> {
 
     pub(super) fn scope(&self) -> Scope { Scope::write([Address::from(self.id)]) }
 
+    pub(super) async fn lead(
+        &self,
+        readers: &Readers,
+        command: impl fmt::Display,
+        change: impl AsyncFnOnce(&Claimed<'_>) -> Result<(), DeploymentError>,
+        remedy: String,
+    ) -> Result<(), DeploymentError> {
+        self.operator.claimed(self.scope(), command, change).await?;
+        self.operator.follow_readers(&readers.processes).await.map_err(during(remedy))
+    }
+
     fn keep(&self) -> Option<SignedDuration> {
         let declared = self.operator.find::<Volume>(self.id)?;
         if let Access::Versions(policy) = declared.access { Some(*policy.keep.as_ref()) } else { None }
@@ -222,8 +235,6 @@ impl<'run> SharedVolume<'run> {
         mounted.filter(move |(_, mounted)| *mounted == folder).map(|(process, _)| process)
     }
 
-    // --- [MACHINES]
-
     async fn opened<T>(&self, work: impl AsyncFnOnce(&Machine, &Mount, &mut zirbana_volumes::Volume<Dataset>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let opening = async || {
             let opened = async |machine: &Machine, mount: &Mount| work(machine, mount, &mut self.open(machine, mount).await?).await;
@@ -233,21 +244,6 @@ impl<'run> SharedVolume<'run> {
     }
 
     async fn list(&self) -> Result<BTreeMap<VersionId, StoredVersion>, DeploymentError> { self.opened(async |_, _, dataset| Ok(dataset.contents.versions.clone())).await }
-
-    // --- [READERS]
-
-    pub(super) async fn lead(
-        &self,
-        readers: &Readers,
-        command: impl fmt::Display,
-        change: impl AsyncFnOnce(&Claimed<'_>) -> Result<(), DeploymentError>,
-        remedy: String,
-    ) -> Result<(), DeploymentError> {
-        self.operator.claimed(self.scope(), command, change).await?;
-        self.operator.follow_readers(&readers.processes).await.map_err(during(remedy))
-    }
-
-    // --- [PUBLICATION]
 
     async fn receive(&self, source: &Tree, is_applied: bool) -> Result<(VersionId, Option<Upload>), DeploymentError> {
         let receiving = async |machine: &Machine, mount: &Mount, dataset: &mut zirbana_volumes::Volume<Dataset>| {
@@ -293,8 +289,6 @@ impl<'run> SharedVolume<'run> {
         Ok(Publication { deleted, ..report })
     }
 
-    // --- [RETENTION]
-
     async fn expire(&self) -> Result<BTreeSet<VersionId>, DeploymentError> {
         let Some(keep) = self.keep() else { return Ok(BTreeSet::new()) };
         let is_needed = |id: &VersionId, stored: &StoredVersion| self.is_selected(*id) || self.readers(stored).next().is_some();
@@ -302,7 +296,7 @@ impl<'run> SharedVolume<'run> {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [PUBLICATION]
 
 impl Operator<'_> {
     pub async fn publish_version(&self, volume: &Id<{ Kind::Volume }>, origin: &Origin, is_applied: bool) -> Result<Publication, DeploymentError> {
@@ -342,24 +336,13 @@ impl Operator<'_> {
         Ok(Listing { volume: volume.id.clone(), versions: versions.collect() })
     }
 
-    async fn files(&self, state: &Snapshot, volume: &Id<{ Kind::Volume }>, path: &Path) -> Result<Tree, DeploymentError> {
-        let refuse = |reason: String| refused(&volume.into(), reason);
-        path.components().all(|part| matches!(part, Component::Normal(_))).ok_or_else(|| refuse(format!("holds no folder `{}`", path.display())))?;
-        let recorded = state.volumes.at(&volume.into()).ok_or_else(|| refuse("is not applied yet, so there are no files to publish".to_owned()))?;
-        (!recorded.awaits_version()).ok_or_else(|| refuse("has no version yet".to_owned()))?;
-        let (machine, folder): (Machine, PathBuf) = match (recorded.shared_filesystem().zip(recorded.directory()), recorded.on.iter().find_map(ComputeTarget::try_as_machine_ref)) {
-            (Some((filesystem, (_, id))), _) => self.with_mount(state, filesystem, async |machine: &Machine, mount: &Mount| Ok((machine.clone(), mount.directory(id)))).await?,
-            (None, Some(on)) => {
-                let client = self.client(self.require(on)?, state).await?;
-                let folder = match state.directory(recorded, on.name()) {
-                    Some(directory) => directory?.path(),
-                    None => self.engine(&client)?.volume(&recorded.volume).await?.ok_or_else(|| refuse("has lost its Docker volume".to_owned()))?.mountpoint.into(),
-                };
-                (client.into(), folder)
-            }
-            (None, None) => return Err(refuse("is on no machine, so state a folder on this computer".to_owned())),
-        };
-        Ok(Tree::new(machine.root(), folder.join(recorded.source().subpath.unwrap_or_default()).join(path)))
+    pub(crate) async fn expire_versions(&self, state: &Snapshot, is_applied: bool) {
+        let settled = self.environment.volumes.iter().filter_map(|volume| SharedVolume::versioned(self, state, &volume.id).and_then(SharedVolume::settled).ok());
+        let expiring = settled.filter(|volume| is_applied || Readers::of(state, volume.id).containers.is_empty()).map(async |volume| match volume.expire().await {
+            Ok(deleted) => deleted.iter().for_each(|version| tracing::info!(volume = %volume.id, %version, "deleted a version that nothing read for the time in `keep`")),
+            Err(error) => tracing::warn!(volume = %volume.id, error = %Report::new(error), "versions that nothing reads stay until the next run"),
+        });
+        join_all(expiring).await;
     }
 
     pub(super) async fn follow_readers(&self, readers: &BTreeSet<ProcessReference>) -> Result<(), DeploymentError> {
@@ -383,15 +366,24 @@ impl Operator<'_> {
         DeploymentError::all(failures.into_iter().chain(stuck))
     }
 
-    // --- [RETENTION]
-
-    pub(crate) async fn expire_versions(&self, state: &Snapshot, is_applied: bool) {
-        let settled = self.environment.volumes.iter().filter_map(|volume| SharedVolume::versioned(self, state, &volume.id).and_then(SharedVolume::settled).ok());
-        let expiring = settled.filter(|volume| is_applied || Readers::of(state, volume.id).containers.is_empty()).map(async |volume| match volume.expire().await {
-            Ok(deleted) => deleted.iter().for_each(|version| tracing::info!(volume = %volume.id, %version, "deleted a version that nothing read for the time in `keep`")),
-            Err(error) => tracing::warn!(volume = %volume.id, error = %Report::new(error), "versions that nothing reads stay until the next run"),
-        });
-        join_all(expiring).await;
+    async fn files(&self, state: &Snapshot, volume: &Id<{ Kind::Volume }>, path: &Path) -> Result<Tree, DeploymentError> {
+        let refuse = |reason: String| refused(&volume.into(), reason);
+        path.components().all(|part| matches!(part, Component::Normal(_))).ok_or_else(|| refuse(format!("holds no folder `{}`", path.display())))?;
+        let recorded = state.volumes.at(&volume.into()).ok_or_else(|| refuse("is not applied yet, so there are no files to publish".to_owned()))?;
+        (!recorded.awaits_version()).ok_or_else(|| refuse("has no version yet".to_owned()))?;
+        let (machine, folder): (Machine, PathBuf) = match (recorded.shared_filesystem().zip(recorded.directory()), recorded.on.iter().find_map(ComputeTarget::try_as_machine_ref)) {
+            (Some((filesystem, (_, id))), _) => self.with_mount(state, filesystem, async |machine: &Machine, mount: &Mount| Ok((machine.clone(), mount.directory(id)))).await?,
+            (None, Some(on)) => {
+                let client = self.client(self.require(on)?, state).await?;
+                let folder = match state.directory(recorded, on.name()) {
+                    Some(directory) => directory?.path(),
+                    None => self.engine(&client)?.volume(&recorded.volume).await?.ok_or_else(|| refuse("has lost its Docker volume".to_owned()))?.mountpoint.into(),
+                };
+                (client.into(), folder)
+            }
+            (None, None) => return Err(refuse("is on no machine, so state a folder on this computer".to_owned())),
+        };
+        Ok(Tree::new(machine.root(), folder.join(recorded.source().subpath.unwrap_or_default()).join(path)))
     }
 }
 

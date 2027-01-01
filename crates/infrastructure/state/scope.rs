@@ -20,11 +20,20 @@ pub struct Holder {
     pub started: Timestamp,
 }
 
-// --- [ADDRESSES]
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display, SerializeDisplay, DeserializeFromStr)]
 #[display("{}", self.name().unwrap_or_default())]
 pub(crate) struct Subtree(String);
+
+impl Subtree {
+    pub(crate) fn of(address: &impl Display) -> Self { Self::new(&address.to_string()) }
+
+    pub(crate) fn name(&self) -> Option<&str> { self.0.strip_suffix('/') }
+    pub(crate) fn segments(&self) -> impl Iterator<Item = &str> { self.0.split_terminator('/') }
+    pub(crate) fn contains(&self, other: &Self) -> bool { other.0.starts_with(&self.0) }
+
+    fn new(text: &str) -> Self { Self(text.split_terminator('/').flat_map(|segment| [segment, "/"]).collect()) }
+    fn enclosing(&self) -> impl Iterator<Item = &str> { iter::once(0).chain(self.0.match_indices('/').map(|(at, slash)| at + slash.len())).filter_map(|end| self.0.get(..end)) }
+}
 
 impl FromStr for Subtree {
     type Err = !;
@@ -36,27 +45,12 @@ impl Borrow<str> for Subtree {
     fn borrow(&self) -> &str { &self.0 }
 }
 
-impl Subtree {
-    fn new(text: &str) -> Self { Self(text.split_terminator('/').flat_map(|segment| [segment, "/"]).collect()) }
-
-    pub(crate) fn of(address: &impl Display) -> Self { Self::new(&address.to_string()) }
-
-    pub(crate) fn name(&self) -> Option<&str> { self.0.strip_suffix('/') }
-
-    pub(crate) fn segments(&self) -> impl Iterator<Item = &str> { self.0.split_terminator('/') }
-
-    pub(crate) fn contains(&self, other: &Self) -> bool { other.0.starts_with(&self.0) }
-
-    fn enclosing(&self) -> impl Iterator<Item = &str> { iter::once(0).chain(self.0.match_indices('/').map(|(at, slash)| at + slash.len())).filter_map(|end| self.0.get(..end)) }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 struct Addresses(BTreeSet<Subtree>);
 
 impl Addresses {
     fn with(self, addresses: impl IntoIterator<Item: Display>) -> Self { Self(self.0.into_iter().chain(addresses.into_iter().map(|address| Subtree::of(&address))).collect()) }
-
     fn contains(&self, address: &Subtree) -> bool { address.enclosing().any(|parent| self.0.contains(parent)) }
 
     fn common<'scope>(&'scope self, address: &'scope Subtree) -> impl Iterator<Item = &'scope Subtree> {
@@ -64,8 +58,6 @@ impl Addresses {
         self.contains(address).then_some(address).into_iter().chain(inside)
     }
 }
-
-// --- [SCOPES]
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -80,19 +72,10 @@ pub struct Scope {
 
 impl Scope {
     pub fn everything() -> Self { Self::write([""]) }
-
     pub fn write(addresses: impl IntoIterator<Item: Display>) -> Self { Self::default().writing(addresses) }
-
     pub fn writing(self, addresses: impl IntoIterator<Item: Display>) -> Self { Self { write: self.write.with(addresses), ..self } }
-
     pub fn reading(self, addresses: impl IntoIterator<Item: Display>) -> Self { Self { read: self.read.with(addresses), ..self } }
-
     pub fn except(self, addresses: impl IntoIterator<Item: Display>) -> Self { Self { except: self.except.with(addresses), ..self } }
-
-    pub fn map(self, mut rename: impl FnMut(&str) -> String) -> Self {
-        let mut renamed = |addresses: Addresses| Addresses::default().with(addresses.0.iter().map(|address| rename(address.name().unwrap_or_default())));
-        Self { write: renamed(self.write), read: renamed(self.read), except: renamed(self.except) }
-    }
 
     pub fn is_everything(&self) -> bool { Self::everything().excess(self).is_none() }
 
@@ -111,6 +94,11 @@ impl Scope {
         let read = self.read.0.iter().filter(|address| !granted.sides().any(|side| side.contains(address)));
         let withheld = self.sides().flat_map(|side| side.0.iter().flat_map(move |address| granted.except.common(address)));
         written.chain(read).chain(withheld).find(|address| !self.except.contains(address)).map(ToString::to_string)
+    }
+
+    pub fn map(self, mut rename: impl FnMut(&str) -> String) -> Self {
+        let mut renamed = |addresses: Addresses| Addresses::default().with(addresses.0.iter().map(|address| rename(address.name().unwrap_or_default())));
+        Self { write: renamed(self.write), read: renamed(self.read), except: renamed(self.except) }
     }
 
     pub(crate) fn unwritten(self) -> Self { Self { write: Addresses::default(), read: self.read.with(self.write.0), except: self.except } }

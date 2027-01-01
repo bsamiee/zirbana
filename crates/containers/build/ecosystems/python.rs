@@ -19,24 +19,13 @@ use crate::ecosystems::{Application, Ecosystem, EcosystemError, FileRole, IMAGES
 
 const MANIFEST: &str = "pyproject.toml";
 const REQUIREMENTS: &str = "requirements.txt";
+const VERSIONS: [&str; 2] = [".python-version", ".python-versions"];
+const OPTIONS: [&str; 2] = ["poetry.toml", "uv.toml"];
+
 const LOCKFILES: [&[(&str, fn(&Environment<'_>) -> Result<Packages, EcosystemError>)]; 2] =
     [&[("uv.lock", |environment| environment.uv()), ("poetry.lock", |environment| environment.poetry()), ("pylock.toml", |environment| environment.pylock())], &[(REQUIREMENTS, |environment| {
         environment.requirements()
     })]];
-const VERSIONS: [&str; 2] = [".python-version", ".python-versions"];
-const OPTIONS: [&str; 2] = ["poetry.toml", "uv.toml"];
-const POETRY: &str = "poetry==2.5.4";
-const ENVIRONMENT: [(&str, &str); 8] = [
-    ("UV_LINK_MODE", "copy"),
-    ("UV_NO_SYNC", "1"),
-    ("UV_PREVIEW_FEATURES", "pylock"),
-    ("UV_PROJECT_ENVIRONMENT", "/venv"),
-    ("UV_PYTHON_CACHE_DIR", "/root/.cache/uv/python"),
-    ("UV_PYTHON_INSTALL_DIR", "/python"),
-    ("UV_PYTHON_PREFERENCE", "only-managed"),
-    ("VIRTUAL_ENV", "/venv"),
-];
-const TO_LOCAL: &str = "--no-installer-metadata --python /venv --prefix /local";
 
 pub(super) static LANGUAGE: Language = Language {
     projects: &[MANIFEST, "pylock.toml", REQUIREMENTS],
@@ -101,9 +90,7 @@ tables! {
 
 impl Source {
     fn installed(&self) -> Option<&String> { self.editable.as_ref().or(self.directory.as_ref()) }
-
     fn folder(&self) -> Option<&String> { self.installed().or(self.r#virtual.as_ref()) }
-
     fn archive(&self) -> Option<&String> { self.path.as_ref().or(self.registry.as_ref()).filter(|place| !place.contains("://")) }
 }
 
@@ -158,14 +145,14 @@ struct Environment<'files> {
 }
 
 impl<'files> Environment<'files> {
+    const TO_LOCAL: &str = "--no-installer-metadata --python /venv --prefix /local";
+
     fn new(project: Project<'files>) -> Result<Self, EcosystemError> {
         let (project, lock) = project.locked(&LOCKFILES)?;
         let manifest = table(&join(&project.path, MANIFEST), project.files)?;
         let groups = if project.purpose == Purpose::Release && project.application.command.is_none() { Groups::Production } else { Groups::All };
         Ok(Self { project, lock, manifest, groups })
     }
-
-    // --- [INPUTS]
 
     fn inputs(&self, paths: impl IntoIterator<Item = String>, texts: impl IntoIterator<Item = (String, Vec<u8>)>) -> Result<Inputs, EcosystemError> {
         let Project { root, path, files, .. } = &self.project;
@@ -211,8 +198,6 @@ impl<'files> Environment<'files> {
 
     fn places(&self, paths: impl Iterator<Item: AsRef<Path>>) -> Result<BTreeSet<String>, EcosystemError> { paths.map(|path| join_within(&self.project.root, path)).collect() }
 
-    // --- [UV]
-
     fn uv(&self) -> Result<Packages, EcosystemError> {
         let Project { application, root, path, files, .. } = &self.project;
         let UvLock { package: packages } = self.lock.read(toml::from_str)?;
@@ -238,14 +223,13 @@ impl<'files> Environment<'files> {
             in_image: (application.command.is_some() || !folders.contains(path)).then(|| in_repository(path)),
             folders,
             editable: format!("{sync} --locked --editable"),
-            release: vec![format!("{sync} --locked --no-install-local --no-dev"), export, format!("uv pip install --no-deps {TO_LOCAL} -r /tmp/local")],
+            release: vec![format!("{sync} --locked --no-install-local --no-dev"), export, format!("uv pip install --no-deps {} -r /tmp/local", Self::TO_LOCAL)],
             ..
         })
     }
 
-    // --- [POETRY]
-
     fn poetry(&self) -> Result<Packages, EcosystemError> {
+        const POETRY: &str = "poetry==2.5.4";
         const SYNC: &str = "POETRY_CACHE_DIR=/root/.cache/uv/poetry poetry sync";
         let PoetryLock { package: packages } = self.lock.read(toml::from_str)?;
         let local = |kind: &str| self.places(packages.iter().map(|package| &package.source).filter(|source| source.r#type == kind).map(|source| &source.url));
@@ -266,8 +250,6 @@ impl<'files> Environment<'files> {
             release: vec![format!("{SYNC} --only main")],
         })
     }
-
-    // --- [PIP]
 
     fn pylock(&self) -> Result<Packages, EcosystemError> {
         const THIRD_PARTY: &str = "pylock.third-party.toml";
@@ -314,7 +296,7 @@ impl<'files> Environment<'files> {
         };
         let restored = self.groups.option(Some(format!("uv pip sync --allow-empty-requirements {lock}")), None);
         let editable = installs("--group dev", "--editable").join(" && ");
-        let release = restored.into_iter().chain(installs(&format!("--no-editable {TO_LOCAL}"), TO_LOCAL)).collect();
+        let release = restored.into_iter().chain(installs(&format!("--no-editable {}", Self::TO_LOCAL), Self::TO_LOCAL)).collect();
         let (folders, sources) = self.local_packages(linked.unwrap_or_default(), own.is_some(), text.map(|text| (join(root, LOCAL), text)))?;
         Ok(Packages {
             inputs,
@@ -327,8 +309,6 @@ impl<'files> Environment<'files> {
             ..
         })
     }
-
-    // --- [SHARED]
 
     fn virtual_environment(&self, python: Option<&str>, install: &str) -> Result<String, EcosystemError> {
         let is_pinned = self.project.above(&self.project.path, &VERSIONS).next().is_some();
@@ -353,36 +333,6 @@ impl<'files> Environment<'files> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn compiled(hashes: &str, folders: &str) -> String { format!("{{ python -I -m compileall -qqfj0 --invalidation-mode {hashes}-hash {folders} || :; }}") }
-
-// --- [CONTENTS]
-
-fn reference(line: &str) -> Option<&str> {
-    let mut words = line.split([' ', '\t', '=']).filter(|word| !word.is_empty());
-    match words.next()? {
-        "-c" | "--constraint" | "-f" | "--find-links" | "-r" | "--requirement" => words.next(),
-        word => word.contains(['.', '/']).then_some(word),
-    }
-}
-
-fn names_index(settings: &[u8]) -> bool {
-    let options = str::from_utf8(settings).unwrap_or_default().lines().filter_map(|line| line.split_once(['=', ':']));
-    options.map(|(name, _)| name.trim().to_ascii_lowercase().replace('_', "-")).any(|name| matches!(name.as_str(), "extra-index-url" | "find-links" | "index-url" | "no-index"))
-}
-
-fn without_scripts(path: String, files: &BTreeMap<String, Vec<u8>>) -> Option<(String, Vec<u8>)> {
-    let manifest = files.get(&path)?;
-    let reduced = table::<Table>(&path, files).ok().and_then(|mut manifest| {
-        let reduce = |table: Option<&mut Value>, is_read: fn(&str) -> bool| table.and_then(Value::as_table_mut).into_iter().for_each(|table| table.retain(|field, _| is_read(field)));
-        let is_metadata = |field: &str| !matches!(field, "entry-points" | "gui-scripts" | "scripts");
-        reduce(manifest.get_mut("project"), is_metadata);
-        reduce(manifest.get_mut("tool"), |tool| matches!(tool, "poetry" | "uv"));
-        reduce(manifest.get_mut("tool").and_then(|tools| tools.get_mut("poetry")), is_metadata);
-        toml::to_string(&manifest).ok()
-    });
-    Some((path, reduced.map_or_else(|| manifest.clone(), String::into_bytes)))
-}
 
 // --- [DISCOVERY]
 
@@ -413,6 +363,16 @@ fn runnable(path: &str, files: &BTreeMap<String, Vec<u8>>) -> Result<Option<(App
 // --- [RECIPE]
 
 fn read(project: Project<'_>) -> Result<Recipe, EcosystemError> {
+    const ENVIRONMENT: [(&str, &str); 8] = [
+        ("UV_LINK_MODE", "copy"),
+        ("UV_NO_SYNC", "1"),
+        ("UV_PREVIEW_FEATURES", "pylock"),
+        ("UV_PROJECT_ENVIRONMENT", "/venv"),
+        ("UV_PYTHON_CACHE_DIR", "/root/.cache/uv/python"),
+        ("UV_PYTHON_INSTALL_DIR", "/python"),
+        ("UV_PYTHON_PREFERENCE", "only-managed"),
+        ("VIRTUAL_ENV", "/venv"),
+    ];
     let environment = Environment::new(project)?;
     let Packages { tool, inputs, third_party, sources, in_image, folders, editable, release } = (environment.lock.tool)(&environment)?;
     let Environment { project, groups, .. } = &environment;
@@ -438,4 +398,34 @@ fn read(project: Project<'_>) -> Result<Recipe, EcosystemError> {
         files: (project.purpose == Purpose::Release).then_some(files),
         ..
     })
+}
+
+fn compiled(hashes: &str, folders: &str) -> String { format!("{{ python -I -m compileall -qqfj0 --invalidation-mode {hashes}-hash {folders} || :; }}") }
+
+// --- [CONTENTS]
+
+fn reference(line: &str) -> Option<&str> {
+    let mut words = line.split([' ', '\t', '=']).filter(|word| !word.is_empty());
+    match words.next()? {
+        "-c" | "--constraint" | "-f" | "--find-links" | "-r" | "--requirement" => words.next(),
+        word => word.contains(['.', '/']).then_some(word),
+    }
+}
+
+fn names_index(settings: &[u8]) -> bool {
+    let options = str::from_utf8(settings).unwrap_or_default().lines().filter_map(|line| line.split_once(['=', ':']));
+    options.map(|(name, _)| name.trim().to_ascii_lowercase().replace('_', "-")).any(|name| matches!(name.as_str(), "extra-index-url" | "find-links" | "index-url" | "no-index"))
+}
+
+fn without_scripts(path: String, files: &BTreeMap<String, Vec<u8>>) -> Option<(String, Vec<u8>)> {
+    let manifest = files.get(&path)?;
+    let reduced = table::<Table>(&path, files).ok().and_then(|mut manifest| {
+        let reduce = |table: Option<&mut Value>, is_read: fn(&str) -> bool| table.and_then(Value::as_table_mut).into_iter().for_each(|table| table.retain(|field, _| is_read(field)));
+        let is_metadata = |field: &str| !matches!(field, "entry-points" | "gui-scripts" | "scripts");
+        reduce(manifest.get_mut("project"), is_metadata);
+        reduce(manifest.get_mut("tool"), |tool| matches!(tool, "poetry" | "uv"));
+        reduce(manifest.get_mut("tool").and_then(|tools| tools.get_mut("poetry")), is_metadata);
+        toml::to_string(&manifest).ok()
+    });
+    Some((path, reduced.map_or_else(|| manifest.clone(), String::into_bytes)))
 }

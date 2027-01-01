@@ -15,12 +15,6 @@ use zirbana_service_manager::grpc_health;
 
 use super::{Check, Endpoint, Failure, HealthRequest, Host, Protocol, Proxies, Proxy, RouteError};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const ROOT: FileOwner = FileOwner::Ids(0, 0);
-
-const SHORT_ID: usize = 12;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -30,7 +24,10 @@ pub struct Container {
 }
 
 impl Container {
+    const ROOT: FileOwner = FileOwner::Ids(0, 0);
+
     pub fn endpoint(backend: &containers::Container, network: &str, port: NonZero<u16>) -> Option<Endpoint> {
+        const SHORT_ID: usize = 12;
         let attached = backend.inspection.network_settings.as_ref()?.networks.as_ref()?.get(network)?;
         let short = attached.dns_names.as_ref()?.iter().find(|name| name.len() == SHORT_ID && backend.id.starts_with(name.as_str()))?;
         Some(Endpoint::Name { host: format!("{short}.{network}"), port })
@@ -86,12 +83,12 @@ impl Host for Container {
 
     async fn write(&self, files: &BTreeMap<String, Option<SecretSlice<u8>>>) -> Result<(), RouteError> {
         let removed = files.iter().filter(|(_, contents)| contents.is_none()).map(|(path, _)| path.clone()).collect();
-        let uploads = files.iter().filter_map(|(path, contents)| Some(Upload { path: path.clone(), owner: ROOT, bytes: contents.clone()?, .. })).collect();
+        let uploads = files.iter().filter_map(|(path, contents)| Some(Upload { path: path.clone(), owner: Self::ROOT, bytes: contents.clone()?, .. })).collect();
         Ok(self.docker.update_files(&self.id, &FileUpdate { uploads, removed, .. }).await?)
     }
 
     async fn restart_with(&self, files: &BTreeMap<String, SecretSlice<u8>>) -> Result<(), RouteError> {
-        let uploads = files.iter().map(|(path, bytes)| Upload { path: path.clone(), owner: ROOT, bytes: bytes.clone(), .. }).collect();
+        let uploads = files.iter().map(|(path, bytes)| Upload { path: path.clone(), owner: Self::ROOT, bytes: bytes.clone(), .. }).collect();
         Ok(self.docker.restart_with(&self.id, uploads).await?)
     }
 

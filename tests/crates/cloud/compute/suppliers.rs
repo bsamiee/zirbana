@@ -1,5 +1,4 @@
-use core::iter;
-use core::num::NonZero;
+use core::{iter, num::NonZero};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -25,9 +24,12 @@ use zirbana_compute::{Compute, Suppliers};
 use crate::accounts::{OWNER, account, found, order, owned, request};
 use crate::machines::powered;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const DISK: disks::Request<'static> = disks::Request { bytes: NonZero::<u64>::MIN, kind: None, snapshot: None };
+const HARBOR: Provider = Provider::Other("Harbor");
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) struct Sold {
     pub(crate) shelf: Shelf,
@@ -36,6 +38,117 @@ pub(crate) struct Sold {
     first_boot: [&'static str; 2],
     range: Option<SubnetRange<'static>> = None,
 }
+
+#[derive(Debug)]
+struct Bought {
+    web: Observation<Machine>,
+    data: ObjectReference,
+    front: Option<ObjectReference>,
+}
+
+#[derive(Debug)]
+struct Harbor(http::Client);
+
+#[async_trait]
+impl Scope for Harbor {
+    fn provider(&self) -> Provider { HARBOR }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some("quay".to_owned())) }
+}
+
+impl Natives<Moored> for Harbor {
+    fn guarantees((): ()) -> Guarantees { Guarantees { idempotency: Idempotency::Name, .. } }
+
+    fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Moored, ProviderError>> { self.0.rows(["machines"], []) }
+
+    async fn fetch(&self, (): (), id: &str) -> Result<Option<Moored>, ProviderError> { self.0.find(["machines", id]).await }
+
+    async fn tag<T: Sync>(&self, (): (), found: &Observation<T>, owner: Uuid) -> Result<Operation, ProviderError> {
+        self.0.submit(Method::PATCH, ["machines", &found.identity.id], Some(&json!({ "owner": owner }))).await
+    }
+
+    async fn erase<T: Sync>(&self, (): (), found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { self.0.delete(["machines", &found.identity.id]).await }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Moored {
+    name: String,
+    uid: u64,
+    owner: Option<Owner>,
+    size: String,
+    power: PowerState,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Kind<Harbor> for Machine {
+    type Native = Moored;
+
+    fn observe(_: &Harbor, Moored { name, uid, owner, size, power }: Moored, (): &()) -> Result<Observation<Self>, ProviderError> {
+        Ok(Observation::new(name, uid.to_string(), owner, Condition::Ready, Self { state: power.to_string(), power, size: Some(size), hardware: Hardware::default(), .. }))
+    }
+
+    async fn create(harbor: &Harbor, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let (pier, name) = (request.launch::<u32>(HARBOR)?, Owner::name("harbor", owner));
+        let stated = json!({ "owner": owner, "size": request.order.size.name(HARBOR)?, "pier": pier, "setup": request.login.user_data(request.port) });
+        harbor.0.submit(Method::PUT, ["machines", &name], Some(&stated)).await.map(|operation| Submission::new(name, operation))
+    }
+
+    async fn apply(harbor: &Harbor, found: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+        let stated = match change {
+            Change::Power(power) => json!({ "power": if *power == Power::On { PowerState::Running } else { PowerState::Stopped } }),
+            Change::Resize(size) => json!({ "size": size.name(HARBOR)? }),
+            Change::Retain(_) => return Err(HARBOR.refuse(&found.identity.id, "it keeps every disk")),
+        };
+        harbor.0.submit(Method::PATCH, ["machines", &found.identity.id], Some(&stated)).await
+    }
+}
+
+async fn gives_back_what_it_attached(internet: &Internet, account: &dyn Compute, order: &MachineOrder, larger: &Size) -> Outcome {
+    let (machines, Suppliers { disks, addresses, .. }, within): (&dyn Supplier<Machine>, _, _) = (account, account.suppliers(), account.limits().step);
+    let disks = disks.ok_or("the account supplies no disks")?;
+    let change = async |Bought { web, data, front }: &Bought, is_attached: bool| {
+        let place = Placement { machine: web, interface: None };
+        let from = place.into();
+        let change = if is_attached { attachments::Change::Attach { to: place, .. } } else { attachments::Change::Detach { from: &from, .. } };
+        for change in [Change::Resize(larger), Change::Power(if is_attached { Power::On } else { Power::Off })] {
+            machines.settle(&owned(web), &change, Uuid::new_v4(), within).await?;
+        }
+        disks.settle(data, &disks::Change::Attachment(change), Uuid::new_v4(), within).await?;
+        if let Some((addresses, front)) = addresses.zip(front.as_ref()) {
+            addresses.settle(front, &change, Uuid::new_v4(), within).await?;
+        }
+        Outcome::Ok(())
+    };
+    for is_attached in [true, false] {
+        let stage = async || {
+            let front = addresses.map(|addresses| bought(addresses, addresses::Request { family: AddressFamily::Ipv4, machine: None }, OWNER));
+            let (web, data, front) = (bought(machines, request(order), OWNER).await?, bought(disks, DISK, OWNER).await?, OptionFuture::from(front).await.transpose()?);
+            let bought = Bought { web, data: owned(&data), front: front.as_ref().map(owned) };
+            if !is_attached {
+                change(&bought, true).await?;
+            }
+            Outcome::Ok(bought)
+        };
+        let observe = async |Bought { web, data, front }: &Bought| {
+            let (server, place) = (machines.require(&owned(web)).await?.observed, Attachment::from(Placement { machine: web, interface: None }));
+            let is_there = |attached: &[Attachment]| attached.iter().any(|held| held.is_at(&place));
+            let has_slot = server.disks.iter().any(|slot| slot.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&data.identity.id)));
+            let paid = match addresses.zip(front.as_ref()) {
+                Some((addresses, front)) => Some((is_there(&addresses.require(front).await?.observed.attached), census(addresses).await?.len())),
+                None => None,
+            };
+            let state = (larger.fits(&server), server.power, [has_slot, is_there(&disks.require(data).await?.observed.attached)], paid);
+            let power = if is_attached { PowerState::Running } else { PowerState::Stopped };
+            assert_eq!(state, (Ok(true), power, [is_attached; 2], addresses.map(|_| (is_attached, 2))), "the server and its disk, the address, and how many addresses are paid for");
+            Outcome::Ok(state)
+        };
+        converges(internet, stage, async |bought: &Bought| change(bought, is_attached).await, observe).await?;
+    }
+    Ok(())
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(crate) fn sold(provider: Provider) -> Sold {
     match provider {
@@ -94,115 +207,6 @@ pub(crate) fn sold(provider: Provider) -> Sold {
             first_boot: ["droplets", "/user_data"],
             ..
         },
-    }
-}
-
-#[derive(Debug)]
-struct Bought {
-    web: Observation<Machine>,
-    data: ObjectReference,
-    front: Option<ObjectReference>,
-}
-
-async fn gives_back_what_it_attached(internet: &Internet, account: &dyn Compute, order: &MachineOrder, larger: &Size) -> Outcome {
-    let (machines, Suppliers { disks, addresses, .. }, within): (&dyn Supplier<Machine>, _, _) = (account, account.suppliers(), account.limits().step);
-    let disks = disks.ok_or("the account supplies no disks")?;
-    let change = async |Bought { web, data, front }: &Bought, is_attached: bool| {
-        let place = Placement { machine: web, interface: None };
-        let from = place.into();
-        let change = if is_attached { attachments::Change::Attach { to: place, .. } } else { attachments::Change::Detach { from: &from, .. } };
-        for change in [Change::Resize(larger), Change::Power(if is_attached { Power::On } else { Power::Off })] {
-            machines.settle(&owned(web), &change, Uuid::new_v4(), within).await?;
-        }
-        disks.settle(data, &disks::Change::Attachment(change), Uuid::new_v4(), within).await?;
-        if let Some((addresses, front)) = addresses.zip(front.as_ref()) {
-            addresses.settle(front, &change, Uuid::new_v4(), within).await?;
-        }
-        Outcome::Ok(())
-    };
-    for is_attached in [true, false] {
-        let stage = async || {
-            let front = addresses.map(|addresses| bought(addresses, addresses::Request { family: AddressFamily::Ipv4, machine: None }, OWNER));
-            let (web, data, front) = (bought(machines, request(order), OWNER).await?, bought(disks, DISK, OWNER).await?, OptionFuture::from(front).await.transpose()?);
-            let bought = Bought { web, data: owned(&data), front: front.as_ref().map(owned) };
-            if !is_attached {
-                change(&bought, true).await?;
-            }
-            Outcome::Ok(bought)
-        };
-        let observe = async |Bought { web, data, front }: &Bought| {
-            let (server, place) = (machines.require(&owned(web)).await?.observed, Attachment::from(Placement { machine: web, interface: None }));
-            let is_there = |attached: &[Attachment]| attached.iter().any(|held| held.is_at(&place));
-            let has_slot = server.disks.iter().any(|slot| slot.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&data.identity.id)));
-            let paid = match addresses.zip(front.as_ref()) {
-                Some((addresses, front)) => Some((is_there(&addresses.require(front).await?.observed.attached), census(addresses).await?.len())),
-                None => None,
-            };
-            let state = (larger.fits(&server), server.power, [has_slot, is_there(&disks.require(data).await?.observed.attached)], paid);
-            let power = if is_attached { PowerState::Running } else { PowerState::Stopped };
-            assert_eq!(state, (Ok(true), power, [is_attached; 2], addresses.map(|_| (is_attached, 2))), "the server and its disk, the address, and how many addresses are paid for");
-            Outcome::Ok(state)
-        };
-        converges(internet, stage, async |bought: &Bought| change(bought, is_attached).await, observe).await?;
-    }
-    Ok(())
-}
-
-const HARBOR: Provider = Provider::Other("Harbor");
-
-#[derive(Debug)]
-struct Harbor(http::Client);
-
-#[derive(Debug, Clone, Deserialize)]
-struct Moored {
-    name: String,
-    uid: u64,
-    owner: Option<Owner>,
-    size: String,
-    power: PowerState,
-}
-
-#[async_trait]
-impl Scope for Harbor {
-    fn provider(&self) -> Provider { HARBOR }
-
-    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some("quay".to_owned())) }
-}
-
-impl Natives<Moored> for Harbor {
-    fn guarantees((): ()) -> Guarantees { Guarantees { idempotency: Idempotency::Name, .. } }
-
-    fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Moored, ProviderError>> { self.0.rows(["machines"], []) }
-
-    async fn fetch(&self, (): (), id: &str) -> Result<Option<Moored>, ProviderError> { self.0.find(["machines", id]).await }
-
-    async fn tag<T: Sync>(&self, (): (), found: &Observation<T>, owner: Uuid) -> Result<Operation, ProviderError> {
-        self.0.submit(Method::PATCH, ["machines", &found.identity.id], Some(&json!({ "owner": owner }))).await
-    }
-
-    async fn erase<T: Sync>(&self, (): (), found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { self.0.delete(["machines", &found.identity.id]).await }
-}
-
-impl Kind<Harbor> for Machine {
-    type Native = Moored;
-
-    fn observe(_: &Harbor, Moored { name, uid, owner, size, power }: Moored, (): &()) -> Result<Observation<Self>, ProviderError> {
-        Ok(Observation::new(name, uid.to_string(), owner, Condition::Ready, Self { state: power.to_string(), power, size: Some(size), hardware: Hardware::default(), .. }))
-    }
-
-    async fn create(harbor: &Harbor, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let (pier, name) = (request.launch::<u32>(HARBOR)?, Owner::name("harbor", owner));
-        let stated = json!({ "owner": owner, "size": request.order.size.name(HARBOR)?, "pier": pier, "setup": request.login.user_data(request.port) });
-        harbor.0.submit(Method::PUT, ["machines", &name], Some(&stated)).await.map(|operation| Submission::new(name, operation))
-    }
-
-    async fn apply(harbor: &Harbor, found: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
-        let stated = match change {
-            Change::Power(power) => json!({ "power": if *power == Power::On { PowerState::Running } else { PowerState::Stopped } }),
-            Change::Resize(size) => json!({ "size": size.name(HARBOR)? }),
-            Change::Retain(_) => return Err(HARBOR.refuse(&found.identity.id, "it keeps every disk")),
-        };
-        harbor.0.submit(Method::PATCH, ["machines", &found.identity.id], Some(&stated)).await
     }
 }
 

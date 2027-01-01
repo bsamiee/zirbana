@@ -91,8 +91,6 @@ pub(crate) struct Failure {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [ATTEMPTS]
-
 impl ServiceManager {
     pub(crate) fn reversal(&self, id: ServiceId, journal: Journal, status: Option<&ServiceStatus>) -> Attempt {
         let transition = journal.undo(status);
@@ -107,11 +105,7 @@ impl ServiceManager {
         let (own, files) = (own.into_keys().map(copied).collect(), saved.iter().cloned().map(copied).collect());
         Attempt { id, former: journal.former, transition, own, files, saved }
     }
-}
 
-// --- [WRITING]
-
-impl ServiceManager {
     pub(crate) async fn record(&self, scope: Scope, attempts: &[Attempt]) -> Result<(), ServiceError> {
         let placements = attempts.iter().map(|attempt| {
             let Attempt { id, saved, .. } = attempt;
@@ -139,8 +133,6 @@ impl ServiceManager {
         join_all(forgetting).await.into_iter().flatten().collect()
     }
 
-    // --- [PATHS]
-
     pub(crate) fn journal_path(&self, id: &ServiceId) -> PathBuf { self.state_path(id, "journal") }
 
     fn backup_path(&self, id: &ServiceId) -> PathBuf { self.state_path(id, "backup") }
@@ -150,8 +142,6 @@ impl ServiceManager {
         self.backup_path(id).join(digest.map(|byte| format!("{byte:02x}")).concat())
     }
 }
-
-// --- [READING]
 
 impl ServiceGroup<'_> {
     pub(crate) async fn journals(&self, scopes: &BTreeSet<Scope>) -> Result<BTreeMap<ServiceId, Result<Journal, ServiceError>>, ServiceError> {

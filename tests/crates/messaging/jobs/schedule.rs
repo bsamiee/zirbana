@@ -10,9 +10,11 @@ use zirbana_jobs::{Cron, FixedTimeRule, MissedTimes, PositiveDuration, ScheduleE
 
 use crate::decode;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const EASTERN: &str = "EST5EDT,M3.2.0/2,M11.1.0/2";
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn eastern() -> TimeZone { TimeZone::posix(EASTERN).unwrap_or(TimeZone::UTC) }
 

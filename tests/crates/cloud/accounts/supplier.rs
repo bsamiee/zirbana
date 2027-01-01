@@ -137,11 +137,6 @@ pub async fn bought<T: Resource>(supplier: &dyn Supplier<T>, request: T::Request
     created(supplier, &sent, owner).await
 }
 
-async fn created<T: Resource>(supplier: &dyn Supplier<T>, sent: &Submission, owner: Uuid) -> Outcome<Observation<T>> {
-    let lookup = sent.id.as_deref().map_or(Lookup::Owner(owner), Lookup::Id);
-    supplier.read(lookup).await?.ok_or_else(|| "created resource is missing".into())
-}
-
 pub async fn keeps_the_contract<T, Held>(
     internet: &Internet,
     supplier: &dyn Supplier<T>,
@@ -190,4 +185,9 @@ where State: PartialEq + Debug {
         swept(fault, retry).await?;
     }
     Ok(())
+}
+
+async fn created<T: Resource>(supplier: &dyn Supplier<T>, sent: &Submission, owner: Uuid) -> Outcome<Observation<T>> {
+    let lookup = sent.id.as_deref().map_or(Lookup::Owner(owner), Lookup::Id);
+    supplier.read(lookup).await?.ok_or_else(|| "created resource is missing".into())
 }

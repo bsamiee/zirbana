@@ -48,11 +48,8 @@ use crate::support::{BUSYBOX, Invocation, Running, Variant, WITHIN, succeeded};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const REPOSITORY: u64 = 1_296_269;
-
 const SHOP: &str = "repositories/1296269";
-
 const PAGE: &str = "public/index.html";
-
 const RUN: [u64; 2] = [173, 1];
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -85,8 +82,6 @@ struct Shop<'run> {
 }
 
 impl Shop<'_> {
-    // --- [REPOSITORY]
-
     fn staged(&self, production: &str) -> Backend {
         let [web] = &self.machines;
         self.backend().apps(page()).environments([paged(production, &web.handle()), paged("staging", &web.called("edge"))])
@@ -113,9 +108,7 @@ impl Shop<'_> {
     }
 
     fn edits(&self, number: u64, stated: &Value) { self.hosts.github.change(|objects| _ = objects.edit(&format!("{SHOP}/pulls/{number}"), stated)); }
-
     fn closes(&self, number: u64) { self.edits(number, &json!({ "state": "closed", "closed_at": self.opened })); }
-
     fn history(&self, collection: &str) -> Vec<Value> { self.hosts.github.change(|objects| objects.history(&format!("{SHOP}/{collection}")).into_iter().cloned().collect()) }
 
     fn states<T: DeserializeOwned>(&self, subject: &str) -> Outcome<Vec<T>> {
@@ -215,13 +208,11 @@ fn exchanged<'served>(before: &'served BTreeSet<Served>, after: &'served BTreeSe
 }
 
 fn unread(drift: &drift::Report) -> BTreeSet<String> { drift.unread.iter().filter_map(|unread| unread.address.as_ref()).map(Address::to_string).collect() }
-
 fn asks(request: &Request<Bytes>, method: &Method, part: &str) -> bool { request.method() == method && request.uri().path().contains(part) }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn page() -> App { app("web", files("public")) }
-
 fn paged(name: &str, machine: &Machine) -> Environment { environment(name).machines(machine).place(place(page()).on(machine).replicas(2)) }
 
 fn delivering(names: Option<&Names>, booting: impl Future<Output = Outcome<Deployment>>, run: impl AsyncFnOnce(Shop<'_>) -> Outcome) -> Outcome {

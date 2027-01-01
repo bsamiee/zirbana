@@ -13,9 +13,11 @@ use zirbana_volumes::{Locality, Network, Transport};
 
 use super::{FILESTORE, TEBIBYTE, ordered};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const FOREIGN: &str = "v1/projects/shop/locations/us-west1-a/instances/other";
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) fn instances(objects: &mut Objects) {
     let shares = json!([{ "name": "files", "capacityGb": "1024", "nfsExportOptions": [{ "ipRanges": ["10.0.0.0/24"], "accessMode": "READ_ONLY" }] }]);

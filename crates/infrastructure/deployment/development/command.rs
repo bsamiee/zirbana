@@ -44,18 +44,18 @@ pub enum Program {
     Process(ProcessReference),
 }
 
-zirbana::references! {
-    Program as "an app or a process of one, such as `app:shop/process:web`" {
-        [App(app)] = { Program::App(app) }
-        [App(app) / Process(process)] = { Program::Process(ProcessReference { app, process }) }
-    }
-}
-
 impl Program {
     const fn app(&self) -> &Id<{ Kind::App }> {
         match self {
             Self::App(app) | Self::Process(ProcessReference { app, .. }) => app,
         }
+    }
+}
+
+zirbana::references! {
+    Program as "an app or a process of one, such as `app:shop/process:web`" {
+        [App(app)] = { Program::App(app) }
+        [App(app) / Process(process)] = { Program::Process(ProcessReference { app, process }) }
     }
 }
 
@@ -91,8 +91,6 @@ impl Context<'_> {
         let name = process.map(|(name, _)| name);
         let (executable, arguments) = command.split_first().ok_or_else(|| DeploymentError::refused(app.id.name(), "state the command to run in it"))?;
 
-        // --- [SETTINGS]
-
         let has_headers = self.telemetry().is_some_and(|telemetry| !telemetry.headers.is_empty());
         let is_read = has_headers || discovery_secrets(app) || self.values().command(app, name).requirements().next().is_some();
         let context = run.bounded(async || self.with_settings(is_read).await).await?;
@@ -108,8 +106,6 @@ impl Context<'_> {
         let refused = inputs.unavailable().into_iter().chain(missing.err().into_iter().flatten());
         DeploymentError::all(refused.map(DeploymentError::from))?;
         let declared = values.destinations(None)?.variables().collect::<Vec<_>>();
-
-        // --- [COMMAND]
 
         let writing = async || {
             let described = interfaces(document, host, run.parallel, |process| app.calls(process)).await;

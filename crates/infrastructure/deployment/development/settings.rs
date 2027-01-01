@@ -33,14 +33,12 @@ struct Setting {
 pub(crate) struct Settings(BTreeMap<String, Setting>);
 
 impl Settings {
-    pub(crate) fn path(home: EngineHome<'_>, project: &str) -> PathBuf { home.path(Location::Settings { project }) }
-
     pub(crate) async fn read(home: EngineHome<'_>, project: &str) -> Result<Self, DeploymentError> {
         let recorded = existing(fs_err::tokio::read(Self::path(home, project)).await)?;
         Ok(recorded.map(|recorded| zirbana::decoding::read(&recorded)).transpose()?.unwrap_or_default())
     }
 
-    pub(crate) async fn remove(home: EngineHome<'_>, project: &str) -> io::Result<()> { existing(fs_err::tokio::remove_file(Self::path(home, project)).await).map(drop) }
+    pub(crate) fn path(home: EngineHome<'_>, project: &str) -> PathBuf { home.path(Location::Settings { project }) }
 
     pub(crate) fn resolve(self, document: &Document, shell: &Secrets, since: Timestamp) -> (Self, Secrets) {
         let supplied = application_names(document).into_iter().filter(|_| shell.is_ambient());
@@ -61,4 +59,6 @@ impl Settings {
         }
         Ok(secrets)
     }
+
+    pub(crate) async fn remove(home: EngineHome<'_>, project: &str) -> io::Result<()> { existing(fs_err::tokio::remove_file(Self::path(home, project)).await).map(drop) }
 }

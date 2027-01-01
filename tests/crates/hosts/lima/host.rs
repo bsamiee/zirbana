@@ -19,15 +19,12 @@ use zirbana_filesystem::{Download, replace};
 use zirbana_lima::{Allocation, Change, Disk, Driver, Instance, Lima, LimaError, Login, Mount, PortForward, Provision, Requirement, RequirementState, Status, Template};
 use zirbana_terminal::process::{CommandError, ExitStatus};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const LIMIT: Duration = Duration::from_secs(10);
-
 const RUNNING: &str = r#"{"status":{"running":true}}"#;
 
-const RECORDING: &str = r#"
-    start|restart|stop|delete) all="$*" && echo "${all%% --log-level*}" >>"$LIMA_HOME/calls" ;;
-    watch) ;;"#;
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Home {
     directory: TempDir,
@@ -51,9 +48,7 @@ impl Home {
     }
 
     fn file(&self, name: &str) -> PathBuf { self.directory.path().join("linux").join(name) }
-
     async fn plan(&self, template: &Template) -> Result<Change, LimaError> { Ok(self.lima.plan("linux", LIMIT, template).await?.change) }
-
     async fn instance(&self) -> Result<Instance, Box<dyn Error>> { Ok(self.lima.instance("linux", LIMIT).await?.ok_or("the instance is absent")?) }
 
     async fn apply_without_an_image(&self, template: &Template) -> Result<(), Box<dyn Error>> {
@@ -61,8 +56,6 @@ impl Home {
         assert_matches!(applied, Err(LimaError::Command(CommandError { diagnostic, .. })) if diagnostic.starts_with("failed to download `/absent.img`"), "no image to start from");
         Ok(())
     }
-
-    // --- [PROCESSES]
 
     async fn leave_processes(&self, agent: u32, machine: u32, event: &str) -> Result<UnixListener, Box<dyn Error>> {
         let Instance { driver, .. } = self.instance().await?;
@@ -74,14 +67,14 @@ impl Home {
 
     async fn run(&self, event: &str) -> Result<(), Box<dyn Error>> { self.leave_processes(process::id(), process::id(), event).await.map(serve) }
 
-    // --- [COMMANDS]
-
     fn answering(&self, commands: &str) -> Result<Lima, Box<dyn Error>> {
         let program = self.directory.path().join("limactl");
         replace(&program, Some(0o755), format!("#!/bin/sh\ncase \"$1\" in\n{commands}\n*) exec '{}' \"$@\" ;;\nesac\n", self.program.display()).as_bytes())?;
         Ok(Lima::new(&program)?.with_home(self.directory.path())?)
     }
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn without_an_image() -> Template {
     let images = ["aarch64", "x86_64"].map(|arch| json!({ "location": "/absent.img", "arch": arch }));
@@ -264,6 +257,9 @@ async fn an_instance_gets_the_commands_that_its_state_needs(
     #[case] status: Status,
     #[case] want: &[&str],
 ) -> Result<(), Box<dyn Error>> {
+    const RECORDING: &str = r#"
+    start|restart|stop|delete) all="$*" && echo "${all%% --log-level*}" >>"$LIMA_HOME/calls" ;;
+    watch) ;;"#;
     let home = Home::with_instance().await?;
     if let Some(event) = event {
         attend(home.leave_processes(process::id(), machine(), event).await?);

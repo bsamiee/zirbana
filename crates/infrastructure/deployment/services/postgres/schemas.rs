@@ -103,20 +103,17 @@ impl SchemaInput {
         }
     }
 
-    pub(in crate::services) const fn captured(&self) -> Option<&CapturedSchema> { if let Self::Captured(captured) = self { Some(captured) } else { None } }
-
-    pub(in crate::services) const fn returning(&self) -> Option<&String> { if let Self::Applied { needed, .. } = self { Some(needed) } else { None } }
-
-    pub(super) fn files(&self) -> Option<Vec<PathBuf>> { self.captured().map(|captured| captured.files.keys().cloned().collect()) }
-
-    pub(super) fn absent(&self) -> ResourceObservation { ResourceObservation { observed: self.files().map(|files| observed::Schema::First(files).into()), ..ObservedState::Absent.into() } }
-
     pub(crate) fn digest(&self) -> String {
         match self {
             Self::Captured(captured) => captured.declared().digest(),
             Self::Applied { digest, .. } => digest.clone(),
         }
     }
+
+    pub(in crate::services) const fn captured(&self) -> Option<&CapturedSchema> { if let Self::Captured(captured) = self { Some(captured) } else { None } }
+    pub(in crate::services) const fn returning(&self) -> Option<&String> { if let Self::Applied { needed, .. } = self { Some(needed) } else { None } }
+    pub(super) fn files(&self) -> Option<Vec<PathBuf>> { self.captured().map(|captured| captured.files.keys().cloned().collect()) }
+    pub(super) fn absent(&self) -> ResourceObservation { ResourceObservation { observed: self.files().map(|files| observed::Schema::First(files).into()), ..ObservedState::Absent.into() } }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -126,12 +123,6 @@ pub(crate) struct SchemaInputs {
 }
 
 impl SchemaInputs {
-    fn declarations<'placement, P: 'placement>(
-        instances: impl IntoIterator<Item = &'placement Instance<P>>,
-    ) -> impl Iterator<Item = (&'placement Instance<P>, &'placement Share, &'placement Structure)> {
-        instances.into_iter().flat_map(|instance| instance.shares.iter().filter_map(move |share| Some((instance, share, share.structure()?))))
-    }
-
     pub(crate) async fn capture<'held>(
         read: impl AsyncFn(&Path) -> Result<Arc<BTreeMap<PathBuf, Vec<u8>>>, PostgresError>,
         declared: impl IntoIterator<Item = DeclaredSchema<'held>>,
@@ -163,21 +154,16 @@ impl SchemaInputs {
         Self { databases: databases.collect(), unread: BTreeSet::new() }
     }
 
-    pub(crate) fn beside(self, other: Self) -> Self { Self { databases: self.databases.into_iter().chain(other.databases).collect(), unread: &self.unread | &other.unread } }
-
     pub(crate) fn is_unread(&self, owner: &Address) -> bool { self.unread.contains(owner) }
+    pub(crate) fn get(&self, owner: &Address) -> Option<&SchemaInput> { self.databases.get(owner) }
+    pub(crate) fn digests(&self) -> BTreeMap<Address, String> { self.databases.iter().map(|(owner, input)| (owner.clone(), input.digest())).collect() }
+
+    pub(crate) fn folders(&self) -> BTreeMap<PathBuf, Arc<BTreeMap<PathBuf, Vec<u8>>>> {
+        self.databases.values().filter_map(SchemaInput::captured).map(|captured| (captured.source.folder.to_path_buf(), Arc::clone(&captured.files))).collect()
+    }
 
     pub(crate) fn first<'share, P: 'share>(&self, instances: impl IntoIterator<Item = &'share Instance<P>>) -> impl Iterator<Item = (&'share Address, ResourceObservation)> {
         Self::declarations(instances).filter_map(move |(_, share, _)| Some((&share.owner, self.get(&share.owner)?.absent())))
-    }
-
-    pub(crate) fn review(&mut self, mut reviewed: impl FnMut(&Address) -> Result<Option<Review>, DeploymentError>) -> Result<(), DeploymentError> {
-        self.databases.iter_mut().try_for_each(|(owner, input)| {
-            if let SchemaInput::Captured(captured) = input {
-                captured.reviewed = reviewed(owner)?.map(Arc::new);
-            }
-            Ok(())
-        })
     }
 
     pub(crate) fn without_files(&self) -> Self {
@@ -188,13 +174,22 @@ impl SchemaInputs {
         Self { databases: databases.collect(), unread: self.unread.clone() }
     }
 
-    pub(crate) fn digests(&self) -> BTreeMap<Address, String> { self.databases.iter().map(|(owner, input)| (owner.clone(), input.digest())).collect() }
+    pub(crate) fn beside(self, other: Self) -> Self { Self { databases: self.databases.into_iter().chain(other.databases).collect(), unread: &self.unread | &other.unread } }
 
-    pub(crate) fn folders(&self) -> BTreeMap<PathBuf, Arc<BTreeMap<PathBuf, Vec<u8>>>> {
-        self.databases.values().filter_map(SchemaInput::captured).map(|captured| (captured.source.folder.to_path_buf(), Arc::clone(&captured.files))).collect()
+    pub(crate) fn review(&mut self, mut reviewed: impl FnMut(&Address) -> Result<Option<Review>, DeploymentError>) -> Result<(), DeploymentError> {
+        self.databases.iter_mut().try_for_each(|(owner, input)| {
+            if let SchemaInput::Captured(captured) = input {
+                captured.reviewed = reviewed(owner)?.map(Arc::new);
+            }
+            Ok(())
+        })
     }
 
-    pub(crate) fn get(&self, owner: &Address) -> Option<&SchemaInput> { self.databases.get(owner) }
+    fn declarations<'placement, P: 'placement>(
+        instances: impl IntoIterator<Item = &'placement Instance<P>>,
+    ) -> impl Iterator<Item = (&'placement Instance<P>, &'placement Share, &'placement Structure)> {
+        instances.into_iter().flat_map(|instance| instance.shares.iter().filter_map(move |share| Some((instance, share, share.structure()?))))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

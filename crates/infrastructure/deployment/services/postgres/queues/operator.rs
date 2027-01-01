@@ -1,5 +1,7 @@
+use core::fmt;
+use core::iter;
+use core::num::NonZero;
 use core::pin::pin;
-use core::{fmt, iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::{StreamExt, TryStreamExt, stream};
@@ -27,14 +29,6 @@ use crate::{DeploymentError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-pub enum Selection {
-    Receiver,
-    Sender,
-    Senders,
-    All,
-}
-
 // --- [REPORTS]
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -43,14 +37,6 @@ pub enum Selection {
 pub struct QueueReport<T> {
     pub address: Address,
     pub databases: Vec<DatabaseReport<T>>,
-}
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[schemars(rename = "DatabaseReport_of_{T}")]
-#[schemars(extend("x-result" = stringify!(DatabaseReport)))]
-pub struct DatabaseReport<T> {
-    pub database: Database,
-    pub result: T,
 }
 
 impl<T> QueueReport<T> {
@@ -69,6 +55,14 @@ impl<T: Serialize> fmt::Display for QueueReport<T> {
             writeln!(out, "{}", serde_json::to_string_pretty(result).map_err(|_| fmt::Error)?)
         })
     }
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "DatabaseReport_of_{T}")]
+#[schemars(extend("x-result" = stringify!(DatabaseReport)))]
+pub struct DatabaseReport<T> {
+    pub database: Database,
+    pub result: T,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -94,26 +88,15 @@ pub enum MoveStage {
     Copied,
 }
 
-// --- [MESSAGES]
-
-enum Publisher {
-    Any,
-    App(Option<Database>),
-}
-
-struct Message<'address> {
-    address: &'address Address,
-    logical: Address,
-    machine: Option<&'address Name>,
-    publisher: Publisher,
-    selection: Selection,
-}
-
-impl Message<'_> {
-    fn is_sent_from(&self, database: &Database) -> bool { if let Publisher::App(home) = &self.publisher { home.as_ref() == Some(database) } else { true } }
-}
-
 // --- [QUEUES]
+
+#[derive(Debug, Clone, Copy)]
+pub enum Selection {
+    Receiver,
+    Sender,
+    Senders,
+    All,
+}
 
 pub(crate) struct Queues<'state> {
     pub(crate) context: &'state Context<'state>,
@@ -121,6 +104,31 @@ pub(crate) struct Queues<'state> {
 }
 
 impl Queues<'_> {
+    pub(crate) async fn observe_dead(&self, limit: NonZero<u16>, observe: impl AsyncFn(&Database, &[DeadLetterEvent]) -> Result<BTreeSet<Uuid>, DeploymentError>) -> Result<(), DeploymentError> {
+        let (run, unlimited) = (self.context.run, self.context.run.unlimited());
+        let context = self.context.with_run(&unlimited);
+        let reading = stream::iter(self.databases()).map(async |database| {
+            let progress = Notify::new();
+            let mut scan = pin!(context.with_queues(self.state.into(), &database, async |connection, schema| {
+                let accept = async |events: &[DeadLetterEvent]| {
+                    progress.notify_one();
+                    observe(&database, events).await.inspect(|_| progress.notify_one())
+                };
+                schema.release_dead_letters(connection, limit, accept).await
+            }));
+            loop {
+                let current = run.renewed();
+                tokio::select! {
+                    result = &mut scan => break result?,
+                    () = progress.notified() => (),
+                    reason = current.interrupted() => break Err(current.ended(reason)),
+                }
+            }
+        });
+        let scanned = reading.buffer_unordered(run.parallel.get()).collect::<Vec<_>>().await;
+        DeploymentError::collected(scanned)
+    }
+
     fn databases(&self) -> impl Iterator<Item = Database> { messaging(&self.state.services) }
 
     fn home(&self, message: &Address) -> Option<Database> {
@@ -132,8 +140,6 @@ impl Queues<'_> {
         let context = self.context;
         if context.environment.is_local() { context.name() == machine } else { self.state.writes_on(&database.instance, Some(machine)) }
     }
-
-    // --- [SELECTION]
 
     fn message<'address>(&self, address: &'address Address, selection: Selection) -> Result<Message<'address>, DeploymentError> {
         let (machine, subject) = address.on_machine();
@@ -154,8 +160,6 @@ impl Queues<'_> {
         };
         Ok(Message { address, logical, machine, publisher, selection })
     }
-
-    // --- [REQUESTS]
 
     async fn operate<T>(&self, database: &Database, message: &Message<'_>, work: &impl AsyncFn(&mut PgConnection, &Schema, &str) -> Result<T, JobsError>) -> Result<Option<T>, DeploymentError> {
         self.context
@@ -231,33 +235,23 @@ impl Queues<'_> {
         let operated = self.operate(&database, message, work).await.map_err(during(format_args!("operate on {address} in {database}")))?;
         Ok((vec![(database, operated.ok_or_else(missing)?)], Vec::new()))
     }
+}
 
-    // --- [DEAD_LETTERS]
+enum Publisher {
+    Any,
+    App(Option<Database>),
+}
 
-    pub(crate) async fn observe_dead(&self, limit: NonZero<u16>, observe: impl AsyncFn(&Database, &[DeadLetterEvent]) -> Result<BTreeSet<Uuid>, DeploymentError>) -> Result<(), DeploymentError> {
-        let (run, unlimited) = (self.context.run, self.context.run.unlimited());
-        let context = self.context.with_run(&unlimited);
-        let reading = stream::iter(self.databases()).map(async |database| {
-            let progress = Notify::new();
-            let mut scan = pin!(context.with_queues(self.state.into(), &database, async |connection, schema| {
-                let accept = async |events: &[DeadLetterEvent]| {
-                    progress.notify_one();
-                    observe(&database, events).await.inspect(|_| progress.notify_one())
-                };
-                schema.release_dead_letters(connection, limit, accept).await
-            }));
-            loop {
-                let current = run.renewed();
-                tokio::select! {
-                    result = &mut scan => break result?,
-                    () = progress.notified() => (),
-                    reason = current.interrupted() => break Err(current.ended(reason)),
-                }
-            }
-        });
-        let scanned = reading.buffer_unordered(run.parallel.get()).collect::<Vec<_>>().await;
-        DeploymentError::collected(scanned)
-    }
+struct Message<'address> {
+    address: &'address Address,
+    logical: Address,
+    machine: Option<&'address Name>,
+    publisher: Publisher,
+    selection: Selection,
+}
+
+impl Message<'_> {
+    fn is_sent_from(&self, database: &Database) -> bool { if let Publisher::App(home) = &self.publisher { home.as_ref() == Some(database) } else { true } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

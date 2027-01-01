@@ -1,7 +1,3 @@
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod engines;
-
 use core::iter;
 use core::slice;
 use std::collections::BTreeSet;
@@ -24,6 +20,10 @@ use crate::dockerfile::{Files, identity};
 use crate::errors::BuildError;
 use crate::source::{Snapshot, SourceError};
 use crate::variables::{VariableName, arguments};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod engines;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -148,6 +148,11 @@ impl Capture {
         }
     }
 
+    pub async fn files(&self, platform: &Platform, files: Files<'_>, build: &Build<'_>, archive: impl AsyncWrite + Send + Unpin + 'static) -> Result<(), BuildError> {
+        let request = self.request(build).await?;
+        self.builder(platform, build)?.build(&request, platform, Output::Files(files, Box::new(archive))).await.map(drop)
+    }
+
     async fn build_for_registry(&self, repository: &Reference, platforms: &[Platform], build: &Build<'_>) -> Result<PinnedImage, BuildError> {
         let (registry, published, request) = (build.registry, OnceCell::new(), OnceCell::new());
         if let Some(image) = registry.find(&reference(&self.digest(), repository, platforms, build.sources)).await? {
@@ -198,11 +203,6 @@ impl Capture {
         registry.claim(&name, make).await
     }
 
-    pub async fn files(&self, platform: &Platform, files: Files<'_>, build: &Build<'_>, archive: impl AsyncWrite + Send + Unpin + 'static) -> Result<(), BuildError> {
-        let request = self.request(build).await?;
-        self.builder(platform, build)?.build(&request, platform, Output::Files(files, Box::new(archive))).await.map(drop)
-    }
-
     fn builder<'build>(&self, platform: &Platform, build: &Build<'build>) -> Result<&'build Builder, BuildError> {
         let selected = self.select(platform, build.builders.iter().map(|builder| (builder, builder.offers())));
         selected.ok_or_else(|| BuildError::Unoffered { platform: Box::new(platform.clone()) })
@@ -210,8 +210,6 @@ impl Capture {
 
     async fn request<'build>(&'build self, build: &'build Build<'build>) -> Result<Request<'build>, BuildError> { Request::new(self, build, build.select_secrets(&self.definition)?).await }
 }
-
-// --- [PLATFORMS]
 
 async fn parts(registry: &Client, ResolvedImage { image, variants, .. }: &ResolvedImage, digest: &Digest, sources: &Sources) -> Result<Vec<(PinnedImage, Vec<Platform>)>, RegistryError> {
     let looking = variants.iter().map(async |variant| {
@@ -223,8 +221,6 @@ async fn parts(registry: &Client, ResolvedImage { image, variants, .. }: &Resolv
     future::join_all(looking).await.into_iter().filter_map(Result::transpose).collect()
 }
 
-// --- [REFERENCES]
-
 fn reference(digest: &Digest, repository: &Reference, platforms: &[Platform], sources: Option<&Sources>) -> Reference {
     let inputs = sources.filter(|sources| !sources.is_empty()).map_or_else(|| digest.clone(), |sources| identity(&(digest, sources)));
     match distinct(platforms).as_slice() {
@@ -234,8 +230,6 @@ fn reference(digest: &Digest, repository: &Reference, platforms: &[Platform], so
 }
 
 fn storage(digest: &Digest, repository: &Reference) -> Reference { tagged(repository, &format!("{}-capture", digest.digest())) }
-
-// --- [OUTCOMES]
 
 async fn all<T, E: Into<BuildError>>(work: impl IntoIterator<Item: Future<Output = Result<T, E>>>) -> Result<Vec<T>, BuildError> { collected(future::join_all(work).await) }
 

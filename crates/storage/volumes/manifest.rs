@@ -91,8 +91,6 @@ impl Manifest {
         Summary { id: VersionId(Sha256::digest(self.encode()).0), files: sizes.clone().count(), bytes: sizes.sum(), uncovered }
     }
 
-    // --- [ARCHIVES]
-
     fn cover(mut self, mut entry: Entry<impl Read>) -> io::Result<Self> {
         let (path, mode) = (relative(entry.metadata().path_bytes()), entry.header().mode() & PERMISSIONS);
         let target = entry.header().link_name().unwrap_or_default().into_owned().into_os_string();

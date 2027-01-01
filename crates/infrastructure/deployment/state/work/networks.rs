@@ -26,7 +26,6 @@ impl NetworkPart {
     }
 
     pub(crate) const fn has_object(&self) -> bool { matches!(self.spec, PartSpec::Network { .. } | PartSpec::Subnet { .. } | PartSpec::NatGateway { .. }) }
-
     pub(crate) const fn is_empty_table(&self) -> bool { matches!(&self.spec, PartSpec::RouteTable { routes } if routes.is_empty()) }
 }
 

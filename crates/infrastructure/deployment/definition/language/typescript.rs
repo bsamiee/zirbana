@@ -42,5 +42,4 @@ fn installer(project: &Path) -> Result<Option<Installer>, DeploymentError> {
 }
 
 fn install_state(host: &Host) -> Vec<PathBuf> { PackageManager::install_state(&repository_folders(&host.root)) }
-
 fn install_locks(host: &Host) -> Vec<PathBuf> { PackageManager::install_locks(&repository_folders(&host.root)) }

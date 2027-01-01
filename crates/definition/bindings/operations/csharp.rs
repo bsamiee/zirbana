@@ -3,14 +3,10 @@ use genco::quote;
 use heck::ToUpperCamelCase;
 use itertools::Itertools;
 
-use crate::csharp::{JSON, Spelling, UNIONS, block, literal};
+use crate::csharp::{Dialect, JSON, Spelling, block, literal};
 use crate::operations::Module;
 use crate::source::format_source;
 use crate::types::{Shape, Types};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const FORMATS: &[(&str, &str)] = &[("microseconds", "TimeSpan"), ("uuid", "Guid")];
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -37,7 +33,10 @@ pub(super) fn protocol(Module { header, constant: [_, identity], types, .. }: &M
     file(header, "Zirbana", spelling, declarations)
 }
 
-const fn spelling<'types>(types: &'types Types, context: &'types str) -> Spelling<'types> { Spelling { formats: FORMATS, dialect: UNIONS, ..Spelling::new(types, context) } }
+const fn spelling<'types>(types: &'types Types, context: &'types str) -> Spelling<'types> {
+    const FORMATS: &[(&str, &str)] = &[("microseconds", "TimeSpan"), ("uuid", "Guid")];
+    Spelling { formats: FORMATS, dialect: Dialect::UNIONS, ..Spelling::new(types, context) }
+}
 
 fn context(spelling: Spelling<'_>, name: &str, roots: impl IntoIterator<Item = String>) -> csharp::Tokens {
     let has_durations = spelling.types.annotations().any(|annotation| matches!(&annotation.0, Shape::Formatted(format) if format == "microseconds"));

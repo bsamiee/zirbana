@@ -19,8 +19,6 @@ const ROOT: Part = Part::Partition("");
 const MEANWHILE: &[(Part, Option<u8>)] =
     &[(ROOT, Some(2)), (Part::Partition("runs/1"), None), (Part::Document("views/theme"), Some(2)), (Part::Document("runs/notice"), None), (Part::Document("first"), Some(2))];
 
-const LATER: &[(Part, Option<u8>)] = &[(Part::Partition("runs"), Some(3)), (Part::Document("views/size"), Some(3)), (Part::Document("runs/notice"), None), (Part::Document("first"), None)];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Place {
@@ -29,7 +27,7 @@ struct Place {
     value: Option<u8>,
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn value(place: &Partition) -> Result<Option<String>, StateFailure> {
     match ROOT.read(place).await {
@@ -49,6 +47,7 @@ async fn a_tree_is_served_whole_at_one_place_and_arrives_when_a_move_that_met_a_
     #[values(&[], MEANWHILE)] meanwhile: &[(Part, Option<u8>)],
     #[values(0, 1, 2)] moves: usize,
 ) -> Result<(), Box<dyn Error>> {
+    const LATER: &[(Part, Option<u8>)] = &[(Part::Partition("runs"), Some(3)), (Part::Document("views/size"), Some(3)), (Part::Document("runs/notice"), None), (Part::Document("first"), None)];
     let (ann, bob) = (key()?, key()?);
     let sweeping = sweep(fault, 1, async |point| {
         let [laptop, bucket] = [Memory::default(), Memory::default()];

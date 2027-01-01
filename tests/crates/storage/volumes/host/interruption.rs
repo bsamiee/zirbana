@@ -11,11 +11,13 @@ use zirbana_volumes::{Data, Dataset, VolumeError, Writers};
 
 use super::machines::{Site, WITHIN, is_in_use, losing_power};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const NEXT: Uuid = Uuid::from_u128(3);
 
-const OTHER: Uuid = Uuid::from_u128(4);
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+// --- [SETUP]
 
 async fn stoppable() -> Result<(Container, Site), Box<dyn Error>> {
     let (container, disk) = Site::on_disk("debian", Format::Ext4).await?;
@@ -116,6 +118,7 @@ async fn a_change_that_stopped_anywhere_is_finished_by_the_same_calls(
 #[case::is_followed_by_another_one(true)]
 #[tokio::test]
 async fn no_files_are_lost_or_move_under_a_program_when_an_exchange_stopped_anywhere_and(#[case] is_followed: bool) -> Result<(), Box<dyn Error>> {
+    const OTHER: Uuid = Uuid::from_u128(4);
     let (_container, disk) = stoppable().await?;
     for programs in 0.. {
         let id = Uuid::new_v4();

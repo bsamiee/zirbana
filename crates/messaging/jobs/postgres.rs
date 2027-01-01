@@ -44,21 +44,6 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone)]
 pub struct Postgres(Arc<Database>);
 
-#[derive(Debug)]
-struct Database {
-    pool: PgPool,
-    leases: PgPool,
-    schema: Schema,
-    subscriptions: Arc<Subscriptions>,
-    upkeep: OnceLock<AbortOnDropHandle<()>>,
-}
-
-#[derive(Debug, Default)]
-struct Subscriptions {
-    direct: SetOnce<PgConnectOptions>,
-    queues: watch::Sender<BTreeMap<String, watch::Sender<bool>>>,
-}
-
 impl Postgres {
     pub const CONNECTIONS: u32 = 8;
 
@@ -78,18 +63,21 @@ impl Postgres {
         Self(Arc::new(Database { pool, leases, schema, subscriptions: Arc::default(), upkeep: OnceLock::new() }))
     }
 
-    pub fn pool(&self) -> &PgPool { &self.0.pool }
-
-    pub fn schema(&self) -> &Schema { &self.0.schema }
-
     pub fn with_notifications(self, direct: PgConnectOptions) -> Self {
         drop(self.0.subscriptions.direct.set(direct));
         self
     }
 
-    pub fn queue(&self, name: String, config: WorkerConfig) -> Worker { self.worker(name, None, config) }
+    pub fn pool(&self) -> &PgPool { &self.0.pool }
+    pub fn schema(&self) -> &Schema { &self.0.schema }
 
+    pub fn queue(&self, name: String, config: WorkerConfig) -> Worker { self.worker(name, None, config) }
     pub fn stream(&self, name: String, group: String, from: InitialPosition, config: WorkerConfig) -> Worker { self.worker(name, Some((group, from)), config) }
+
+    fn leases(&self) -> &PgPool {
+        self.0.leases.set_connect_options(with_application_name(&self.0.pool.connect_options()));
+        &self.0.leases
+    }
 
     fn worker(&self, name: String, group: Option<(String, InitialPosition)>, config: WorkerConfig) -> Worker {
         let heard = self.subscribe(&name);
@@ -108,11 +96,21 @@ impl Postgres {
         });
         self.0.subscriptions.subscribe(queue)
     }
+}
 
-    fn leases(&self) -> &PgPool {
-        self.0.leases.set_connect_options(with_application_name(&self.0.pool.connect_options()));
-        &self.0.leases
-    }
+#[derive(Debug)]
+struct Database {
+    pool: PgPool,
+    leases: PgPool,
+    schema: Schema,
+    subscriptions: Arc<Subscriptions>,
+    upkeep: OnceLock<AbortOnDropHandle<()>>,
+}
+
+#[derive(Debug, Default)]
+struct Subscriptions {
+    direct: SetOnce<PgConnectOptions>,
+    queues: watch::Sender<BTreeMap<String, watch::Sender<bool>>>,
 }
 
 impl Subscriptions {
@@ -153,8 +151,6 @@ impl Subscriptions {
         }
     }
 }
-
-// --- [RECONNECTION]
 
 #[derive(Debug, Clone, Copy)]
 pub struct Reconnection {
@@ -199,6 +195,8 @@ macro_rules! ask {
         answer
     }};
 }
+
+use ask;
 
 fn with_application_name(options: &PgConnectOptions) -> PgConnectOptions { options.clone().application_name(options.get_application_name().unwrap_or(env!("CARGO_PKG_NAME"))) }
 
@@ -255,8 +253,6 @@ async fn receive_notification(listener: &mut PgListener) -> Result<PgNotificatio
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
-
-use ask;
 
 pub use self::queue::{ConflictResolution, ConflictingMessage, DeadLetterEvent, Queue, Stream};
 pub use self::relay::{Login, OutboxRelay};

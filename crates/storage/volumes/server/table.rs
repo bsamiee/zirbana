@@ -12,33 +12,6 @@ use crate::errors::ServerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-struct Entry {
-    directory: PathBuf,
-    client: Result<IpAddr, String>,
-    rights: BTreeSet<String>,
-    crosses_mounts: bool,
-}
-
-impl Entry {
-    fn parse(line: &[u8]) -> Option<Self> {
-        let (path, client) = line.split_at(line.iter().position(|byte| *byte == b'\t')?);
-        let (client, options) = str::from_utf8(client).ok()?.trim_ascii().strip_suffix(')')?.split_once('(')?;
-        let is_right = |option: &&str| matches!(*option, "rw" | "ro" | "root_squash" | "no_root_squash") || option.starts_with("fsid=") || option.starts_with("xprtsec=");
-        Some(Self {
-            directory: unescaped(path),
-            client: client.parse().map_err(|_| client.to_owned()),
-            rights: options.split(',').filter(is_right).map(str::to_owned).collect(),
-            crosses_mounts: options.split(',').any(|option| option == "crossmnt"),
-        })
-    }
-
-    fn is_for(&self, row: &Row<'_>) -> bool { self.directory == row.path && self.client.as_ref() == Ok(&row.client) }
-
-    fn is(&self, row: &Row<'_>) -> bool { self.is_for(row) && self.rights == row.rights() }
-
-    fn reaches(&self, path: &Path, Directory { disk, .. }: &Directory) -> bool { overlap(&self.directory, path) && (self.crosses_mounts || self.directory.starts_with(&disk.mount)) }
-}
-
 pub(crate) struct Table {
     entries: Vec<Entry>,
     messages: String,
@@ -78,6 +51,31 @@ impl Table {
             Some(ServerError::Open { directory, export: entry.directory.clone(), client, messages: self.messages.clone() })
         })
     }
+}
+
+struct Entry {
+    directory: PathBuf,
+    client: Result<IpAddr, String>,
+    rights: BTreeSet<String>,
+    crosses_mounts: bool,
+}
+
+impl Entry {
+    fn parse(line: &[u8]) -> Option<Self> {
+        let (path, client) = line.split_at(line.iter().position(|byte| *byte == b'\t')?);
+        let (client, options) = str::from_utf8(client).ok()?.trim_ascii().strip_suffix(')')?.split_once('(')?;
+        let is_right = |option: &&str| matches!(*option, "rw" | "ro" | "root_squash" | "no_root_squash") || option.starts_with("fsid=") || option.starts_with("xprtsec=");
+        Some(Self {
+            directory: unescaped(path),
+            client: client.parse().map_err(|_| client.to_owned()),
+            rights: options.split(',').filter(is_right).map(str::to_owned).collect(),
+            crosses_mounts: options.split(',').any(|option| option == "crossmnt"),
+        })
+    }
+
+    fn is_for(&self, row: &Row<'_>) -> bool { self.directory == row.path && self.client.as_ref() == Ok(&row.client) }
+    fn is(&self, row: &Row<'_>) -> bool { self.is_for(row) && self.rights == row.rights() }
+    fn reaches(&self, path: &Path, Directory { disk, .. }: &Directory) -> bool { overlap(&self.directory, path) && (self.crosses_mounts || self.directory.starts_with(&disk.mount)) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

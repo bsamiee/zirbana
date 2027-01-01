@@ -37,16 +37,12 @@ use crate::support::{BUSYBOX, Invocation, succeeded};
 
 const MOVING: Duration = Duration::from_mins(6);
 
-const PATIENCE: Duration = Duration::from_secs(15);
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn converge<const MACHINES: usize>(shop: &Deployment<MACHINES>, backend: &Backend) -> Outcome {
     shop.declare(backend)?;
     shop.applied(&mut shop.engine(APPLY), MOVING).await?.whole()
 }
-
-// --- [KUBERNETES]
 
 fn kubectl(server: &SystemContainer, command: &str) -> io::Result<String> { server.exec(&["sh", "-ec", &format!("k3s kubectl {command}")], "") }
 
@@ -229,6 +225,7 @@ async fn an_app_moves_into_the_cluster_of_its_team_and_back_while_it_serves_and_
 
 #[tokio::test]
 async fn the_engine_installs_a_cluster_upgrades_it_takes_two_members_back_at_once_and_replaces_one_while_its_app_serves() -> Outcome {
+    const PATIENCE: Duration = Duration::from_secs(15);
     const SERVERS: [&str; 3] = ["other", "third", "web"];
     const FOUNDED: &str = "sha256sum </var/lib/rancher/k3s/server/token && k3s kubectl get node web --output=jsonpath='{.metadata.uid}'";
     let shop = Deployment::on("k3s", ["web", "other"]).await?;

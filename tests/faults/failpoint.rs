@@ -43,29 +43,37 @@ pub struct Failpoint {
 }
 
 impl Failpoint {
-    fn new(fault: Option<(Fault, usize)>) -> Arc<Self> {
-        Arc::new(Self { fault, calls: AtomicUsize::new(0), under_way: RwLock::new(()), reached: CancellationToken::new(), released: CancellationToken::new(), silenced: Notify::new() })
-    }
-
     pub fn off() -> Arc<Self> { Self::new(None) }
 
-    // --- [OBSERVATIONS]
-
     pub fn calls(&self) -> usize { self.calls.load(Ordering::Relaxed) }
-
     pub fn is_reached(&self) -> bool { self.reached.is_cancelled() }
-
     pub async fn reached(&self) { self.reached.cancelled().await }
-
     pub const fn is_crash(&self) -> bool { matches!(self.fault, Some((fault, _)) if fault.is_crash()) }
 
-    const fn is_cancellation(&self) -> bool { matches!(self.fault, Some((Fault::Cancellation, _))) }
-
-    fn ends_program(&self) -> bool { self.is_crash() || self.is_cancellation() && !self.is_reached() }
-
-    // --- [CALLS]
-
     pub async fn call<T, E>(&self, effect: impl Future<Output = Result<T, E>>, lost: impl FnOnce() -> E) -> Result<T, E> { self.request(async { Ok(effect.await) }, lost).await? }
+
+    pub fn silence(&self) { self.silenced.notify_waiters(); }
+
+    pub async fn run<T>(&self, program: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.reached(), if self.ends_program() => None,
+            output = program => Some(output),
+        }
+    }
+
+    pub fn preempt<T, R>(&self, program: impl Future<Output = T>, rival: impl Future<Output = R>) -> impl Future<Output = (Option<T>, R)> {
+        let (program, rival) = (Box::pin(program), Box::pin(rival));
+        async move { self.around(self.run(program), rival).await }
+    }
+
+    pub async fn interrupt<T, E>(&self, program: impl Future<Output = T>, stop: impl FnOnce() -> Result<(), E>) -> Result<Option<T>, E> {
+        let _undelivered = OptionFuture::from(self.is_cancellation().then(|| self.under_way.read())).await;
+        match self.run(program).await {
+            Some(output) => Ok(Some(output)),
+            None => stop().map(|()| None),
+        }
+    }
 
     pub(super) async fn request<T, E>(&self, effect: impl Future<Output = Result<T, E>>, lost: impl FnOnce() -> E) -> Result<T, E> {
         yield_now().await;
@@ -111,6 +119,13 @@ impl Failpoint {
         answer
     }
 
+    fn new(fault: Option<(Fault, usize)>) -> Arc<Self> {
+        Arc::new(Self { fault, calls: AtomicUsize::new(0), under_way: RwLock::new(()), reached: CancellationToken::new(), released: CancellationToken::new(), silenced: Notify::new() })
+    }
+
+    const fn is_cancellation(&self) -> bool { matches!(self.fault, Some((Fault::Cancellation, _))) }
+    fn ends_program(&self) -> bool { self.is_crash() || self.is_cancellation() && !self.is_reached() }
+
     async fn crash<T, E>(&self, effect: impl Future<Output = ()>, under_way: Option<RwLockReadGuard<'_, ()>>) -> Result<T, E> {
         let stranded = self.released.drop_guard_ref();
         effect.await;
@@ -126,25 +141,6 @@ impl Failpoint {
         self.released.cancelled().await;
     }
 
-    // --- [CONNECTIONS]
-
-    pub fn silence(&self) { self.silenced.notify_waiters(); }
-
-    // --- [PROGRAMS]
-
-    pub async fn run<T>(&self, program: impl Future<Output = T>) -> Option<T> {
-        tokio::select! {
-            biased;
-            () = self.reached(), if self.ends_program() => None,
-            output = program => Some(output),
-        }
-    }
-
-    pub fn preempt<T, R>(&self, program: impl Future<Output = T>, rival: impl Future<Output = R>) -> impl Future<Output = (Option<T>, R)> {
-        let (program, rival) = (Box::pin(program), Box::pin(rival));
-        async move { self.around(self.run(program), rival).await }
-    }
-
     async fn around<T, R>(&self, program: impl Future<Output = T>, rival: impl Future<Output = R>) -> (T, R) {
         let mut program = pin!(program);
         let early = tokio::select! {
@@ -156,14 +152,6 @@ impl Failpoint {
         self.released.cancel();
         let output = if let Some(output) = early { output } else { program.await };
         (output, answer)
-    }
-
-    pub async fn interrupt<T, E>(&self, program: impl Future<Output = T>, stop: impl FnOnce() -> Result<(), E>) -> Result<Option<T>, E> {
-        let _undelivered = OptionFuture::from(self.is_cancellation().then(|| self.under_way.read())).await;
-        match self.run(program).await {
-            Some(output) => Ok(Some(output)),
-            None => stop().map(|()| None),
-        }
     }
 }
 
@@ -178,7 +166,6 @@ pub struct Pause {
 
 impl Pause {
     pub fn before(call: usize) -> Self { Self { point: Fault::DelayedRequest.at(call) } }
-
     pub fn after(call: usize) -> Self { Self { point: Fault::DelayedReply.at(call) } }
 
     pub async fn during<T>(self, program: impl Future<Output = T>) -> Result<Paused, Unreached<T>> {
@@ -205,7 +192,7 @@ pub struct Unreached<T> {
     pub output: T,
 }
 
-// --- [INTERLEAVINGS]
+// --- [SWEEPS]
 
 #[derive(Debug, derive_more::Display)]
 #[display("{first} of the first program and {second} of the second")]
@@ -236,8 +223,6 @@ impl Interleaving {
         }
     }
 }
-
-// --- [SWEEPS]
 
 #[derive(Debug, derive_more::Display, derive_more::Error)]
 #[display("{point}: {source}")]

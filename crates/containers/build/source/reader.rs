@@ -39,7 +39,6 @@ impl Content {
     }
 
     pub(super) const fn reading(self) -> Option<(Stat, ObjectId)> { if let Self::File { file, stat } = self { Some((stat, file.id)) } else { None } }
-
     pub(super) const fn refusal(self) -> Option<Refusal> { if let Self::Refused(refusal) = self { Some(refusal) } else { None } }
 }
 
@@ -73,15 +72,6 @@ impl<'worktree> Reader<'worktree> {
         })
     }
 
-    fn new(repository: &'worktree Repository, worktree: &'worktree Worktree) -> Result<Self, SourceError> {
-        let attributes = || repository.attributes_only(&worktree.index, Source::WorktreeThenIdMapping);
-        let pipeline = Pipeline::new(repository, attributes()?.detach())?;
-        let attributes = attributes()?;
-        let filter = attributes.selected_attribute_matches(["filter"]);
-        let supported = repository.filesystem_options()?;
-        Ok(Self { repository, worktree, has_symlinks: supported.symlink, has_executable_bit: supported.executable_bit, pipeline, attributes, filter })
-    }
-
     pub(super) fn read(&mut self, WorktreeFile { path, tracked }: &WorktreeFile, unchanged: impl FnOnce(&Stat) -> Option<ObjectId>) -> Result<Content, SourceError> {
         let (place, name) = (self.worktree.folder.join(path), self.worktree.prefix.join(path));
         let Some(metadata) = existing(Metadata::from_path_no_follow(&place))? else { return Ok(Content::Absent) };
@@ -113,6 +103,15 @@ impl<'worktree> Reader<'worktree> {
         };
         let is_fetched = self.repository.objects.exists_without_refresh(&id);
         Ok(is_pointer.then_some(Refusal::LfsPointer).or_else(|| (!is_fetched).then_some(Refusal::Unfetched)))
+    }
+
+    fn new(repository: &'worktree Repository, worktree: &'worktree Worktree) -> Result<Self, SourceError> {
+        let attributes = || repository.attributes_only(&worktree.index, Source::WorktreeThenIdMapping);
+        let pipeline = Pipeline::new(repository, attributes()?.detach())?;
+        let attributes = attributes()?;
+        let filter = attributes.selected_attribute_matches(["filter"]);
+        let supported = repository.filesystem_options()?;
+        Ok(Self { repository, worktree, has_symlinks: supported.symlink, has_executable_bit: supported.executable_bit, pipeline, attributes, filter })
     }
 
     fn kind(&self, tracked: Option<File>, metadata: &Metadata) -> Option<EntryKind> {

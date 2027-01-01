@@ -19,10 +19,6 @@ use crate::locks::{Access, Lock, LockFile};
 use crate::replacement::{Occupied, clear, commit, move_synced, parent, prepare_parent, sync, sync_folder};
 use crate::{blocking, digest, existing, replace};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const RECEIPT: &str = ".sha256";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,8 +70,6 @@ pub struct Download<'url> {
 }
 
 impl Download<'_> {
-    pub async fn read(&self) -> Result<Vec<u8>, DownloadError> { self.write(|| Ok(Vec::new())).await }
-
     pub async fn is_installed(&self, artifact: Artifact) -> Result<bool, DownloadError> {
         let sha256 = self.sha256;
         let is_current = move || match &artifact {
@@ -84,6 +78,8 @@ impl Download<'_> {
         };
         Ok(blocking(is_current).await?)
     }
+
+    pub async fn read(&self) -> Result<Vec<u8>, DownloadError> { self.write(|| Ok(Vec::new())).await }
 
     pub async fn install(&self, artifact: Artifact) -> Result<(), DownloadError> {
         let sha256 = self.sha256;
@@ -135,6 +131,8 @@ struct Release {
 }
 
 impl Release {
+    const RECEIPT: &str = ".sha256";
+
     async fn open(root: &Path, executable: PathBuf, sha256: [u8; 32]) -> io::Result<Self> {
         let root = path::absolute(root)?;
         root.file_name().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "the archive needs its own directory"))?;
@@ -143,7 +141,7 @@ impl Release {
     }
 
     fn is_complete(folder: &Path, executable: &Path, sha256: [u8; 32]) -> io::Result<bool> {
-        let receipt = folder.join(RECEIPT);
+        let receipt = folder.join(Self::RECEIPT);
         Ok(existing(fs_err::symlink_metadata(folder))?.is_some_and(|metadata| metadata.is_dir())
             && existing(fs_err::symlink_metadata(&receipt))?.is_some_and(|metadata| metadata.is_file() && metadata.len() == sha256.len() as u64)
             && existing(fs_err::read(receipt))?.as_deref() == Some(sha256.as_slice())
@@ -171,7 +169,7 @@ impl Release {
         Archive::new(MultiGzDecoder::new(BufReader::new(archive))).unpack(&self.staged)?;
         contains_executable(&self.staged, &self.executable)?.ok_or_else(|| DownloadError::MissingExecutable { url, executable: self.executable.clone() })?;
         sync_folder(&self.staged)?;
-        replace(&self.staged.join(RECEIPT), Some(0o644), self.sha256.as_slice())?;
+        replace(&self.staged.join(Self::RECEIPT), Some(0o644), self.sha256.as_slice())?;
         DropGuard::dismiss(unfinished);
         Ok(self.publish()?)
     }
@@ -179,25 +177,13 @@ impl Release {
     fn publish(&self) -> io::Result<()> { move_synced(&self.staged, &self.root, Occupied::Exchange).inspect(|()| drop(self.discard())) }
 
     fn discard(&self) -> io::Result<()> {
-        clear(&self.staged.join(RECEIPT))?;
+        clear(&self.staged.join(Self::RECEIPT))?;
         existing(sync(&self.staged))?;
         clear(&self.staged)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn is_executable(file: &Path, sha256: [u8; 32]) -> io::Result<bool> {
-    let is_program = existing(fs_err::symlink_metadata(file))?.is_some_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o7777 == 0o755);
-    Ok(is_program && digest(fs_err::File::open(file)?)? == sha256)
-}
-
-fn contains_executable(root: &Path, executable: &Path) -> io::Result<bool> {
-    existing(fs_err::canonicalize(root.join(executable)))?.map_or(Ok(false), |path| {
-        let metadata = fs_err::metadata(&path)?;
-        Ok(path.starts_with(fs_err::canonicalize(root)?) && metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-    })
-}
 
 // --- [REQUESTS]
 
@@ -231,4 +217,18 @@ async fn attempt<W: AsyncWrite + Unpin>(client: &Client, url: &str, target: &imp
     copied.map_err(|failure| failure.downcast().map_or_else(DownloadError::Io, request_error))?;
     target.flush().await?;
     Ok((target, hash.finalize().into()))
+}
+
+// --- [EXECUTABLES]
+
+fn is_executable(file: &Path, sha256: [u8; 32]) -> io::Result<bool> {
+    let is_program = existing(fs_err::symlink_metadata(file))?.is_some_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o7777 == 0o755);
+    Ok(is_program && digest(fs_err::File::open(file)?)? == sha256)
+}
+
+fn contains_executable(root: &Path, executable: &Path) -> io::Result<bool> {
+    existing(fs_err::canonicalize(root.join(executable)))?.map_or(Ok(false), |path| {
+        let metadata = fs_err::metadata(&path)?;
+        Ok(path.starts_with(fs_err::canonicalize(root)?) && metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    })
 }

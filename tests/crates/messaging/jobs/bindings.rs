@@ -17,9 +17,11 @@ use zirbana_jobs::{DeadLetterCause, JobStatus, JobsError, MemoryQueue, MessageSc
 
 use crate::{decode, seconds};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [MESSAGES]
 
@@ -79,18 +81,6 @@ impl Client {
         }
     }
 
-    async fn send(&mut self, request: &Value) -> io::Result<()> { self.requests.write_all(format!("{request}\n").as_bytes()).await }
-
-    async fn open(&mut self, work: &Work, operation: &Value) -> Result<Result<Answer, Line>, Box<dyn Error>> { self.call(work, 1, &json!({ "open": { "operation": operation } })).await }
-
-    async fn call(&mut self, work: &Work, request: u32, action: &Value) -> Result<Result<Answer, Line>, Box<dyn Error>> {
-        self.send(&json!({ "call": { "delivery": work.delivery, "request": request, "action": action } })).await?;
-        Ok(match self.read().await? {
-            Line::Answer { delivery, request: answered, value } if (delivery, answered) == (work.delivery, request) => Ok(value),
-            other => Err(other),
-        })
-    }
-
     pub(crate) async fn complete(&mut self, work: &Work) -> io::Result<()> { self.send(&json!({ "complete": { "delivery": work.delivery, "outcome": "completed" } })).await }
 
     pub(crate) async fn end(&mut self, ending: Ending) -> io::Result<()> {
@@ -101,13 +91,6 @@ impl Client {
                 self.stop.cancel();
                 Ok(())
             }
-        }
-    }
-
-    async fn read(&mut self) -> Result<Line, Box<dyn Error>> {
-        match timeout(PATIENCE, self.responses.next_line()).await?? {
-            Some(line) => Ok(decode(&line)?),
-            None => Err(format!("the worker ended with {:?}", (&mut self.serving).await).into()),
         }
     }
 
@@ -123,6 +106,24 @@ impl Client {
         let lines = self.remaining().await?;
         self.serving.await??;
         Ok(lines)
+    }
+
+    async fn send(&mut self, request: &Value) -> io::Result<()> { self.requests.write_all(format!("{request}\n").as_bytes()).await }
+    async fn open(&mut self, work: &Work, operation: &Value) -> Result<Result<Answer, Line>, Box<dyn Error>> { self.call(work, 1, &json!({ "open": { "operation": operation } })).await }
+
+    async fn call(&mut self, work: &Work, request: u32, action: &Value) -> Result<Result<Answer, Line>, Box<dyn Error>> {
+        self.send(&json!({ "call": { "delivery": work.delivery, "request": request, "action": action } })).await?;
+        Ok(match self.read().await? {
+            Line::Answer { delivery, request: answered, value } if (delivery, answered) == (work.delivery, request) => Ok(value),
+            other => Err(other),
+        })
+    }
+
+    async fn read(&mut self) -> Result<Line, Box<dyn Error>> {
+        match timeout(PATIENCE, self.responses.next_line()).await?? {
+            Some(line) => Ok(decode(&line)?),
+            None => Err(format!("the worker ended with {:?}", (&mut self.serving).await).into()),
+        }
     }
 }
 

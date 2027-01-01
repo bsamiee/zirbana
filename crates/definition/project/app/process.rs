@@ -27,10 +27,6 @@ use crate::schedule::Schedule;
 use crate::schema::{Annotation, record};
 use crate::values::ProgramEnvironment;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(super) static IMPLIED: LazyLock<(Name, Process)> = LazyLock::new(|| (literal!(Name, "web"), Process::default()));
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [PROCESSES]
@@ -98,9 +94,7 @@ pub enum Trigger {
 
 impl Trigger {
     pub const fn is_task(&self) -> bool { !matches!(self, Self::Continuous) }
-
     pub const fn is_preparation(&self) -> bool { matches!(self, Self::Release | Self::Seed(_)) }
-
     pub const fn is_deferred(&self) -> bool { matches!(self, Self::Schedule(_) | Self::Manual) }
 }
 
@@ -123,7 +117,6 @@ pub struct Lifecycle {
 
 impl Lifecycle {
     pub fn drains_within(&self) -> Duration { self.drain.unwrap_or(self.stop.within) }
-
     pub fn starts_within(&self) -> Duration { self.ready.as_ref().map_or(Ready::within(), |ready| ready.times.within) }
 }
 
@@ -143,28 +136,6 @@ pub struct Probed<Times> {
     pub probe: Probe,
     #[serde(flatten)]
     pub times: Times,
-}
-
-#[record(Copy, Default)]
-#[schemars(description = "The workload is ready once the probe answers.")]
-pub struct Ready {
-    #[schemars(description = "Time to become ready after a start. Defaults to `1m`.")]
-    pub within: Duration = Ready::within(),
-}
-
-impl Ready {
-    pub const fn within() -> Duration { Duration::from_secs(const { NonZero::new(60).unwrap() }) }
-}
-
-#[record(Copy, Default)]
-#[schemars(description = "The workload is restarted once the probe has failed this many times in a row.")]
-pub struct Live {
-    #[schemars(description = "Time between two probes. Defaults to `10s`.")]
-    pub every: Duration = Duration::from_secs(const { NonZero::new(10).unwrap() }),
-    #[schemars(description = "Time one probe has to pass. Defaults to `2s`.")]
-    pub within: Duration = Duration::from_secs(const { NonZero::new(2).unwrap() }),
-    #[schemars(description = "Failures in a row before the restart. Defaults to 3.")]
-    pub failures: NonZero<u32> = const { NonZero::new(3).unwrap() },
 }
 
 impl<Times: Default> From<Probe> for Probed<Times> {
@@ -214,6 +185,28 @@ impl<Times: JsonSchema> JsonSchema for Probed<Times> {
         schema.insert("description".to_owned(), times.get("description").cloned().unwrap_or_default());
         schema
     }
+}
+
+#[record(Copy, Default)]
+#[schemars(description = "The workload is ready once the probe answers.")]
+pub struct Ready {
+    #[schemars(description = "Time to become ready after a start. Defaults to `1m`.")]
+    pub within: Duration = Ready::within(),
+}
+
+impl Ready {
+    pub const fn within() -> Duration { Duration::from_secs(const { NonZero::new(60).unwrap() }) }
+}
+
+#[record(Copy, Default)]
+#[schemars(description = "The workload is restarted once the probe has failed this many times in a row.")]
+pub struct Live {
+    #[schemars(description = "Time between two probes. Defaults to `10s`.")]
+    pub every: Duration = Duration::from_secs(const { NonZero::new(10).unwrap() }),
+    #[schemars(description = "Time one probe has to pass. Defaults to `2s`.")]
+    pub within: Duration = Duration::from_secs(const { NonZero::new(2).unwrap() }),
+    #[schemars(description = "Failures in a row before the restart. Defaults to 3.")]
+    pub failures: NonZero<u32> = const { NonZero::new(3).unwrap() },
 }
 
 struct Stated<Fields> {
@@ -340,6 +333,10 @@ impl FromStr for Grpc {
 impl fmt::Display for Grpc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}{}", prefixed(":", self.port), prefixed("/", self.service.as_deref())) }
 }
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(super) static IMPLIED: LazyLock<(Name, Process)> = LazyLock::new(|| (literal!(Name, "web"), Process::default()));
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

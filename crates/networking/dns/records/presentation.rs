@@ -19,8 +19,6 @@ const ADDITIONAL_PARAMETERS: [(SvcParamKey, &str); 2] = [(SvcParamKey::Unknown(7
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [FIELDS]
-
 #[derive(Debug, Clone, Copy)]
 enum Field {
     Address,
@@ -60,8 +58,6 @@ enum Part {
     Token(String),
 }
 
-// --- [FORMATS]
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PresentationFormat {
     radix: u32,
@@ -79,26 +75,6 @@ impl PresentationFormat {
         let (last, first, (single, rest)) = divided.ok_or_else(|| misshapen(key))?;
         let octets = iter::zip(first, single.chunks(1)).chain([(last, rest)]).map(|(field, texts)| self.octets(key, *field, texts));
         from_wire(key.kind, &octets.collect::<Result<Vec<_>, _>>()?.concat())
-    }
-
-    fn octets(self, key: &RecordKey, field: Field, texts: &[&str]) -> Result<Vec<u8>, DnsError> {
-        let wire = |value: &dyn BinEncodable| value.to_bytes().map_err(DnsError::protocol(format_args!("encode {key}")));
-        match (field, texts) {
-            (Field::Address, [text]) => wire(&RData::from(parse_field::<IpAddr>(text)?)),
-            (Field::Digest, [_, ..]) => hex::decode(texts.concat()).map_err(|error| DnsError::protocol(format_args!("read {}", texts.concat()))(error.to_string())),
-            (Field::Name, [text]) => wire(&self.absolute(text)?),
-            (Field::Number, [text]) => wire(&parse_field::<u16>(text)?),
-            (Field::Octet, [text]) => Ok(vec![parse_field(text)?]),
-            (Field::Parameters, texts) => {
-                let parameters = texts.iter().map(|text| self.parameter(text)).collect::<Result<Vec<_>, _>>()?;
-                let parameters = parameters.into_iter().sorted_by_key(|(name, _)| *name).map(|(name, value)| Ok([wire(&name)?, wire(&value)?].concat()));
-                parameters.collect::<Result<Vec<_>, _>>().map(|parameters| parameters.concat())
-            }
-            (Field::Property, [text]) => self.string(text),
-            (Field::Strings | Field::Text, [_, ..]) => texts.iter().map(|text| counted(&self.string(text)?)).collect::<Result<Vec<_>, _>>().map(|strings| strings.concat()),
-            (Field::Tag, [text]) => counted(&self.string(text)?.to_ascii_lowercase()),
-            (Field::Address | Field::Digest | Field::Name | Field::Number | Field::Octet | Field::Property | Field::Strings | Field::Tag | Field::Text, _) => Err(misshapen(key)),
-        }
     }
 
     pub(crate) fn absolute(self, text: &str) -> Result<Name, DnsError> {
@@ -120,6 +96,26 @@ impl PresentationFormat {
         };
         let name = labels.iter().try_fold(Name::new(), |name, label| name.append_label(read(label)?)).and_then(|relative| relative.append_domain(origin));
         name.map(|absolute| absolute.to_lowercase()).map_err(DnsError::protocol(format_args!("read the DNS name {text:?}")))
+    }
+
+    fn octets(self, key: &RecordKey, field: Field, texts: &[&str]) -> Result<Vec<u8>, DnsError> {
+        let wire = |value: &dyn BinEncodable| value.to_bytes().map_err(DnsError::protocol(format_args!("encode {key}")));
+        match (field, texts) {
+            (Field::Address, [text]) => wire(&RData::from(parse_field::<IpAddr>(text)?)),
+            (Field::Digest, [_, ..]) => hex::decode(texts.concat()).map_err(|error| DnsError::protocol(format_args!("read {}", texts.concat()))(error.to_string())),
+            (Field::Name, [text]) => wire(&self.absolute(text)?),
+            (Field::Number, [text]) => wire(&parse_field::<u16>(text)?),
+            (Field::Octet, [text]) => Ok(vec![parse_field(text)?]),
+            (Field::Parameters, texts) => {
+                let parameters = texts.iter().map(|text| self.parameter(text)).collect::<Result<Vec<_>, _>>()?;
+                let parameters = parameters.into_iter().sorted_by_key(|(name, _)| *name).map(|(name, value)| Ok([wire(&name)?, wire(&value)?].concat()));
+                parameters.collect::<Result<Vec<_>, _>>().map(|parameters| parameters.concat())
+            }
+            (Field::Property, [text]) => self.string(text),
+            (Field::Strings | Field::Text, [_, ..]) => texts.iter().map(|text| counted(&self.string(text)?)).collect::<Result<Vec<_>, _>>().map(|strings| strings.concat()),
+            (Field::Tag, [text]) => counted(&self.string(text)?.to_ascii_lowercase()),
+            (Field::Address | Field::Digest | Field::Name | Field::Number | Field::Octet | Field::Property | Field::Strings | Field::Tag | Field::Text, _) => Err(misshapen(key)),
+        }
     }
 
     fn string(self, field: &str) -> Result<Vec<u8>, DnsError> {
@@ -179,6 +175,11 @@ impl PresentationFormat {
         Ok(if parts.is_empty() { value.to_string() } else { parts.into_iter().map(text).filter(|text| !text.is_empty()).join(" ") })
     }
 
+    pub(crate) fn name(self, name: &Name) -> String {
+        let character = |&byte: &u8| if is_reserved(byte) || !byte.is_ascii() { self.escaped(byte) } else { char::from(byte).to_string() };
+        format!("{}.", name.iter().map(|label| label.iter().map(character).collect::<String>()).join("."))
+    }
+
     fn parts(self, value: &RData) -> Result<Vec<Part>, ProtoError> {
         let octets = value.to_bytes()?;
         let mut left = BinDecoder::new(&octets);
@@ -198,11 +199,6 @@ impl PresentationFormat {
             })
         };
         Field::of(value.record_type()).iter().map(read).collect()
-    }
-
-    pub(crate) fn name(self, name: &Name) -> String {
-        let character = |&byte: &u8| if is_reserved(byte) || !byte.is_ascii() { self.escaped(byte) } else { char::from(byte).to_string() };
-        format!("{}.", name.iter().map(|label| label.iter().map(character).collect::<String>()).join("."))
     }
 
     fn quoted(self, bytes: &[u8]) -> String {
@@ -233,7 +229,7 @@ impl PresentationFormat {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [FIELDS_OF_PROVIDERS]
+// --- [PROVIDERS]
 
 pub(crate) fn decode(key: &RecordKey, names: &[&str], stated: &Value) -> Result<RData, DnsError> {
     let quoted = |octets: &[u8]| PresentationFormat::ZONE.quoted(octets);
@@ -278,7 +274,7 @@ fn counted(octets: &[u8]) -> Result<Vec<u8>, DnsError> {
     Ok([[length].as_slice(), octets].concat())
 }
 
-// --- [PRESENTATION]
+// --- [TEXT]
 
 fn misshapen(key: &RecordKey) -> DnsError { DnsError::refused(key, "its value has other fields than its type, or the type is not supported") }
 

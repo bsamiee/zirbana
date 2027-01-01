@@ -28,6 +28,48 @@ pub struct MetricRule {
     pub except: BTreeMap<String, String> = BTreeMap::new(),
 }
 
+impl MetricRule {
+    async fn evaluate(&self, known: &[Series], telemetry: &TelemetryStore, through: Timestamp) -> Result<Vec<Alert<ThresholdState>>, StoreError> {
+        let Self { rule, metric: name, origin, reading, except } = self;
+        let (lookback, condition) = match (rule.condition, reading) {
+            (Threshold::Absent { held }, _) => (held, rule.condition),
+            (Threshold::Limit(Limit { held, fresh_for, .. }), Reading::Value | Reading::Rate) => (held.saturating_add(fresh_for.saturating_mul(2)), rule.condition),
+            (Threshold::Limit(limit), Reading::Increase) => (limit.held.saturating_add(limit.fresh_for), Threshold::Limit(Limit { held: Duration::ZERO, ..limit })),
+        };
+        let known = known.iter().filter(|series| series.rule == rule.name);
+        let known = known.map(|series| (series.subject.clone(), series.latest.map(|(at, value)| (at, value.unwrap_or(f64::INFINITY))).into_iter().collect::<Vec<_>>()));
+        let query = Query {
+            origin: origin.clone(),
+            since: Some(through.saturating_sub(lookback).unwrap_or(Timestamp::MIN)),
+            until: Some(through),
+            ..Query::from(SeriesFilter { metric: Some(name.clone()), step: Some(SignedDuration::from_nanos(1)) })
+        };
+        let stored = telemetry.read(&query, through).await?.records;
+        let measured = stored.iter().map(|series| (series.subject(), self.samples(series, through)));
+        let subjects = known.chain(measured).into_grouping_map().reduce(|samples, _, more| [samples, more].concat()).into_iter().collect::<BTreeMap<_, _>>();
+        let is_covered = |subject: &BTreeMap<String, String>| {
+            subject.get("metric").is_some_and(|stored| families(stored).any(|family| family == name))
+                && origin.name.as_ref().is_none_or(|service| subject.get(SERVICE_NAME) == Some(service))
+                && except.iter().all(|(label, value)| subject.get(label) != Some(value))
+        };
+        let judging = Rule { condition, ..rule.clone() };
+        let alerts = subjects.into_iter().filter(|(subject, _)| is_covered(subject)).map(|(subject, samples)| {
+            let alert = judging.evaluate(subject, samples, through);
+            Alert { evidence: ThresholdState { threshold: rule.condition, ..alert.evidence }, ..alert }
+        });
+        Ok(alerts.filter(|alert| !matches!(condition, Threshold::Absent { .. }) || alert.evidence.latest.is_some()).collect())
+    }
+
+    fn samples(&self, series: &StoredSeries, through: Timestamp) -> Vec<(Timestamp, f64)> {
+        let measured = |measure: fn(&Sample) -> Option<f64>| series.samples.iter().filter_map(move |sample| Some((sample.at, measure(sample)?)));
+        match (self.reading, self.rule.condition) {
+            (Reading::Rate, _) => measured(|sample| sample.rate).collect(),
+            (Reading::Increase, Threshold::Limit(limit)) => limit.increase(measured(|sample| sample.value), through).into_iter().collect(),
+            (Reading::Value, _) | (Reading::Increase, Threshold::Absent { .. }) => measured(|sample| sample.value).collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reading {
     Value,
@@ -74,48 +116,6 @@ impl MonitoringStore {
         let (alerts, failures): (Vec<_>, Vec<_>) = judged.collect::<Vec<_>>().await.into_iter().partition_result();
         let coverage = Coverage::Except(failures.iter().map(|_| BTreeMap::new()).collect());
         Ok((Evaluation { rules: metrics.iter().map(|metric| metric.rule.name.clone()).collect(), alerts: alerts.concat(), coverage }, failures))
-    }
-}
-
-impl MetricRule {
-    async fn evaluate(&self, known: &[Series], telemetry: &TelemetryStore, through: Timestamp) -> Result<Vec<Alert<ThresholdState>>, StoreError> {
-        let Self { rule, metric: name, origin, reading, except } = self;
-        let (lookback, condition) = match (rule.condition, reading) {
-            (Threshold::Absent { held }, _) => (held, rule.condition),
-            (Threshold::Limit(Limit { held, fresh_for, .. }), Reading::Value | Reading::Rate) => (held.saturating_add(fresh_for.saturating_mul(2)), rule.condition),
-            (Threshold::Limit(limit), Reading::Increase) => (limit.held.saturating_add(limit.fresh_for), Threshold::Limit(Limit { held: Duration::ZERO, ..limit })),
-        };
-        let known = known.iter().filter(|series| series.rule == rule.name);
-        let known = known.map(|series| (series.subject.clone(), series.latest.map(|(at, value)| (at, value.unwrap_or(f64::INFINITY))).into_iter().collect::<Vec<_>>()));
-        let query = Query {
-            origin: origin.clone(),
-            since: Some(through.saturating_sub(lookback).unwrap_or(Timestamp::MIN)),
-            until: Some(through),
-            ..Query::from(SeriesFilter { metric: Some(name.clone()), step: Some(SignedDuration::from_nanos(1)) })
-        };
-        let stored = telemetry.read(&query, through).await?.records;
-        let measured = stored.iter().map(|series| (series.subject(), self.samples(series, through)));
-        let subjects = known.chain(measured).into_grouping_map().reduce(|samples, _, more| [samples, more].concat()).into_iter().collect::<BTreeMap<_, _>>();
-        let is_covered = |subject: &BTreeMap<String, String>| {
-            subject.get("metric").is_some_and(|stored| families(stored).any(|family| family == name))
-                && origin.name.as_ref().is_none_or(|service| subject.get(SERVICE_NAME) == Some(service))
-                && except.iter().all(|(label, value)| subject.get(label) != Some(value))
-        };
-        let judging = Rule { condition, ..rule.clone() };
-        let alerts = subjects.into_iter().filter(|(subject, _)| is_covered(subject)).map(|(subject, samples)| {
-            let alert = judging.evaluate(subject, samples, through);
-            Alert { evidence: ThresholdState { threshold: rule.condition, ..alert.evidence }, ..alert }
-        });
-        Ok(alerts.filter(|alert| !matches!(condition, Threshold::Absent { .. }) || alert.evidence.latest.is_some()).collect())
-    }
-
-    fn samples(&self, series: &StoredSeries, through: Timestamp) -> Vec<(Timestamp, f64)> {
-        let measured = |measure: fn(&Sample) -> Option<f64>| series.samples.iter().filter_map(move |sample| Some((sample.at, measure(sample)?)));
-        match (self.reading, self.rule.condition) {
-            (Reading::Rate, _) => measured(|sample| sample.rate).collect(),
-            (Reading::Increase, Threshold::Limit(limit)) => limit.increase(measured(|sample| sample.value), through).into_iter().collect(),
-            (Reading::Value, _) | (Reading::Increase, Threshold::Absent { .. }) => measured(|sample| sample.value).collect(),
-        }
     }
 }
 

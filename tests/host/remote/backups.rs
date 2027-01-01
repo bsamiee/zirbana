@@ -56,15 +56,6 @@ use crate::support::{BUSYBOX, Invocation, WITHIN, interrupt_worker};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl<const MACHINES: usize> Deployment<MACHINES> {
-    async fn give_up(&self) -> Outcome<Vec<RestoreOutcome>> {
-        let ended = self.engine(&["backup", "restore", "production", "--withdraw", "--apply"]).recorded::<Restored>().await?;
-        Ok(ended.outcomes.into_iter().map(|entry| entry.outcome).collect())
-    }
-}
-
-fn identities(archives: &[Archive]) -> Vec<Uuid> { archives.iter().map(|archive| archive.id.uuid).collect() }
-
 pub(super) fn is_replaced(events: &[ContainerEvent], former: &str, next: &str) -> bool {
     let moment = |id: &str, is_reached: fn(&Action) -> bool| events.iter().position(|event| event.id == id && is_reached(&event.action));
     let (ended, began) = (moment(former, |action| matches!(action, Action::Exited { .. })), moment(next, |action| *action == Action::Started));
@@ -82,15 +73,22 @@ fn written(archive: &[u8], kind: &str) -> Outcome<BTreeMap<PathBuf, u64>> {
     counts.collect()
 }
 
+fn identities(archives: &[Archive]) -> Vec<Uuid> { archives.iter().map(|archive| archive.id.uuid).collect() }
+fn reserves_an_archive(call: &StoreCall) -> bool { *call == StoreCall::Reservation(Extent::Archive) }
+
+async fn write(machine: &Machine, mark: &str) -> Outcome { machine.inside("container:store", &format!("echo {mark} > /data/mark")).await.map(drop) }
+async fn mark(machine: &Machine) -> Outcome<String> { machine.inside("container:store", "cat /data/mark").await }
+
+impl<const MACHINES: usize> Deployment<MACHINES> {
+    async fn give_up(&self) -> Outcome<Vec<RestoreOutcome>> {
+        let ended = self.engine(&["backup", "restore", "production", "--withdraw", "--apply"]).recorded::<Restored>().await?;
+        Ok(ended.outcomes.into_iter().map(|entry| entry.outcome).collect())
+    }
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn removable(store: &ArchiveStore) -> zirbana_declarations::Backups { backups(bucket_of(store)).deletion(ArchiveDeletion::new("ARCHIVE_DELETE")) }
-
-async fn write(machine: &Machine, mark: &str) -> Outcome { machine.inside("container:store", &format!("echo {mark} > /data/mark")).await.map(drop) }
-
-async fn mark(machine: &Machine) -> Outcome<String> { machine.inside("container:store", "cat /data/mark").await }
-
-fn reserves_an_archive(call: &StoreCall) -> bool { *call == StoreCall::Reservation(Extent::Archive) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

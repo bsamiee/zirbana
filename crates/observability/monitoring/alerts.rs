@@ -17,11 +17,6 @@ cfg_select! {
         mod occurrences;
         mod peers;
         mod receivers;
-
-        pub use deliveries::{Delivery, DeliveryFailure, DeliveryReport, DeliveryState, Recipient, Resend, Withheld};
-        pub use occurrences::{History, Occurrence, Silence};
-        pub use peers::Peers;
-        pub use receivers::{DeliveryError, Notification, Receiver};
     }
     _ => {}
 }
@@ -64,8 +59,6 @@ impl From<bool> for AlertState {
     fn from(is_firing: bool) -> Self { Self::decided(is_firing, is_firing) }
 }
 
-// --- [RULES]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
 #[display("{name}={condition}")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "{Condition}Rule"))]
@@ -87,8 +80,6 @@ impl<Condition: FromStr<Err = InvalidSetting>> FromStr for Rule<Condition> {
         Ok(Self { name: name.to_owned(), severity: Severity::default(), condition: condition.parse()? })
     }
 }
-
-// --- [ALERTS]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -125,10 +116,6 @@ pub enum Coverage {
     Continued,
 }
 
-impl Default for Coverage {
-    fn default() -> Self { Self::Except(BTreeSet::new()) }
-}
-
 impl Coverage {
     pub fn is_unread(&self, subject: &BTreeMap<String, String>) -> bool {
         let covers = |source: &BTreeMap<String, String>| source.iter().all(|(label, value)| subject.get(label).is_some_and(|stated| lies_within(stated, value)));
@@ -139,6 +126,10 @@ impl Coverage {
     }
 }
 
+impl Default for Coverage {
+    fn default() -> Self { Self::Except(BTreeSet::new()) }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn labels(subject: &BTreeMap<String, String>) -> impl fmt::Display { fmt::from_fn(move |out| subject.iter().try_for_each(|(name, value)| write!(out, " · {name}={value}"))) }
@@ -146,5 +137,16 @@ pub(crate) fn labels(subject: &BTreeMap<String, String>) -> impl fmt::Display { 
 pub(crate) fn lies_within(path: &str, parent: &str) -> bool { path.strip_prefix(parent).is_some_and(|rest| parent.is_empty() || rest.is_empty() || rest.starts_with('/')) }
 
 pub(crate) fn parse_duration(text: &str) -> Option<Duration> { text.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())).and_then(Duration::try_from).ok() }
-
 pub(crate) fn format_duration(length: Duration) -> impl fmt::Display { fmt::from_fn(move |out| SpanPrinter::new().print_unsigned_duration(&length, StdFmtWrite(out)).map_err(|_| fmt::Error)) }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+cfg_select! {
+    feature = "storage" => {
+        pub use deliveries::{Delivery, DeliveryFailure, DeliveryReport, DeliveryState, Recipient, Resend, Withheld};
+        pub use occurrences::{History, Occurrence, Silence};
+        pub use peers::Peers;
+        pub use receivers::{DeliveryError, Notification, Receiver};
+    }
+    _ => {}
+}

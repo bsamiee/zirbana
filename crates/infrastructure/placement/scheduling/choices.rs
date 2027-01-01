@@ -64,14 +64,6 @@ pub struct Unmet {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Model<'_> {
-    fn values(&self, domain: &Domain) -> Vec<i128> { self.objectives.iter().map(|objective| objective.value(domain)).collect() }
-
-    fn next_members(&self, solved: &Domain) -> BTreeSet<ComputeTarget> {
-        let (evidence, fleet) = (&self.occupancy.evidence, &self.occupancy.fleet);
-        let is_closed = |machine: &ComputeTarget| evidence.availability(machine) == Availability::Unordered && self.opened.get(machine).is_none_or(|is_opened| solved.range(*is_opened).most == 0);
-        fleet.environment.machine_pools.iter().flat_map(|pool| fleet.members(pool).into_iter().filter(is_closed).skip(1)).collect()
-    }
-
     pub(super) fn choices(&self, Solution { domain: solved, costs, .. }: &Solution<'_>) -> BTreeMap<Address, Choice> {
         let later = self.next_members(solved);
         let copies = |seat: Seat| solved.range(seat.copies).least;
@@ -82,6 +74,39 @@ impl Model<'_> {
             (workload.clone(), Choice { on: on.iter().filter_map(|(target, seat)| Some((target.try_as_machine_ref()?.clone(), copies(*seat) as usize))).collect(), passed })
         });
         choices.filter(|(_, choice)| !choice.on.is_empty()).collect()
+    }
+
+    pub(super) fn unmet(&self, Solution { domain: solved, interruption, .. }: &Solution<'_>) -> BTreeMap<Address, Unmet> {
+        let (later, fleet) = (self.next_members(solved), &self.occupancy.fleet);
+        let count = |seat: Seat| solved.range(seat.copies).least;
+        let missing = self.occupancy.workloads.requested.iter().filter_map(|(workload, demand)| {
+            let (desired, placed) = (demand.scale?.desired as usize, self.seats(workload).map(|(_, seat)| count(seat) as usize).sum::<usize>());
+            (placed < desired).then_some((workload, desired, placed))
+        });
+        let unmet = missing.map(|(workload, desired, placed)| {
+            let tried = self.seats(workload).filter(|(target, _)| !later.contains(*target)).map(|(target, seat)| {
+                let (more, refuted) = self.program.narrowed(solved, [(seat.copies, Range::exactly(count(seat) + 1))]);
+                (target, refuted.map(|row| row.conflict(&more)))
+            });
+            let (targets, limits): (BTreeSet<_>, Vec<_>) = tried.unzip();
+            let used = fleet.environment.machine_pools.iter().map(|pool| (pool, fleet.members(pool))).filter(|(_, members)| {
+                let is_opened = |machine: &ComputeTarget| self.opened.get(machine).is_some_and(|is_opened| solved.range(*is_opened).least > 0);
+                members.iter().any(|member| targets.contains(member)) && members.iter().all(is_opened)
+            });
+            let used = used.map(|(pool, members)| PlacementConflict::Members { pool: pool.id.clone(), members: members.len() });
+            let untried = interruption.filter(|_| limits.contains(&None)).map(PlacementConflict::Untried);
+            let limits = limits.iter().flatten().cloned().chain(used).chain(untried);
+            (workload.clone(), Unmet { desired, placed, limits: distinct(limits) })
+        });
+        unmet.collect()
+    }
+
+    fn values(&self, domain: &Domain) -> Vec<i128> { self.objectives.iter().map(|objective| objective.value(domain)).collect() }
+
+    fn next_members(&self, solved: &Domain) -> BTreeSet<ComputeTarget> {
+        let (evidence, fleet) = (&self.occupancy.evidence, &self.occupancy.fleet);
+        let is_closed = |machine: &ComputeTarget| evidence.availability(machine) == Availability::Unordered && self.opened.get(machine).is_none_or(|is_opened| solved.range(*is_opened).most == 0);
+        fleet.environment.machine_pools.iter().flat_map(|pool| fleet.members(pool).into_iter().filter(is_closed).skip(1)).collect()
     }
 
     fn passed(&self, solved: &Domain, costs: &BTreeMap<&ComputeTarget, Option<Cost>>, workload: &Address, on: &[(&ComputeTarget, Seat)], (machine, to): (&ComputeTarget, Seat)) -> Option<Passed> {
@@ -123,30 +148,5 @@ impl Model<'_> {
             if is_open(after, machine) { hourly } else { -hourly }
         };
         (changed.is_empty() || incomparable(costs).is_none()).then(|| changed.into_iter().map(added).sum())
-    }
-
-    pub(super) fn unmet(&self, Solution { domain: solved, interruption, .. }: &Solution<'_>) -> BTreeMap<Address, Unmet> {
-        let (later, fleet) = (self.next_members(solved), &self.occupancy.fleet);
-        let count = |seat: Seat| solved.range(seat.copies).least;
-        let missing = self.occupancy.workloads.requested.iter().filter_map(|(workload, demand)| {
-            let (desired, placed) = (demand.scale?.desired as usize, self.seats(workload).map(|(_, seat)| count(seat) as usize).sum::<usize>());
-            (placed < desired).then_some((workload, desired, placed))
-        });
-        let unmet = missing.map(|(workload, desired, placed)| {
-            let tried = self.seats(workload).filter(|(target, _)| !later.contains(*target)).map(|(target, seat)| {
-                let (more, refuted) = self.program.narrowed(solved, [(seat.copies, Range::exactly(count(seat) + 1))]);
-                (target, refuted.map(|row| row.conflict(&more)))
-            });
-            let (targets, limits): (BTreeSet<_>, Vec<_>) = tried.unzip();
-            let used = fleet.environment.machine_pools.iter().map(|pool| (pool, fleet.members(pool))).filter(|(_, members)| {
-                let is_opened = |machine: &ComputeTarget| self.opened.get(machine).is_some_and(|is_opened| solved.range(*is_opened).least > 0);
-                members.iter().any(|member| targets.contains(member)) && members.iter().all(is_opened)
-            });
-            let used = used.map(|(pool, members)| PlacementConflict::Members { pool: pool.id.clone(), members: members.len() });
-            let untried = interruption.filter(|_| limits.contains(&None)).map(PlacementConflict::Untried);
-            let limits = limits.iter().flatten().cloned().chain(used).chain(untried);
-            (workload.clone(), Unmet { desired, placed, limits: distinct(limits) })
-        });
-        unmet.collect()
     }
 }

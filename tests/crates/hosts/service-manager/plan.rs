@@ -24,94 +24,21 @@ use zirbana_terminal::process::ExitStatus;
 
 use super::fixtures::{HOURLY, PREFIX, first, home, service, services, sync};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const NAMES: [&str; 10] = ["example.api", "example.db", "example.web-2", "example.web", "example.web.api", "example.web.", "example.2web", "example.Web", "example.web_2", "examples.web"];
-
 const OWNED: [(&str, &[&str]); 3] = [(PREFIX, &["example.api", "example.db", "example.web-2", "example.web"]), ("example.web.", &["example.web.api"]), ("example.web", &["example.web"])];
-
-const UNRELATED: [&str; 3] = ["/Users/dev/.example/services/example.web.env", "/home/dev/.config/systemd/user/example.web.txt", "/etc/systemd/system/example.web.env"];
-
 const SOURCE: &str = "/src/run";
-
 const TLS: &str = "/etc/shop/tls.pem";
-
 const WEB: (&str, Scope) = ("example.web", Scope::System);
-
 const NEIGHBOR: (&str, Scope) = ("cut.web", Scope::System);
 
-const HANGUP: Process = Process::Reload { by: Some(ServiceReload::Program(Reload::Signal(Signal::Hup))), within: PERIOD };
-
-const WATCHED: Process = Process::Reload { by: None, within: PERIOD };
-
 const PERIOD: Duration = Duration::from_secs(90);
-
+const HANGUP: Process = Process::Reload { by: Some(ServiceReload::Program(Reload::Signal(Signal::Hup))), within: PERIOD };
+const WATCHED: Process = Process::Reload { by: None, within: PERIOD };
 const HOURLY_RUN: Trigger = Trigger::Schedule { schedule: HOURLY, .. };
 
-fn supervisor(manager: Manager) -> ServiceManager { services(manager, Path::new(home(manager))) }
-
-fn running() -> ServiceStatus { ServiceStatus { process: ProcessState::Running { pid: NonZero::<u32>::MAX }, ..ServiceStatus::default() } }
-
-fn ended() -> ServiceStatus { ServiceStatus { process: ProcessState::Ended(ExitStatus::Exited(0)), active: Some(ActiveState::Inactive), finished: true, ..ServiceStatus::default() } }
-
-fn opening(scope: Scope, files: u32) -> Service { Service { limits: Limits { files: NonZero::new(files), ..Limits::default() }, ..service("sync", scope, &["/opt/sync"]) } }
-
-fn holding(path: &str) -> Service { Service { files: [(path.into(), tls("", OnChange::Restart))].into(), ..service("sync", Scope::System, &["/opt/sync"]) } }
-
-fn notifying() -> Service {
-    Service { trigger: Trigger::Continuous { readiness: Some(Readiness::Notify { within: PERIOD }), reload: ServiceReload::Notify, .. }, ..service("sync", Scope::System, &["/opt/sync"]) }
-}
-
-fn tls(text: &str, on_change: OnChange) -> File { File { bytes: text.into(), on_change, .. } }
-
-fn reading(file: File) -> Service { Service { files: [(TLS.into(), file)].into(), ..service("web", Scope::System, &["/opt/run"]) } }
-
-fn placed(content: impl AsRef<[u8]>) -> Node<[u8; 32]> {
-    let owner = Ownership { user: 1000, user_name: "example".to_owned(), group: 1000, group_name: "example".to_owned(), login_group: 1000, is_own: true };
-    Node::File(zirbana_machine::files::File { owner, mode: 0o600, content: Sha256::digest(content).0 })
-}
-
-fn certificate(name: &str) -> PathBuf { format!("/etc/shop/{name}.pem").into() }
-
-fn certificates(files: &BTreeMap<PathBuf, Content>) -> BTreeMap<PathBuf, Node<[u8; 32]>> {
-    files.iter().filter(|(path, _)| path.starts_with("/etc/shop")).filter_map(|(path, content)| Some((path.clone(), placed(content.bytes()?)))).collect()
-}
-
-fn copied(services: &ServiceManager, Service { id, program, upload, .. }: &Service) -> Option<PathBuf> {
-    upload.as_ref().and_then(|_| Path::new(program).file_name()).map(|name| services.folders(id.scope).programs.join(&id.name).join(name))
-}
-
-fn applied(services: &ServiceManager, observed: Observation, plan: &Plan) -> Observation {
-    let started = ServiceStatus { process: ProcessState::Running { pid: NonZero::<u32>::MIN }, ..ServiceStatus::default() };
-    let host = plan.stages().flat_map(|stage| stage.iter().sorted_by_key(|change| Reverse(change.service.scope))).fold(observed, |mut host, change| {
-        let (id, Some(Exchange { units, files, transition, .. })) = (&change.service, change.exchange()) else { return host };
-        let exchanged = iter::chain(units.clone(), files.iter().map(|(path, file)| (path.clone(), file.content.clone()))).collect::<BTreeMap<_, _>>();
-        host.files.retain(|path, _| !exchanged.contains_key(path));
-        for (path, content) in exchanged {
-            match content {
-                Content::Absent => (),
-                Content::File { source: Source::File(source), mode: 0o755, .. } => host.programs.extend(host.sources.get(&source).map(|digest| (path, *digest))),
-                placed => drop(host.files.insert(path, placed)),
-            }
-        }
-        let reloaded = host.services.remove(id).map(|status| ServiceStatus { enabled: None, needs_reload: false, ..status });
-        let status = match (&transition.process, transition.ending) {
-            (Process::Keep, Some(_)) => None,
-            (Process::Keep | Process::Reload { .. }, _) => reloaded,
-            (Process::Start, _) => reloaded.filter(|status| services.manager == Manager::Launchd && status.process != ProcessState::NotLoaded).or_else(|| Some(started.clone())),
-            (Process::Restart, _) => Some(started.clone()),
-        };
-        host.services.extend(status.map(|status| (id.clone(), status)));
-        host
-    });
-    Observation { program_files: certificates(&host.files), ..host }
-}
-
-fn read_at_start<'files>(files: &'files BTreeMap<PathBuf, Content>, trigger: &Trigger) -> BTreeMap<&'files PathBuf, Vec<&'files [u8]>> {
-    let lines = |bytes| <[u8]>::split(bytes, |byte| *byte == b'\n').filter(|line| !line.starts_with(b"TimeoutStartSec=")).collect();
-    let is_read = |kind: FileKind| kind != FileKind::Logs && (kind != FileKind::Record || trigger.schedule().is_none());
-    files.iter().filter(|(path, _)| FileKind::of(path).is_none_or(is_read)).filter_map(|(path, content)| Some((path, lines(content.bytes()?)))).collect()
-}
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Edit {
@@ -184,6 +111,70 @@ impl Drawn {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn copied(services: &ServiceManager, Service { id, program, upload, .. }: &Service) -> Option<PathBuf> {
+    upload.as_ref().and_then(|_| Path::new(program).file_name()).map(|name| services.folders(id.scope).programs.join(&id.name).join(name))
+}
+
+fn applied(services: &ServiceManager, observed: Observation, plan: &Plan) -> Observation {
+    let started = ServiceStatus { process: ProcessState::Running { pid: NonZero::<u32>::MIN }, ..ServiceStatus::default() };
+    let host = plan.stages().flat_map(|stage| stage.iter().sorted_by_key(|change| Reverse(change.service.scope))).fold(observed, |mut host, change| {
+        let (id, Some(Exchange { units, files, transition, .. })) = (&change.service, change.exchange()) else { return host };
+        let exchanged = iter::chain(units.clone(), files.iter().map(|(path, file)| (path.clone(), file.content.clone()))).collect::<BTreeMap<_, _>>();
+        host.files.retain(|path, _| !exchanged.contains_key(path));
+        for (path, content) in exchanged {
+            match content {
+                Content::Absent => (),
+                Content::File { source: Source::File(source), mode: 0o755, .. } => host.programs.extend(host.sources.get(&source).map(|digest| (path, *digest))),
+                placed => drop(host.files.insert(path, placed)),
+            }
+        }
+        let reloaded = host.services.remove(id).map(|status| ServiceStatus { enabled: None, needs_reload: false, ..status });
+        let status = match (&transition.process, transition.ending) {
+            (Process::Keep, Some(_)) => None,
+            (Process::Keep | Process::Reload { .. }, _) => reloaded,
+            (Process::Start, _) => reloaded.filter(|status| services.manager == Manager::Launchd && status.process != ProcessState::NotLoaded).or_else(|| Some(started.clone())),
+            (Process::Restart, _) => Some(started.clone()),
+        };
+        host.services.extend(status.map(|status| (id.clone(), status)));
+        host
+    });
+    Observation { program_files: certificates(&host.files), ..host }
+}
+
+fn read_at_start<'files>(files: &'files BTreeMap<PathBuf, Content>, trigger: &Trigger) -> BTreeMap<&'files PathBuf, Vec<&'files [u8]>> {
+    let lines = |bytes| <[u8]>::split(bytes, |byte| *byte == b'\n').filter(|line| !line.starts_with(b"TimeoutStartSec=")).collect();
+    let is_read = |kind: FileKind| kind != FileKind::Logs && (kind != FileKind::Record || trigger.schedule().is_none());
+    files.iter().filter(|(path, _)| FileKind::of(path).is_none_or(is_read)).filter_map(|(path, content)| Some((path, lines(content.bytes()?)))).collect()
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn supervisor(manager: Manager) -> ServiceManager { services(manager, Path::new(home(manager))) }
+fn running() -> ServiceStatus { ServiceStatus { process: ProcessState::Running { pid: NonZero::<u32>::MAX }, ..ServiceStatus::default() } }
+fn ended() -> ServiceStatus { ServiceStatus { process: ProcessState::Ended(ExitStatus::Exited(0)), active: Some(ActiveState::Inactive), finished: true, ..ServiceStatus::default() } }
+fn opening(scope: Scope, files: u32) -> Service { Service { limits: Limits { files: NonZero::new(files), ..Limits::default() }, ..service("sync", scope, &["/opt/sync"]) } }
+fn holding(path: &str) -> Service { Service { files: [(path.into(), tls("", OnChange::Restart))].into(), ..service("sync", Scope::System, &["/opt/sync"]) } }
+
+fn notifying() -> Service {
+    Service { trigger: Trigger::Continuous { readiness: Some(Readiness::Notify { within: PERIOD }), reload: ServiceReload::Notify, .. }, ..service("sync", Scope::System, &["/opt/sync"]) }
+}
+
+fn tls(text: &str, on_change: OnChange) -> File { File { bytes: text.into(), on_change, .. } }
+fn reading(file: File) -> Service { Service { files: [(TLS.into(), file)].into(), ..service("web", Scope::System, &["/opt/run"]) } }
+
+fn placed(content: impl AsRef<[u8]>) -> Node<[u8; 32]> {
+    let owner = Ownership { user: 1000, user_name: "example".to_owned(), group: 1000, group_name: "example".to_owned(), login_group: 1000, is_own: true };
+    Node::File(zirbana_machine::files::File { owner, mode: 0o600, content: Sha256::digest(content).0 })
+}
+
+fn certificate(name: &str) -> PathBuf { format!("/etc/shop/{name}.pem").into() }
+
+fn certificates(files: &BTreeMap<PathBuf, Content>) -> BTreeMap<PathBuf, Node<[u8; 32]>> {
+    files.iter().filter(|(path, _)| path.starts_with("/etc/shop")).filter_map(|(path, content)| Some((path.clone(), placed(content.bytes()?)))).collect()
+}
+
 fn drawn() -> impl Strategy<Value = [Drawn; NAMES.len()]> {
     let statuses = vec![
         None,
@@ -208,6 +199,8 @@ fn drawn() -> impl Strategy<Value = [Drawn; NAMES.len()]> {
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [CONVERGENCE]
+
 #[property_test]
 fn a_plan_converges_and_ends_no_process_that_reads_what_it_read_before(
     #[strategy = select(vec![Manager::Launchd, Manager::Systemd])] manager: Manager,
@@ -215,6 +208,7 @@ fn a_plan_converges_and_ends_no_process_that_reads_what_it_read_before(
     #[strategy = option::weighted(0.2, select(Scope::ALL.to_vec()))] offline: Option<Scope>,
     #[strategy = drawn()] drawn: [Drawn; NAMES.len()],
 ) {
+    const UNRELATED: [&str; 3] = ["/Users/dev/.example/services/example.web.env", "/home/dev/.config/systemd/user/example.web.txt", "/etc/systemd/system/example.web.env"];
     let (services, (prefix, owned), is_systemd) = (supervisor(manager), owner, manager == Manager::Systemd);
     let is_declared = |unit: &Drawn| unit.declared.is_some() && owned.contains(&unit.name);
     let journals =

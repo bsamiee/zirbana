@@ -32,21 +32,23 @@ impl fmt::Debug for Quote<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Quote").finish_non_exhaustive() }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 // --- [LIMITS]
 
-impl From<Quota> for Partial<Quota> {
-    fn from(quota: Quota) -> Self { Self { items: vec![quota], ..Self::default() } }
-}
-
 impl Partial<Quota> {
+    pub fn headroom(&self) -> Option<(u64, &Quota)> { self.items.iter().filter_map(|quota| Some((quota.headroom()?, quota))).min_by_key(|(orders, _)| *orders) }
+
     pub fn reserved(self, reservations: Result<Vec<Reservation>, ProviderError>) -> Self {
         match reservations {
             Ok(reservations) => Self { items: self.items.into_iter().map(|quota| Quota { reservations: reservations.clone(), ..quota }).collect(), ..self },
             Err(error) => [self, Gap::from(error).into()].into_iter().collect(),
         }
     }
+}
 
-    pub fn headroom(&self) -> Option<(u64, &Quota)> { self.items.iter().filter_map(|quota| Some((quota.headroom()?, quota))).min_by_key(|(orders, _)| *orders) }
+impl From<Quota> for Partial<Quota> {
+    fn from(quota: Quota) -> Self { Self { items: vec![quota], ..Self::default() } }
 }
 
 // --- [DEMAND]

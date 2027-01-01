@@ -54,27 +54,7 @@ pub struct Uninstall {
     pub docker: DockerCleanup,
 }
 
-impl fmt::Display for Uninstall {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { units, paths, docker } = self;
-        let parts = units.iter().map(|unit| format!("unit {unit}")).chain(paths.iter().map(|path| path.display().to_string()));
-        let mut parts = parts.chain((*docker == DockerCleanup::Removed).then(|| "Docker".to_owned())).peekable();
-        match parts.peek() {
-            None => out.write_str("forget it, as nothing of the engine is left on it"),
-            Some(_) => write!(out, "remove {} from it", parts.format(", ")),
-        }?;
-        match docker {
-            DockerCleanup::Absent => Ok(()),
-            DockerCleanup::Foreign => out.write_str(". Docker stays, as the engine did not install it"),
-            DockerCleanup::Needed(consumers) => write!(out, ". Docker stays, as the server still needs it for {}", consumers.iter().format(", ")),
-            DockerCleanup::Removed => out.write_str(". The images stay in /var/lib/docker and /var/lib/containerd"),
-        }
-    }
-}
-
 impl Uninstall {
-    // --- [REVIEW]
-
     pub(crate) async fn observe(
         services: &ServiceManager,
         project: &Project,
@@ -120,8 +100,6 @@ impl Uninstall {
         current.units.is_subset(&self.units) && current.paths.is_subset(&self.paths) && (current.docker != DockerCleanup::Removed || self.docker == DockerCleanup::Removed)
     }
 
-    // --- [REMOVAL]
-
     pub(crate) async fn complete(
         &self,
         context: &Context<'_>,
@@ -150,6 +128,24 @@ impl Uninstall {
             Ok(())
         };
         while_locked(machine, EngineHome::User(&services.home), while_locked(machine, EngineHome::System, removing)).await
+    }
+}
+
+impl fmt::Display for Uninstall {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { units, paths, docker } = self;
+        let parts = units.iter().map(|unit| format!("unit {unit}")).chain(paths.iter().map(|path| path.display().to_string()));
+        let mut parts = parts.chain((*docker == DockerCleanup::Removed).then(|| "Docker".to_owned())).peekable();
+        match parts.peek() {
+            None => out.write_str("forget it, as nothing of the engine is left on it"),
+            Some(_) => write!(out, "remove {} from it", parts.format(", ")),
+        }?;
+        match docker {
+            DockerCleanup::Absent => Ok(()),
+            DockerCleanup::Foreign => out.write_str(". Docker stays, as the engine did not install it"),
+            DockerCleanup::Needed(consumers) => write!(out, ". Docker stays, as the server still needs it for {}", consumers.iter().format(", ")),
+            DockerCleanup::Removed => out.write_str(". The images stay in /var/lib/docker and /var/lib/containerd"),
+        }
     }
 }
 

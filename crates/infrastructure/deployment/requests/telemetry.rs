@@ -178,6 +178,8 @@ impl HttpArguments {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 choice! {
     QuerySource {
         Environment { #[arg(long, help = "Read the shared observation store of this named environment")] shared: Name } => Self::Shared(shared),
@@ -189,8 +191,6 @@ choice! {
         } => if follow { Self::Followed(stored.history) } else { Self::History(stored.history) },
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn words<Word: VariantArray + Copy + Send + Sync + Into<&'static str> + FromStr<Err = strum::ParseError>>() -> ValueParser {
     ValueParser::new(PossibleValuesParser::new(Word::VARIANTS.iter().map(|&word| word.into())).try_map(|word| word.parse::<Word>()))

@@ -18,9 +18,11 @@ use zirbana_terminal::process::{CommandError, ExitStatus, Process, line, with_gr
 
 mod commands;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const DEADLINE: Duration = Duration::from_secs(10);
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) fn shell(script: &str) -> Command {
     let mut command = Command::new("sh");

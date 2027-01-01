@@ -15,11 +15,7 @@ use crate::ruleset::{self, Observation, Ruleset};
 
 const NAME: &str = "host-firewall";
 
-const LOCK: &str = "/run/host-firewall.lock";
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [OWNERS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
@@ -36,12 +32,6 @@ impl Change {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Installed {
-    pub owners: Owners,
-    pub ruleset: Observation,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Owners(BTreeMap<Uuid, Policy>);
@@ -49,15 +39,15 @@ pub struct Owners(BTreeMap<Uuid, Policy>);
 impl Owners {
     pub fn policy(&self, owner: Uuid) -> Option<&Policy> { self.0.get(&owner) }
 
+    pub fn admits(&self, caller: IpAddr, port: u16) -> bool {
+        let mut hosts = self.0.values().filter_map(|policy| policy.host.as_ref()).peekable();
+        hosts.peek().is_none() || hosts.any(|host| host.admits(caller, port))
+    }
+
     pub fn with(mut self, owner: Uuid, change: Change, policy: &Policy) -> Self {
         let next = change.apply(&self.0.remove(&owner).unwrap_or_default(), policy);
         self.0.extend(Some((owner, next)).filter(|(_, next)| *next != Policy::NONE));
         self
-    }
-
-    pub fn admits(&self, caller: IpAddr, port: u16) -> bool {
-        let mut hosts = self.0.values().filter_map(|policy| policy.host.as_ref()).peekable();
-        hosts.peek().is_none() || hosts.any(|host| host.admits(caller, port))
     }
 
     async fn read(machine: &Machine) -> Result<Option<Self>, FirewallError> {
@@ -78,7 +68,11 @@ impl Owners {
     }
 }
 
-// --- [HOSTS]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    pub owners: Owners,
+    pub ruleset: Observation,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, derive_more::FromStr)]
 #[display(rename_all = "lowercase")]
@@ -112,13 +106,15 @@ pub struct Firewall<'machine> {
 }
 
 impl Firewall<'_> {
+    const LOCK: &str = "/run/host-firewall.lock";
+
     pub async fn observe(machine: &Machine) -> Result<Option<Installed>, FirewallError> {
         let observing = async {
             let Some(owners) = Owners::read(machine).await? else { return Ok(None) };
             let ruleset = owners.ruleset(machine)?.observe(machine).await?;
             Ok(Some(Installed { owners, ruleset }))
         };
-        machine.root().while_locked(LOCK, observing).await?
+        machine.root().while_locked(Self::LOCK, observing).await?
     }
 
     pub async fn reconcile(self, change: Change, policy: &Policy, within: Duration) -> Result<Policy, FirewallError> {
@@ -146,6 +142,6 @@ impl Firewall<'_> {
             owners.ruleset(machine)?.install(machine, within).await?;
             Ok(next.clone())
         };
-        machine.root().while_locked(LOCK, changing).await?
+        machine.root().while_locked(Self::LOCK, changing).await?
     }
 }

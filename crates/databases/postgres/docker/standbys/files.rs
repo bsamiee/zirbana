@@ -22,113 +22,6 @@ use crate::replication::{AUTHORITY, DataDirectory, Lsn, Member, MemberName, Memb
 
 pub(super) const REVISION: &str = "membership.revision";
 
-const BUSY: u32 = 75;
-
-const LOCK: &str = r#"
-mkdir --parents "$(dirname "$PGDATA")"
-exec 9>"$PGDATA.lock"
-flock --timeout "$1" --conflict-exit-code "$2" 9
-sleep infinity </dev/null >/dev/null 2>&1 &
-"#;
-
-// --- [CONTENTS]
-
-const UNFINISHED: &str = r#"[ -s "$PGDATA/PG_VERSION" ] || [ ! -e "$PGDATA.staged" ] || echo unfinished"#;
-
-const CONTROL: &str = r#"
-[ -s "$PGDATA/PG_VERSION" ] || exit 0
-rm --recursive --force "$PGDATA.staged" "$PGDATA.former"
-cd "$PGDATA"
-[ ! -e standby.signal ] || [ ! -e timelines.passed ] || xargs --no-run-if-empty rm --force <timelines.passed
-rm --force timelines.passed
-pg_controldata --pgdata="$PGDATA"
-[ ! -e "$PGDATA/standby.signal" ] || echo "Signal: $(cat "$PGDATA/standby.signal")"
-"#;
-
-const HISTORY: &str = r#"[ ! -e "$PGDATA/pg_wal/$1.history" ] || cat "$PGDATA/pg_wal/$1.history""#;
-
-const END: &str = r#"pg_waldump --path="$PGDATA/pg_wal" --timeline="$1" --start="$2" --stats 2>/dev/null | head --lines=1"#;
-
-const FLOOR: &str = r#"
-configuration=$1; shift
-for limit; do
-    stated=$(gosu postgres postgres -C "${limit%=*}" --config-file="$configuration")
-    [ "$stated" -ge "${limit#*=}" ] || echo "$limit"
-done
-"#;
-
-const MARK: &str = r#"
-signal=$PGDATA/standby.signal
-case $1 in
-writing) rm --force "$signal" ;;
-*)
-    echo "$1" >"$signal.next"
-    chown postgres:postgres "$signal.next"
-    sync "$signal.next"
-    mv "$signal.next" "$signal"
-    ;;
-esac
-sync "$PGDATA"
-"#;
-
-// --- [COPIES]
-
-const CROWDED: &str = r#"
-[ ! -e "$PGDATA" ] ||
-    [ "$(df --output=avail --block-size=1 "$PGDATA" | tail --lines=1)" -gt "$(du --summarize --block-size=1 "$PGDATA" | cut --fields=1)" ] || echo crowded
-"#;
-
-const REMOVE: &str = r#"
-rm --recursive --force "$PGDATA.staged" "$PGDATA.former"
-mkdir "$PGDATA.staged"
-mv --no-target-directory "$PGDATA" "$PGDATA.former"
-rm --recursive --force "$PGDATA.former"
-"#;
-
-const COPY: &str = r#"
-rm --recursive --force "$PGDATA.staged" "$PGDATA.former"
-install --directory --owner=postgres --group=postgres --mode=0700 "$PGDATA.staged"
-gosu postgres pg_basebackup --dbname="$1" --pgdata="$PGDATA.staged" --checkpoint=fast
-"#;
-
-const RESTORE: &str = r#"
-stanza=$1; shift
-rm --recursive --force "$PGDATA.former"
-[ -e "$PGDATA.staged/PG_VERSION" ] || [ -e "$PGDATA.staged/backup.manifest" ] || rm --recursive --force "$PGDATA.staged"
-install --directory --owner=postgres --group=postgres --mode=0700 "$PGDATA.staged"
-rm --force "$PGDATA.staged/postmaster.pid"
-gosu postgres pgbackrest --stanza="$stanza" --pg1-path="$PGDATA.staged" "$@" restore
-"#;
-
-const REWIND: &str = r#"
-target=$1; shift
-gosu postgres pg_rewind --target-pgdata="$target" "$@"
-"#;
-
-const SET_ASIDE: &str = r#"
-rm --recursive --force "$PGDATA.staged"
-mv --no-target-directory "$PGDATA" "$PGDATA.staged"
-"#;
-
-const FOLLOW: &str = r#"
-cd "$PGDATA.staged"
-rm --force recovery.signal last_position.json timelines.passed
-gawk '!/^(primary_|recovery_target|restore_command)[a-z_]* *=/' postgresql.auto.conf >postgresql.auto.conf.next
-cat postgresql.auto.conf.next >postgresql.auto.conf
-rm postgresql.auto.conf.next
-echo following >standby.signal
-chown postgres:postgres standby.signal
-sync --file-system .
-"#;
-
-const INSTALL: &str = r#"
-rm --recursive --force "$PGDATA.former"
-[ ! -e "$PGDATA" ] || mv --no-target-directory "$PGDATA" "$PGDATA.former"
-mv --no-target-directory "$PGDATA.staged" "$PGDATA"
-sync "$(dirname "$PGDATA")"
-rm --recursive --force "$PGDATA.former"
-"#;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(super) struct Files {
@@ -153,9 +46,40 @@ pub(super) struct Directory<'run> {
 }
 
 impl Directory<'_> {
+    const FOLLOW: &str = r#"
+cd "$PGDATA.staged"
+rm --force recovery.signal last_position.json timelines.passed
+gawk '!/^(primary_|recovery_target|restore_command)[a-z_]* *=/' postgresql.auto.conf >postgresql.auto.conf.next
+cat postgresql.auto.conf.next >postgresql.auto.conf
+rm postgresql.auto.conf.next
+echo following >standby.signal
+chown postgres:postgres standby.signal
+sync --file-system .
+"#;
+
+    const INSTALL: &str = r#"
+rm --recursive --force "$PGDATA.former"
+[ ! -e "$PGDATA" ] || mv --no-target-directory "$PGDATA" "$PGDATA.former"
+mv --no-target-directory "$PGDATA.staged" "$PGDATA"
+sync "$(dirname "$PGDATA")"
+rm --recursive --force "$PGDATA.former"
+"#;
+
     // --- [CONTENTS]
 
     pub(super) async fn read(self) -> Result<Option<DataDirectory>, PostgresError> {
+        const UNFINISHED: &str = r#"[ -s "$PGDATA/PG_VERSION" ] || [ ! -e "$PGDATA.staged" ] || echo unfinished"#;
+        const HISTORY: &str = r#"[ ! -e "$PGDATA/pg_wal/$1.history" ] || cat "$PGDATA/pg_wal/$1.history""#;
+        const END: &str = r#"pg_waldump --path="$PGDATA/pg_wal" --timeline="$1" --start="$2" --stats 2>/dev/null | head --lines=1"#;
+        const CONTROL: &str = r#"
+[ -s "$PGDATA/PG_VERSION" ] || exit 0
+rm --recursive --force "$PGDATA.staged" "$PGDATA.former"
+cd "$PGDATA"
+[ ! -e standby.signal ] || [ ! -e timelines.passed ] || xargs --no-run-if-empty rm --force <timelines.passed
+rm --force timelines.passed
+pg_controldata --pgdata="$PGDATA"
+[ ! -e "$PGDATA/standby.signal" ] || echo "Signal: $(cat "$PGDATA/standby.signal")"
+"#;
         if !self.run(UNFINISHED, &[]).await?.is_empty() {
             self.replace(&self.server.source(self.session.commands.client).await?).await?;
         }
@@ -181,9 +105,31 @@ impl Directory<'_> {
         Ok(Some(DataDirectory { position: Position { lsn: end.unwrap_or(start.lsn), ..start }, ancestors, mode, is_running: false }))
     }
 
-    pub(super) async fn mark(self, mode: Mode) -> Result<(), PostgresError> { self.run(MARK, &[&mode.to_string()]).await.map(drop) }
+    pub(super) async fn mark(self, mode: Mode) -> Result<(), PostgresError> {
+        const MARK: &str = r#"
+signal=$PGDATA/standby.signal
+case $1 in
+writing) rm --force "$signal" ;;
+*)
+    echo "$1" >"$signal.next"
+    chown postgres:postgres "$signal.next"
+    sync "$signal.next"
+    mv "$signal.next" "$signal"
+    ;;
+esac
+sync "$PGDATA"
+"#;
+        self.run(MARK, &[&mode.to_string()]).await.map(drop)
+    }
 
     pub(super) async fn configure(self, container: &str, mode: Mode) -> Result<(), PostgresError> {
+        const FLOOR: &str = r#"
+configuration=$1; shift
+for limit; do
+    stated=$(gosu postgres postgres -C "${limit%=*}" --config-file="$configuration")
+    [ "$stated" -ge "${limit#*=}" ] || echo "$limit"
+done
+"#;
         let Self { server, session } = self;
         let docker = session.commands.client;
         let floor = match mode {
@@ -210,16 +156,34 @@ impl Directory<'_> {
     // --- [COPIES]
 
     pub(super) async fn replace(self, source: &(MemberName, Member)) -> Result<Origin, PostgresError> {
+        const CROWDED: &str = r#"
+[ ! -e "$PGDATA" ] ||
+    [ "$(df --output=avail --block-size=1 "$PGDATA" | tail --lines=1)" -gt "$(du --summarize --block-size=1 "$PGDATA" | cut --fields=1)" ] || echo crowded
+"#;
+        const REMOVE: &str = r#"
+rm --recursive --force "$PGDATA.staged" "$PGDATA.former"
+mkdir "$PGDATA.staged"
+mv --no-target-directory "$PGDATA" "$PGDATA.former"
+rm --recursive --force "$PGDATA.former"
+"#;
         if !self.run(CROWDED, &[]).await?.is_empty() {
             self.stop().await?;
             self.run(REMOVE, &[]).await?;
         }
         let origin = self.copy(source).await?;
         self.stop().await?;
-        self.run(INSTALL, &[]).await.map(|_| origin)
+        self.run(Self::INSTALL, &[]).await.map(|_| origin)
     }
 
     pub(super) async fn rewind(self, (name, source): &(MemberName, Member), own: Position) -> Result<Result<(), PostgresError>, PostgresError> {
+        const REWIND: &str = r#"
+target=$1; shift
+gosu postgres pg_rewind --target-pgdata="$target" "$@"
+"#;
+        const SET_ASIDE: &str = r#"
+rm --recursive --force "$PGDATA.staged"
+mv --no-target-directory "$PGDATA" "$PGDATA.staged"
+"#;
         if own.timeline == source.position.timeline {
             return Ok(Err(PostgresError::refused("data directory", format_args!("was written on timeline {} beside `{name}`, and `pg_rewind` takes both for one", own.timeline))));
         }
@@ -237,18 +201,31 @@ impl Directory<'_> {
             }
         }
         let staged = format!("{directory}.staged");
-        self.run(&[SET_ASIDE, REWIND, FOLLOW, INSTALL].concat(), &chain!([staged.as_str()], options).collect_vec()).await.map(|_| Ok(()))
+        self.run(&[SET_ASIDE, REWIND, Self::FOLLOW, Self::INSTALL].concat(), &chain!([staged.as_str()], options).collect_vec()).await.map(|_| Ok(()))
     }
 
     async fn copy(self, (name, source): &(MemberName, Member)) -> Result<Origin, PostgresError> {
+        const COPY: &str = r#"
+rm --recursive --force "$PGDATA.staged" "$PGDATA.former"
+install --directory --owner=postgres --group=postgres --mode=0700 "$PGDATA.staged"
+gosu postgres pg_basebackup --dbname="$1" --pgdata="$PGDATA.staged" --checkpoint=fast
+"#;
+        const RESTORE: &str = r#"
+stanza=$1; shift
+rm --recursive --force "$PGDATA.former"
+[ -e "$PGDATA.staged/PG_VERSION" ] || [ -e "$PGDATA.staged/backup.manifest" ] || rm --recursive --force "$PGDATA.staged"
+install --directory --owner=postgres --group=postgres --mode=0700 "$PGDATA.staged"
+rm --force "$PGDATA.staged/postmaster.pid"
+gosu postgres pgbackrest --stanza="$stanza" --pg1-path="$PGDATA.staged" "$@" restore
+"#;
         self.prepare(name).await?;
         let archived = OptionFuture::from(self.server.membership.stanza.as_ref().map(async |stanza| Some((stanza, self.leading_backup(stanza, source).await?))));
         match archived.await.flatten() {
             Some((stanza, recovery)) => {
                 let options = chain!([stanza.to_string()], recovery.restore_options(&[])).collect_vec();
-                self.run(&[RESTORE, FOLLOW].concat(), &options.iter().map(String::as_str).collect_vec()).await.map(|_| Origin::Archive)
+                self.run(&[RESTORE, Self::FOLLOW].concat(), &options.iter().map(String::as_str).collect_vec()).await.map(|_| Origin::Archive)
             }
-            None => self.run(&[COPY, FOLLOW].concat(), &[&self.server.membership.conninfo_of(name)?]).await.map(|_| Origin::Member),
+            None => self.run(&[COPY, Self::FOLLOW].concat(), &[&self.server.membership.conninfo_of(name)?]).await.map(|_| Origin::Member),
         }
     }
 
@@ -290,6 +267,13 @@ impl Directory<'_> {
 
 impl ReplicatedServer {
     pub(super) async fn exclusively<T>(&self, docker: &ProjectClient, patience: Duration, run: impl AsyncFnOnce(Directory<'_>) -> Result<T, PostgresError>) -> Result<Option<T>, PostgresError> {
+        const BUSY: u32 = 75;
+        const LOCK: &str = r#"
+mkdir --parents "$(dirname "$PGDATA")"
+exec 9>"$PGDATA.lock"
+flock --timeout "$1" --conflict-exit-code "$2" 9
+sleep infinity </dev/null >/dev/null 2>&1 &
+"#;
         let name = self.container(docker).primary_name();
         let environment = [format!("PGDATA={}", self.data_directory), "LC_ALL=C".to_owned(), "TZ=UTC".to_owned()];
         let host = HostConfig { volumes_from: Some(vec![name.clone()]), network_mode: Some(docker.project.network().name), ..HostConfig::default() };

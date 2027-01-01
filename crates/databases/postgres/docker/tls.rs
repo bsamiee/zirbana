@@ -12,16 +12,8 @@ use crate::configuration;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const SETTINGS: &str = "/etc/postgresql.tls.conf";
-
 pub(super) const RULES: &str = "/etc/pg_hba.conf";
-
 pub(super) const POOLER_SETTINGS: &str = "/etc/pgbouncer/tls.ini";
-
-const CERTIFICATE: &str = "/etc/postgresql.certificate.pem";
-
-const POOLER_CERTIFICATE: &str = "/etc/pgbouncer/certificate.pem";
-
-const POOLER_RULES: &str = "/etc/pgbouncer/hba.conf";
 
 const EVERYONE: &str = "host all,replication all all scram-sha-256\n";
 
@@ -47,6 +39,7 @@ impl ServerTls {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn server(tls: Option<&ServerTls>, data_directory: &str) -> [Upload; 3] {
+    const CERTIFICATE: &str = "/etc/postgresql.certificate.pem";
     let inherited = format!("include {data_directory}/pg_hba.conf\n");
     let (settings, certificate, rules) = match tls {
         None => (String::new(), String::new(), format!("{inherited}{EVERYONE}")),
@@ -60,6 +53,8 @@ pub(super) fn server(tls: Option<&ServerTls>, data_directory: &str) -> [Upload; 
 }
 
 pub(super) fn pooler(tls: Option<&ServerTls>, own: impl IntoIterator<Item: Display>) -> [Upload; 3] {
+    const POOLER_CERTIFICATE: &str = "/etc/pgbouncer/certificate.pem";
+    const POOLER_RULES: &str = "/etc/pgbouncer/hba.conf";
     let (settings, certificate, rules) = match tls {
         None => ("auth_type = scram-sha-256\n".to_owned(), String::new(), EVERYONE.to_owned()),
         Some(tls) => {

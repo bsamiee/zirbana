@@ -19,11 +19,12 @@ use zirbana_terminal::process::ExitStatus;
 use crate::fixtures::{PREFIX, first, services};
 use crate::readiness::loopback;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const PROVEN: State = State { stage: Stage::Serving { failures: 0 }, has_passed: true, restarts: 0 };
-
 const UNPROVEN: State = State { has_passed: false, ..PROVEN };
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 const fn probes() -> Probes {
     let question = Question::Response(const { NonZero::new(8080).unwrap() });

@@ -25,16 +25,17 @@ use tokio_util::task::AbortOnDropHandle;
 use zirbana_faults::wire::{http_over_tcp, postgres, served};
 use zirbana_faults::{Failpoint, Fault, Pause, Schedule, SweepError, block_on_paused, interleave, sweep};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const RIVAL: usize = 9;
+const SLOW: Duration = Duration::from_secs(5);
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display, derive_more::Error)]
 struct Lost;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const SLOW: Duration = Duration::from_secs(5);
-
-const RIVAL: usize = 9;
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn effect(point: &Failpoint, effects: &RefCell<Vec<usize>>, id: usize, takes: Duration) -> Result<usize, Lost> {
     let work = async {

@@ -22,23 +22,13 @@ use zirbana_postgres_tests::{unique, until};
 use super::ORDERS;
 use crate::{ONE_SLOT, seconds};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const MOMENT: PositiveDuration = PositiveDuration::new(Duration::from_millis(20)).unwrap();
 
-async fn ordered() -> Result<(Jobs, Uuid), Box<dyn Error>> {
-    let jobs = Jobs::of(&[local(ORDERS)]).await?;
-    let id = jobs.send(ORDERS, 1).await?;
-    Ok((jobs, id))
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn upstream(jobs: &Jobs) -> String { format!("127.0.0.1:{}", jobs.login().get_port()) }
-
-fn through(jobs: &Jobs, port: u16, connections: u32) -> Postgres { Postgres::new(PgPoolOptions::new().max_connections(connections).connect_lazy_with(jobs.login().port(port)), Schema::default()) }
-
-fn impatient() -> WorkerConfig {
-    WorkerConfig { lease: seconds(1), poll_interval: MOMENT, retry: RetryPolicy { attempts: NonZero::<u32>::MAX, initial: MOMENT, cap: MOMENT, ..RetryPolicy::default() }, ..WorkerConfig::default() }
-}
 
 async fn charged(worker: Worker, jobs: &Jobs, queue: &str) -> Result<(), Box<dyn Error>> {
     let (mut finished, misreported) = (Ok(()), RefCell::new(Vec::new()));
@@ -56,6 +46,20 @@ async fn charged(worker: Worker, jobs: &Jobs, queue: &str) -> Result<(), Box<dyn
     run.await?;
     assert!(misreported.borrow().is_empty(), "charges that stand and were reported as failed: {misreported:?}");
     finished
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+async fn ordered() -> Result<(Jobs, Uuid), Box<dyn Error>> {
+    let jobs = Jobs::of(&[local(ORDERS)]).await?;
+    let id = jobs.send(ORDERS, 1).await?;
+    Ok((jobs, id))
+}
+
+fn through(jobs: &Jobs, port: u16, connections: u32) -> Postgres { Postgres::new(PgPoolOptions::new().max_connections(connections).connect_lazy_with(jobs.login().port(port)), Schema::default()) }
+
+fn impatient() -> WorkerConfig {
+    WorkerConfig { lease: seconds(1), poll_interval: MOMENT, retry: RetryPolicy { attempts: NonZero::<u32>::MAX, initial: MOMENT, cap: MOMENT, ..RetryPolicy::default() }, ..WorkerConfig::default() }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

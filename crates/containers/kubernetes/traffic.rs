@@ -26,13 +26,6 @@ pub struct Traffic {
     pub services: BTreeMap<String, StableService>,
 }
 
-impl FromIterator<Self> for Traffic {
-    fn from_iter<T: IntoIterator<Item = Self>>(parts: T) -> Self {
-        let (routes, services): (Vec<_>, Vec<_>) = parts.into_iter().map(|Self { routes, services }| (routes, services)).unzip();
-        Self { routes: routes.into_iter().flatten().collect(), services: services.into_iter().flatten().collect() }
-    }
-}
-
 impl Traffic {
     pub const fn is_empty(&self) -> bool { self.routes.is_empty() && self.services.is_empty() }
 
@@ -44,6 +37,13 @@ impl Traffic {
     fn services(&self) -> BTreeMap<String, StableService> {
         let externals = self.routes.iter().flat_map(|(name, route)| route.externals(name));
         externals.chain(self.services.clone()).collect()
+    }
+}
+
+impl FromIterator<Self> for Traffic {
+    fn from_iter<T: IntoIterator<Item = Self>>(parts: T) -> Self {
+        let (routes, services): (Vec<_>, Vec<_>) = parts.into_iter().map(|Self { routes, services }| (routes, services)).unzip();
+        Self { routes: routes.into_iter().flatten().collect(), services: services.into_iter().flatten().collect() }
     }
 }
 

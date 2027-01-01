@@ -29,10 +29,6 @@ use crate::manifest::decode;
 mod challenge;
 mod packages;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +60,8 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
+    const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
+
     pub(crate) fn open(host: Host, connection: Option<&Connection>, credentials: Option<Arc<dyn Credentials>>) -> Result<Self, RegistryError> {
         const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
         const READ_TIMEOUT: Duration = Duration::from_mins(2);
@@ -77,7 +75,7 @@ impl Registry {
         let origin = format!("{scheme}://{}/", address.resolve_registry()).parse::<Url>().map_err(|source| io::Error::new(ErrorKind::InvalidInput, source))?;
         let clients = || {
             let trusted = authority.map(|certificates| Certificate::from_pem_bundle(certificates.as_bytes())).transpose()?.unwrap_or_default();
-            let client = |timeout| reqwest::Client::builder().user_agent(USER_AGENT).connect_timeout(CONNECT_TIMEOUT).read_timeout(timeout).tls_certs_merge(trusted.clone());
+            let client = |timeout| reqwest::Client::builder().user_agent(Self::USER_AGENT).connect_timeout(CONNECT_TIMEOUT).read_timeout(timeout).tls_certs_merge(trusted.clone());
             Ok::<_, reqwest::Error>([client(READ_TIMEOUT).build()?, client(WRITE_TIMEOUT).build()?, client(READ_TIMEOUT).redirect(Policy::none()).build()?])
         };
         match clients() {
@@ -86,13 +84,15 @@ impl Registry {
         }
     }
 
+    pub(crate) fn indexes_referrers(&self) -> bool { self.indexes_referrers.load(Ordering::Relaxed) }
+
     pub(crate) fn protocol(self: &Arc<Self>, repository: &str) -> oci_client::Client {
         let (registry, repository) = (Arc::clone(self), Arc::<str>::from(repository));
         let protocol = match self.origin.scheme() {
             "http" => ClientProtocol::Http,
             _ => ClientProtocol::Https,
         };
-        let config = ClientConfig { platform_resolver: None, protocol, max_listing_pages: 0, user_agent: USER_AGENT, ..ClientConfig::default() };
+        let config = ClientConfig { platform_resolver: None, protocol, max_listing_pages: 0, user_agent: Self::USER_AGENT, ..ClientConfig::default() };
         let transport = service_fn(move |request: Request| {
             let (registry, repository) = (Arc::clone(&registry), Arc::clone(&repository));
             async move {
@@ -104,22 +104,9 @@ impl Registry {
         oci_client::Client::new_with_transport(config, transport)
     }
 
-    pub(crate) fn indexes_referrers(&self) -> bool { self.indexes_referrers.load(Ordering::Relaxed) }
-
     // --- [SIGN_IN]
 
-    fn session(&self, repository: &str) -> Arc<sync::Mutex<Session>> { Arc::clone(self.sessions.lock().entry(repository.to_owned()).or_default()) }
-
     pub(crate) async fn reader(&self, repository: &str) -> Option<Credential> { self.session(repository).lock().await.login.clone() }
-
-    async fn login(&self, refused: Option<&Credential>) -> Result<Option<Credential>, RegistryError> {
-        let mut known = self.login.lock().await;
-        if known.is_none() || known.as_ref() == refused {
-            let finding = self.credentials.as_ref().map(|credentials| credentials.find(&self.host));
-            *known = OptionFuture::from(finding).await.transpose()?.flatten();
-        }
-        Ok(known.clone().filter(|login| Some(login) != refused))
-    }
 
     async fn send(&self, repository: &str, request: Request) -> Result<Response, BoxError> {
         const LOOKUPS: usize = 2;
@@ -153,14 +140,30 @@ impl Registry {
         Ok(answer)
     }
 
+    async fn login(&self, refused: Option<&Credential>) -> Result<Option<Credential>, RegistryError> {
+        let mut known = self.login.lock().await;
+        if known.is_none() || known.as_ref() == refused {
+            let finding = self.credentials.as_ref().map(|credentials| credentials.find(&self.host));
+            *known = OptionFuture::from(finding).await.transpose()?.flatten();
+        }
+        Ok(known.clone().filter(|login| Some(login) != refused))
+    }
+
     fn refusal(&self, answer: &Response) -> Option<StatusCode> {
         let is_own = answer.extensions().get::<EffectiveUrl>().is_some_and(|EffectiveUrl(address)| self.is_own(address));
         Some(answer.status()).filter(|status| is_own && matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS))
     }
 
+    fn session(&self, repository: &str) -> Arc<sync::Mutex<Session>> { Arc::clone(self.sessions.lock().entry(repository.to_owned()).or_default()) }
     fn is_own(&self, address: &Uri) -> bool { address.to_string().parse::<Url>().is_ok_and(|address| address.origin() == self.origin.origin()) }
 
     // --- [REQUESTS]
+
+    pub(crate) async fn delete(&self, repository: &str, manifest: &Digest) -> Result<(), RegistryError> {
+        let address = format!("{}v2/{repository}/manifests/{manifest}", self.origin);
+        let request = http::Request::delete(&address).body(Body::empty()).map_err(io::Error::other)?;
+        self.accepted(&address, self.send(repository, request).await).await.map(drop)
+    }
 
     async fn exchange(&self, parts: &Parts, body: &Bytes, authorization: Option<&HeaderValue>) -> Result<Response, BoxError> {
         let client = match parts.method {
@@ -178,22 +181,6 @@ impl Registry {
         Ok(answer)
     }
 
-    fn within_limit(&self, answer: Response) -> Result<Response, RegistryError> {
-        match answer.status() {
-            StatusCode::TOO_MANY_REQUESTS => {
-                let seconds = answer.headers().get(RETRY_AFTER).and_then(|pause| pause.to_str().ok()?.parse().ok());
-                Err(RegistryError::RateLimited { host: self.host.clone(), retry_after: seconds.map(Duration::from_secs) })
-            }
-            _ => Ok(answer),
-        }
-    }
-
-    pub(crate) async fn delete(&self, repository: &str, manifest: &Digest) -> Result<(), RegistryError> {
-        let address = format!("{}v2/{repository}/manifests/{manifest}", self.origin);
-        let request = http::Request::delete(&address).body(Body::empty()).map_err(io::Error::other)?;
-        self.accepted(&address, self.send(repository, request).await).await.map(drop)
-    }
-
     async fn accepted(&self, address: &str, answer: Result<Response, BoxError>) -> Result<Bytes, RegistryError> {
         let refused = RegistryError::refused(&address);
         let broken = |broken: BoxError| refused(OciDistributionError::TransportError(broken));
@@ -207,6 +194,16 @@ impl Registry {
             Ok(envelope) => OciDistributionError::RegistryError { code: status.as_u16(), envelope, url: address.to_owned() },
             Err(_) => OciDistributionError::ServerError { code: status.as_u16(), url: address.to_owned(), message: String::from_utf8_lossy(&body).into_owned() },
         }))
+    }
+
+    fn within_limit(&self, answer: Response) -> Result<Response, RegistryError> {
+        match answer.status() {
+            StatusCode::TOO_MANY_REQUESTS => {
+                let seconds = answer.headers().get(RETRY_AFTER).and_then(|pause| pause.to_str().ok()?.parse().ok());
+                Err(RegistryError::RateLimited { host: self.host.clone(), retry_after: seconds.map(Duration::from_secs) })
+            }
+            _ => Ok(answer),
+        }
     }
 }
 

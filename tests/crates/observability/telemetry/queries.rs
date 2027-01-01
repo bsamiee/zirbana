@@ -28,7 +28,7 @@ use zirbana_telemetry::{Batch, Estimate, Outcomes, ServiceIdentity, Signal, Tele
 
 use crate::fixtures::{Failure, SECOND, at, attributes, empty_store, everything, line, logs, metrics, only, request, temporary_store, traces};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const END: u64 = 60;
 const ROUTES: [&str; 2] = ["/cart", "/mail"];
@@ -36,7 +36,33 @@ const RELEASES: [&str; 2] = ["before", "after"];
 const SERVICES: [&str; 2] = ["shop", "mail"];
 const KINDS: [&str; 2] = ["Declined", "Timeout"];
 
-fn revision(deployment: &str) -> ServiceIdentity { ServiceIdentity { deployment: Some(deployment.to_owned()), ..ServiceIdentity::default() } }
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Counted<'fixture> {
+    second: u64,
+    status: Option<i64>,
+    protocol: &'fixture str = "http",
+    buckets: [u64; 3],
+}
+
+#[derive(Clone, Copy)]
+struct Scraped {
+    release: &'static str = "after",
+    start: u64 = 1,
+    received: u64,
+    samples: &'static [(u64, i64, u64)],
+}
+
+#[derive(Debug, Clone)]
+struct LogFixture {
+    second: u64,
+    severity: Severity,
+    text: &'static str,
+    trace: Option<u8>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn latency(requests: &[(u64, bool)]) -> Option<Latency> {
     let sorted = requests.iter().map(|(millis, _)| *millis).sorted_unstable().collect::<Vec<_>>();
@@ -49,13 +75,9 @@ fn latency(requests: &[(u64, bool)]) -> Option<Latency> {
     (!sorted.is_empty()).then(|| Latency { outcomes, p50: percentile(50), p95: percentile(95), p99: percentile(99) })
 }
 
-#[derive(Clone, Copy)]
-struct Counted<'fixture> {
-    second: u64,
-    status: Option<i64>,
-    protocol: &'fixture str = "http",
-    buckets: [u64; 3],
-}
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn revision(deployment: &str) -> ServiceIdentity { ServiceIdentity { deployment: Some(deployment.to_owned()), ..ServiceIdentity::default() } }
 
 fn requests(metric: &str, resource: &[(&'static str, &str)], start: u64, samples: &[Counted<'_>]) -> Batch {
     let judged = |status: Option<i64>| status.map_or_else(|| KeyValue::new("rpc.system.name", "grpc"), |status| KeyValue::new("http.response.status_code", status));
@@ -72,25 +94,9 @@ fn requests(metric: &str, resource: &[(&'static str, &str)], start: u64, samples
     metrics(resource, vec![Metric { name: metric.to_owned(), unit: "s".to_owned(), data, ..Metric::default() }])
 }
 
-#[derive(Clone, Copy)]
-struct Scraped {
-    release: &'static str = "after",
-    start: u64 = 1,
-    received: u64,
-    samples: &'static [(u64, i64, u64)],
-}
-
 fn ingress(release: &str, start: u64, samples: &[(u64, i64, u64)]) -> Batch {
     let samples = samples.iter().map(|&(second, status, count)| Counted { second, status: Some(status), buckets: [count, 0, 0], .. }).collect::<Vec<_>>();
     requests("http.client.request.duration", &[("http.route", "/cart"), ("server.address", "shop"), ("route.target", "app:shop"), ("deployment.id", release)], start, &samples)
-}
-
-#[derive(Debug, Clone)]
-struct LogFixture {
-    second: u64,
-    severity: Severity,
-    text: &'static str,
-    trace: Option<u8>,
 }
 
 fn lines() -> impl Strategy<Value = Vec<(&'static str, Vec<LogFixture>)>> {

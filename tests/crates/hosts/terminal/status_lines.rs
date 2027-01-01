@@ -19,7 +19,7 @@ use zirbana_terminal::status_lines::{Status, StatusLines};
 use super::process::DEADLINE;
 use crate::{open_terminal, resize};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Emulator {
     controller: OwnedFd,
@@ -64,6 +64,8 @@ impl Emulator {
         self.wait_until(|contents| contents == expected).await.map(drop).map_err(|failure| format!("expected {expected:?}, {failure}").into())
     }
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn status(subject: &'static str, step: &'static str, amount: Option<&'static str>) -> Status<&'static str, &'static str, &'static str> {
     Status { subject, step, amount, since: Timestamp::now() + SignedDuration::from_hours(1) }

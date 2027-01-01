@@ -51,8 +51,6 @@ pub(crate) struct MessageExchange {
 }
 
 impl MessageExchange {
-    // --- [READING]
-
     pub(crate) fn new<'definition, P: 'definition>(instances: impl IntoIterator<Item = &'definition Instance<P>, IntoIter: Clone>, state: &Snapshot) -> Self {
         let instances = instances.into_iter();
         let hosted = exchanging(instances.clone()).filter(|(database, _)| state.is_hosted(&database.instance));
@@ -124,6 +122,13 @@ impl MessageExchange {
 
     // --- [DATABASES]
 
+    pub(crate) fn is_unread(&self, instance: &Name) -> bool { self.installed.iter().any(|(database, answer)| *database.instance == *instance && answer.is_err()) }
+
+    pub(crate) fn moves(&self, queue: &Address) -> bool {
+        let text = queue.to_string();
+        self.databases(None).transfers().any(|(queue, _, transfer)| queue.address.as_ref() == Some(&text) && !matches!(transfer, Transfer::New | Transfer::Settled))
+    }
+
     pub(super) fn databases(&self, gone: Option<&Database>) -> Databases<'_, Database> {
         let readings = self.installed.iter().filter(|(database, _)| Some(*database) != gone).map(|(database, answer)| {
             let installed = answer.as_ref().map_err(|_| self.stores.get(database).unwrap_or(const { &BTreeSet::new() }));
@@ -132,18 +137,7 @@ impl MessageExchange {
         Databases::new(readings, self.declared.iter().map(|(database, queues)| (database, queues.values())))
     }
 
-    fn installation(&self, database: &Database) -> Option<&Installation> { self.installed.get(database)?.as_ref().ok()?.contents() }
-
-    fn is_declared(&self, database: &Database) -> bool { self.instances.contains::<Name>(&database.instance) }
-
     pub(super) fn is_behind(&self, database: &Database) -> bool { matches!(self.installed.get(database), Some(Ok(Installed::Behind(_)))) }
-
-    pub(crate) fn is_unread(&self, instance: &Name) -> bool { self.installed.iter().any(|(database, answer)| *database.instance == *instance && answer.is_err()) }
-
-    pub(crate) fn moves(&self, queue: &Address) -> bool {
-        let text = queue.to_string();
-        self.databases(None).transfers().any(|(queue, _, transfer)| queue.address.as_ref() == Some(&text) && !matches!(transfer, Transfer::New | Transfer::Settled))
-    }
 
     pub(super) fn abandoned(&self, queue: &Address, home: Option<Database>, gone: Option<&Database>) -> Result<(String, Vec<(Database, Uuid)>), DeploymentError> {
         let text = queue.to_string();
@@ -167,6 +161,9 @@ impl MessageExchange {
         };
         Ok((definition.name.clone(), abandoned))
     }
+
+    fn installation(&self, database: &Database) -> Option<&Installation> { self.installed.get(database)?.as_ref().ok()?.contents() }
+    fn is_declared(&self, database: &Database) -> bool { self.instances.contains::<Name>(&database.instance) }
 
     // --- [INSTALLATION]
 
@@ -211,16 +208,16 @@ impl MessageExchange {
         Ok(here.into_iter().filter(|database| databases.needs_relay(database)).map(|database| (database, reached(database))).collect())
     }
 
+    pub(crate) fn awaited(&self) -> BTreeSet<Name> {
+        let answers = |instance: &Name| self.installed.keys().any(|database| *database.instance == *instance && self.installation(database).is_some());
+        self.databases(None).awaited().into_iter().map(|database| &database.instance.0).filter(|instance| answers(instance)).cloned().collect()
+    }
+
     pub(super) fn connections(&self, database: &Database) -> u64 {
         let databases = self.databases(None);
         let (relays, collectors) = self.relays.get(database).map_or((1, 0), |&machines| (machines.max(1) as u64, 1));
         let own = OutboxRelay::connections(databases.destinations(database).len()).saturating_mul(relays);
         own.saturating_add(databases.senders(database).count() as u64).saturating_add(collectors)
-    }
-
-    pub(crate) fn awaited(&self) -> BTreeSet<Name> {
-        let answers = |instance: &Name| self.installed.keys().any(|database| *database.instance == *instance && self.installation(database).is_some());
-        self.databases(None).awaited().into_iter().map(|database| &database.instance.0).filter(|instance| answers(instance)).cloned().collect()
     }
 
     // --- [OBSERVATIONS]
@@ -284,12 +281,7 @@ pub(crate) fn messaging(record: &Record) -> impl Iterator<Item = Database> {
 }
 
 pub(crate) fn uses_messaging<P>(instance: &Instance<P>, record: &Record) -> bool { exchanging([instance]).next().is_some() || messaging(record).any(|database| *database.instance == *instance.name()) }
-
-fn exchanging<'definition, P: 'definition>(instances: impl IntoIterator<Item = &'definition Instance<P>>) -> impl Iterator<Item = (Database, &'definition Share)> {
-    let shares = instances.into_iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance.name(), share)));
-    let exchanging = shares.filter(|(_, share)| share.kind.messages().next().is_some());
-    exchanging.map(|(instance, share)| (Database { instance: instance.clone().into(), name: share.native_name.clone() }, share))
-}
+pub(crate) fn is_gone(failure: &DeploymentError) -> bool { failure.only::<PostgresError>().is_some_and(|source| source.code() == Some("3D000")) }
 
 pub(crate) fn homes<'definition, P: 'definition>(instances: impl IntoIterator<Item = &'definition Instance<P>>) -> BTreeMap<&'definition str, Database> {
     let stored = exchanging(instances).flat_map(|(database, share)| {
@@ -314,17 +306,6 @@ pub(super) fn hindrance(queue: &Address, transfer: &Transfer<'_, Database>) -> O
 
 pub(super) fn located(record: &Record, owner: &Address) -> Option<Database> { record.home(owner).map(|(instance, name)| Database { instance: RecordedName(instance.clone()), name: name.to_owned() }) }
 
-fn recorded(state: &Snapshot) -> BTreeMap<Database, BTreeSet<String>> {
-    let requests = || state.records.values().flat_map(zirbana_provisioning::record::Record::live);
-    let named = grouped::<_, _, Vec<_>>(messaging(&state.services).map(|database| (database.name.clone(), [database])));
-    let declared = requests().filter_map(|request| request.work_of::<databases::Share>()).flat_map(|work| {
-        let stored = work.kind.messages().filter(|message| message.delivery.is_stored()).collect_vec();
-        named.get(&work.native_name).into_iter().flatten().cartesian_product(stored).map(|(database, message)| (database.clone(), [message.native_name.clone()]))
-    });
-    let withdrawn = requests().filter_map(|request| request.work_of::<databases::Message>()).filter_map(|message| Some((located(&state.services, &message.store)?, [message.name.clone()])));
-    grouped(declared.chain(withdrawn))
-}
-
 pub(super) fn definition(sender: &str, address: &Address, name: &str, delivery: &Delivery) -> QueueDefinition {
     let kept = |retention: &Duration| PositiveDuration::new(retention.as_ref().unsigned_abs()).unwrap_or(PositiveDuration::MAX);
     let (senders, location) = match delivery {
@@ -345,4 +326,19 @@ pub(super) fn stored(QueueDefinition { name, address, senders, location }: &Queu
     Some(QueueDefinition { name: name.clone(), address: address.clone(), senders: senders.clone(), location })
 }
 
-pub(crate) fn is_gone(failure: &DeploymentError) -> bool { failure.only::<PostgresError>().is_some_and(|source| source.code() == Some("3D000")) }
+fn exchanging<'definition, P: 'definition>(instances: impl IntoIterator<Item = &'definition Instance<P>>) -> impl Iterator<Item = (Database, &'definition Share)> {
+    let shares = instances.into_iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance.name(), share)));
+    let exchanging = shares.filter(|(_, share)| share.kind.messages().next().is_some());
+    exchanging.map(|(instance, share)| (Database { instance: instance.clone().into(), name: share.native_name.clone() }, share))
+}
+
+fn recorded(state: &Snapshot) -> BTreeMap<Database, BTreeSet<String>> {
+    let requests = || state.records.values().flat_map(zirbana_provisioning::record::Record::live);
+    let named = grouped::<_, _, Vec<_>>(messaging(&state.services).map(|database| (database.name.clone(), [database])));
+    let declared = requests().filter_map(|request| request.work_of::<databases::Share>()).flat_map(|work| {
+        let stored = work.kind.messages().filter(|message| message.delivery.is_stored()).collect_vec();
+        named.get(&work.native_name).into_iter().flatten().cartesian_product(stored).map(|(database, message)| (database.clone(), [message.native_name.clone()]))
+    });
+    let withdrawn = requests().filter_map(|request| request.work_of::<databases::Message>()).filter_map(|message| Some((located(&state.services, &message.store)?, [message.name.clone()])));
+    grouped(declared.chain(withdrawn))
+}

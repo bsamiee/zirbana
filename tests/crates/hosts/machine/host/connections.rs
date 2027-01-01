@@ -24,7 +24,7 @@ use zirbana_terminal::process::ExitStatus;
 
 use super::start;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -38,7 +38,11 @@ async fn a_host_is_reached_at_its_loopback_and_leaves_through_an_interface_with_
     let mut greeting = [0; 4];
     let [open, closed] = [22, 9].map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
     let silent = machine.unreachable(&[open, closed].into(), Duration::from_secs(30)).await?;
-    assert_matches!(silent.into_iter().collect::<Vec<_>>().as_slice(), [(endpoint, MachineError::Connection(refusal))] if *endpoint == closed && refusal.is_channel_refused(), "nothing listens on the port");
+    assert_matches!(
+        silent.into_iter().collect::<Vec<_>>().as_slice(),
+        [(endpoint, MachineError::Connection(refusal))] if *endpoint == closed && refusal.is_channel_refused(),
+        "nothing listens on the port"
+    );
 
     let forward = machine.forward(("localhost".to_owned(), 22)).await?;
     for turn in ["over the present connection", "over the one that follows it"] {

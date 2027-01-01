@@ -33,20 +33,12 @@ pub struct Observation {
     pub volumes_complete: bool = false,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Storage<'held> {
-    pub kept: BTreeSet<&'held str>,
-    pub removed: BTreeSet<&'held str>,
-}
-
 impl Observation {
     pub fn container(&self, name: &str) -> Option<&Container> { self.containers.iter().find(|container| container.name == name) }
-
     pub fn running(&self, name: &str) -> Option<&Container> { self.container(name).filter(|container| container.is_running()) }
-
     pub fn revision(&self, name: &str) -> Option<&Digest> { self.contents.get(&self.container(name)?.id)?.revision() }
-
     pub fn volume(&self, name: &str) -> Option<&Volume> { self.volumes.iter().find(|volume| volume.name == name) }
+    pub fn lacks_volume(&self, name: &str) -> bool { self.volumes_complete && self.volumes.iter().all(|held| held.name != name) }
 
     pub fn members<'held>(&'held self, network: &'held Network) -> impl Iterator<Item = (&'held str, &'held ContainerSummary)> {
         network.id.as_deref().zip(network.name.as_deref()).into_iter().flat_map(|(id, name)| members(&self.listed, id, name))
@@ -57,12 +49,16 @@ impl Observation {
         self.listed.iter().find(|held| held.id.as_deref() == Some(id)).filter(is_run)
     }
 
-    pub fn lacks_volume(&self, name: &str) -> bool { self.volumes_complete && self.volumes.iter().all(|held| held.name != name) }
-
     pub fn storage<'held>(&self, container: &'held Container) -> Storage<'held> {
         let (kept, removed) = container.volumes().partition(|name| self.volumes.iter().any(|volume| volume.name == *name));
         Storage { kept, removed }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Storage<'held> {
+    pub kept: BTreeSet<&'held str>,
+    pub removed: BTreeSet<&'held str>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

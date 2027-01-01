@@ -22,7 +22,7 @@ use zirbana_filesystem::{Cache, existing};
 use super::{NAMESPACE, Outcome, application, built, captured, checkout, engine, evaluating, loaded, repository, run, unique};
 use crate::shell;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const SITE: &str = "apps/![slug] $x/public";
 
@@ -39,10 +39,10 @@ def is_stale(path):
 loaded = {getattr(module, '__file__', None) or '' for module in list(sys.modules.values())}
 print(sorted(path for path in loaded if path.endswith('.py') and is_stale(path)))";
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 fn node(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Node { folder: folder.into(), .. }, "export default 37;\n") }
-
 fn python(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Python { folder: folder.into() }, "proof = 37\n") }
-
 fn rust(folder: &Path) -> (Ecosystem, &'static str) { (Ecosystem::Rust { folder: folder.into(), binary: None }, "pub const PROOF: u8 = 37;\n") }
 
 fn dotnet(folder: &Path) -> (Ecosystem, &'static str) {

@@ -39,31 +39,9 @@ use crate::fixtures::{ACCEPTED, Failure, everything, exporter, server};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const SOURCES: [(&str, &str, &[&str], &str); 4] = [
-    ("node", "node_exporter", &[], "--web.listen-address="),
-    ("prometheus", "prometheus", &["--config.file=/etc/prometheus/prometheus.yml", "--web.enable-lifecycle"], "--web.listen-address="),
-    ("traefik", "traefik", &["--metrics.prometheus=true", "--api.insecure=true"], "--entrypoints.traefik.address="),
-    ("victoria", "victoria_metrics", &[], "-httpListenAddr="),
-];
-const FORMATS: [&str; 2] = ["application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited", "text/plain;version=0.0.4"];
 const PATIENCE: Duration = Duration::from_secs(30);
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-async fn running(purpose: &'static str, options: Vec<String>) -> Result<String, Failure> {
-    let started = spawn_blocking(move || {
-        let name = unique_name(purpose)?;
-        let options = options.iter().map(String::as_str);
-        docker(&["run", "--detach", "--name", &name, "--network=host", "--user=0"].into_iter().chain(options).collect::<Vec<_>>(), "")?;
-        Ok::<_, std::io::Error>(name)
-    });
-    Ok(started.await??)
-}
-
-fn unused<const COUNT: usize>() -> std::io::Result<[SocketAddr; COUNT]> {
-    let held = [(); COUNT].try_map(|()| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
-    held.each_ref().try_map(TcpListener::local_addr)
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn until<T>(attempt: impl AsyncFn() -> Result<Option<T>, Failure>) -> Result<T, Failure> {
     let tried = async {
@@ -80,9 +58,9 @@ async fn until<T>(attempt: impl AsyncFn() -> Result<Option<T>, Failure>) -> Resu
     }
 }
 
-async fn asked(client: &Client, address: &str, accept: &str) -> Result<Response, Failure> { Ok(client.get(address).header(ACCEPT, accept).send().await?.error_for_status()?) }
-
 // --- [PROMETHEUS]
+
+async fn asked(client: &Client, address: &str, accept: &str) -> Result<Response, Failure> { Ok(client.get(address).header(ACCEPT, accept).send().await?.error_for_status()?) }
 
 fn series<Text: AsRef<str>>(metric: &str, labels: impl IntoIterator<Item = (Text, Text)>) -> String {
     let named = |(name, value): (Text, Text)| {
@@ -153,6 +131,46 @@ fn read_by_us(metric: &Metric) -> Result<Vec<(String, String)>, Failure> {
 
 // --- [COLLECTOR]
 
+fn plain(document: Value) -> Value {
+    match document {
+        Value::Object(members) => members
+            .into_iter()
+            .map(|(name, member)| (name, plain(member)))
+            .filter(|(_, member)| !matches!(member, Value::Null) && *member != "0" && *member != "" && *member != json!([]) && *member != json!({}) && *member != false)
+            .collect(),
+        Value::Array(items) if items.iter().all(|item| item.get("key").is_some()) => items.into_iter().map(plain).sorted_by_key(ToString::to_string).collect(),
+        Value::Array(items) => items.into_iter().map(plain).collect(),
+        Value::Number(number) => number.as_f64().map(|number| number.to_string()).into(),
+        other => other,
+    }
+}
+
+async fn deliver(addresses: &[String; 2], protocol: Protocol, compression: &str, batches: &[Batch]) -> Result<(), Failure> {
+    let [grpc, http] = addresses;
+    let exporter = exporter(if protocol == Protocol::Grpc { grpc } else { http }, protocol, &[("OTEL_EXPORTER_OTLP_COMPRESSION", compression)])?;
+    for batch in batches {
+        assert_eq!(exporter.send(&Payload::from(batch)).await?, ACCEPTED, "{protocol} {compression} {}", batch.signal());
+    }
+    Ok(())
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+async fn running(purpose: &'static str, options: Vec<String>) -> Result<String, Failure> {
+    let started = spawn_blocking(move || {
+        let name = unique_name(purpose)?;
+        let options = options.iter().map(String::as_str);
+        docker(&["run", "--detach", "--name", &name, "--network=host", "--user=0"].into_iter().chain(options).collect::<Vec<_>>(), "")?;
+        Ok::<_, std::io::Error>(name)
+    });
+    Ok(started.await??)
+}
+
+fn unused<const COUNT: usize>() -> std::io::Result<[SocketAddr; COUNT]> {
+    let held = [(); COUNT].try_map(|()| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
+    held.each_ref().try_map(TcpListener::local_addr)
+}
+
 async fn collector(exporters: Value, environment: &str) -> Result<(String, [String; 2]), Failure> {
     let [grpc, http] = unused()?;
     let named = exporters.as_object().ok_or("exporters")?.keys().cloned().collect::<Vec<_>>();
@@ -220,35 +238,19 @@ fn sent(identity: &ServiceIdentity) -> [Batch; 3] {
     [resource_metrics(identity.attributes(), metrics).into(), resource_logs(identity.attributes(), vec![log]).into(), resource_spans(identity.attributes(), vec![span]).into()]
 }
 
-fn plain(document: Value) -> Value {
-    match document {
-        Value::Object(members) => members
-            .into_iter()
-            .map(|(name, member)| (name, plain(member)))
-            .filter(|(_, member)| !matches!(member, Value::Null) && *member != "0" && *member != "" && *member != json!([]) && *member != json!({}) && *member != false)
-            .collect(),
-        Value::Array(items) if items.iter().all(|item| item.get("key").is_some()) => items.into_iter().map(plain).sorted_by_key(ToString::to_string).collect(),
-        Value::Array(items) => items.into_iter().map(plain).collect(),
-        Value::Number(number) => number.as_f64().map(|number| number.to_string()).into(),
-        other => other,
-    }
-}
-
-async fn deliver(addresses: &[String; 2], protocol: Protocol, compression: &str, batches: &[Batch]) -> Result<(), Failure> {
-    let [grpc, http] = addresses;
-    let exporter = exporter(if protocol == Protocol::Grpc { grpc } else { http }, protocol, &[("OTEL_EXPORTER_OTLP_COMPRESSION", compression)])?;
-    for batch in batches {
-        assert_eq!(exporter.send(&Payload::from(batch)).await?, ACCEPTED, "{protocol} {compression} {}", batch.signal());
-    }
-    Ok(())
-}
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [PROMETHEUS]
 
 #[tokio::test]
 async fn a_scrape_reads_every_series_that_prometheus_reads() -> Result<(), Failure> {
+    const SOURCES: [(&str, &str, &[&str], &str); 4] = [
+        ("node", "node_exporter", &[], "--web.listen-address="),
+        ("prometheus", "prometheus", &["--config.file=/etc/prometheus/prometheus.yml", "--web.enable-lifecycle"], "--web.listen-address="),
+        ("traefik", "traefik", &["--metrics.prometheus=true", "--api.insecure=true"], "--entrypoints.traefik.address="),
+        ("victoria", "victoria_metrics", &[], "-httpListenAddr="),
+    ];
+    const FORMATS: [&str; 2] = ["application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited", "text/plain;version=0.0.4"];
     let client = Client::new();
     let addresses = unused::<{ SOURCES.len() }>()?;
     let started = SOURCES.iter().zip(addresses).map(async |((name, image_name, options, listening), address)| {

@@ -18,6 +18,14 @@ pub struct QueueFilter {
     pub signal: Option<Signal>,
 }
 
+impl QueueFilter {
+    pub(super) async fn page(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<QueueStatus>, StoreError> {
+        query.route.is_none().ok_or_else(|| StoreError::Query("a batch that waits for its export has no route".to_owned()))?;
+        let (mut snapshot, selection) = store.select(query, now, query.after.or(Some(0))).await?;
+        selection.page_of_rows(&sqlx::query(include_str!("queues.sql")).bind(Json(&selection)).fetch_all(&mut *snapshot).await?)
+    }
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct QueueStatus {
@@ -66,15 +74,5 @@ impl FromRow<'_, SqliteRow> for QueueStatus {
             available: time("available")?,
             failure: row.try_get("failure")?,
         })
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl QueueFilter {
-    pub(super) async fn page(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<QueueStatus>, StoreError> {
-        query.route.is_none().ok_or_else(|| StoreError::Query("a batch that waits for its export has no route".to_owned()))?;
-        let (mut snapshot, selection) = store.select(query, now, query.after.or(Some(0))).await?;
-        selection.page_of_rows(&sqlx::query(include_str!("queues.sql")).bind(Json(&selection)).fetch_all(&mut *snapshot).await?)
     }
 }

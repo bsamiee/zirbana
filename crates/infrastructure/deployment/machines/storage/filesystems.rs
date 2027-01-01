@@ -35,22 +35,6 @@ use crate::state::work::storage::{self, AttachedServer, Attachment, Filesystem, 
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [RECORDS]
-
-impl AttachedServer {
-    pub(super) fn mounted<'state>(&self, state: &'state Snapshot, disk: &Address) -> Option<(&'state ObjectReference, &'state MountedDisk)> {
-        state.work_of::<storage::Disk>(disk)?.filesystem?;
-        let mounted = state.object(disk).zip(recorded(state, disk))?;
-        Some(mounted).filter(|(object, mounted)| (&mounted.machine, &mounted.disk) == (&self.object.identity, &object.identity))
-    }
-}
-
-impl MountedDisk {
-    const fn filesystem(&self) -> Option<mounts::DiskFilesystem> { self.mount.source.try_as_device_ref().copied() }
-}
-
-// --- [GUESTS]
-
 pub(crate) struct GuestDisk {
     address: Address,
     disk: Identity,
@@ -73,24 +57,6 @@ impl GuestDisk {
         let device = attachment.device.clone().ok_or_else(|| refused(&filesystem, "the provider reported no guest block device identity for this attachment"))?;
         Ok(Some(Self { address: address.clone(), disk: found.identity.clone(), machine: machine.identity.clone(), device, bytes: disk.bytes }))
     }
-
-    fn refuse(&self, reason: impl Display) -> DeploymentError { refused(&self.address.child(Segment::Filesystem), reason) }
-
-    async fn device(&self, machine: &Machine) -> Result<Option<BlockDevice>, DeploymentError> {
-        BlockDevice::find(machine, &self.device.links, &self.device.serials).await.map_err(|error| DeploymentError::from(error).at(self.address.child(Segment::Filesystem)))
-    }
-
-    fn expected(&self, state: &Snapshot, format: Format) -> Result<Expected, &'static str> {
-        let recorded = recorded(state, &self.address);
-        let is_same = recorded.is_none_or(|mounted| mounted.disk == self.disk && mounted.filesystem().is_some_and(|filesystem| filesystem.format == format));
-        is_same.ok_or("the recorded disk or filesystem type changed. Restore the declaration or use a new address")?;
-        let disk = state.outputs::<storage::Disk>(&self.address).filter(|disk| disk.object.identity == self.disk);
-        let ordered = disk.and_then(|disk| disk.details.initialization).filter(|filesystem| filesystem.format == format);
-        let recorded = recorded.and_then(MountedDisk::filesystem).map(Expected::Recorded);
-        Ok(recorded.or(ordered.map(Expected::Ordered)).unwrap_or(Expected::Any(format)))
-    }
-
-    // --- [PREPARATION]
 
     pub(crate) async fn prepare(
         &self,
@@ -118,8 +84,6 @@ impl GuestDisk {
         let (disk, machine) = (self.disk.clone(), self.machine.clone());
         Ok(Outputs::of::<Filesystem>(MountedDisk { disk, machine, mount, device_bytes: device.size_bytes, capacity_bytes: usage.capacity_bytes }))
     }
-
-    // --- [OBSERVATION]
 
     pub(crate) async fn require_mounted(&self, machine: &Machine, state: &Snapshot) -> Result<(), DeploymentError> {
         let (_, mounted) = state.mounted_disk(&self.address, None)?;
@@ -164,12 +128,21 @@ impl GuestDisk {
         let (compared, unread) = (ResourceObservation::compared(fields.into_iter().flatten()), usage.and_then(Result::err).map(|unread| ObservedState::Unread(unread.to_string())));
         Ok(ResourceObservation { state: unread.unwrap_or(compared.state), ..compared }.refused(refusal))
     }
-}
 
-impl AssetWork<'_> {
-    pub(crate) async fn guest_disk(&self) -> Result<GuestDisk, DeploymentError> {
-        let (machine, found) = tokio::join!(self.machine(), self.current());
-        GuestDisk::of(&self.place.address, &found?, &machine?)?.ok_or_else(|| self.refuse("the disk has no settled attachment to its declared machine"))
+    fn refuse(&self, reason: impl Display) -> DeploymentError { refused(&self.address.child(Segment::Filesystem), reason) }
+
+    async fn device(&self, machine: &Machine) -> Result<Option<BlockDevice>, DeploymentError> {
+        BlockDevice::find(machine, &self.device.links, &self.device.serials).await.map_err(|error| DeploymentError::from(error).at(self.address.child(Segment::Filesystem)))
+    }
+
+    fn expected(&self, state: &Snapshot, format: Format) -> Result<Expected, &'static str> {
+        let recorded = recorded(state, &self.address);
+        let is_same = recorded.is_none_or(|mounted| mounted.disk == self.disk && mounted.filesystem().is_some_and(|filesystem| filesystem.format == format));
+        is_same.ok_or("the recorded disk or filesystem type changed. Restore the declaration or use a new address")?;
+        let disk = state.outputs::<storage::Disk>(&self.address).filter(|disk| disk.object.identity == self.disk);
+        let ordered = disk.and_then(|disk| disk.details.initialization).filter(|filesystem| filesystem.format == format);
+        let recorded = recorded.and_then(MountedDisk::filesystem).map(Expected::Recorded);
+        Ok(recorded.or(ordered.map(Expected::Ordered)).unwrap_or(Expected::Any(format)))
     }
 }
 
@@ -206,6 +179,25 @@ impl Snapshot {
         let attached = attached.filter(|attached| on.is_none_or(|name| attached.machine.name() == name) && self.object(&(&attached.machine).into()) == Some(&attached.object));
         attached.and_then(|attached| attached.mounted(self, disk)).ok_or_else(|| refused(disk, "the disk has no recorded filesystem mounted on its current machine"))
     }
+}
+
+impl AssetWork<'_> {
+    pub(crate) async fn guest_disk(&self) -> Result<GuestDisk, DeploymentError> {
+        let (machine, found) = tokio::join!(self.machine(), self.current());
+        GuestDisk::of(&self.place.address, &found?, &machine?)?.ok_or_else(|| self.refuse("the disk has no settled attachment to its declared machine"))
+    }
+}
+
+impl AttachedServer {
+    pub(super) fn mounted<'state>(&self, state: &'state Snapshot, disk: &Address) -> Option<(&'state ObjectReference, &'state MountedDisk)> {
+        state.work_of::<storage::Disk>(disk)?.filesystem?;
+        let mounted = state.object(disk).zip(recorded(state, disk))?;
+        Some(mounted).filter(|(object, mounted)| (&mounted.machine, &mounted.disk) == (&self.object.identity, &object.identity))
+    }
+}
+
+impl MountedDisk {
+    const fn filesystem(&self) -> Option<mounts::DiskFilesystem> { self.mount.source.try_as_device_ref().copied() }
 }
 
 fn recorded<'state>(state: &'state Snapshot, disk: &Address) -> Option<&'state MountedDisk> { state.outputs::<Filesystem>(&disk.child(Segment::Filesystem)) }

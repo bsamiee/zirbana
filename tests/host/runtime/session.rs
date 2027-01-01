@@ -31,13 +31,9 @@ use crate::support::{BUSYBOX, ENGINE, Invocation, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const DB: Resource<RelationalDatabase, Request> = Resource::new("notes", "ZIRBANA_DB").with_request(Request { key: "db", declaration: r#"{"postgres":{}}"#, local: None });
-
 const NOTES: App = App { name: "notes" };
 
-const WEB: AppProcess<Endpoint> = AppProcess::new("notes", "web");
-
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Homes {
     trial: Checkout,
@@ -55,6 +51,13 @@ impl Homes {
 
     async fn objects(&self) -> Outcome<BTreeSet<(Kind, String)>> { Ok(&self.trial.objects().await? | &self.elsewhere.objects().await?) }
 
+    async fn reaper(&self) -> Outcome<String> {
+        let home = format!("{}={}", NAMESPACE.key(Label::Home), home_identity(EngineHome::User(self.trial.home.path()))?);
+        let labelled = self.trial.docker.containers(HashMap::from([("label".to_owned(), vec![home])])).await?;
+        let reaper = labelled.iter().flat_map(names).find(|name| name.starts_with(&format!("{NAMESPACE}.reaper.")));
+        Ok(reaper.ok_or("no reaper runs for the session process")?.to_owned())
+    }
+
     async fn allocate_for_strangers(&self) -> Outcome<BTreeSet<(Kind, String)>> {
         let engine = Engine::read(ENGINE.into())?;
         allocate(owner(&self.elsewhere, &engine).await?)?;
@@ -68,14 +71,9 @@ impl Homes {
         allocate(owner(&self.trial, &former).await?)?;
         self.objects().await
     }
-
-    async fn reaper(&self) -> Outcome<String> {
-        let home = format!("{}={}", NAMESPACE.key(Label::Home), home_identity(EngineHome::User(self.trial.home.path()))?);
-        let labelled = self.trial.docker.containers(HashMap::from([("label".to_owned(), vec![home])])).await?;
-        let reaper = labelled.iter().flat_map(names).find(|name| name.starts_with(&format!("{NAMESPACE}.reaper.")));
-        Ok(reaper.ok_or("no reaper runs for the session process")?.to_owned())
-    }
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn owner(checkout: &Checkout, engine: &Engine) -> Outcome<Owner> { Ok(SessionProcess::connect(checkout.home.path(), engine, &checkout.docker).await?.owner("left")) }
 
@@ -95,6 +93,8 @@ fn allocate(owner: Owner) -> io::Result<()> {
 
 #[tokio::test]
 async fn a_killed_test_process_or_up_takes_along_what_it_held_and_nothing_else() -> Outcome {
+    const DB: Resource<RelationalDatabase, Request> = Resource::new("notes", "ZIRBANA_DB").with_request(Request { key: "db", declaration: r#"{"postgres":{}}"#, local: None });
+    const WEB: AppProcess<Endpoint> = AppProcess::new("notes", "web");
     let homes = Homes::of(Checkout::new("killed").await?).await?;
     let Homes { trial, elsewhere, site } = &homes;
     let _beside = elsewhere.session_process().await?;

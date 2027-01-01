@@ -9,7 +9,6 @@ use zirbana_deployment::state::volumes::Loss;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const MADE: Timestamp = Timestamp::constant(7, 0);
-
 const REMADE: Timestamp = Timestamp::constant(8, 0);
 
 // --- [FIXTURES] ------------------------------------------------------------------------

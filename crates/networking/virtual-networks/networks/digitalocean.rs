@@ -89,6 +89,19 @@ impl Networks for Team {
     }
 }
 
+fn observed<T>(id: &str, name: String, region: Option<String>, condition: Condition, resource: T) -> Observation<T> {
+    let owner = Owner::named(NAME, &name);
+    Observation { name: Some(name), location: Location { region, zone: None }, ..Observation::new(id, id, owner, condition, resource) }
+}
+
+fn next_hop_from_urn(urn: &str) -> Option<NextHop> {
+    match urn.rsplit_once(':')? {
+        ("do:droplet", machine) => Some(NextHop::Machine(machine.to_owned())),
+        ("do:nat_gateway", gateway) => Some(NextHop::NatGateway(gateway.to_owned())),
+        _ => None,
+    }
+}
+
 // --- [NETWORKS]
 
 impl Kind<Team> for Network {
@@ -103,6 +116,10 @@ impl Kind<Team> for Network {
         NetworkCapabilities { ranges: NetworkRanges::Single, explicit_routes: ExplicitRoutes::NatGateways, exempts_next_hops: true, admits: Reach::Nothing, firewall, separates_parts: true, .. }
     }
 
+    fn observe(_: &Team, Vpc { id, name, region, ip_range, default }: Vpc, (): &()) -> Result<Observation<Self>, ProviderError> {
+        Ok(observed(&id, name, Some(region.clone()), Condition::Ready, Self { prefixes: [ip_range].into(), region: Some(region), default, ..Self::default() }))
+    }
+
     fn check(_: &Team, spec: &&NetworkSpec) -> Result<(), ProviderError> {
         let mut gateways = spec.subnets.values().filter_map(|subnet| subnet.nat.as_ref()).filter(|nat| nat.origin == Origin::Create);
         let first = default_range(spec);
@@ -115,10 +132,6 @@ impl Kind<Team> for Network {
             None => return Ok(()),
         };
         Err(PROVIDER.refuse("the network", refusal))
-    }
-
-    fn observe(_: &Team, Vpc { id, name, region, ip_range, default }: Vpc, (): &()) -> Result<Observation<Self>, ProviderError> {
-        Ok(observed(&id, name, Some(region.clone()), Condition::Ready, Self { prefixes: [ip_range].into(), region: Some(region), default, ..Self::default() }))
     }
 
     async fn create(team: &Team, spec: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -165,6 +178,13 @@ async fn subnets(team: &Team, network: &str) -> Result<Vec<Observation<Subnet>>,
     present(team.client.list(["vpcs", network, "subnets"], []).await).map(|held| held.into_iter().flatten().map(subnet).collect())
 }
 
+fn default_range(spec: &NetworkSpec) -> Option<IpNet> {
+    let made = spec.subnets.iter().filter(|(_, subnet)| subnet.origin == Origin::Create).map(|(range, _)| range);
+    made.chain(&spec.prefixes).copied().find(is_private)
+}
+
+fn is_private(range: &IpNet) -> bool { matches!(range, IpNet::V4(prefix) if (16..=28).contains(&prefix.prefix_len()) && prefix.network().is_private()) }
+
 // --- [PEERINGS]
 
 impl Kind<Team> for Peering {
@@ -189,25 +209,3 @@ impl Kind<Team> for Peering {
         team.post(&["vpc_peerings"], json!({ "name": named(owner), "vpc_ids": [network, remote] })).await
     }
 }
-
-// --- [OBSERVATIONS]
-
-fn observed<T>(id: &str, name: String, region: Option<String>, condition: Condition, resource: T) -> Observation<T> {
-    let owner = Owner::named(NAME, &name);
-    Observation { name: Some(name), location: Location { region, zone: None }, ..Observation::new(id, id, owner, condition, resource) }
-}
-
-fn next_hop_from_urn(urn: &str) -> Option<NextHop> {
-    match urn.rsplit_once(':')? {
-        ("do:droplet", machine) => Some(NextHop::Machine(machine.to_owned())),
-        ("do:nat_gateway", gateway) => Some(NextHop::NatGateway(gateway.to_owned())),
-        _ => None,
-    }
-}
-
-fn default_range(spec: &NetworkSpec) -> Option<IpNet> {
-    let made = spec.subnets.iter().filter(|(_, subnet)| subnet.origin == Origin::Create).map(|(range, _)| range);
-    made.chain(&spec.prefixes).copied().find(is_private)
-}
-
-fn is_private(range: &IpNet) -> bool { matches!(range, IpNet::V4(prefix) if (16..=28).contains(&prefix.prefix_len()) && prefix.network().is_private()) }

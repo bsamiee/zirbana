@@ -8,30 +8,6 @@ use nix::unistd::{Gid, Group, Uid, User};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-enum Account {
-    Id(u32),
-    Name(String),
-}
-
-impl Account {
-    fn parse(text: &str) -> Option<Self> {
-        if text.bytes().all(|byte| byte.is_ascii_digit()) {
-            text.parse().ok().filter(|&id| id != u32::MAX).map(Self::Id)
-        } else {
-            let is_name = !text.contains(|sign: char| sign.is_ascii_control() || matches!(sign, ' ' | ':' | '/'));
-            is_name.then(|| Self::Name(text.to_owned()))
-        }
-    }
-
-    fn is(&self, id: u32, name: &str) -> bool {
-        match self {
-            Self::Id(stated) => *stated == id,
-            Self::Name(stated) => stated == name,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 #[display("{user}{}", group.as_ref().map_or_default(|group| format!(":{group}")))]
 pub struct Owner {
     user: Account,
@@ -93,4 +69,28 @@ impl Ownership {
 
 impl From<Ownership> for Owner {
     fn from(Ownership { user, group, .. }: Ownership) -> Self { Self { user: Account::Id(user), group: Some(Account::Id(group)) } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+enum Account {
+    Id(u32),
+    Name(String),
+}
+
+impl Account {
+    fn parse(text: &str) -> Option<Self> {
+        if text.bytes().all(|byte| byte.is_ascii_digit()) {
+            text.parse().ok().filter(|&id| id != u32::MAX).map(Self::Id)
+        } else {
+            let is_name = !text.contains(|sign: char| sign.is_ascii_control() || matches!(sign, ' ' | ':' | '/'));
+            is_name.then(|| Self::Name(text.to_owned()))
+        }
+    }
+
+    fn is(&self, id: u32, name: &str) -> bool {
+        match self {
+            Self::Id(stated) => *stated == id,
+            Self::Name(stated) => stated == name,
+        }
+    }
 }

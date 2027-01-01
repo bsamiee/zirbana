@@ -17,15 +17,14 @@ use zirbana_volumes::{Attribute, Data, Dataset, MountRefusal, Permissions, Summa
 
 use super::machines::{Site, WITHIN, is_in_use, refusal};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const VOLUME: Uuid = Uuid::from_u128(1);
-
 const TARGET: Uuid = Uuid::from_u128(2);
-
 const FIRST: Uuid = Uuid::from_u128(3);
-
 const SECOND: Uuid = Uuid::from_u128(4);
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn archived(data: &mut Volume<Data>) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut archive = Vec::new();

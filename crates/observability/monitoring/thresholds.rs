@@ -13,8 +13,6 @@ use crate::alerts::{Alert, AlertState, Rule, format_duration, parse_duration};
 cfg_select! {
     feature = "storage" => {
         pub(crate) mod metrics;
-
-        pub use metrics::{MetricRule, Reading};
     }
     _ => {}
 }
@@ -28,58 +26,6 @@ pub enum Threshold {
     Limit(Limit),
     Absent { held: Duration },
 }
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Limit {
-    side: Side,
-    value: f64,
-    held: Duration,
-    fresh_for: Duration,
-}
-
-impl Eq for Limit {}
-
-impl Limit {
-    pub fn new(side: Side, value: f64, held: Duration, fresh_for: Duration) -> Result<Self, InvalidSetting> {
-        value.is_finite().then_some(Self { side, value, held, fresh_for }).ok_or_else(|| InvalidSetting::new("limit", format!("is {value}, which orders no sample")))
-    }
-
-    fn judge(self, samples: &[(Timestamp, f64)], through: Timestamp) -> (Option<Timestamp>, AlertState) {
-        let recent = samples.chunk_by(|(before, _), (after, _)| after.duration_since(*before).unsigned_abs() <= self.fresh_for).next_back().unwrap_or_default();
-        let breach = recent.rsplit(|(_, value)| !self.is_breached_by(*value)).next().unwrap_or_default();
-        let since = breach.first().map(|(at, _)| *at);
-        let latest = recent.last().map(|(at, _)| *at).filter(|at| through.duration_since(*at).unsigned_abs() <= self.fresh_for);
-        let has_held = since.zip(latest).is_some_and(|(since, latest)| latest.duration_since(since).unsigned_abs() >= self.held);
-        (since, AlertState::decided(has_held, latest.is_none() || breach.len() == recent.len()))
-    }
-
-    fn is_breached_by(self, value: f64) -> bool {
-        match self.side {
-            Side::Above => value > self.value,
-            Side::Below => value < self.value,
-        }
-    }
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::EnumString)]
-#[serde(rename_all = "lowercase")]
-#[strum(serialize_all = "lowercase")]
-pub enum Side {
-    Above,
-    Below,
-}
-
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ThresholdState {
-    pub threshold: Threshold,
-    #[cfg_attr(feature = "schema", schemars(with = "Option<(String, f64)>"))]
-    pub latest: Option<(Timestamp, f64)>,
-}
-
-// --- [TEXT]
 
 impl FromStr for Threshold {
     type Err = InvalidSetting;
@@ -108,6 +54,56 @@ impl fmt::Display for Threshold {
     }
 }
 
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Limit {
+    side: Side,
+    value: f64,
+    held: Duration,
+    fresh_for: Duration,
+}
+
+impl Limit {
+    pub fn new(side: Side, value: f64, held: Duration, fresh_for: Duration) -> Result<Self, InvalidSetting> {
+        value.is_finite().then_some(Self { side, value, held, fresh_for }).ok_or_else(|| InvalidSetting::new("limit", format!("is {value}, which orders no sample")))
+    }
+
+    fn is_breached_by(self, value: f64) -> bool {
+        match self.side {
+            Side::Above => value > self.value,
+            Side::Below => value < self.value,
+        }
+    }
+
+    fn judge(self, samples: &[(Timestamp, f64)], through: Timestamp) -> (Option<Timestamp>, AlertState) {
+        let recent = samples.chunk_by(|(before, _), (after, _)| after.duration_since(*before).unsigned_abs() <= self.fresh_for).next_back().unwrap_or_default();
+        let breach = recent.rsplit(|(_, value)| !self.is_breached_by(*value)).next().unwrap_or_default();
+        let since = breach.first().map(|(at, _)| *at);
+        let latest = recent.last().map(|(at, _)| *at).filter(|at| through.duration_since(*at).unsigned_abs() <= self.fresh_for);
+        let has_held = since.zip(latest).is_some_and(|(since, latest)| latest.duration_since(since).unsigned_abs() >= self.held);
+        (since, AlertState::decided(has_held, latest.is_none() || breach.len() == recent.len()))
+    }
+}
+
+impl Eq for Limit {}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::EnumString)]
+#[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
+pub enum Side {
+    Above,
+    Below,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThresholdState {
+    pub threshold: Threshold,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<(String, f64)>"))]
+    pub latest: Option<(Timestamp, f64)>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Rule<Threshold> {
@@ -120,4 +116,13 @@ impl Rule<Threshold> {
         };
         Alert { rule: self.name.clone(), subject, state, severity: self.severity, since, evidence: ThresholdState { threshold: self.condition, latest } }
     }
+}
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+cfg_select! {
+    feature = "storage" => {
+        pub use metrics::{MetricRule, Reading};
+    }
+    _ => {}
 }

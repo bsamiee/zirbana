@@ -21,16 +21,6 @@ use crate::openapi::{self, Argument, Case, Content, Described, Description, Enco
 use crate::protobuf::{Protos, Service};
 use crate::reader::Files;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(super) const LIBRARY: &str = "Written by `cargo xtask generate` from `crates/definition/configuration/python/clients.py`. Change that file in place of this one.";
-pub(super) const TYPES: &str = include_str!("clients.py");
-
-const ARGUMENTS: openapi::Spelling = openapi::Spelling { name: argument, body: "clients.Upload", field: "bytes", file: "clients.File", list: Some("Sequence"), .. };
-
-const HTTP: Runtime = Runtime { distribution: "httpx2", module: "_http", source: include_str!("clients/_http.py") };
-const GRPC: Runtime = Runtime { distribution: "connectrpc", module: "_grpc", source: include_str!("clients/_grpc.py") };
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Runtime {
@@ -54,8 +44,6 @@ enum Caller {
     Awaited,
 }
 
-// --- [METHODS]
-
 struct Classes<'api> {
     keyword: &'static str,
     base: &'static str,
@@ -71,6 +59,7 @@ struct Method<'api> {
 
 impl<'api> Method<'api> {
     fn new(operation: &'api Operation, client: &mut openapi::Client) -> Self {
+        const ARGUMENTS: openapi::Spelling = openapi::Spelling { name: argument, body: "clients.Upload", field: "bytes", file: "clients.File", list: Some("Sequence"), .. };
         let (results, events): (&[Case], &[Case]) = match &operation.results {
             Results::Several(cases) => (cases, &[]),
             Results::Stream { items: Items::Cases(cases), .. } => (&[], cases),
@@ -95,8 +84,6 @@ impl<'api> Method<'api> {
     }
 }
 
-// --- [MODULES]
-
 struct Module<'client> {
     http: python::Import,
     library: python::Import,
@@ -104,19 +91,6 @@ struct Module<'client> {
 }
 
 impl Module<'_> {
-    fn classes(&self, method: &Method<'_>) -> Vec<python::Tokens> {
-        let classes = method.classes.iter().flat_map(|Classes { base, cases, .. }| cases.iter().map(move |(class, case)| (base, class, case)));
-        let classes = classes.map(|(base, class, Case { description, content, .. })| {
-            quote! {
-                class $class($(&self.library).$(*base)[$(self.held(content.as_ref()))]):
-                    $(documentation(description))
-            }
-        });
-        classes.collect()
-    }
-
-    // --- [CALLS]
-
     fn call(&self, method @ Method { operation, constant, arguments, classes }: &Method<'_>) -> python::Tokens {
         let classes = classes.iter().filter(|classes| !classes.cases.is_empty());
         let classes = classes.map(|Classes { keyword, cases, .. }| format!(", {keyword}={{{}}}", cases.iter().map(|(class, case)| format!("{}: {class}", literal(&case.key.to_string()))).join(", ")));
@@ -163,7 +137,16 @@ impl Module<'_> {
         }
     }
 
-    // --- [ANSWERS]
+    fn classes(&self, method: &Method<'_>) -> Vec<python::Tokens> {
+        let classes = method.classes.iter().flat_map(|Classes { base, cases, .. }| cases.iter().map(move |(class, case)| (base, class, case)));
+        let classes = classes.map(|(base, class, Case { description, content, .. })| {
+            quote! {
+                class $class($(&self.library).$(*base)[$(self.held(content.as_ref()))]):
+                    $(documentation(description))
+            }
+        });
+        classes.collect()
+    }
 
     fn result(&self, Method { operation, classes, .. }: &Method<'_>) -> python::Tokens {
         let library = &self.library;
@@ -188,7 +171,17 @@ impl Module<'_> {
     fn held(&self, content: Option<&Content>) -> python::Tokens { content.map_or_else(|| quote!(None), |content| SPELLING.annotation(&self.client.value(content, "bytes"))) }
 }
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(super) const LIBRARY: &str = "Written by `cargo xtask generate` from `crates/definition/configuration/python/clients.py`. Change that file in place of this one.";
+pub(super) const TYPES: &str = include_str!("clients.py");
+
+const HTTP: Runtime = Runtime { distribution: "httpx2", module: "_http", source: include_str!("clients/_http.py") };
+const GRPC: Runtime = Runtime { distribution: "connectrpc", module: "_grpc", source: include_str!("clients/_grpc.py") };
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [FILES]
 
 pub(super) fn render(folder: &Path, access: &Access<'_>, clients: &[Client<'_>]) -> Files {
     let written = clients.iter().map(|client| files(folder, access, client)).collect::<Validated<Vec<_>, _>>().ok()?;

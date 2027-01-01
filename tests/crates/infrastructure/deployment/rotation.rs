@@ -47,25 +47,11 @@ use crate::environments::{Checkout, is_refused, lost, member, object, placed, re
 // --- [VALUES] --------------------------------------------------------------------------
 
 const ROTATION: Uuid = Uuid::from_u128(3);
-
 const SERVERS: [(&str, Option<&str>); 3] = [("cache", None), ("ledger", Some("web")), ("rows", Some("api"))];
-
 const MACHINES: [&str; 2] = ["api", "web"];
-
 const MIGRATOR: &str = "shop_owner";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-// --- [ROTATIONS]
-
-fn tools(machines: &[&str]) -> Backend { backend("tools").environments(environment("production").machines(machines.iter().map(|name| closed(name)))) }
-
-fn withdrawing() -> Requested { Requested { course: Course::Withdraw, ..Requested::default() } }
-
-fn requesting(addresses: impl IntoIterator<Item: AsRef<str>>) -> Outcome<Requested> {
-    let addresses = addresses.into_iter().map(|address| address.as_ref().parse()).collect::<Result<_, _>>()?;
-    Ok(Requested { course: Course::Renew(addresses), ..Requested::default() })
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn rotate(checkout: &Checkout, requested: Requested) -> Result<(Rotated, Option<DeploymentError>), DeploymentError> {
     checkout.operate("rotate", async |operator| operator.rotate(requested).await).await
@@ -74,6 +60,26 @@ pub(crate) async fn rotate(checkout: &Checkout, requested: Requested) -> Result<
 pub(crate) async fn finish(checkout: &Checkout, requested: Requested) -> Outcome<Rotated> {
     let (rotated, failure) = rotate(checkout, requested).await?;
     failure.map_or(Ok(rotated), |failure| Err(failure.into()))
+}
+
+fn admitted(state: &Snapshot) -> Outcome<(String, BTreeSet<(String, String, bool)>)> {
+    let server = literal!(Name, "store");
+    let valid = state.valid_logins(&server)?;
+    let own = iter::chain(&valid.roles, &valid.former_administrator).map(|login| (login.user, login.user, true));
+    let clients = valid.clients.iter().map(|client| (client.login.user, &*client.principal, client.acts_as_principal));
+    Ok((valid.administrator.user.to_owned(), own.chain(clients).map(|(user, role, is_own)| (user.to_owned(), role.to_owned(), is_own)).collect()))
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+// --- [ROTATIONS]
+
+fn tools(machines: &[&str]) -> Backend { backend("tools").environments(environment("production").machines(machines.iter().map(|name| closed(name)))) }
+fn withdrawing() -> Requested { Requested { course: Course::Withdraw, ..Requested::default() } }
+
+fn requesting(addresses: impl IntoIterator<Item: AsRef<str>>) -> Outcome<Requested> {
+    let addresses = addresses.into_iter().map(|address| address.as_ref().parse()).collect::<Result<_, _>>()?;
+    Ok(Requested { course: Course::Renew(addresses), ..Requested::default() })
 }
 
 async fn open(checkout: &Checkout, progress: PhaseProgress, replaced: ReplacedCredentials) -> Outcome {
@@ -126,14 +132,6 @@ fn lent(user: &str, stage: &Value) -> Value {
     let [login, reader] = [user.to_owned(), format!("{user}_read")].map(|user| json!({ "user": user, "password": "lent" }));
     let server = json!({ "instance": "store", "share": "shop", "content": { "database": "shop" }, "has_certificate": false });
     json!({ "generation": Uuid::new_v4(), "server": server, "credential": { "database": { "login": login, "reader": reader, "pool": null } }, "readers": null, "stage": stage })
-}
-
-fn admitted(state: &Snapshot) -> Outcome<(String, BTreeSet<(String, String, bool)>)> {
-    let server = literal!(Name, "store");
-    let valid = state.valid_logins(&server)?;
-    let own = iter::chain(&valid.roles, &valid.former_administrator).map(|login| (login.user, login.user, true));
-    let clients = valid.clients.iter().map(|client| (client.login.user, &*client.principal, client.acts_as_principal));
-    Ok((valid.administrator.user.to_owned(), own.chain(clients).map(|(user, role, is_own)| (user.to_owned(), role.to_owned(), is_own)).collect()))
 }
 
 fn account(key: AccountKey) -> Outcome<Request<Infrastructure>> {

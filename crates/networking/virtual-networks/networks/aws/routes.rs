@@ -108,13 +108,9 @@ fn associations(table: &types::RouteTable) -> impl Iterator<Item = (&str, &Route
 }
 
 fn is_associated(table: &types::RouteTable, subnet: &str) -> bool { associations(table).any(|(held, _)| held == subnet) }
-
 fn is_main(table: &types::RouteTable) -> bool { table.associations().iter().any(|association| association.main() == Some(true)) }
 
-// --- [ROUTES]
-
 fn destination(route: &types::Route) -> Option<IpNet> { route.destination_cidr_block().or(route.destination_ipv6_cidr_block())?.parse().ok() }
-
 fn is_internet(route: &types::Route) -> bool { matches!(next_hop(route), Some(NextHop::InternetGateway(_))) }
 
 fn next_hop(route: &types::Route) -> Option<NextHop> {

@@ -7,13 +7,13 @@ use zirbana_accounts_tests::{Internet, Objects, Outcome, accounts};
 use zirbana_compute::machines::{self, Launch, Machine, MachineOrder, Size};
 use zirbana_compute::{Compute, LoginKey};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const OWNER: Uuid = Uuid::from_u128(7);
-
 pub(crate) const ZONE: &str = "compute/v1/projects/shop/zones/us-central1-a";
-
 pub(crate) const WEB: &str = "/subscriptions/prod/resourcegroups/shop/providers/microsoft.compute/virtualmachines/web";
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn account(provider: Provider, internet: &Internet) -> Outcome<Box<dyn Compute>> {
     let account: Box<dyn Compute> = match provider {
@@ -29,13 +29,10 @@ pub(crate) async fn account(provider: Provider, internet: &Internet) -> Outcome<
 }
 
 pub(crate) fn azure() -> Result<zirbana_accounts::azure::Subscription, ProviderError> { accounts::azure(Some("shop"), Some("West Europe")) }
-
 pub(crate) fn google() -> Outcome<zirbana_accounts::google::Project> { accounts::google("shop", Location { region: None, zone: Some("us-central1-a".to_owned()) }) }
 
 pub(crate) fn server(id: &str) -> ObjectReference { ObjectReference::new::<Machine>(Identity { id: id.to_owned(), immutable: "7000".to_owned() }, Some(OWNER)) }
-
 pub(crate) fn owned<T: Resource>(found: &Observation<T>) -> ObjectReference { ObjectReference::new::<T>(found.identity.clone(), Some(OWNER)) }
-
 pub(crate) async fn found<T: Resource>(supplier: &dyn Supplier<T>, id: &str) -> Outcome<Observation<T>> { supplier.read(Lookup::Id(id)).await?.ok_or_else(|| format!("{id} is gone").into()) }
 
 pub(crate) fn stock_azure(objects: &mut Objects, id: &str, properties: &Value) {

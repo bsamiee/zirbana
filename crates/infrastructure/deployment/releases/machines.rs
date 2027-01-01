@@ -39,12 +39,7 @@ pub mod updates;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PAUSE: Duration = Duration::from_secs(10);
-
 const PROGRESS: Duration = Duration::from_secs(1);
-
-const TURN: Duration = Duration::from_secs(9);
-
-const ORDERED: Duration = Duration::from_mins(1);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -69,6 +64,7 @@ impl<'run> Operator<'run> {
     }
 
     async fn due_turns(&self) -> Result<Vec<(&'run Id<{ Kind::Machine }>, impl Future<Output = Result<(), DeploymentError>>)>, DeploymentError> {
+        const ORDERED: Duration = Duration::from_mins(1);
         let state = self.state().await?;
         let mut losses = self.losses(&state).await?;
         let due = self.environment.machines.iter().filter_map(|machine| {
@@ -127,6 +123,7 @@ impl Operator<'_> {
     }
 
     pub(crate) async fn change_machine(&self, machine: &Machine, mut request: MachineRequest) -> Result<(), DeploymentError> {
+        const TURN: Duration = Duration::from_secs(9);
         loop {
             let Err(failure) = self.turn_machine(machine, &mut request, TURN).await else { return Ok(()) };
             let Some(pause) = self.state().await?.machine_operation(machine.id.name()).and_then(|open| pause(open, &failure)) else { return Err(failure) };
@@ -198,6 +195,19 @@ impl Claimed<'_> {
 
 // --- [RECORDS]
 
+impl Snapshot {
+    pub(crate) fn needs(&self, machine: &Machine) -> bool {
+        let on = ComputeTarget::from(machine.id.clone());
+        let own_proxy = reverse_proxy(Some(machine.id.name()), |engine| engine).address();
+        self.replicas.values().any(|replicas| replicas.stands_on(&on))
+            || self.programs_on(&machine.id).any(|workload| workload != own_proxy)
+            || self.volumes.local_to(machine.id.name()).next().is_some()
+            || self.entrance(&machine.id).is_some()
+            || self.backends().contains_key(&on)
+            || self.machine_operation(machine.id.name()).is_some_and(|open| !matches!(open.stage, MachineStage::Serving { .. }))
+    }
+}
+
 fn begin(record: &mut Record<Infrastructure>, machine: &Machine, requested: MachineOperation, resumed: Option<MachineChange>) -> Result<MachineRequest, DeploymentError> {
     let open = OpenOperation::of(record);
     if let Some((work, stage)) = open.and_then(|open| open.joined(&requested)) {
@@ -230,19 +240,6 @@ fn withdraw(record: &mut Record<Infrastructure>, machine: &Machine, reason: Stri
     withdrawn.map(|()| MachineRequest::Continuation).map_err(|fault| DeploymentError::refused(&machine.id, format_args!("cannot return now, as {fault}")))
 }
 
-impl Snapshot {
-    pub(crate) fn needs(&self, machine: &Machine) -> bool {
-        let on = ComputeTarget::from(machine.id.clone());
-        let own_proxy = reverse_proxy(Some(machine.id.name()), |engine| engine).address();
-        self.replicas.values().any(|replicas| replicas.stands_on(&on))
-            || self.programs_on(&machine.id).any(|workload| workload != own_proxy)
-            || self.volumes.local_to(machine.id.name()).next().is_some()
-            || self.entrance(&machine.id).is_some()
-            || self.backends().contains_key(&on)
-            || self.machine_operation(machine.id.name()).is_some_and(|open| !matches!(open.stage, MachineStage::Serving { .. }))
-    }
-}
-
 fn pause(open: OpenOperation<'_>, failure: &DeploymentError) -> Option<Duration> {
     let is_timed = failure.awaited().is_some() && open.request.waiting().is_some_and(|waiting| waiting.awaited == Awaited::After);
     match failure.holder() {
@@ -253,9 +250,7 @@ fn pause(open: OpenOperation<'_>, failure: &DeploymentError) -> Option<Duration>
 }
 
 fn operation(machine: &Machine) -> Address { Address::from(&machine.id).operation() }
-
 fn limit(machine: &Machine) -> Duration { operation_timeout(&(&machine.id).into()) }
-
 fn is_overdue(machine: &Machine, since: Timestamp, now: Timestamp) -> bool { Duration::try_from(now.duration_since(since)).is_ok_and(|elapsed| elapsed > limit(machine)) }
 
 fn disturbed<'run>(state: &Snapshot, machines: &'run [Machine], except: Option<&Id<{ Kind::Machine }>>) -> Option<&'run Machine> {

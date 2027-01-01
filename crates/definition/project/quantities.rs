@@ -11,13 +11,6 @@ use zirbana_service_manager::supervision::Period;
 
 use crate::errors::InvalidValue;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const DURATION: &str = "a time above zero such as `30s`, `1h 30m` or `2d`, in units from weeks to microseconds";
-
-const INTERVAL: &str =
-    "a time between runs that a day or a week repeats, so that no restart moves it: whole minutes that divide a day, such as `15m` or `6h`, or whole hours that divide a week, such as `7d`";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 macro_rules! thousandths {
@@ -31,7 +24,6 @@ macro_rules! thousandths {
 
         impl $name {
             pub fn from_thousandths(count: u32) -> Option<Self> { NonZero::new(count).filter(|count| $range.contains(&count.get())).map(Self) }
-
             pub const fn thousandths(self) -> NonZero<u32> { self.0 }
         }
 
@@ -76,8 +68,9 @@ impl From<NonZero<u16>> for Cpus {
 pub struct Duration(SignedDuration);
 
 impl Duration {
-    pub const fn from_secs(count: NonZero<u32>) -> Self { Self(SignedDuration::from_secs(count.get() as i64)) }
+    const EXPECTED: &str = "a time above zero such as `30s`, `1h 30m` or `2d`, in units from weeks to microseconds";
 
+    pub const fn from_secs(count: NonZero<u32>) -> Self { Self(SignedDuration::from_secs(count.get() as i64)) }
     pub const fn seconds(self) -> i64 { self.0.as_secs().saturating_add((self.0.subsec_nanos() > 0) as i64) }
 
     fn held(length: SignedDuration) -> Option<Self> {
@@ -91,14 +84,16 @@ impl FromStr for Duration {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let length = text.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours()));
-        length.ok().and_then(Self::held).ok_or_else(|| InvalidValue::new(DURATION, text))
+        length.ok().and_then(Self::held).ok_or_else(|| InvalidValue::new(Self::EXPECTED, text))
     }
 }
 
 impl TryFrom<core::time::Duration> for Duration {
     type Error = InvalidValue;
 
-    fn try_from(value: core::time::Duration) -> Result<Self, Self::Error> { SignedDuration::try_from(value).ok().and_then(Self::held).ok_or_else(|| InvalidValue::new(DURATION, format!("{value:?}"))) }
+    fn try_from(value: core::time::Duration) -> Result<Self, Self::Error> {
+        SignedDuration::try_from(value).ok().and_then(Self::held).ok_or_else(|| InvalidValue::new(Self::EXPECTED, format!("{value:?}")))
+    }
 }
 
 impl From<Duration> for core::time::Duration {
@@ -120,9 +115,11 @@ impl FromStr for Interval {
     type Err = InvalidValue;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const EXPECTED: &str =
+            "a time between runs that a day or a week repeats, so that no restart moves it: whole minutes that divide a day, such as `15m` or `6h`, or whole hours that divide a week, such as `7d`";
         let length = text.parse::<Duration>().ok();
         let interval = length.and_then(|Duration(length)| u16::try_from(length.as_mins()).ok()).and_then(Period::from_mins).map(Self);
-        interval.filter(|&interval| length == Some(interval.into())).ok_or_else(|| InvalidValue::new(INTERVAL, text))
+        interval.filter(|&interval| length == Some(interval.into())).ok_or_else(|| InvalidValue::new(EXPECTED, text))
     }
 }
 

@@ -38,16 +38,32 @@ use crate::state::work::filesystems::DiskExport;
 
 const PAUSE: Duration = Duration::from_mins(1);
 
-const COPY: Duration = Duration::from_hours(12);
-
-const ATTEMPTS: usize = 2;
-
-const WAITS: ExponentialBuilder =
-    ExponentialBuilder::new().with_min_delay(Duration::from_secs(1)).with_max_delay(Duration::from_secs(3)).without_max_times().with_total_delay(Some(Duration::from_secs(70))).with_jitter();
-
 static TURN: Mutex<()> = Mutex::const_new(());
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+pub(crate) struct ArchivedVersion<'run> {
+    archives: Archives<'run>,
+    archive: Archive,
+    pub version: VersionId,
+}
+
+impl<'run> ArchivedVersion<'run> {
+    pub(crate) async fn find(operator: &Operator<'run>, data: Data, state: &Snapshot, selection: &Selection) -> Result<Self, DeploymentError> {
+        let archives = Archives::holding(operator, Some((&Selector::from(&data), selection))).await?;
+        let (archive, contents) = operator.run.bounded(async || archives.find(&data, state, selection).await).await?;
+        let version = contents.version().ok_or_else(|| DeploymentError::refused(&data, "its archive holds no version of files"))?;
+        Ok(Self { archives, archive, version })
+    }
+
+    pub(crate) async fn download(&self) -> Result<NamedTempFile, DeploymentError> {
+        let Self { archives, archive, .. } = self;
+        let downloading = async || Ok::<_, DeploymentError>(archives.repository().await?.download(archive, NamedTempFile::new()?).await?.file);
+        let file = archives.operator.run.bounded(downloading).await?;
+        archives.finished().await;
+        Ok(file)
+    }
+}
 
 struct Site {
     docker: ProjectClient,
@@ -67,9 +83,26 @@ struct Standstill<'site> {
     turn: MutexGuard<'static, ()>,
 }
 
-impl SharedVolume<'_> {
-    // --- [WRITERS]
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [CAPTURE]
+
+impl Operator<'_> {
+    pub(super) async fn capture_shared(&self, state: &Snapshot, id: &Id<{ Kind::Volume }>) -> Result<Captured, DeploymentError> {
+        if let Some(volume) = self.claimed_volume(state, id, None).await? {
+            return Opened::Claim(Box::new(volume)).capture(|_| false, drop).await;
+        }
+        let shared = SharedVolume::find(self, state, &id.into())?;
+        let file = NamedTempFile::new()?;
+        let at = match shared.recorded.layout() {
+            Some(Layout::Versions { published }) => shared.archive_version(published, &file).await?,
+            Some(Layout::Files { .. }) | None => Box::pin(shared.archive_data(&file)).await?,
+        };
+        Ok(Captured { at, contents: Contents::Volume(summary(file.reopen()?).await?), file })
+    }
+}
+
+impl SharedVolume<'_> {
     async fn client(&self, on: &Id<{ Kind::Machine }>) -> Result<Client, DeploymentError> {
         let machine = self.operator.require(on).map_err(|undeclared| DeploymentError::from(undeclared).at(self.id))?;
         self.operator.client(machine, self.state).await
@@ -121,6 +154,8 @@ impl SharedVolume<'_> {
     }
 
     async fn standstill<'site>(&self, sites: &'site [Site]) -> Result<Standstill<'site>, DeploymentError> {
+        const WAITS: ExponentialBuilder =
+            ExponentialBuilder::new().with_min_delay(Duration::from_secs(1)).with_max_delay(Duration::from_secs(3)).without_max_times().with_total_delay(Some(Duration::from_secs(70))).with_jitter();
         let mut waits = WAITS.build();
         loop {
             let turn = self.operator.run.bounded(async || Ok::<_, DeploymentError>(TURN.lock().await)).await?;
@@ -149,9 +184,9 @@ impl SharedVolume<'_> {
         Ok((at, DeploymentError::settled::<_, Vec<_>>(resuming).await?.into_iter().flatten().collect()))
     }
 
-    // --- [FILES]
-
     async fn archive_data(&self, file: &NamedTempFile) -> Result<Timestamp, DeploymentError> {
+        const COPY: Duration = Duration::from_hours(12);
+        const ATTEMPTS: usize = 2;
         let sites = self.sites().await?;
         let first = sites.first().ok_or_else(|| self.refuse("is mounted on no machine that answers"))?;
         let data = self.open::<zirbana_volumes::Data>(&first.machine, &first.mount).await?;
@@ -192,55 +227,15 @@ impl SharedVolume<'_> {
     }
 }
 
-// --- [ARCHIVES]
-
-pub(crate) struct ArchivedVersion<'run> {
-    archives: Archives<'run>,
-    archive: Archive,
-    pub version: VersionId,
-}
-
-impl<'run> ArchivedVersion<'run> {
-    pub(crate) async fn find(operator: &Operator<'run>, data: Data, state: &Snapshot, selection: &Selection) -> Result<Self, DeploymentError> {
-        let archives = Archives::holding(operator, Some((&Selector::from(&data), selection))).await?;
-        let (archive, contents) = operator.run.bounded(async || archives.find(&data, state, selection).await).await?;
-        let version = contents.version().ok_or_else(|| DeploymentError::refused(&data, "its archive holds no version of files"))?;
-        Ok(Self { archives, archive, version })
-    }
-
-    pub(crate) async fn download(&self) -> Result<NamedTempFile, DeploymentError> {
-        let Self { archives, archive, .. } = self;
-        let downloading = async || Ok::<_, DeploymentError>(archives.repository().await?.download(archive, NamedTempFile::new()?).await?.file);
-        let file = archives.operator.run.bounded(downloading).await?;
-        archives.finished().await;
-        Ok(file)
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 async fn save(tree: &Tree, file: &NamedTempFile) -> Result<(), DeploymentError> {
     let (mut archive, mut output) = (tree.archive().await?, File::from_std(file.reopen()?));
     copy(&mut archive, &mut output).await?;
     Ok(output.flush().await?)
 }
 
+// --- [SCHEDULE]
+
 impl Operator<'_> {
-    pub(super) async fn capture_shared(&self, state: &Snapshot, id: &Id<{ Kind::Volume }>) -> Result<Captured, DeploymentError> {
-        if let Some(volume) = self.claimed_volume(state, id, None).await? {
-            return Opened::Claim(Box::new(volume)).capture(|_| false, drop).await;
-        }
-        let shared = SharedVolume::find(self, state, &id.into())?;
-        let file = NamedTempFile::new()?;
-        let at = match shared.recorded.layout() {
-            Some(Layout::Versions { published }) => shared.archive_version(published, &file).await?,
-            Some(Layout::Files { .. }) | None => Box::pin(shared.archive_data(&file)).await?,
-        };
-        Ok(Captured { at, contents: Contents::Volume(summary(file.reopen()?).await?), file })
-    }
-
-    // --- [SCHEDULE]
-
     pub(crate) async fn archive_shared_files(&self) -> Result<(), DeploymentError> {
         let Some(schedule) = self.environment.backup.as_ref().and_then(|backup| backup.schedule) else { return Ok(()) };
         let run = &self.run.unlimited();

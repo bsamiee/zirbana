@@ -34,8 +34,6 @@ pub(crate) struct Export<'state> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [RECORDS]
-
 impl Snapshot {
     pub(crate) fn export(&self, filesystem: &Address) -> Option<Export<'_>> {
         let (address, record) = self.records.get_key_value(filesystem)?;
@@ -43,9 +41,7 @@ impl Snapshot {
     }
 
     pub(crate) fn exports(&self) -> impl Iterator<Item = Export<'_>> { self.records.keys().filter_map(|address| self.export(address)) }
-
     pub(crate) fn exports_on(&self, server: &Name) -> impl Iterator<Item = Export<'_>> { self.exports().filter(move |export| export.work.on.name() == server) }
-
     pub(crate) fn mounts_on(&self, on: &Name) -> impl Iterator<Item = &Mount> { self.mounts().filter(move |(_, client, _)| *client == on).map(|(.., mount)| mount) }
 
     pub(crate) fn mounts(&self) -> impl Iterator<Item = (&Address, &Name, &Mount)> {
@@ -76,8 +72,6 @@ impl Snapshot {
         }
     }
 }
-
-// --- [OBSERVATION]
 
 pub(crate) async fn observe(connectivity: &Connectivity<'_>, host: impl Fn(&Name) -> Option<Machine>, bound: NonZero<usize>) -> Vec<(Address, Result<ResourceObservation, DeploymentError>)> {
     let served = connectivity.served_disks().filter_map(|(filesystem, disk)| Some((filesystem, disk, host(disk.on.name())?)));

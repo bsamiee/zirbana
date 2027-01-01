@@ -40,8 +40,6 @@ use crate::state::{Identities, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [PLACES]
-
 pub(crate) struct Place<'definition> {
     pub(super) asset: Asset<'definition>,
     pub(super) address: Address,
@@ -59,9 +57,7 @@ impl<'definition> Place<'definition> {
     }
 
     pub(crate) fn on(&self) -> Option<&'definition Name> { machine(self.asset).map(Id::name) }
-
     pub(crate) fn former(&self) -> Option<&Name> { self.recorded.as_ref().map(|attached| attached.machine.name()) }
-
     pub(crate) fn left(&self) -> Option<&Name> { self.departing().map(|attached| attached.machine.name()) }
 
     pub(crate) fn meets(&self, other: &Self) -> bool {
@@ -84,14 +80,6 @@ impl<'definition> Place<'definition> {
     }
 }
 
-impl AttachedServer {
-    fn place(&self) -> attachments::Attachment { attachments::Attachment { interface: self.interface.clone(), ..(&self.object).into() } }
-
-    fn at<'place>(&'place self, machine: &'place Observation<machines::Machine>) -> Placement<'place> { Placement { machine, interface: self.interface.as_deref() } }
-}
-
-// --- [SOURCES]
-
 struct Source<'known> {
     machine: &'known Machine,
     account: Account,
@@ -102,6 +90,11 @@ struct Source<'known> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [DECLARATIONS]
+
+impl AttachedServer {
+    fn place(&self) -> attachments::Attachment { attachments::Attachment { interface: self.interface.clone(), ..(&self.object).into() } }
+    fn at<'place>(&'place self, machine: &'place Observation<machines::Machine>) -> Placement<'place> { Placement { machine, interface: self.interface.as_deref() } }
+}
 
 fn machine(asset: Asset<'_>) -> Option<&Id<{ Kind::Machine }>> {
     match asset {
@@ -146,18 +139,6 @@ pub(super) fn changes(place: &Place<'_>, state: &Snapshot) -> impl Iterator<Item
 // --- [REVIEW]
 
 impl AssetWork<'_> {
-    fn refuse_attachment(&self, reason: impl Display) -> DeploymentError { refused(&self.place.address.child(Segment::Attachment), reason) }
-
-    fn target(&self) -> Option<attachments::Attachment> {
-        let declared = self.place.asset.attachment().and(self.site.origin.id()).map(|machine| attachments::Attachment { machine: machine.to_owned(), .. });
-        let server = self.place.asset.attachment().and(self.place.server.as_ref()).map(attachments::Attachment::from).or(declared)?;
-        Some(attachments::Attachment { interface: self.place.interface.clone(), ..server })
-    }
-
-    fn position(&self, attached: &[attachments::Attachment]) -> Position { Position::of(attached, self.place.departing().map(AttachedServer::place).as_ref(), self.target().as_ref()) }
-
-    fn is_attached(&self, found: &Observation<AssetDetails>) -> bool { found.is_ready() && self.position(found.observed.attachments()) == Position::Target }
-
     pub(super) fn attachment(&self, found: &Observation<AssetDetails>) -> Option<(Address, ResourceObservation)> {
         let Place { asset, address, interface, server, recorded } = &self.place;
         let (attached, target, declared) = (found.observed.attachments(), self.target(), asset.attachment());
@@ -174,6 +155,16 @@ impl AssetWork<'_> {
             slot.filter(|_| matches!(asset, Asset::Disk(_))),
         ];
         is_concerned.then(|| (address.child(Segment::Attachment), ResourceObservation::compared(fields.into_iter().flatten()).refused(self.refusal(found))))
+    }
+
+    fn refuse_attachment(&self, reason: impl Display) -> DeploymentError { refused(&self.place.address.child(Segment::Attachment), reason) }
+    fn position(&self, attached: &[attachments::Attachment]) -> Position { Position::of(attached, self.place.departing().map(AttachedServer::place).as_ref(), self.target().as_ref()) }
+    fn is_attached(&self, found: &Observation<AssetDetails>) -> bool { found.is_ready() && self.position(found.observed.attachments()) == Position::Target }
+
+    fn target(&self) -> Option<attachments::Attachment> {
+        let declared = self.place.asset.attachment().and(self.site.origin.id()).map(|machine| attachments::Attachment { machine: machine.to_owned(), .. });
+        let server = self.place.asset.attachment().and(self.place.server.as_ref()).map(attachments::Attachment::from).or(declared)?;
+        Some(attachments::Attachment { interface: self.place.interface.clone(), ..server })
     }
 
     fn refusal(&self, found: &Observation<AssetDetails>) -> Option<String> {
@@ -196,8 +187,6 @@ impl AssetWork<'_> {
             Position::Free | Position::Source | Position::Target | Position::Elsewhere => None,
         }
     }
-
-    // --- [SOURCES]
 
     async fn source_server<'known>(&'known self, attachment: &AttachedServer, state: &'known Snapshot) -> Result<Source<'known>, DeploymentError> {
         let AttachedServer { machine: id, object, .. } = attachment;
@@ -270,13 +259,6 @@ impl AssetWork<'_> {
         Ok(Outputs::of::<Attachment>(AttachedServer { machine: self.site.id.clone(), object: server.clone(), interface }))
     }
 
-    async fn change_attachment(&self, object: &ObjectReference, change: Change<'_>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<AssetDetails, DeploymentError> {
-        Ok(match self.place.asset {
-            Asset::Disk(_) => step.change(self.account.storage::<Disk>()?, object, disks::Change::Attachment(change), None).await?.observed.into(),
-            Asset::Address(_) | Asset::Snapshot(_) | Asset::Image(_) => step.change(self.account.storage::<addresses::Address>()?, object, change, None).await?.observed.into(),
-        })
-    }
-
     pub(crate) async fn detach(&self, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let object = self.object.as_ref().filter(|object| object.owner.is_some() && matches!(self.place.asset, Asset::Address(_)));
         let Some((object, former)) = object.zip(self.place.recorded.as_ref()) else { return Ok(Outputs::default()) };
@@ -297,6 +279,13 @@ impl AssetWork<'_> {
             },
         );
         leaving.await.map(|()| Outputs::default())
+    }
+
+    async fn change_attachment(&self, object: &ObjectReference, change: Change<'_>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<AssetDetails, DeploymentError> {
+        Ok(match self.place.asset {
+            Asset::Disk(_) => step.change(self.account.storage::<Disk>()?, object, disks::Change::Attachment(change), None).await?.observed.into(),
+            Asset::Address(_) | Asset::Snapshot(_) | Asset::Image(_) => step.change(self.account.storage::<addresses::Address>()?, object, change, None).await?.observed.into(),
+        })
     }
 
     async fn advance(

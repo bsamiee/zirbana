@@ -220,7 +220,7 @@ fn is_absent(error: &MachineError) -> bool {
     matches!(error, MachineError::Command { source, .. } if NO_PROCESS_DOMAIN_OR_SERVICE.contains(&source.status))
 }
 
-// --- [PROPERTY_LISTS]
+// --- [ENCODING]
 
 pub(crate) fn render_job(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Content>, ServiceError> {
     const ENTRIES: usize = 1_000;

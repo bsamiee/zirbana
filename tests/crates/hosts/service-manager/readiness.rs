@@ -26,19 +26,17 @@ use zirbana_service_manager::readiness::wait;
 use zirbana_service_manager::supervision::{Check, Scope};
 use zirbana_service_manager::{CheckError, HealthError, Readiness, ServiceError};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const WITHIN: Duration = Duration::from_secs(1);
-
 const DEADLINE: Duration = Duration::from_secs(10);
 
 const PAGE: Option<&str> = Some("/health?deep=true");
-
 const REDIRECT: &str = "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n";
-
 const REFUSAL: &str = "HTTP/1.1 400 Bad Request\r\nContent-Length: 9\r\n\r\nbad query";
-
 const ENDLESS: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 99\r\n\r\nindex";
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn checked(check: Check, within: Duration) -> Result<(), CheckError<MachineError>> {
     wait(&Machine::LOCAL, Scope::User, "example.web", &Readiness::Check { check, within, .. }).await.map_err(|refused| match refused {
@@ -46,6 +44,8 @@ async fn checked(check: Check, within: Duration) -> Result<(), CheckError<Machin
         other => CheckError::Reach(io::Error::other(other).into()),
     })
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) fn loopback() -> io::Result<(TcpSocket, TcpSocket)> {
     loop {

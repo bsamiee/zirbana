@@ -28,6 +28,12 @@ pub enum Refusal {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct MissingPartition {
+    pub(crate) name: QualifiedName,
+    pub(crate) statement: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct Table {
     pub(crate) name: QualifiedName,
     pub(crate) excess: Option<Refusal>,
@@ -36,16 +42,8 @@ pub(crate) struct Table {
     uncounted: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct MissingPartition {
-    pub(crate) name: QualifiedName,
-    pub(crate) statement: String,
-}
-
 impl Table {
     pub(crate) const QUERY: &str = include_str!("table.sql");
-
-    pub(crate) fn request(name: &QualifiedName, partitioning: &Partitioning, highest: Option<i64>) -> Value { json!({ "table": name.sql(), "partitioning": partitioning, "highest": highest }) }
 
     pub(crate) async fn read(connection: &mut PgConnection, name: &QualifiedName, partitioning: &Partitioning) -> Result<Result<Self, Refusal>, sqlx::Error> {
         let ask = async |connection: &mut PgConnection, highest| {
@@ -61,6 +59,8 @@ impl Table {
         }
         Ok(table)
     }
+
+    pub(crate) fn request(name: &QualifiedName, partitioning: &Partitioning, highest: Option<i64>) -> Value { json!({ "table": name.sql(), "partitioning": partitioning, "highest": highest }) }
 
     pub(crate) fn creation(&self, MissingPartition { name, statement }: &MissingPartition, lock_timeout: Duration) -> String {
         let limit = milliseconds(lock_timeout).max(1).to_string();

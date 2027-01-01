@@ -74,16 +74,16 @@ pub struct K3s {
     pub settings: BTreeMap<String, K3sSetting> = BTreeMap::new(),
 }
 
+impl K3s {
+    pub fn members(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> { self.servers.iter().chain(&self.agents) }
+}
+
 #[record(derive_more::From)]
 #[schemars(description = "Value of a K3s option, or a list for an option that repeats.")]
 #[serde(untagged, expecting = "expected text, a whole number, a boolean, or a list of these")]
 pub enum K3sSetting {
     Value(SettingValue),
     List(Vec<SettingValue>),
-}
-
-impl K3s {
-    pub fn members(&self) -> impl Iterator<Item = &Id<{ Kind::Machine }>> { self.servers.iter().chain(&self.agents) }
 }
 
 text! {

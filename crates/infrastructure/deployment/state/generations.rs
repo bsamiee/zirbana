@@ -35,21 +35,6 @@ impl Snapshot {
         Generation { instance: instance.clone().into(), role, rotation, server: self.restored_server(instance) }
     }
 
-    fn restored_server(&self, instance: &Name) -> Option<Uuid> {
-        let address = self.services.address(instance);
-        let record = self.record(&address.child(Segment::Backup))?;
-        let moving = if let Some(ReplacementStage::Moving(server)) = record.stage() { Some(server) } else { None };
-        let restored = moving.or_else(|| record.outputs_of::<RestoredServer>().map(|restored| restored.object.clone()))?;
-        self.object(&address.child(Segment::Runtime)).filter(|serving| **serving == restored)?.owner
-    }
-
-    fn next_generation<P>(&self, GivenLogin { binding, role, .. }: GivenLogin<'_, P>) -> Generation {
-        let instance = binding.instance.name();
-        let passed = self.services.instances.get(instance).and_then(|held| held.passed_generation(binding.share, &role));
-        let current = self.generation(instance, role);
-        Generation { rotation: passed.or(current.rotation), ..current }
-    }
-
     pub(crate) fn rotates_from(&self, credentials: &BTreeSet<Generation>) -> bool {
         let is_rotating = |login: &&Generation| self.services.instances.get(&login.instance).and_then(|held| held.logins.get(&login.role)).is_some_and(Login::is_rotating);
         credentials.iter().filter(is_rotating).any(|login| *login != self.generation(&login.instance, login.role.clone()))
@@ -70,6 +55,21 @@ impl Snapshot {
 
     pub(crate) fn program_generations<M>(&self, view: &View<'_>, program: &Program<'_>, instances: &[Instance<Hosting<M>>]) -> BTreeSet<Generation> {
         program_logins(view, &Bindings::new(instances), program).map(|login| self.next_generation(login)).collect()
+    }
+
+    fn restored_server(&self, instance: &Name) -> Option<Uuid> {
+        let address = self.services.address(instance);
+        let record = self.record(&address.child(Segment::Backup))?;
+        let moving = if let Some(ReplacementStage::Moving(server)) = record.stage() { Some(server) } else { None };
+        let restored = moving.or_else(|| record.outputs_of::<RestoredServer>().map(|restored| restored.object.clone()))?;
+        self.object(&address.child(Segment::Runtime)).filter(|serving| **serving == restored)?.owner
+    }
+
+    fn next_generation<P>(&self, GivenLogin { binding, role, .. }: GivenLogin<'_, P>) -> Generation {
+        let instance = binding.instance.name();
+        let passed = self.services.instances.get(instance).and_then(|held| held.passed_generation(binding.share, &role));
+        let current = self.generation(instance, role);
+        Generation { rotation: passed.or(current.rotation), ..current }
     }
 }
 

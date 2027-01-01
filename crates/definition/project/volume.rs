@@ -30,7 +30,6 @@ pub struct Volume<M = ()> {
 
 impl<M> Volume<M> {
     pub fn disk(&self) -> Option<&Id<{ Kind::Disk }>> { self.storage.as_ref()?.try_as_disk_ref() }
-
     pub fn shared_filesystem(&self) -> Option<&Id<{ Kind::SharedFilesystem }>> { self.storage.as_ref()?.try_as_filesystem_ref() }
 }
 

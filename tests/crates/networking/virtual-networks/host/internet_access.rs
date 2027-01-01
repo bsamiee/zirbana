@@ -10,9 +10,11 @@ use zirbana_virtual_networks::topology::{NetworkSpec, Part};
 use super::{WITHIN, ZONE, in_zone, moto, on_aws};
 use crate::fixtures::{key, opening, rule, spec, topology, with_subnet};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const SUBNET: &str = "10.20.1.0/24";
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn shop() -> Outcome<NetworkSpec> { with_subnet(&spec("10.20.0.0/16", &[])?, SUBNET, in_zone(ZONE)) }
 

@@ -16,9 +16,23 @@ use zirbana_registry::{Client, PinnedImage};
 use super::{Outcome, application, checkout, engine, evaluating, evaluator, loaded, repository};
 use crate::{capture, shell};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const APP: &str = "apps/portfolio";
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn started(docker: &Docker, development: &Development, image: &PinnedImage, archives: &Path, program: &[&str]) -> Outcome<Output> {
+    let (registry, builders) = (Client::default(), [Builder::docker(docker).await?]);
+    let locked = development.revision(&Archives::new(archives.to_owned()), &Build { builders: &builders, registry: &registry, .. }).await?;
+    let (name, digest) = (unique_name("zirbana-build-run")?, image.digest.to_string());
+    command(&[["create", "--name", &name, &digest].as_slice(), program].concat(), "")?;
+    let copied = Command::new("docker").args(["cp", "-", &format!("{name}:/")]).stdin(fs_err::File::open(&locked.revision.archive)?.into_file()).output()?;
+    copied.status.success().ok_or_else(|| io::Error::other(String::from_utf8_lossy(&copied.stderr).into_owned()))?;
+    Ok(Command::new("docker").args(["start", "--attach", &name]).output()?)
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn app() -> Content { Content::Application(application(Ecosystem::Node { folder: APP.into(), .. })) }
 
@@ -39,16 +53,6 @@ async fn developed(docker: &Docker, folder: &Path, content: Content, reaction: R
     let (image, evaluator, registry) = (Image { content, generated, .. }, evaluator()?, Client::default());
     let paths = async |capture: &Capture| evaluator.paths(docker, &platform, &registry, "web", capture).await;
     Ok(WorkingTree::read(folder, None).await?.develop(&image, &platform, reaction, evaluating(docker, &platform, BTreeMap::new())?, paths).await?)
-}
-
-async fn started(docker: &Docker, development: &Development, image: &PinnedImage, archives: &Path, program: &[&str]) -> Outcome<Output> {
-    let (registry, builders) = (Client::default(), [Builder::docker(docker).await?]);
-    let locked = development.revision(&Archives::new(archives.to_owned()), &Build { builders: &builders, registry: &registry, .. }).await?;
-    let (name, digest) = (unique_name("zirbana-build-run")?, image.digest.to_string());
-    command(&[["create", "--name", &name, &digest].as_slice(), program].concat(), "")?;
-    let copied = Command::new("docker").args(["cp", "-", &format!("{name}:/")]).stdin(fs_err::File::open(&locked.revision.archive)?.into_file()).output()?;
-    copied.status.success().ok_or_else(|| io::Error::other(String::from_utf8_lossy(&copied.stderr).into_owned()))?;
-    Ok(Command::new("docker").args(["start", "--attach", &name]).output()?)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

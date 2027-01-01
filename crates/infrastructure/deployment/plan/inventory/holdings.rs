@@ -35,7 +35,11 @@ use crate::state::work::Infrastructure;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [HOLDINGS]
+type Reading = Result<(Holdings, Vec<Adoption>, Option<ProviderError>), DeploymentError>;
+
+pub(crate) trait Visitor {
+    fn visit<T: Resource>(&mut self, kind: Kind, survey: &Survey<T>);
+}
 
 #[derive(Debug, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -52,10 +56,6 @@ pub enum Held {
     Buckets(Survey<Bucket>),
     #[serde(skip)]
     Tunnels(Survey<Tunnel>),
-}
-
-pub(crate) trait Visitor {
-    fn visit<T: Resource>(&mut self, kind: Kind, survey: &Survey<T>);
 }
 
 impl Held {
@@ -102,71 +102,12 @@ impl fmt::Display for Holdings {
     }
 }
 
-// --- [CLAIMS]
-
-struct Claim<'plan> {
-    address: Address,
-    origin: &'plan Origin,
-    id: Option<String>,
-}
-
-impl<'plan> Claim<'plan> {
-    fn adopted(&self) -> Option<&'plan str> { self.origin.id().filter(|_| matches!(self.origin, Origin::Adopt { .. })) }
-}
-
-enum Place<'plan> {
-    Compute(ProviderScope<'plan>, &'plan Machine),
-    Networks(&'plan network::Provider, &'plan Name),
-    Databases(&'plan HostedService),
-    Buckets(&'plan HostedService),
-    Zones(&'plan DnsZone),
-    Tunnels(&'plan DnsZone, &'plan cloudflare::Tunnel),
-}
-
-struct Adoption {
-    address: Address,
-    provider: Provider,
-    account: Option<String>,
-    found: Observation<()>,
-    holder: Holder,
-}
-
-struct Search<'survey> {
-    holdings: &'survey Holdings,
-    declared: Vec<(&'survey Address, &'survey str)>,
-    adoptions: Vec<Adoption>,
-    failure: Option<ProviderError>,
-}
-
-impl Visitor for Search<'_> {
-    fn visit<T: Resource>(&mut self, kind: Kind, survey: &Survey<T>) {
-        let Holdings { provider, account, location, .. } = self.holdings;
-        let adoptions = self.declared.iter().filter(|(address, _)| address.kind() == kind).filter_map(|&(address, id)| {
-            let Surveyed { found, holder, .. } = survey.resources.iter().find(|resource| resource.requested.as_deref() == Some(id))?;
-            let location = if found.location == Location::default() { location } else { &found.location };
-            Some(Adoption {
-                address: address.clone(),
-                provider: *provider,
-                account: found.observed.native_account().or(account.as_deref()).map(str::to_owned),
-                found: Observation { location: location.clone(), ..Observation::new(&found.identity.id, &found.identity.immutable, found.owner.clone(), found.condition.clone(), ()) },
-                holder: holder.clone(),
-            })
-        });
-        self.adoptions.extend(adoptions);
-        self.failure = self.failure.take().or_else(|| survey.failures.iter().find_map(|failure| ProviderError::shared(failure)));
-    }
-}
-
 pub(crate) struct Surveying<'plan> {
     pub operator: &'plan Operator<'plan>,
     pub state: &'plan Snapshot,
     pub instances: &'plan [Instance<Hosting<Candidates>>],
     pub all: bool = false,
 }
-
-type Reading = Result<(Holdings, Vec<Adoption>, Option<ProviderError>), DeploymentError>;
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<'plan> Surveying<'plan> {
     pub(crate) async fn read(&self, selected: impl Fn(&Address) -> bool) -> (Vec<Holdings>, Vec<DeploymentError>) {
@@ -303,5 +244,58 @@ impl<'plan> Surveying<'plan> {
     async fn surveyed<T: Resource>(&self, supplier: &dyn Supplier<T>, records: &Records, claims: &NEVec<Claim<'plan>>, held: fn(Survey<T>) -> Held) -> Reading {
         let ids = claims.iter().filter_map(Claim::adopted).collect::<Vec<_>>();
         self.holdings(supplier, claims, supplier.survey(records, &ids).map(held)).await
+    }
+}
+
+struct Claim<'plan> {
+    address: Address,
+    origin: &'plan Origin,
+    id: Option<String>,
+}
+
+impl<'plan> Claim<'plan> {
+    fn adopted(&self) -> Option<&'plan str> { self.origin.id().filter(|_| matches!(self.origin, Origin::Adopt { .. })) }
+}
+
+enum Place<'plan> {
+    Compute(ProviderScope<'plan>, &'plan Machine),
+    Networks(&'plan network::Provider, &'plan Name),
+    Databases(&'plan HostedService),
+    Buckets(&'plan HostedService),
+    Zones(&'plan DnsZone),
+    Tunnels(&'plan DnsZone, &'plan cloudflare::Tunnel),
+}
+
+struct Adoption {
+    address: Address,
+    provider: Provider,
+    account: Option<String>,
+    found: Observation<()>,
+    holder: Holder,
+}
+
+struct Search<'survey> {
+    holdings: &'survey Holdings,
+    declared: Vec<(&'survey Address, &'survey str)>,
+    adoptions: Vec<Adoption>,
+    failure: Option<ProviderError>,
+}
+
+impl Visitor for Search<'_> {
+    fn visit<T: Resource>(&mut self, kind: Kind, survey: &Survey<T>) {
+        let Holdings { provider, account, location, .. } = self.holdings;
+        let adoptions = self.declared.iter().filter(|(address, _)| address.kind() == kind).filter_map(|&(address, id)| {
+            let Surveyed { found, holder, .. } = survey.resources.iter().find(|resource| resource.requested.as_deref() == Some(id))?;
+            let location = if found.location == Location::default() { location } else { &found.location };
+            Some(Adoption {
+                address: address.clone(),
+                provider: *provider,
+                account: found.observed.native_account().or(account.as_deref()).map(str::to_owned),
+                found: Observation { location: location.clone(), ..Observation::new(&found.identity.id, &found.identity.immutable, found.owner.clone(), found.condition.clone(), ()) },
+                holder: holder.clone(),
+            })
+        });
+        self.adoptions.extend(adoptions);
+        self.failure = self.failure.take().or_else(|| survey.failures.iter().find_map(|failure| ProviderError::shared(failure)));
     }
 }

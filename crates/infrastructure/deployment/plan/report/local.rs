@@ -65,12 +65,30 @@ impl Effect {
 
 // --- [EFFECTS]
 
-const fn interruption(impact: plan::Interruption) -> Interruption {
-    match impact {
-        plan::Interruption::None => Interruption::None,
-        plan::Interruption::Connections => Interruption::Connections,
-        plan::Interruption::Service => Interruption::Service,
-    }
+pub fn guest(needs_tools: bool, change: Option<&zirbana_lima::Change>, restarted: &[String], shared: &[String]) -> Vec<Effect> {
+    let reason = |settings: &serde_json::Map<String, Value>, unstated: Reason| match shared {
+        _ if settings.is_empty() => unstated,
+        [] => Reason::Declared(settings.keys().cloned().collect()),
+        shared => Reason::Required(shared.join(", ")),
+    };
+    let effect = |action, reason, interruption| Some(Effect { action, subject: format!("guest {LIMA_INSTANCE}"), reason, interruption });
+    let guest = match change {
+        Some(zirbana_lima::Change::Create(_)) => effect(HostAction::Create, Reason::Missing, Interruption::None),
+        Some(zirbana_lima::Change::Start(settings)) => effect(if settings.is_empty() { HostAction::Start } else { HostAction::Edit }, reason(settings, Reason::Stopped), Interruption::None),
+        Some(zirbana_lima::Change::Restart(settings)) => effect(HostAction::Restart, reason(settings, Reason::Unfinished), Interruption::Service),
+        None if needs_tools => effect(HostAction::Prepare, Reason::Requested, Interruption::None),
+        Some(zirbana_lima::Change::Unchanged) | None => None,
+    };
+    let tools = needs_tools.then(|| Effect { action: HostAction::Install, subject: "program Lima".to_owned(), reason: Reason::Missing, .. });
+    let containers = restarted.iter().map(|container| Effect { action: HostAction::Restart, subject: format!("container `{container}`"), interruption: Interruption::Service, .. });
+    guest.into_iter().chain(tools).chain(containers).collect()
+}
+
+pub fn stated(change: graph::Change<Infrastructure>, effects: &[Effect]) -> graph::Change<Infrastructure> {
+    let Some(first) = effects.first() else { return change };
+    let work = HostEffects(grouped(effects.iter().map(|effect| (effect.action, [effect.subject.clone()])))).into();
+    let interruption = effects.iter().map(|effect| effect.interruption).max_by_key(|&impact| (impact == Interruption::Service, impact));
+    graph::Change { action: graph::Action::Update, reason: first.reason.clone(), work, interruption: interruption.unwrap_or(first.interruption), ..change }
 }
 
 pub(crate) fn supervised(kind: &str, plan: &Plan) -> impl Iterator<Item = Effect> {
@@ -117,33 +135,15 @@ pub(crate) fn registries(action: HostAction, missing: &BTreeSet<String>, restart
     missing.iter().map(move |host| Effect { action, subject: host.clone(), reason: reason.clone(), .. }).chain(restarting)
 }
 
-pub fn guest(needs_tools: bool, change: Option<&zirbana_lima::Change>, restarted: &[String], shared: &[String]) -> Vec<Effect> {
-    let reason = |settings: &serde_json::Map<String, Value>, unstated: Reason| match shared {
-        _ if settings.is_empty() => unstated,
-        [] => Reason::Declared(settings.keys().cloned().collect()),
-        shared => Reason::Required(shared.join(", ")),
-    };
-    let effect = |action, reason, interruption| Some(Effect { action, subject: format!("guest {LIMA_INSTANCE}"), reason, interruption });
-    let guest = match change {
-        Some(zirbana_lima::Change::Create(_)) => effect(HostAction::Create, Reason::Missing, Interruption::None),
-        Some(zirbana_lima::Change::Start(settings)) => effect(if settings.is_empty() { HostAction::Start } else { HostAction::Edit }, reason(settings, Reason::Stopped), Interruption::None),
-        Some(zirbana_lima::Change::Restart(settings)) => effect(HostAction::Restart, reason(settings, Reason::Unfinished), Interruption::Service),
-        None if needs_tools => effect(HostAction::Prepare, Reason::Requested, Interruption::None),
-        Some(zirbana_lima::Change::Unchanged) | None => None,
-    };
-    let tools = needs_tools.then(|| Effect { action: HostAction::Install, subject: "program Lima".to_owned(), reason: Reason::Missing, .. });
-    let containers = restarted.iter().map(|container| Effect { action: HostAction::Restart, subject: format!("container `{container}`"), interruption: Interruption::Service, .. });
-    guest.into_iter().chain(tools).chain(containers).collect()
+const fn interruption(impact: plan::Interruption) -> Interruption {
+    match impact {
+        plan::Interruption::None => Interruption::None,
+        plan::Interruption::Connections => Interruption::Connections,
+        plan::Interruption::Service => Interruption::Service,
+    }
 }
 
-pub fn stated(change: graph::Change<Infrastructure>, effects: &[Effect]) -> graph::Change<Infrastructure> {
-    let Some(first) = effects.first() else { return change };
-    let work = HostEffects(grouped(effects.iter().map(|effect| (effect.action, [effect.subject.clone()])))).into();
-    let interruption = effects.iter().map(|effect| effect.interruption).max_by_key(|&impact| (impact == Interruption::Service, impact));
-    graph::Change { action: graph::Action::Update, reason: first.reason.clone(), work, interruption: interruption.unwrap_or(first.interruption), ..change }
-}
-
-// --- [OBSERVATION]
+// --- [CONTAINERS]
 
 pub(crate) fn observed(seen: &Observation) -> BTreeMap<String, ObservedContainer> {
     let named = seen.containers.iter().filter_map(|container| Some((Component::read(container.labels())?, container)));

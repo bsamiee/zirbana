@@ -25,9 +25,9 @@ pub struct Volume {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Members<'_> {
-    // --- [SNAPSHOTS]
+// --- [SNAPSHOTS]
 
+impl Members<'_> {
     pub async fn snapshots(&self, recorded: &[Snapshot]) -> Result<Vec<Snapshot>, K3sError> {
         let listing = timeout(self.policy.answer, async { snapshots::list(&self.connect().await?).await });
         if let Ok(Ok(snapshots)) = listing.await {
@@ -60,9 +60,11 @@ impl Members<'_> {
         let left = snapshots::list(&cluster).await?.into_iter().map(|snapshot| snapshot.name).collect::<BTreeSet<_>>();
         Ok(snapshots.into_iter().filter(|snapshot| !left.contains(&snapshot.name)).collect())
     }
+}
 
-    // --- [RECOVERY]
+// --- [RESTORATION]
 
+impl Members<'_> {
     pub async fn volumes(&self) -> Result<Vec<Volume>, K3sError> {
         let volumes = list::<PersistentVolume>(&self.connect().await?).await?.into_iter().map(|volume| {
             let name = volume.name_any();
@@ -80,6 +82,16 @@ impl Members<'_> {
         halted.map(|()| token.clone())
     }
 
+    pub(crate) async fn restore(&self, first: &NodeName, snapshot: &str, token: &Token) -> Result<(), K3sError> {
+        let (machine, _) = self.install(first, token, &Phase::Voting).await?;
+        let (machine, limit) = (machine.root(), self.policy.start.as_secs().max(1).to_string());
+        machine.place([(TOMBSTONE, Content::Absent)]).await?;
+        machine.exec(["timeout", &limit, BINARY, "server", "--cluster-reset", "--etcd-s3=false", &format!("--cluster-reset-restore-path={SNAPSHOTS}/{snapshot}")]).await?;
+        let is_restored = Host::observe(&machine).await?.is_some_and(|host| host.is_reset());
+        is_restored.ok_or_else(|| K3sError::Damaged { host: machine.host().into_owned(), name: snapshot.to_owned() })?;
+        self.each(async |node, machine| if node == first { Ok(()) } else { members::clear(&machine).await }).await
+    }
+
     async fn verify(&self, node: &NodeName, snapshot: &str) -> Result<&Token, K3sError> {
         let server = self.reach(node).await?;
         let read = async || Ok::<_, K3sError>(snapshots::on_disk(node, &server, snapshot).await?.pop());
@@ -93,15 +105,5 @@ impl Members<'_> {
         let (host, name) = (|| server.host().into_owned(), || snapshot.to_owned());
         let key = copy.ok_or_else(|| K3sError::OutOfReach { host: host(), name: name() })?.token.ok_or_else(|| K3sError::Damaged { host: host(), name: name() })?;
         self.tokens.opening(&key).ok_or_else(|| K3sError::UnknownToken { name: name(), token: key.clone() })
-    }
-
-    pub(crate) async fn restore(&self, first: &NodeName, snapshot: &str, token: &Token) -> Result<(), K3sError> {
-        let (machine, _) = self.install(first, token, &Phase::Voting).await?;
-        let (machine, limit) = (machine.root(), self.policy.start.as_secs().max(1).to_string());
-        machine.place([(TOMBSTONE, Content::Absent)]).await?;
-        machine.exec(["timeout", &limit, BINARY, "server", "--cluster-reset", "--etcd-s3=false", &format!("--cluster-reset-restore-path={SNAPSHOTS}/{snapshot}")]).await?;
-        let is_restored = Host::observe(&machine).await?.is_some_and(|host| host.is_reset());
-        is_restored.ok_or_else(|| K3sError::Damaged { host: machine.host().into_owned(), name: snapshot.to_owned() })?;
-        self.each(async |node, machine| if node == first { Ok(()) } else { members::clear(&machine).await }).await
     }
 }

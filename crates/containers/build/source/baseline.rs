@@ -24,9 +24,48 @@ use crate::source::worktree::Worktree;
 
 const ATTRIBUTES: &str = ".gitattributes";
 
-const IGNORES: &str = ".gitignore";
-
 // --- [TYPES] ---------------------------------------------------------------------------
+
+pub(crate) struct Baseline {
+    worktree: Worktree,
+    pub(super) tree: ObjectId,
+    pub(super) refusals: BTreeMap<PathBuf, Refusal>,
+    folders: BTreeSet<PathBuf>,
+    excludes: Mutex<Stack>,
+    conversion: ObjectId,
+    committed: ObjectId,
+    external: BTreeMap<PathBuf, (File, Refusal)>,
+    readings: BTreeMap<PathBuf, (Stat, ObjectId)>,
+    nested: BTreeMap<PathBuf, Self>,
+}
+
+impl Baseline {
+    pub(crate) fn folders(&self) -> Vec<&Path> {
+        let nested = self.nested.values().flat_map(Self::folders);
+        self.folders.iter().chain(&self.worktree.git_dir).map(PathBuf::as_path).chain(nested).collect()
+    }
+
+    pub(crate) fn reads(&self, path: &Path) -> bool {
+        const IGNORES: &str = ".gitignore";
+        let git_dir = self.worktree.git_dir.as_deref();
+        let is_rule = path.ends_with(ATTRIBUTES) || path.ends_with(IGNORES);
+        let is_entry = path.parent().is_some_and(|folder| git_dir == Some(folder) || self.folders.contains(folder) && (is_rule || !self.ignores(path)));
+        is_entry || git_dir == Some(path) || self.folders.contains(path) || self.nested.values().any(|nested| nested.reads(path))
+    }
+
+    fn has_index_of(&self, worktree: &Worktree) -> bool { worktree.index.checksum().is_some_and(|checksum| self.worktree.index.checksum() == Some(checksum)) }
+
+    fn ignores(&self, path: &Path) -> bool {
+        let Worktree { repository, index, folder, prefix, .. } = &self.worktree;
+        let Ok(name) = path.strip_prefix(folder).map(|name| prefix.join(name)) else { return true };
+        let name = name.as_os_str().as_bytes().as_bstr();
+        let is_tracked = index.entry_by_path(name).is_some() || index.path_is_directory(name);
+        let mode = fs_err::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()).then_some(Mode::DIR);
+        !is_tracked && self.excludes.lock().at_entry(name, mode, &repository.to_thread_local()).is_ok_and(|platform| platform.is_excluded())
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Worktree {
     pub(super) fn capture(self, store: &mut Store, earlier: Option<&Baseline>) -> Result<Baseline, SourceError> {
@@ -69,55 +108,7 @@ impl Worktree {
         let nested = nested.into_iter().filter_map(|(path, captured)| Some((path, captured.ok()?))).collect();
         Ok(Baseline { worktree: self, tree, refusals, folders, excludes: Mutex::new(excludes), conversion, committed, external, readings, nested })
     }
-}
 
-pub(crate) struct Baseline {
-    worktree: Worktree,
-    pub(super) tree: ObjectId,
-    pub(super) refusals: BTreeMap<PathBuf, Refusal>,
-    folders: BTreeSet<PathBuf>,
-    excludes: Mutex<Stack>,
-    conversion: ObjectId,
-    committed: ObjectId,
-    external: BTreeMap<PathBuf, (File, Refusal)>,
-    readings: BTreeMap<PathBuf, (Stat, ObjectId)>,
-    nested: BTreeMap<PathBuf, Self>,
-}
-
-impl Baseline {
-    fn has_index_of(&self, worktree: &Worktree) -> bool { worktree.index.checksum().is_some_and(|checksum| self.worktree.index.checksum() == Some(checksum)) }
-
-    pub(crate) fn folders(&self) -> Vec<&Path> {
-        let nested = self.nested.values().flat_map(Self::folders);
-        self.folders.iter().chain(&self.worktree.git_dir).map(PathBuf::as_path).chain(nested).collect()
-    }
-
-    pub(crate) fn reads(&self, path: &Path) -> bool {
-        let git_dir = self.worktree.git_dir.as_deref();
-        let is_rule = path.ends_with(ATTRIBUTES) || path.ends_with(IGNORES);
-        let is_entry = path.parent().is_some_and(|folder| git_dir == Some(folder) || self.folders.contains(folder) && (is_rule || !self.ignores(path)));
-        is_entry || git_dir == Some(path) || self.folders.contains(path) || self.nested.values().any(|nested| nested.reads(path))
-    }
-
-    fn ignores(&self, path: &Path) -> bool {
-        let Worktree { repository, index, folder, prefix, .. } = &self.worktree;
-        let Ok(name) = path.strip_prefix(folder).map(|name| prefix.join(name)) else { return true };
-        let name = name.as_os_str().as_bytes().as_bstr();
-        let is_tracked = index.entry_by_path(name).is_some() || index.path_is_directory(name);
-        let mode = fs_err::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()).then_some(Mode::DIR);
-        !is_tracked && self.excludes.lock().at_entry(name, mode, &repository.to_thread_local()).is_ok_and(|platform| platform.is_excluded())
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn settled() -> Result<Time, SourceError> {
-    const COARSEST_FILE_TIME: SignedDuration = SignedDuration::from_secs(2);
-    let settled = SystemTime::try_from(Timestamp::now() - COARSEST_FILE_TIME).map_err(io::Error::other)?;
-    Ok(Time::try_from(settled).map_err(io::Error::other)?)
-}
-
-impl Worktree {
     fn conversion(&self, repository: &Repository, folders: &BTreeSet<PathBuf>) -> Result<ObjectId, SourceError> {
         let shared = repository.attribute_global_paths()?.into_iter().chain([repository.common_dir().join("info/attributes")]);
         let files = shared.chain(folders.iter().map(|folder| folder.join(ATTRIBUTES)));
@@ -144,4 +135,10 @@ impl Worktree {
         let unchanged = earlier.into_iter().flat_map(|earlier| &earlier.external).filter(|(path, _)| !changes.contains_key(*path));
         Ok(unchanged.map(|(path, external)| (path.clone(), *external)).chain(entered.into_iter().flatten()).collect())
     }
+}
+
+fn settled() -> Result<Time, SourceError> {
+    const COARSEST_FILE_TIME: SignedDuration = SignedDuration::from_secs(2);
+    let settled = SystemTime::try_from(Timestamp::now() - COARSEST_FILE_TIME).map_err(io::Error::other)?;
+    Ok(Time::try_from(settled).map_err(io::Error::other)?)
 }

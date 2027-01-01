@@ -5,6 +5,10 @@ use serde_json::json;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::backup::{Holding, Inventory, InventoryDifference, Object, VerifiedRestore};
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn objects<'difference>(differences: impl IntoIterator<Item = &'difference InventoryDifference>) -> Vec<Object> { differences.into_iter().map(|difference| difference.object.clone()).collect() }
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn rows(table: &str, rows: u64, contents: &str) -> (Object, Holding) {
@@ -12,7 +16,6 @@ fn rows(table: &str, rows: u64, contents: &str) -> (Object, Holding) {
 }
 
 fn sequence(name: &str, last: i64, is_called: bool) -> (Object, Holding) { (Object::Sequence(name.to_owned()), Holding::Position(last, is_called)) }
-
 fn setting(collation: &str) -> (Object, Holding) { (Object::Locale("collation".to_owned()), Holding::State(json!(collation))) }
 
 fn captured() -> Inventory {
@@ -28,8 +31,6 @@ fn captured() -> Inventory {
 }
 
 fn restored(changed: impl IntoIterator<Item = (Object, Holding)>, lost: &[Object]) -> Inventory { Inventory(chain!(captured().0, changed).filter(|(object, _)| !lost.contains(object)).collect()) }
-
-fn objects<'difference>(differences: impl IntoIterator<Item = &'difference InventoryDifference>) -> Vec<Object> { differences.into_iter().map(|difference| difference.object.clone()).collect() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

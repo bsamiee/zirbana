@@ -12,9 +12,11 @@ use zirbana_docker::expiry::{Deadline, Deadlines, Lifetime};
 use zirbana_docker::{ContainerSpec, Label, Namespace, Project, projects::Observation};
 use zirbana_machine::Machine;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const NOW: Timestamp = Timestamp::constant(1_795_512_600, 0);
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn moments() -> impl Strategy<Value = Timestamp> { prop_oneof![Just(0), Just(-1), Just(1), -200_000_i64..200_000].prop_map(|seconds| NOW + SignedDuration::from_secs(seconds)) }
 

@@ -16,7 +16,7 @@ use crate::{begun, key, object_count};
 
 const INTERVAL: Duration = Duration::from_secs(5);
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn publish(document: &Document<BTreeSet<u8>>, id: u8) -> Result<(), StateFailure> { document.revise(|published| (published.unwrap_or_default().into_iter().chain([id]).collect(), ())).await }
 

@@ -44,13 +44,7 @@ use crate::state::work::databases::{Endpoint, EndpointConnection};
 use crate::state::work::{Infrastructure, observed};
 use crate::{DeploymentError, during};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [REQUESTS]
 
 #[derive(Debug, Clone)]
 pub(crate) struct ExternalRequest<'run> {
@@ -73,28 +67,11 @@ impl<'run> ExternalRequest<'run> {
         })
     }
 
-    fn authority(&self) -> Option<SchemaAuthority> { self.request.try_as_postgres_ref().map(|_| self.endpoint.schema) }
-
     pub(crate) fn reconciled(&self) -> Option<&'run Postgres> { self.request.try_as_postgres_ref().filter(|_| self.endpoint.schema == SchemaAuthority::Reconcile) }
 
     pub(crate) fn schema(&self) -> Option<DeclaredSchema<'run>> {
         let structure = Cow::Owned(self.app.structure(self.reconciled()?)?);
         Some(DeclaredSchema { owner: self.address.clone(), database: self.key.as_ref(), structure, image: self.image() })
-    }
-
-    fn database(&self) -> Option<DatabaseShare> {
-        let ordered = DatabaseShare::ordered(self.app, self.reconciled()?);
-        Some(DatabaseShare { max_staleness: None, limits: Limits { .. }, ..ordered })
-    }
-
-    fn share(&self, database: &str) -> Option<Share> {
-        let kind = ShareKind::Database(self.database()?);
-        Some(Share { owner: self.address.clone(), native_name: database.to_owned(), origin: Origin::Create, kind, replicas: 0 })
-    }
-
-    fn image(&self) -> Result<PinnedImage, DeploymentError> {
-        let requested = installation(self.reconciled().map(|database| (self.key.as_ref(), &database.extensions)));
-        requested.map(|requested| pinned(postgres_image(&requested))).map_err(|source| refused(&self.address, source.to_string()))
     }
 
     pub(crate) fn refused_tasks(&self) -> impl Iterator<Item = (Address, Refusal)> {
@@ -118,6 +95,23 @@ impl<'run> ExternalRequest<'run> {
         Desired { work: work.into(), ..Desired::<Infrastructure>::step(self.address.clone(), Action::Check) }.needing(self.producers())
     }
 
+    fn authority(&self) -> Option<SchemaAuthority> { self.request.try_as_postgres_ref().map(|_| self.endpoint.schema) }
+
+    fn database(&self) -> Option<DatabaseShare> {
+        let ordered = DatabaseShare::ordered(self.app, self.reconciled()?);
+        Some(DatabaseShare { max_staleness: None, limits: Limits { .. }, ..ordered })
+    }
+
+    fn share(&self, database: &str) -> Option<Share> {
+        let kind = ShareKind::Database(self.database()?);
+        Some(Share { owner: self.address.clone(), native_name: database.to_owned(), origin: Origin::Create, kind, replicas: 0 })
+    }
+
+    fn image(&self) -> Result<PinnedImage, DeploymentError> {
+        let requested = installation(self.reconciled().map(|database| (self.key.as_ref(), &database.extensions)));
+        requested.map(|requested| pinned(postgres_image(&requested))).map_err(|source| refused(&self.address, source.to_string()))
+    }
+
     fn producers(&self) -> BTreeSet<Address> {
         let app = self.view.program(&Address::from(&self.app.id));
         let inputs = app.iter().flat_map(|program| &program.inputs).filter(|input| matches!(input.destination, Destination::Connection(_, key, _) if key == self.key));
@@ -130,20 +124,18 @@ impl<'run> ExternalRequest<'run> {
     }
 }
 
-// --- [ENDPOINTS]
+impl ExternalRequest<'_> {
+    pub(crate) fn resolve<'run>(&'run self, context: &'run Context<'run>, suppliers: &impl Suppliers) -> Result<ResolvedEndpoint<'run>, DeploymentError> {
+        let (values, certificates) = context.values().endpoint(self.app, self.key, suppliers)?;
+        Ok(ResolvedEndpoint { request: self, context, values, certificates })
+    }
+}
 
 pub(crate) struct ResolvedEndpoint<'run> {
     request: &'run ExternalRequest<'run>,
     context: &'run Context<'run>,
     values: BTreeMap<Property, SecretString>,
     certificates: BTreeMap<String, String>,
-}
-
-impl ExternalRequest<'_> {
-    pub(crate) fn resolve<'run>(&'run self, context: &'run Context<'run>, suppliers: &impl Suppliers) -> Result<ResolvedEndpoint<'run>, DeploymentError> {
-        let (values, certificates) = context.values().endpoint(self.app, self.key, suppliers)?;
-        Ok(ResolvedEndpoint { request: self, context, values, certificates })
-    }
 }
 
 impl ResolvedEndpoint<'_> {
@@ -164,77 +156,30 @@ impl ResolvedEndpoint<'_> {
         })
     }
 
-    // --- [VALUES]
-
-    fn text(&self, property: Property) -> Option<&str> { self.values.get(&property).map(ExposeSecret::expose_secret) }
-
-    fn required(&self, property: Property) -> Result<&SecretString, DeploymentError> {
-        self.values.get(&property).ok_or_else(|| refused(&self.request.address, format!("is bound to an endpoint without `{}`", property.member())))
-    }
-
-    fn server(&self) -> Result<(Host<String>, NonZero<u16>), DeploymentError> {
-        let [host, port] = [Property::Host, Property::Port].try_map(|property| self.required(property).map(ExposeSecret::expose_secret))?;
-        let refuse = |reason: String| refused(&self.request.address, format!("is bound to the unusable {reason}"));
-        let parsed = match host.parse::<IpAddr>() {
-            Ok(IpAddr::V4(address)) => Host::Ipv4(address),
-            Ok(IpAddr::V6(address)) => Host::Ipv6(address),
-            Err(_) => Host::parse(host).map_err(|source| refuse(format!("host `{host}`: {source}")))?,
-        };
-        Ok((parsed, port.parse().map_err(|_| refuse(format!("port `{port}`")))?))
-    }
-
-    async fn authority(&self) -> Result<Option<String>, DeploymentError> {
-        match self.text(Property::Authority).map(|file| (file, self.certificates.get(file))) {
-            None => Ok(None),
-            Some((_, Some(certificate))) => Ok(Some(certificate.clone())),
-            Some((file, None)) => fs_err::tokio::read_to_string(file).await.map(Some).map_err(during(format_args!("read `{file}`"))),
-        }
-    }
-
-    fn is_encrypted(&self) -> bool { self.text(Property::Tls) == Some("true") }
-
-    fn parameters(&self) -> BTreeMap<Cow<'_, str>, Cow<'_, str>> {
-        let query = self.text(Property::Url).and_then(|address| address.split_once('?')).map_or("", |(_, query)| query);
-        form_urlencoded::parse(query.as_bytes()).collect()
-    }
-
-    // --- [SESSIONS]
-
-    async fn with_login<T>(&self, work: impl AsyncFnOnce(Connection<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let ((host, port), parameters) = (self.server()?, self.parameters());
-        let tls = match (self.is_encrypted(), self.authority().await?, parameters.get("sslmode").map(Cow::as_ref)) {
-            (false, ..) => Tls::Disabled,
-            (true, Some(authority), Some("verify-ca")) => Tls::Server(authority),
-            (true, Some(authority), _) => Tls::Authority(authority),
-            (true, None, Some("require")) if !parameters.contains_key("sslrootcert") => Tls::Require,
-            (true, None, _) => Tls::PublicRoots,
-        };
-        let [user, database] = [Property::User, Property::Database].try_map(|property| self.required(property).map(ExposeSecret::expose_secret))?;
-        work(Connection { host: &host, port, tls: &tls, user, password: self.required(Property::Password)?, database, .. }).await
-    }
-
-    async fn connect(&self) -> Result<Option<String>, DeploymentError> {
-        match self.request.request {
-            Request::Postgres(_) => self.with_login(async |login| Ok(login.with_session(async |_| Ok(None)).await?)).await,
-            Request::Cache(_) | Request::Kv(_) => {
-                let (host, port) = self.server()?;
-                let tls = match (self.is_encrypted(), self.authority().await?) {
-                    (false, _) => zirbana_valkey::Tls::Disabled,
-                    (true, None) => zirbana_valkey::Tls::Platform,
-                    (true, Some(authority)) => zirbana_valkey::Tls::Authority(authority),
-                };
-                let login = Login { user: self.required(Property::User)?.expose_secret(), password: self.required(Property::Password)? };
-                let server = Server::connect(&zirbana_valkey::Endpoint { host, port, tls }, login, CONNECT_TIMEOUT).await?;
-                match server.check_prefix(self.text(Property::Prefix).unwrap_or_default()).await {
-                    Err(ValkeyError::Prefix { prefix, .. }) => Ok(Some(prefix)),
-                    checked => Ok(checked.map(|()| None)?),
-                }
-            }
-            Request::Bucket(_) | Request::Identity(_) | Request::Process(_) | Request::Queue(_) | Request::Receive(_) | Request::Stream(_) => Ok(None),
-        }
-    }
-
     // --- [SCHEMA]
+
+    pub(crate) async fn compare(&self, docker: &ProjectClient, schemas: &SchemaInputs, state: &Snapshot) -> Result<ResourceObservation, DeploymentError> {
+        self.reconcile(docker, schemas, state, None).await
+    }
+
+    pub(crate) async fn compatibility(&self, versions: &BTreeSet<String>) -> Result<BTreeMap<String, Compatibility>, DeploymentError> {
+        self.with_login(async |login| Ok(administered(login).schema_compatibility(login.database, versions).await?)).await
+    }
+
+    pub(crate) async fn require_version(&self, version: &str) -> Result<(), DeploymentError> {
+        self.with_login(async |login| unfit_version(&administered(login), &self.request.address, login.database, version).await.map_or(Ok(()), Err)).await
+    }
+
+    pub(crate) async fn apply(&self, docker: &ProjectClient, mut schemas: SchemaInputs, state: &Snapshot, planned: Option<&observed::Schema>) -> Result<(), DeploymentError> {
+        let address = &self.request.address;
+        let (statements, change) = if let Some(observed::Schema::Changes { preparation, change, .. }) = planned { (preparation.as_slice(), change.as_ref()) } else { (&[][..], None) };
+        schemas.review(|owner| Ok((owner == address).then(|| change.cloned().map_or(Review::Unchanged, Review::Changes))))?;
+        let admit = |planned: &DatabasePlan<'_>| {
+            let unplanned = planned.preparation.iter().find(|statement| !statements.contains(statement));
+            unplanned.map_or(Ok(()), |statement| Err(refused(address, format!("needs `{statement}` since it was planned. Run `apply` again"))))
+        };
+        self.reconcile(docker, &schemas, state, Some(&admit)).await.map(drop)
+    }
 
     async fn reconcile(
         &self,
@@ -264,29 +209,6 @@ impl ResolvedEndpoint<'_> {
             Ok(observation)
         };
         self.with_login(reconciling).await
-    }
-
-    pub(crate) async fn compare(&self, docker: &ProjectClient, schemas: &SchemaInputs, state: &Snapshot) -> Result<ResourceObservation, DeploymentError> {
-        self.reconcile(docker, schemas, state, None).await
-    }
-
-    pub(crate) async fn compatibility(&self, versions: &BTreeSet<String>) -> Result<BTreeMap<String, Compatibility>, DeploymentError> {
-        self.with_login(async |login| Ok(administered(login).schema_compatibility(login.database, versions).await?)).await
-    }
-
-    pub(crate) async fn require_version(&self, version: &str) -> Result<(), DeploymentError> {
-        self.with_login(async |login| unfit_version(&administered(login), &self.request.address, login.database, version).await.map_or(Ok(()), Err)).await
-    }
-
-    pub(crate) async fn apply(&self, docker: &ProjectClient, mut schemas: SchemaInputs, state: &Snapshot, planned: Option<&observed::Schema>) -> Result<(), DeploymentError> {
-        let address = &self.request.address;
-        let (statements, change) = if let Some(observed::Schema::Changes { preparation, change, .. }) = planned { (preparation.as_slice(), change.as_ref()) } else { (&[][..], None) };
-        schemas.review(|owner| Ok((owner == address).then(|| change.cloned().map_or(Review::Unchanged, Review::Changes))))?;
-        let admit = |planned: &DatabasePlan<'_>| {
-            let unplanned = planned.preparation.iter().find(|statement| !statements.contains(statement));
-            unplanned.map_or(Ok(()), |statement| Err(refused(address, format!("needs `{statement}` since it was planned. Run `apply` again"))))
-        };
-        self.reconcile(docker, &schemas, state, Some(&admit)).await.map(drop)
     }
 
     // --- [CONNECTION]
@@ -319,6 +241,76 @@ impl ResolvedEndpoint<'_> {
             None => Ok(account),
             Some(holder) if holder.eq_ignore_ascii_case(&account.name) => Ok(Account { is_confirmed: true, ..account }),
             Some(holder) => Err(self.request.at.key("account").refuse(format!("names `{}`, while `{host}` stands in `{holder}`", account.name)).into()),
+        }
+    }
+
+    // --- [SESSIONS]
+
+    async fn with_login<T>(&self, work: impl AsyncFnOnce(Connection<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let ((host, port), parameters) = (self.server()?, self.parameters());
+        let tls = match (self.is_encrypted(), self.authority().await?, parameters.get("sslmode").map(Cow::as_ref)) {
+            (false, ..) => Tls::Disabled,
+            (true, Some(authority), Some("verify-ca")) => Tls::Server(authority),
+            (true, Some(authority), _) => Tls::Authority(authority),
+            (true, None, Some("require")) if !parameters.contains_key("sslrootcert") => Tls::Require,
+            (true, None, _) => Tls::PublicRoots,
+        };
+        let [user, database] = [Property::User, Property::Database].try_map(|property| self.required(property).map(ExposeSecret::expose_secret))?;
+        work(Connection { host: &host, port, tls: &tls, user, password: self.required(Property::Password)?, database, .. }).await
+    }
+
+    async fn connect(&self) -> Result<Option<String>, DeploymentError> {
+        const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+        match self.request.request {
+            Request::Postgres(_) => self.with_login(async |login| Ok(login.with_session(async |_| Ok(None)).await?)).await,
+            Request::Cache(_) | Request::Kv(_) => {
+                let (host, port) = self.server()?;
+                let tls = match (self.is_encrypted(), self.authority().await?) {
+                    (false, _) => zirbana_valkey::Tls::Disabled,
+                    (true, None) => zirbana_valkey::Tls::Platform,
+                    (true, Some(authority)) => zirbana_valkey::Tls::Authority(authority),
+                };
+                let login = Login { user: self.required(Property::User)?.expose_secret(), password: self.required(Property::Password)? };
+                let server = Server::connect(&zirbana_valkey::Endpoint { host, port, tls }, login, CONNECT_TIMEOUT).await?;
+                match server.check_prefix(self.text(Property::Prefix).unwrap_or_default()).await {
+                    Err(ValkeyError::Prefix { prefix, .. }) => Ok(Some(prefix)),
+                    checked => Ok(checked.map(|()| None)?),
+                }
+            }
+            Request::Bucket(_) | Request::Identity(_) | Request::Process(_) | Request::Queue(_) | Request::Receive(_) | Request::Stream(_) => Ok(None),
+        }
+    }
+
+    // --- [VALUES]
+
+    fn text(&self, property: Property) -> Option<&str> { self.values.get(&property).map(ExposeSecret::expose_secret) }
+    fn is_encrypted(&self) -> bool { self.text(Property::Tls) == Some("true") }
+
+    fn required(&self, property: Property) -> Result<&SecretString, DeploymentError> {
+        self.values.get(&property).ok_or_else(|| refused(&self.request.address, format!("is bound to an endpoint without `{}`", property.member())))
+    }
+
+    fn server(&self) -> Result<(Host<String>, NonZero<u16>), DeploymentError> {
+        let [host, port] = [Property::Host, Property::Port].try_map(|property| self.required(property).map(ExposeSecret::expose_secret))?;
+        let refuse = |reason: String| refused(&self.request.address, format!("is bound to the unusable {reason}"));
+        let parsed = match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(address)) => Host::Ipv4(address),
+            Ok(IpAddr::V6(address)) => Host::Ipv6(address),
+            Err(_) => Host::parse(host).map_err(|source| refuse(format!("host `{host}`: {source}")))?,
+        };
+        Ok((parsed, port.parse().map_err(|_| refuse(format!("port `{port}`")))?))
+    }
+
+    fn parameters(&self) -> BTreeMap<Cow<'_, str>, Cow<'_, str>> {
+        let query = self.text(Property::Url).and_then(|address| address.split_once('?')).map_or("", |(_, query)| query);
+        form_urlencoded::parse(query.as_bytes()).collect()
+    }
+
+    async fn authority(&self) -> Result<Option<String>, DeploymentError> {
+        match self.text(Property::Authority).map(|file| (file, self.certificates.get(file))) {
+            None => Ok(None),
+            Some((_, Some(certificate))) => Ok(Some(certificate.clone())),
+            Some((file, None)) => fs_err::tokio::read_to_string(file).await.map(Some).map_err(during(format_args!("read `{file}`"))),
         }
     }
 }

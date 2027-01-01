@@ -9,7 +9,7 @@ use uuid::Uuid;
 use zirbana::filesystem::Source;
 use zirbana::provider::{self, DnsZone, ProviderAccount, ProviderScope};
 use zirbana::{hosting::HostedService, machine::Capacity, network};
-use zirbana_accounts::{Location, Observation, Provider, Refusal, Resource, Supplier, aws, azure, cloudflare, digitalocean, google, incus, neon};
+use zirbana_accounts::{Kind, Location, Observation, Provider, Refusal, Resource, Supplier, aws, azure, cloudflare, digitalocean, google, incus, neon};
 use zirbana_compute::addresses::Address;
 use zirbana_compute::disks::{Disk, Image, Snapshot};
 use zirbana_compute::machines::{Machine, hostinger};
@@ -24,6 +24,7 @@ use zirbana_managed_databases::{DatabaseService, ServerClient, servers::Engine};
 use zirbana_mesh_networks::{Mesh, netbird};
 use zirbana_postgres::installation::OLDEST_MAJOR;
 use zirbana_virtual_networks::networks::Networks;
+use zirbana_virtual_networks::resources::Network;
 use zirbana_volumes::offers::Offers;
 
 use super::credentials::{Azure, Cloudflare, Digitalocean, Google, Hostinger, Neon, Netbird, Tailscale, supplier};
@@ -31,8 +32,6 @@ use super::{AccountError, Accounts};
 use crate::DeploymentError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [ZONES]
 
 pub(crate) type ServedRecords = Arc<BTreeMap<RecordKey, Result<Vec<RecordSet>, DnsError>>>;
 
@@ -66,21 +65,19 @@ capabilities! {
     zones: dyn ZoneProvider = "DNS zones",
 }
 
-macro_rules! supplying {
-    ($account:expr => $($capability:ident),+) => {{
-        let account = Arc::new($account);
-        Capabilities { $($capability: Some(account.clone()),)+ .. }
-    }};
-}
-
 // --- [COMPUTE]
+
+pub(crate) trait ComputeResource: Resource {
+    const NAME: &'static str;
+
+    fn among(suppliers: Suppliers<'_>) -> Option<&dyn Supplier<Self>>;
+}
 
 #[derive(Debug)]
 pub(crate) struct Account(Arc<dyn Compute>);
 
 impl Account {
     pub(crate) fn compute(&self) -> &dyn Compute { &*self.0 }
-
     pub(crate) fn machines(&self) -> &dyn Supplier<Machine> { &*self.0 }
 
     pub(crate) fn storage<T: ComputeResource>(&self) -> Result<&dyn Supplier<T>, AccountError> {
@@ -88,10 +85,15 @@ impl Account {
     }
 }
 
-pub(crate) trait ComputeResource: Resource {
-    const NAME: &'static str;
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-    fn among(suppliers: Suppliers<'_>) -> Option<&dyn Supplier<Self>>;
+pub(crate) fn network_capabilities(provider: &network::Provider) -> zirbana_virtual_networks::resources::NetworkCapabilities {
+    match provider {
+        network::Provider::Aws(_) => <Network as Kind<aws::Account>>::capabilities(),
+        network::Provider::Azure(_) => <Network as Kind<azure::Subscription>>::capabilities(),
+        network::Provider::Digitalocean(_) => <Network as Kind<digitalocean::Team>>::capabilities(),
+        network::Provider::Google(_) => <Network as Kind<google::Project>>::capabilities(),
+    }
 }
 
 macro_rules! compute_resources {
@@ -106,33 +108,11 @@ macro_rules! compute_resources {
 
 compute_resources!(Disk in disks, Snapshot in snapshots, Image in images, Address in addresses);
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn network_capabilities(provider: &network::Provider) -> zirbana_virtual_networks::resources::NetworkCapabilities {
-    use zirbana_accounts::Kind;
-    use zirbana_virtual_networks::resources::Network;
-
-    match provider {
-        network::Provider::Aws(_) => <Network as Kind<aws::Account>>::capabilities(),
-        network::Provider::Azure(_) => <Network as Kind<azure::Subscription>>::capabilities(),
-        network::Provider::Digitalocean(_) => <Network as Kind<digitalocean::Team>>::capabilities(),
-        network::Provider::Google(_) => <Network as Kind<google::Project>>::capabilities(),
-    }
-}
-
-fn declared_account<'declared>(host: &Host<String>, name: Option<&'declared ServerName>, declared: &'declared str) -> Option<ProviderAccount<'declared>> {
-    match name {
-        Some(ServerName { provider: Provider::Aws, region: Some(_), .. }) => Some(ProviderAccount::Aws),
-        Some(ServerName { provider: Provider::Azure, .. }) => Some(ProviderAccount::Azure { subscription: declared }),
-        Some(ServerName { provider: Provider::Digitalocean, .. }) => Some(ProviderAccount::Digitalocean),
-        Some(ServerName { provider: Provider::Neon, region: Some(_), .. }) => Some(ProviderAccount::Neon { organization: Some(declared) }),
-        Some(ServerName { provider: Provider::Google, account, .. }) => Some(ProviderAccount::Google { project: account.as_deref().unwrap_or(declared) }),
-        Some(_) => None,
-        None => {
-            let is_project = declared.starts_with(|first: char| first.is_ascii_lowercase()) && Uuid::try_parse(declared).is_err();
-            (matches!(host, Host::Ipv4(_)) && is_project).then_some(ProviderAccount::Google { project: declared })
-        }
-    }
+macro_rules! supplying {
+    ($account:expr => $($capability:ident),+) => {{
+        let account = Arc::new($account);
+        Capabilities { $($capability: Some(account.clone()),)+ .. }
+    }};
 }
 
 impl Accounts {
@@ -232,17 +212,6 @@ impl Accounts {
 
     pub(crate) async fn zone_client(&self, zone: &DnsZone) -> Result<ZoneClient, AccountError> { self.open_zone(zone, zone.managed().and_then(|(origin, _)| origin.id())).await }
 
-    async fn open_zone(&self, zone: &DnsZone, id: Option<&str>) -> Result<ZoneClient, AccountError> {
-        let domain = zone.id().domain().as_ref();
-        let open = async || {
-            Ok(match self.zone_provider(zone).await? {
-                Some(provider) => ZoneClient::open(provider, domain, id).await?,
-                None => ZoneClient::external(domain, resolver()?).await?,
-            })
-        };
-        self.clients.get(&[json!(zone).to_string().as_str(), id.unwrap_or_default()].join("/"), open).await
-    }
-
     pub(crate) async fn recorded_zone(&self, zone: &DnsZone, id: &str, account: Option<&str>) -> Result<Option<ZoneClient>, DeploymentError> {
         let Some(provider) = self.zone_provider(zone).await? else { return Ok(Some(self.zone_client(zone).await?)) };
         let domain = zone.id().domain().as_ref();
@@ -268,5 +237,31 @@ impl Accounts {
         let DnsZone::Cloudflare(provider::Zone { credential, .. }) = zone else { return Ok(None) };
         let account = self.scope(credential.as_ref()).client(Cloudflare, zone.id()).await?;
         Ok(Some(zirbana_edge::Zone { account, id: authority.identity.id.clone(), apex: zone.id().domain().to_string() }))
+    }
+
+    async fn open_zone(&self, zone: &DnsZone, id: Option<&str>) -> Result<ZoneClient, AccountError> {
+        let domain = zone.id().domain().as_ref();
+        let open = async || {
+            Ok(match self.zone_provider(zone).await? {
+                Some(provider) => ZoneClient::open(provider, domain, id).await?,
+                None => ZoneClient::external(domain, resolver()?).await?,
+            })
+        };
+        self.clients.get(&[json!(zone).to_string().as_str(), id.unwrap_or_default()].join("/"), open).await
+    }
+}
+
+fn declared_account<'declared>(host: &Host<String>, name: Option<&'declared ServerName>, declared: &'declared str) -> Option<ProviderAccount<'declared>> {
+    match name {
+        Some(ServerName { provider: Provider::Aws, region: Some(_), .. }) => Some(ProviderAccount::Aws),
+        Some(ServerName { provider: Provider::Azure, .. }) => Some(ProviderAccount::Azure { subscription: declared }),
+        Some(ServerName { provider: Provider::Digitalocean, .. }) => Some(ProviderAccount::Digitalocean),
+        Some(ServerName { provider: Provider::Neon, region: Some(_), .. }) => Some(ProviderAccount::Neon { organization: Some(declared) }),
+        Some(ServerName { provider: Provider::Google, account, .. }) => Some(ProviderAccount::Google { project: account.as_deref().unwrap_or(declared) }),
+        Some(_) => None,
+        None => {
+            let is_project = declared.starts_with(|first: char| first.is_ascii_lowercase()) && Uuid::try_parse(declared).is_err();
+            (matches!(host, Host::Ipv4(_)) && is_project).then_some(ProviderAccount::Google { project: declared })
+        }
     }
 }

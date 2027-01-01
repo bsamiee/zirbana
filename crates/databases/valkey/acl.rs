@@ -51,7 +51,7 @@ pub enum LoginState {
     Granted,
 }
 
-// --- [REQUESTS]
+// --- [COMMANDS]
 
 pub(crate) struct Request<'user> {
     pub(crate) command: &'static str,
@@ -70,47 +70,6 @@ impl Request<'_> {
         ValkeyError::Command { command: self.command, subject: user, source }
     }
 }
-
-// --- [LISTINGS]
-
-pub(crate) struct Listing {
-    pub(crate) overrides: CommandOverrides,
-    pub(crate) entries: Vec<Vec<u8>>,
-}
-
-impl Listing {
-    fn users(&self) -> BTreeMap<&[u8], BTreeSet<&[u8]>> {
-        let entries = self.entries.iter().filter_map(|entry| {
-            let mut words = entry.strip_prefix(b"user ")?.split(|&byte| byte == b' ');
-            Some((words.next()?, words.filter(|&word| word != b"sanitize-payload").collect()))
-        });
-        entries.collect()
-    }
-
-    pub(crate) fn states<'name>(&self, grants: &BTreeMap<&'name str, Grant<'_>>) -> BTreeMap<&'name str, LoginState> {
-        let current = self.users();
-        let states = grants.iter().map(|(&name, grant)| match current.get(name.as_bytes()) {
-            None => (name, LoginState::Absent),
-            Some(user) if *user == words(&self.overrides.rules(Some(grant))) => (name, LoginState::Granted),
-            Some(_) => (name, LoginState::Altered),
-        });
-        states.collect()
-    }
-
-    pub(crate) fn requests<'users>(&'users self, changes: &'users Changes<'_>) -> Vec<Request<'users>> {
-        let current = self.users();
-        let retired = current.iter().filter(|(_, user)| changes.retired_namespaces.iter().any(|namespace| reaches_only(user, namespace))).map(|(&name, _)| (name, None));
-        let named = changes.users.iter().map(|(name, grant)| (name.as_bytes(), (grant.is_some() || *name == ADMINISTRATOR).then(|| self.overrides.rules(grant.as_ref()))));
-        let requests = retired.chain(named).collect::<BTreeMap<_, _>>().into_iter().flat_map(|(name, rules)| {
-            let has_excess = rules.as_deref().zip(current.get(name)).is_some_and(|(rules, user)| !user.is_subset(&words(rules)));
-            let change = Request { command: rules.as_ref().map_or("ACL DELUSER", |_| "ACL SETUSER"), user: Some(name), rules };
-            iter::once(change).chain(has_excess.then_some(Request { command: "CLIENT KILL USER", user: Some(name), .. }))
-        });
-        requests.collect()
-    }
-}
-
-// --- [RULES]
 
 #[derive(Default)]
 pub(crate) struct CommandOverrides(BTreeMap<String, Access>);
@@ -150,6 +109,43 @@ impl FromRedisValue for CommandOverrides {
             subcommands.into_iter().chain(rule.map(|(sign, needed)| (format!("{sign}{}", name.to_ascii_lowercase()), needed)))
         });
         Ok(Self(overrides.collect()))
+    }
+}
+
+pub(crate) struct Listing {
+    pub(crate) overrides: CommandOverrides,
+    pub(crate) entries: Vec<Vec<u8>>,
+}
+
+impl Listing {
+    pub(crate) fn states<'name>(&self, grants: &BTreeMap<&'name str, Grant<'_>>) -> BTreeMap<&'name str, LoginState> {
+        let current = self.users();
+        let states = grants.iter().map(|(&name, grant)| match current.get(name.as_bytes()) {
+            None => (name, LoginState::Absent),
+            Some(user) if *user == words(&self.overrides.rules(Some(grant))) => (name, LoginState::Granted),
+            Some(_) => (name, LoginState::Altered),
+        });
+        states.collect()
+    }
+
+    pub(crate) fn requests<'users>(&'users self, changes: &'users Changes<'_>) -> Vec<Request<'users>> {
+        let current = self.users();
+        let retired = current.iter().filter(|(_, user)| changes.retired_namespaces.iter().any(|namespace| reaches_only(user, namespace))).map(|(&name, _)| (name, None));
+        let named = changes.users.iter().map(|(name, grant)| (name.as_bytes(), (grant.is_some() || *name == ADMINISTRATOR).then(|| self.overrides.rules(grant.as_ref()))));
+        let requests = retired.chain(named).collect::<BTreeMap<_, _>>().into_iter().flat_map(|(name, rules)| {
+            let has_excess = rules.as_deref().zip(current.get(name)).is_some_and(|(rules, user)| !user.is_subset(&words(rules)));
+            let change = Request { command: rules.as_ref().map_or("ACL DELUSER", |_| "ACL SETUSER"), user: Some(name), rules };
+            iter::once(change).chain(has_excess.then_some(Request { command: "CLIENT KILL USER", user: Some(name), .. }))
+        });
+        requests.collect()
+    }
+
+    fn users(&self) -> BTreeMap<&[u8], BTreeSet<&[u8]>> {
+        let entries = self.entries.iter().filter_map(|entry| {
+            let mut words = entry.strip_prefix(b"user ")?.split(|&byte| byte == b' ');
+            Some((words.next()?, words.filter(|&word| word != b"sanitize-payload").collect()))
+        });
+        entries.collect()
     }
 }
 

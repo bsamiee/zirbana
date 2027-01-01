@@ -16,10 +16,6 @@ use zirbana_costs::{Partial, quotes::Quote};
 use super::{Offers, Order};
 use crate::filesystems::{SharedFilesystem, google::tier_of};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const FILESTORE: &str = "D97E-AB26-5D95";
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
@@ -39,6 +35,7 @@ impl Offers for Project {
 // --- [PRICES]
 
 async fn instance(project: &Project, ordered: SharedFilesystem, at: Timestamp) -> Result<Partial<Price>, ProviderError> {
+    const FILESTORE: &str = "D97E-AB26-5D95";
     let region = project.region()?;
     let list = Query { service: FILESTORE, region: Some(region), terms: &[("usageType", "OnDemand")] };
     let (products, network) = join(project.client.products(list, at), Meters::read(&project.client, COMPUTE_ENGINE, region, at)).await;

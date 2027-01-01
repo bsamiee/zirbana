@@ -21,8 +21,6 @@ use crate::transport::{CancellableStream, Handler, Transport};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CONFIGURATION]
-
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     pub host: Arc<str>,
@@ -69,22 +67,9 @@ impl ClientConfig {
     }
 }
 
-// --- [CLIENTS]
-
 #[derive(Clone, derive_more::Debug)]
 #[debug("Client({}@{}:{})", self.config().user, self.config().host, self.config().port)]
 pub struct Client(pub(crate) Arc<Connection>);
-
-pub(crate) struct Connection {
-    pub(crate) handle: Handle<Handler>,
-    pub(crate) transport: Arc<Transport>,
-    pub(crate) session_slots: Arc<Semaphore>,
-    pub(crate) session_cleanup: TaskTracker,
-    pub(crate) host: Arc<Host>,
-    config: ClientConfig,
-    host_key: PublicKey,
-    login_time: Duration,
-}
 
 impl Client {
     pub async fn open(config: ClientConfig) -> Result<Self, SshError> {
@@ -121,9 +106,7 @@ impl Client {
     }
 
     pub fn config(&self) -> &ClientConfig { &self.0.config }
-
     pub fn host_key(&self) -> &PublicKey { &self.0.host_key }
-
     pub fn is_closed(&self) -> bool { self.0.transport.ended.is_cancelled() || self.0.handle.is_closed() }
 
     pub(crate) async fn answers(&self) -> bool {
@@ -159,6 +142,17 @@ impl Client {
         };
         drop(timeout(config.timeout, leaving).await);
     }
+}
+
+pub(crate) struct Connection {
+    pub(crate) handle: Handle<Handler>,
+    pub(crate) transport: Arc<Transport>,
+    pub(crate) session_slots: Arc<Semaphore>,
+    pub(crate) session_cleanup: TaskTracker,
+    pub(crate) host: Arc<Host>,
+    config: ClientConfig,
+    host_key: PublicKey,
+    login_time: Duration,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

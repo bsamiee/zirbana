@@ -49,12 +49,6 @@ impl TelemetryStore {
         Ok(sqlx::query_scalar("SELECT position FROM telemetry_checkpoint WHERE source = ?").bind(journal).fetch_optional(&self.database.reader().await?).await?)
     }
 
-    pub async fn forget_journals(&self, journals: &[String]) -> Result<(), StoreError> {
-        let forget = sqlx::query("DELETE FROM telemetry_checkpoint WHERE source IN (SELECT value FROM json_each(?))");
-        forget.bind(Json(journals)).execute(self.database.writer().await?).await?;
-        Ok(())
-    }
-
     pub async fn follow_journal<E: From<StoreError>>(&self, journal: &str, entries: impl Stream<Item = Result<JournalEntry, E>>, destinations: &[&str]) -> Result<(), E> {
         let mut written_together = pin!(tokio_stream::StreamExt::chunks_timeout(entries, 1024, Duration::from_millis(100)));
         while let Some(read) = written_together.next().await {
@@ -84,6 +78,12 @@ impl TelemetryStore {
                 Ok(_) => (),
             }
         }
+        Ok(())
+    }
+
+    pub async fn forget_journals(&self, journals: &[String]) -> Result<(), StoreError> {
+        let forget = sqlx::query("DELETE FROM telemetry_checkpoint WHERE source IN (SELECT value FROM json_each(?))");
+        forget.bind(Json(journals)).execute(self.database.writer().await?).await?;
         Ok(())
     }
 }

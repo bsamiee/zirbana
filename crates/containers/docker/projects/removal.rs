@@ -1,5 +1,4 @@
-use core::pin::Pin;
-use core::{num::NonZero, time::Duration};
+use core::{num::NonZero, pin::Pin, time::Duration};
 use std::collections::{BTreeSet, HashMap};
 use std::{error::Report, io};
 
@@ -123,7 +122,7 @@ impl Connection {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [REAPER]
+// --- [SCOPES]
 
 impl Docker {
     pub async fn reaper(&self, scope: Scope<'_>, reconnection_timeout: Duration) -> Result<Reaper, DockerError> {
@@ -141,12 +140,6 @@ impl Docker {
         let heartbeat = connection.keep(self.unfenced(), container, reconnection_timeout / 5);
         Ok(Reaper { heartbeat: AbortOnDropHandle::new(tokio::spawn(heartbeat)), loss: OnceCell::new() })
     }
-}
-
-// --- [SCOPES]
-
-impl Docker {
-    async fn networks(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Network>, DockerError> { Ok(self.api().list_networks(Some(ListNetworksOptions { filters: Some(filters) })).await?) }
 
     pub async fn engines(&self, namespace: &Namespace, home: &str) -> Result<BTreeSet<String>, DockerError> {
         let held = filters("label", vec![format!("{}={home}", namespace.key(Label::Home)), namespace.key(Label::Engine), namespace.key(Label::Session)]);
@@ -185,6 +178,8 @@ impl Docker {
         let (networks, volumes) = future::join(networks, volumes).await;
         DockerError::gather([containers, networks, volumes]).map(drop)
     }
+
+    async fn networks(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Network>, DockerError> { Ok(self.api().list_networks(Some(ListNetworksOptions { filters: Some(filters) })).await?) }
 }
 
 fn unless_used(name: &str, removed: Result<(), DockerError>) -> Result<(), DockerError> {
@@ -204,19 +199,19 @@ impl ProjectClient {
         run_bounded(containers.into_iter().map(|id| self.remove_held(id, |labels| self.is_durable(labels))).collect(), self.concurrency).await.map(drop)
     }
 
-    pub(super) async fn remove_held(&self, id: &str, is_ours: impl Fn(Option<&HashMap<String, String>>) -> bool) -> Result<(), DockerError> {
-        match self.container(id).await? {
-            None => Ok(()),
-            Some(held) if is_ours(held.labels()) => self.stop_and_remove(&held.id).await,
-            Some(foreign) => Err(outside(id, foreign)),
-        }
-    }
-
     pub async fn remove_owned_network(&self, id: &str) -> Result<(), DockerError> {
         match self.network(id).await? {
             None => Ok(()),
             Some(held) if self.is_durable(held.labels.as_ref()) => self.remove_network(held.name.as_deref().unwrap_or(id), held.id.as_deref().ok_or_else(|| DockerError::missing(id))?).await,
             Some(held) => Err(Conflict { resource: Resource::Network(id.to_owned()), reason: ConflictReason::Outside(held.id) }.into()),
+        }
+    }
+
+    pub(super) async fn remove_held(&self, id: &str, is_ours: impl Fn(Option<&HashMap<String, String>>) -> bool) -> Result<(), DockerError> {
+        match self.container(id).await? {
+            None => Ok(()),
+            Some(held) if is_ours(held.labels()) => self.stop_and_remove(&held.id).await,
+            Some(foreign) => Err(outside(id, foreign)),
         }
     }
 

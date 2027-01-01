@@ -16,7 +16,7 @@ use zirbana_filesystem::replacement::{Content, Occupied, Source, place, rename, 
 
 use crate::folder_in_memory;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Entry {
@@ -24,6 +24,8 @@ pub(super) enum Entry {
     Folder(u32),
     Link(PathBuf),
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn entries(root: &Path) -> io::Result<BTreeMap<PathBuf, Entry>> {
     let read = |entry: Result<walkdir::DirEntry, walkdir::Error>| {
@@ -42,14 +44,6 @@ pub(super) fn entries(root: &Path) -> io::Result<BTreeMap<PathBuf, Entry>> {
 pub(super) fn opened(path: &Path) -> io::Result<(u32, String)> {
     let file = fs_err::File::open(path)?;
     Ok((file.metadata()?.permissions().mode() & 0o7777, io::read_to_string(file)?))
-}
-
-fn placement() -> impl Strategy<Value = (&'static str, Content)> {
-    let paths = vec!["one", "two", "box", "box/one", "box/two"];
-    let file = (select(vec![0o400, 0o666, 0o755]), vec(any::<u8>(), 0..4)).prop_map(|(mode, bytes)| Content::file(bytes, mode));
-    let copy = select(paths.clone()).prop_map(|source| Content::Copy(source.into()));
-    let content = prop_oneof![3 => file, 3 => copy, 2 => Just(Content::Link("kept".into())), 1 => Just(Content::Absent)];
-    (prop_oneof![20 => select(paths), 1 => Just("box/..")], content)
 }
 
 fn expected_entries(before: &BTreeMap<PathBuf, Entry>, batch: &[(&str, Content)]) -> Option<BTreeMap<PathBuf, Entry>> {
@@ -72,6 +66,16 @@ fn expected_entries(before: &BTreeMap<PathBuf, Entry>, batch: &[(&str, Content)]
         entries.extend(new.first().map(|_| (parent.to_owned(), folder)).into_iter().chain(new));
         Some(entries)
     })
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn placement() -> impl Strategy<Value = (&'static str, Content)> {
+    let paths = vec!["one", "two", "box", "box/one", "box/two"];
+    let file = (select(vec![0o400, 0o666, 0o755]), vec(any::<u8>(), 0..4)).prop_map(|(mode, bytes)| Content::file(bytes, mode));
+    let copy = select(paths.clone()).prop_map(|source| Content::Copy(source.into()));
+    let content = prop_oneof![3 => file, 3 => copy, 2 => Just(Content::Link("kept".into())), 1 => Just(Content::Absent)];
+    (prop_oneof![20 => select(paths), 1 => Just("box/..")], content)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

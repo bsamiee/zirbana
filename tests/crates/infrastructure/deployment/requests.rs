@@ -16,6 +16,10 @@ use zirbana_deployment::requests::volumes::VolumeMove;
 use zirbana_deployment::requests::{Operation, Request, Visitor, each};
 use zirbana_deployment::{RemovalSelection, SuggestedArguments, SuggestedCall, SuggestedRemoval, SuggestedRun};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const REQUEST: &str = "0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Calling<'call> {
@@ -33,17 +37,12 @@ impl Visitor for Calling<'_> {
     }
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn worded<O: Operation>(words: &[&str]) -> Result<O, clap::Error> { O::from_arg_matches(&O::augment_args(clap::Command::new(O::ID).no_binary_name(true)).try_get_matches_from(words)?) }
-
 fn stated<O: Operation>(arguments: Value) -> Outcome<O> { Ok(Request::<O>::read(serde_path_to_error::deserialize(arguments)?)?.input) }
-
 fn both<O: Operation + Debug>(words: &[&str], arguments: Value) -> Outcome<[String; 2]> { Ok([format!("{:?}", worded::<O>(words)?), format!("{:?}", stated::<O>(arguments)?)]) }
-
 fn refusals<O: Operation>(words: &[&str], arguments: Value) -> (Option<ErrorKind>, bool) { (worded::<O>(words).err().map(|refused| refused.kind()), stated::<O>(arguments).is_err()) }
-
-const REQUEST: &str = "0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55";
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

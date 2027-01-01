@@ -64,28 +64,6 @@ pub struct Content<'document> {
     pub encoding: Encoding,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum Form<'document> {
-    Source(Source<'document>),
-    Join(Vec<Content<'document>>),
-    Json(Box<Tree<Content<'document>>>),
-    Toml(Box<Tree<Content<'document>>>),
-    Base64(Box<Content<'document>>),
-    Endpoint(EndpointField<'document>),
-}
-
-impl<'document> Form<'document> {
-    fn parts(&self) -> Box<dyn Iterator<Item = &Content<'document>> + '_> {
-        match self {
-            Self::Source(_) => Box::new(iter::empty()),
-            Self::Join(parts) => Box::new(parts.iter()),
-            Self::Json(tree) | Self::Toml(tree) => tree.leaves(),
-            Self::Base64(encoded) => Box::new(iter::once(&**encoded)),
-            Self::Endpoint(field) => Box::new(iter::chain([&*field.value], field.authority.as_ref().filter(|_| field.property != Property::Authority).map(|authority| &authority.certificate))),
-        }
-    }
-}
-
 impl<'document> Content<'document> {
     pub(crate) fn new(at: Site, form: Form<'document>) -> Self {
         let text = if form.parts().all(Self::is_public) { Encoding::Text } else { Encoding::Secret };
@@ -97,49 +75,15 @@ impl<'document> Content<'document> {
         Self { at, form, encoding }
     }
 
-    // --- [SOURCES]
-
-    fn parts(&self) -> Box<dyn Iterator<Item = &Self> + '_> { Box::new(iter::once(self).chain(self.form.parts().flat_map(Self::parts))) }
-
     pub const fn source(&self) -> Option<&Source<'document>> { if let Form::Source(source) = &self.form { Some(source) } else { None } }
-
     pub fn sources(&self) -> impl Iterator<Item = (&Site, &Source<'document>)> { self.parts().filter_map(|part| Some((&part.at, part.source()?))) }
+    pub fn fields(&self) -> impl Iterator<Item = Field<'document>> { self.sources().filter_map(|(_, source)| if let Source::Field(field) = source { Some(*field) } else { None }) }
+    pub fn secrets(&self) -> impl Iterator<Item = &VariableName> { self.sources().filter_map(|(_, source)| if let Source::Secret(name) = source { Some(&**name) } else { None }) }
+    pub fn is_public(&self) -> bool { self.encoding.is_public() && self.form.parts().all(Self::is_public) }
 
     pub fn authorities(&self) -> impl Iterator<Item = &EndpointAuthority<'document>> {
         self.parts().filter_map(|part| if let Form::Endpoint(field) = &part.form { field.authority.as_deref() } else { None })
     }
-
-    pub fn fields(&self) -> impl Iterator<Item = Field<'document>> { self.sources().filter_map(|(_, source)| if let Source::Field(field) = source { Some(*field) } else { None }) }
-
-    pub fn secrets(&self) -> impl Iterator<Item = &VariableName> { self.sources().filter_map(|(_, source)| if let Source::Secret(name) = source { Some(&**name) } else { None }) }
-
-    // --- [ENCODING]
-
-    pub fn is_public(&self) -> bool { self.encoding.is_public() && self.form.parts().all(Self::is_public) }
-
-    pub(crate) const fn integer(&self) -> Option<i64> { if let Form::Source(Source::Literal(SettingValue::Integer(number))) = self.form { Some(*number) } else { None } }
-
-    pub(crate) fn fits(&self, expected: Encoding) -> Result<Encoding, String> {
-        match (expected, self.integer()) {
-            (Encoding::Port, Some(number)) if !(1..=i64::from(u16::MAX)).contains(&number) => Err(format!("`{number}` is no port, which is a whole number from 1 to {}", u16::MAX)),
-            (Encoding::Port, Some(_)) => Ok(Encoding::Port),
-            _ => expected.shared(self.encoding).ok_or_else(|| self.mismatch(expected)),
-        }
-    }
-
-    pub(crate) fn mismatch(&self, expected: Encoding) -> String { format!("this is {}, where {expected} belongs", self.encoding) }
-
-    pub(crate) fn beside(&self, other: &Self) -> Result<Encoding, String> { if self.integer().is_some() { self.fits(other.encoding) } else { other.fits(self.encoding) } }
-
-    pub(crate) fn undecodable(&self) -> Option<String> {
-        match (&self.form, self.encoding) {
-            (Form::Source(Source::Literal(SettingValue::Text(text))), _) => decode(text).err().map(str::to_owned),
-            (_, Encoding::Text | Encoding::Secret) => None,
-            (_, encoding @ (Encoding::Port | Encoding::Integer | Encoding::Flag)) => Some(format!("`base64` reads text, and this is {encoding}")),
-        }
-    }
-
-    // --- [RENDERING]
 
     pub fn bytes<E: From<Refusal>>(&self, read: &impl Fn(&Site, &Source<'document>) -> Result<Option<String>, E>) -> Result<Option<Vec<u8>>, E> {
         match &self.form {
@@ -165,6 +109,28 @@ impl<'document> Content<'document> {
             Form::Endpoint(field) => field.text(read),
         }
     }
+
+    pub(crate) const fn integer(&self) -> Option<i64> { if let Form::Source(Source::Literal(SettingValue::Integer(number))) = self.form { Some(*number) } else { None } }
+    pub(crate) fn mismatch(&self, expected: Encoding) -> String { format!("this is {}, where {expected} belongs", self.encoding) }
+    pub(crate) fn beside(&self, other: &Self) -> Result<Encoding, String> { if self.integer().is_some() { self.fits(other.encoding) } else { other.fits(self.encoding) } }
+
+    pub(crate) fn fits(&self, expected: Encoding) -> Result<Encoding, String> {
+        match (expected, self.integer()) {
+            (Encoding::Port, Some(number)) if !(1..=i64::from(u16::MAX)).contains(&number) => Err(format!("`{number}` is no port, which is a whole number from 1 to {}", u16::MAX)),
+            (Encoding::Port, Some(_)) => Ok(Encoding::Port),
+            _ => expected.shared(self.encoding).ok_or_else(|| self.mismatch(expected)),
+        }
+    }
+
+    pub(crate) fn undecodable(&self) -> Option<String> {
+        match (&self.form, self.encoding) {
+            (Form::Source(Source::Literal(SettingValue::Text(text))), _) => decode(text).err().map(str::to_owned),
+            (_, Encoding::Text | Encoding::Secret) => None,
+            (_, encoding @ (Encoding::Port | Encoding::Integer | Encoding::Flag)) => Some(format!("`base64` reads text, and this is {encoding}")),
+        }
+    }
+
+    fn parts(&self) -> Box<dyn Iterator<Item = &Self> + '_> { Box::new(iter::once(self).chain(self.form.parts().flat_map(Self::parts))) }
 
     fn json<E: From<Refusal>>(&self, read: &impl Fn(&Site, &Source<'document>) -> Result<Option<String>, E>, null: &impl Fn(&Self) -> Result<Value, E>) -> Result<Value, E> {
         let Some(text) = self.text(read)? else { return null(self) };
@@ -193,6 +159,35 @@ impl fmt::Display for Content<'_> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum Form<'document> {
+    Source(Source<'document>),
+    Join(Vec<Content<'document>>),
+    Json(Box<Tree<Content<'document>>>),
+    Toml(Box<Tree<Content<'document>>>),
+    Base64(Box<Content<'document>>),
+    Endpoint(EndpointField<'document>),
+}
+
+impl<'document> Form<'document> {
+    fn parts(&self) -> Box<dyn Iterator<Item = &Content<'document>> + '_> {
+        match self {
+            Self::Source(_) => Box::new(iter::empty()),
+            Self::Join(parts) => Box::new(parts.iter()),
+            Self::Json(tree) | Self::Toml(tree) => tree.leaves(),
+            Self::Base64(encoded) => Box::new(iter::once(&**encoded)),
+            Self::Endpoint(field) => Box::new(iter::chain([&*field.value], field.authority.as_ref().filter(|_| field.property != Property::Authority).map(|authority| &authority.certificate))),
+        }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn decode(text: &str) -> Result<Vec<u8>, &'static str> {
+    let encoded = text.split_ascii_whitespace().collect::<String>();
+    STANDARD_PAD_INDIFFERENT.decode(encoded).map_err(|_| "the text is not Base64")
+}
+
 impl<'document> Tree<Content<'document>> {
     fn json<E: From<Refusal>>(&self, read: &impl Fn(&Site, &Source<'document>) -> Result<Option<String>, E>, null: &impl Fn(&Content<'document>) -> Result<Value, E>) -> Result<Value, E> {
         match self {
@@ -203,11 +198,4 @@ impl<'document> Tree<Content<'document>> {
             Self::Leaf(content) => content.json(read, null),
         }
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) fn decode(text: &str) -> Result<Vec<u8>, &'static str> {
-    let encoded = text.split_ascii_whitespace().collect::<String>();
-    STANDARD_PAD_INDIFFERENT.decode(encoded).map_err(|_| "the text is not Base64")
 }

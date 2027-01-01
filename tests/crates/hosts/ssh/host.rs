@@ -8,9 +8,11 @@ use tokio::io::AsyncReadExt;
 mod forwarding;
 mod sessions;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const DEADLINE: Duration = Duration::from_secs(30);
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn read<const LENGTH: usize>(mut stream: impl AsyncReadExt + Unpin) -> io::Result<[u8; LENGTH]> {
     let mut bytes = [0; LENGTH];

@@ -10,17 +10,6 @@ use crate::keys::{Entry, Event, Extent, Item};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-impl Event {
-    pub(crate) const fn deleted(&self) -> Option<&ArchiveId> { if let Self::Deletion { archive, .. } = self { Some(archive) } else { None } }
-}
-
-impl Entry {
-    pub(crate) fn rehearsal(archive: &Archive) -> Self {
-        let contents = [archive.id.version.as_deref().unwrap_or_default().as_bytes(), &archive.sha256].concat();
-        Self { request: Uuid::new_v5(&archive.id.uuid, &contents), event: Event::Rehearsal { archive: archive.id.clone() } }
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct Journal {
     pub(crate) subject: Subject,
@@ -37,10 +26,6 @@ impl Journal {
         });
         let closed = entries.keys().filter(|entry| entry.event == Event::Closing).map(|entry| entry.request).collect();
         Self { subject, archives, entries, closed }
-    }
-
-    fn open(&self) -> impl Iterator<Item = (Uuid, &Event, Timestamp)> {
-        self.entries.iter().filter(|(entry, _)| !self.closed.contains(&entry.request)).map(|(entry, received)| (entry.request, &entry.event, *received))
     }
 
     // --- [REQUESTS]
@@ -67,27 +52,41 @@ impl Journal {
         self.closed.contains(request) || matches!(event, Event::Rehearsal { archive } if !self.archives.contains_key(&archive.uuid))
     }
 
+    fn open(&self) -> impl Iterator<Item = (Uuid, &Event, Timestamp)> {
+        self.entries.iter().filter(|(entry, _)| !self.closed.contains(&entry.request)).map(|(entry, received)| (entry.request, &entry.event, *received))
+    }
+
     // --- [ARCHIVES]
 
     pub(crate) fn require_present(&self, archive: &ArchiveId) -> Result<(), RepositoryError> { self.require_undeleted(archive.uuid, |deleted| deleted.selects(archive)) }
-
     pub(crate) fn require_vacant(&self, uuid: Uuid) -> Result<(), RepositoryError> { self.require_undeleted(uuid, |deleted| *deleted == ArchiveId::from(uuid)) }
-
-    fn require_undeleted(&self, uuid: Uuid, is_affected: impl Fn(&ArchiveId) -> bool) -> Result<(), RepositoryError> {
-        let deletion = self.deletions().find(|(_, deleted)| is_affected(deleted));
-        deletion.map_or(Ok(()), |(request, _)| Err(Problem::Deleting { request }.of(&self.subject, uuid)))
-    }
-
     pub(crate) fn require_unreserved(&self, archive: &ArchiveId) -> Result<(), Need> { self.reservation(archive).map_or(Ok(()), |request| Err(Need::Reserved { request })) }
-
     pub(crate) fn proves(&self, archive: &Archive) -> bool { self.is_rehearsed(archive) && self.require_present(&archive.id).is_ok() }
-
-    fn is_rehearsed(&self, archive: &Archive) -> bool { self.archives.contains_key(&archive.id.uuid) && self.entries.contains_key(&Entry::rehearsal(archive)) }
 
     pub(crate) fn deletion(&self, archive: &Archive, newer: Option<&Archive>, now: Timestamp) -> Result<Option<Uuid>, Need> {
         archive.hold.filter(|hold| hold.is_active(now)).map_or(Ok(()), |hold| Err(Need::Held(hold)))?;
         self.require_unreserved(&archive.id)?;
         let successor = newer.filter(|newer| newer.capture_order() > archive.capture_order() && self.proves(newer)).map(|newer| newer.id.uuid);
         if self.is_rehearsed(archive) { successor.ok_or(Need::Proven).map(Some) } else { Ok(None) }
+    }
+
+    fn require_undeleted(&self, uuid: Uuid, is_affected: impl Fn(&ArchiveId) -> bool) -> Result<(), RepositoryError> {
+        let deletion = self.deletions().find(|(_, deleted)| is_affected(deleted));
+        deletion.map_or(Ok(()), |(request, _)| Err(Problem::Deleting { request }.of(&self.subject, uuid)))
+    }
+
+    fn is_rehearsed(&self, archive: &Archive) -> bool { self.archives.contains_key(&archive.id.uuid) && self.entries.contains_key(&Entry::rehearsal(archive)) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Event {
+    pub(crate) const fn deleted(&self) -> Option<&ArchiveId> { if let Self::Deletion { archive, .. } = self { Some(archive) } else { None } }
+}
+
+impl Entry {
+    pub(crate) fn rehearsal(archive: &Archive) -> Self {
+        let contents = [archive.id.version.as_deref().unwrap_or_default().as_bytes(), &archive.sha256].concat();
+        Self { request: Uuid::new_v5(&archive.id.uuid, &contents), event: Event::Rehearsal { archive: archive.id.clone() } }
     }
 }

@@ -9,11 +9,6 @@ use serde_json::{Value, json};
 use crate::protocol::encoding::{excerpt, read_json};
 use crate::{Acceptance, Batch, Protocol, Signal};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-#[expect(clippy::expect_used, reason = "The pattern is fixed")]
-static ESCAPES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\(?:u[dD][89abAB]..\\u[dD][c-fC-F]..|(u[dD][89a-fA-F]..)|.)").expect("pattern of JSON escapes"));
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn decode_batch(signal: Signal, protocol: Protocol, payload: Bytes) -> Result<(Batch, Bytes, Acceptance), Box<dyn Error + Send + Sync>> {
@@ -43,6 +38,8 @@ pub(super) fn decode_batch(signal: Signal, protocol: Protocol, payload: Bytes) -
 // --- [JSON]
 
 fn without_lone_surrogates(text: &str) -> Cow<'_, str> {
+    #[expect(clippy::expect_used, reason = "The pattern is fixed")]
+    static ESCAPES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\(?:u[dD][89abAB]..\\u[dD][c-fC-F]..|(u[dD][89a-fA-F]..)|.)").expect("pattern of JSON escapes"));
     ESCAPES.replace_all(text, |escape: &Captures<'_>| escape.get(1).map_or_else(|| escape.get_match().as_str().to_owned(), |_| r"\ufffd".to_owned()))
 }
 

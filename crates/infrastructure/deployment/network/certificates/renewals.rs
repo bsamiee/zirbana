@@ -30,14 +30,6 @@ use crate::state::work::certificates::{CertificateRequest, OrderProgress, Renewa
 use crate::state::work::steps::StepKind;
 use crate::{DeploymentError, FailureClass};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PAUSES: i32 = 180;
-
-const ASKS_AFTER: SignedDuration = SignedDuration::from_hours(1);
-
-const CATCHES_UP_WITHIN: SignedDuration = SignedDuration::from_hours(24);
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
@@ -62,40 +54,9 @@ impl Snapshot {
     pub(crate) fn renews_at(&self, address: &Address, certificate: &Certificate) -> Timestamp { self.schedule(address, certificate).map_or_else(|| certificate.renew_at(), |schedule| schedule.at) }
 
     fn schedule(&self, address: &Address, certificate: &Certificate) -> Option<&RenewalSchedule> { self.renewals.get(address).filter(|schedule| schedule.fingerprint == certificate.fingerprint()) }
-
-    fn renewal(&self, address: &Address, entity: &EndEntity, now: Timestamp) -> Option<Renewal> {
-        let is_paused = entity.issuer.is_public() && self.is_changing_account_key();
-        let record = self.record(address).filter(|record| record.current.is_some() && !is_paused)?;
-        let validity = &self.certificate(&address.parent()?)?.validity;
-        let pause = validity.end().duration_since(*validity.start()) / PAUSES;
-        let latest = record.latest.as_ref();
-        if let Some(open) = record.open() {
-            let paused = open.receipt_of::<CertificateRequest>().and_then(|OrderProgress { not_before, .. }| *not_before);
-            let requires_action = open.waiting().as_ref().is_some_and(Waiting::requires_action);
-            return (open.action != Action::Remove && paused.is_none_or(|until| until <= now)).then_some(Renewal::Due { requires_action });
-        }
-        if !self.permits(entity, now) || self.observe_certificate(address, entity, now) == ObservedState::Current {
-            return None;
-        }
-        let refused = latest.and_then(|request| Some((request.ended()? + pause, request.rejection()?)));
-        Some(match refused.filter(|(until, _)| now < *until) {
-            Some((until, reason)) => Renewal::Refused { reason: reason.to_owned(), until },
-            None => Renewal::Due { requires_action: false },
-        })
-    }
-
-    fn has_issued_since(&self, since: Timestamp) -> bool {
-        let mut issued = self.records.values().filter_map(|record| record.current.as_ref()).filter(|request| request.work_of::<CertificateRequest>().is_some());
-        issued.any(|request| request.ended().is_some_and(|ended| since <= ended))
-    }
 }
 
 impl Operator<'_> {
-    fn ordered_certificates<'state>(&self, state: &'state Snapshot) -> impl Iterator<Item = (Address, &'state Certificate)> + use<'state> {
-        let ordered = self.route_certificates().into_iter().filter(|(_, entity)| entity.issuer.is_public());
-        ordered.filter_map(|(address, _)| state.certificate(&address.parent()?).map(|certificate| (address, certificate)))
-    }
-
     pub(crate) fn renewal_windows(&self, state: &Snapshot) -> BTreeMap<Hostname, RenewalWindow> {
         let ordered = self.ordered_certificates(state).filter_map(|(address, certificate)| {
             let Some(StepKind::Certificate(subject)) = StepKind::of(&address) else { return None };
@@ -104,7 +65,13 @@ impl Operator<'_> {
         ordered.collect()
     }
 
+    fn ordered_certificates<'state>(&self, state: &'state Snapshot) -> impl Iterator<Item = (Address, &'state Certificate)> + use<'state> {
+        let ordered = self.route_certificates().into_iter().filter(|(_, entity)| entity.issuer.is_public());
+        ordered.filter_map(|(address, _)| state.certificate(&address.parent()?).map(|certificate| (address, certificate)))
+    }
+
     async fn schedule_renewals(&self) -> Result<(), DeploymentError> {
+        const ASKS_AFTER: SignedDuration = SignedDuration::from_hours(1);
         let (state, now) = (self.state().await?, Timestamp::now());
         let is_due = |(address, certificate): &(Address, &Certificate)| state.schedule(address, certificate).is_none_or(|schedule| schedule.ask_again <= now);
         let unscheduled = self.ordered_certificates(&state).filter(is_due).collect_vec();
@@ -124,9 +91,35 @@ impl Operator<'_> {
         let recording = self.claimed(scope, "record when certificates renew", async |claimed| Ok(claimed.claim.update(|state| state.renewals.extend(schedules)).await?));
         recording.await
     }
+}
 
-    // --- [RENEWAL]
+// --- [RENEWAL]
 
+impl Snapshot {
+    fn renewal(&self, address: &Address, entity: &EndEntity, now: Timestamp) -> Option<Renewal> {
+        const PAUSES: i32 = 180;
+        let is_paused = entity.issuer.is_public() && self.is_changing_account_key();
+        let record = self.record(address).filter(|record| record.current.is_some() && !is_paused)?;
+        let validity = &self.certificate(&address.parent()?)?.validity;
+        let pause = validity.end().duration_since(*validity.start()) / PAUSES;
+        let latest = record.latest.as_ref();
+        if let Some(open) = record.open() {
+            let paused = open.receipt_of::<CertificateRequest>().and_then(|OrderProgress { not_before, .. }| *not_before);
+            let requires_action = open.waiting().as_ref().is_some_and(Waiting::requires_action);
+            return (open.action != Action::Remove && paused.is_none_or(|until| until <= now)).then_some(Renewal::Due { requires_action });
+        }
+        if !self.permits(entity, now) || self.observe_certificate(address, entity, now) == ObservedState::Current {
+            return None;
+        }
+        let refused = latest.and_then(|request| Some((request.ended()? + pause, request.rejection()?)));
+        Some(match refused.filter(|(until, _)| now < *until) {
+            Some((until, reason)) => Renewal::Refused { reason: reason.to_owned(), until },
+            None => Renewal::Due { requires_action: false },
+        })
+    }
+}
+
+impl Operator<'_> {
     pub(crate) async fn renew_certificates(&self) -> Result<(), DeploymentError> {
         let (state, now) = (self.state().await?, Timestamp::now());
         if state.is_stopped() {
@@ -160,10 +153,20 @@ impl Operator<'_> {
         });
         ordering.await
     }
+}
 
-    // --- [INSTALLATION]
+// --- [INSTALLATION]
 
+impl Snapshot {
+    fn has_issued_since(&self, since: Timestamp) -> bool {
+        let mut issued = self.records.values().filter_map(|record| record.current.as_ref()).filter(|request| request.work_of::<CertificateRequest>().is_some());
+        issued.any(|request| request.ended().is_some_and(|ended| since <= ended))
+    }
+}
+
+impl Operator<'_> {
     async fn install_renewed(&self) -> Result<(), DeploymentError> {
+        const CATCHES_UP_WITHIN: SignedDuration = SignedDuration::from_hours(24);
         let state = self.state().await?;
         if !state.has_issued_since(Timestamp::now() - CATCHES_UP_WITHIN) {
             return Ok(());

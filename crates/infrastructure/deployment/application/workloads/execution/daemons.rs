@@ -29,10 +29,7 @@ pub(super) struct DaemonExecution<'held> {
 
 impl DaemonExecution<'_> {
     async fn services(&self) -> Result<ServiceManager, DeploymentError> { services_on(self.hosts.machine(self.invocation.registration.target.as_ref()).await?).await }
-
     fn id(&self) -> ServiceId { ServiceId::new(self.invocation.name(), self.daemon.service.id.scope) }
-
-    // --- [PROGRAM]
 
     fn program(&self, manager: &ServiceManager) -> Option<(PathBuf, [u8; 32])> {
         let ServiceId { name, scope } = self.id();
@@ -46,8 +43,6 @@ impl DaemonExecution<'_> {
         let Some((path, digest)) = self.program(manager) else { return Ok(true) };
         Ok(manager.machine.with_privilege(self.daemon.service.id.scope.into()).contents::<[u8; 32]>([&path]).await?.get(&path) == Some(&digest))
     }
-
-    // --- [OUTCOMES]
 
     async fn read(&self, manager: &ServiceManager, recorded: &Status, status: ServiceStatus) -> Status {
         match status.process {

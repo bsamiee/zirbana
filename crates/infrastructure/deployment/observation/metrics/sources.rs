@@ -41,13 +41,7 @@ pub struct Sources {
     pub(super) routes: Vec<Route>,
 }
 
-impl From<Daemons> for Sources {
-    fn from(daemons: Daemons) -> Self { Self { daemons, ..Self::default() } }
-}
-
 impl Sources {
-    // --- [SELECTION]
-
     pub(in crate::observation) fn placed(HostDuties { operator, placement, state, machine, .. }: &HostDuties<'_>, daemons: Daemons) -> Self {
         let (servers, queues) = local(state, Some(machine.name()));
         let ordered = placement.resources.instances.iter().filter(|instance| managed(instance).is_some()).map(|instance| instance.address().child(Segment::Runtime));
@@ -69,6 +63,10 @@ impl Sources {
         let unaddressed = DeploymentError::all(entered.into_iter().flat_map(View::unaddressed).cloned().map(DeploymentError::from)).err().map(|error| sampler.subject([]).failed(Source::Route, error));
         (Self { servers, queues, hosted, daemons, routes }, unlisted.into_iter().chain(unaddressed).collect())
     }
+}
+
+impl From<Daemons> for Sources {
+    fn from(daemons: Daemons) -> Self { Self { daemons, ..Self::default() } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

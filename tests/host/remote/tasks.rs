@@ -35,6 +35,8 @@ const UNTIL_FINISHED: &str = "mkfifo /gate && read _ < /gate";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [CONTAINERS]
+
 pub(super) async fn finish(machine: &Machine, container: &str) -> Outcome {
     const OPEN: &str = "until test -p /gate; do sleep 0.05; done; (sleep 0.2; echo > /gate) >/dev/null 2>&1 &";
     machine.run(container, &["sh", "-c", OPEN]).await.map(drop)
@@ -46,8 +48,6 @@ fn started(events: &[ContainerEvent]) -> Vec<String> {
 }
 
 // --- [RUNS]
-
-fn request(shop: &Deployment, workload: &str, id: Uuid) -> Command { shop.engine(&["workload", "run", workload, "production", "--id", &id.to_string()]) }
 
 pub(super) fn outcome(run: &WorkloadRun) -> Result<(u32, bool, &str), String> {
     match &run.status {
@@ -64,15 +64,15 @@ pub(super) async fn ended<const MACHINES: usize>(shop: &Deployment<MACHINES>, wo
     shop.until(WITHIN, async || history(shop, workload).await, |runs| !runs.is_empty() && !runs.iter().any(|run| run.status.is_pending())).await
 }
 
+fn request(shop: &Deployment, workload: &str, id: Uuid) -> Command { shop.engine(&["workload", "run", workload, "production", "--id", &id.to_string()]) }
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn script(line: &str) -> Process { Process::new().entry(["sh", "-c", line]) }
-
-fn task(line: &str) -> Process { script(line).run(ProcessRun::release()) }
-
 pub(super) fn gated() -> Process { script(UNTIL_FINISHED) }
-
 pub(super) fn querying_later() -> Process { script(&format!(r#"{UNTIL_FINISHED} && psql "$ZIRBANA_DB_URL" -XqAt -c 'select 1'"#)).run(ProcessRun::manual()) }
+
+fn script(line: &str) -> Process { Process::new().entry(["sh", "-c", line]) }
+fn task(line: &str) -> Process { script(line).run(ProcessRun::release()) }
 
 async fn deploy(shop: &Deployment, app: &App) -> Outcome { shop.deploy(&shop.backend().apps(app).environments(shop.production())).await }
 

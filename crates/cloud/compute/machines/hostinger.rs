@@ -48,11 +48,9 @@ pub struct VirtualMachine {
 
 impl VirtualMachine {
     fn owner(&self) -> Option<Owner> { Owner::named("vm", self.hostname.as_ref()?.to_ascii_lowercase().split('.').next()?) }
-
     fn location(&self) -> Location { Location { region: self.data_center_id.map(|center| center.to_string()), zone: None } }
-
+    fn subscription(&self) -> Result<&str, ProviderError> { self.subscription_id.as_deref().ok_or_else(|| ProviderError::incomplete(PROVIDER, format_args!("VPS {}", self.id))) }
     fn is_named(&self, hostname: &str) -> bool { self.hostname.as_ref().is_some_and(|current| current.eq_ignore_ascii_case(hostname)) }
-
     fn is_locked(&self) -> bool { self.actions_lock == Some(ActionsLock::Locked) }
 
     fn condition(&self) -> Condition {
@@ -63,8 +61,6 @@ impl VirtualMachine {
             state => state.power().into(),
         }
     }
-
-    fn subscription(&self) -> Result<&str, ProviderError> { self.subscription_id.as_deref().ok_or_else(|| ProviderError::incomplete(PROVIDER, format_args!("VPS {}", self.id))) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, derive_more::Display)]
@@ -195,6 +191,25 @@ pub struct Account {
 impl Account {
     pub fn new(client: Client, data_center: Option<NonZero<u64>>) -> Self { Self { client, location: Location { region: data_center.map(|id| id.to_string()), zone: None } } }
 
+    pub async fn snapshot(&self, machine: &Observation<Machine>) -> Result<Option<Snapshot>, ProviderError> { self.client.find(path(&machine.identity.id, "snapshot")).await }
+    pub async fn backups(&self, machine: &Observation<Machine>) -> Result<Vec<Backup>, ProviderError> { self.client.list(path(&machine.identity.id, "backups"), []).await }
+
+    pub async fn rebuild(&self, machine: &Observation<Machine>, template: NonZero<u64>, post_install_script: Option<NonZero<u64>>, public_key: &str) -> Result<Operation, ProviderError> {
+        self.act(machine, Method::POST, "recreate", json!({ "template_id": template, "post_install_script_id": post_install_script, "ssh_keys": [public_key] })).await
+    }
+
+    pub async fn take_snapshot(&self, machine: &Observation<Machine>, replaced: Option<NonZero<u64>>) -> Result<Operation, ProviderError> {
+        let is_free = self.snapshot(machine).await?.is_none_or(|snapshot| Some(snapshot.id) == replaced);
+        is_free.ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::State("a VPS keeps one snapshot. Name the one it holds to replace it")))?;
+        self.act(machine, Method::POST, "snapshot", json!({})).await
+    }
+
+    pub async fn restore(&self, machine: &Observation<Machine>, point: RestorePoint) -> Result<Operation, ProviderError> {
+        self.act(machine, Method::POST, &format!("{point}/restore"), json!({})).await
+    }
+
+    pub async fn discard(&self, machine: &Observation<Machine>, point: RestorePoint) -> Result<Operation, ProviderError> { self.act(machine, Method::DELETE, &point.to_string(), json!({})).await }
+
     async fn server(&self, id: &str) -> Result<Option<VirtualMachine>, ProviderError> { self.client.find(SERVERS.into_iter().chain([id])).await }
 
     async fn act(&self, server: &Observation<Machine>, method: Method, action: &str, body: Value) -> Result<Operation, ProviderError> {
@@ -213,36 +228,12 @@ impl Account {
             Err(error) => Err(error),
         }
     }
-
-    // --- [SYSTEMS]
-
-    pub async fn rebuild(&self, machine: &Observation<Machine>, template: NonZero<u64>, post_install_script: Option<NonZero<u64>>, public_key: &str) -> Result<Operation, ProviderError> {
-        self.act(machine, Method::POST, "recreate", json!({ "template_id": template, "post_install_script_id": post_install_script, "ssh_keys": [public_key] })).await
-    }
-
-    pub async fn snapshot(&self, machine: &Observation<Machine>) -> Result<Option<Snapshot>, ProviderError> { self.client.find(path(&machine.identity.id, "snapshot")).await }
-
-    pub async fn take_snapshot(&self, machine: &Observation<Machine>, replaced: Option<NonZero<u64>>) -> Result<Operation, ProviderError> {
-        let is_free = self.snapshot(machine).await?.is_none_or(|snapshot| Some(snapshot.id) == replaced);
-        is_free.ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::State("a VPS keeps one snapshot. Name the one it holds to replace it")))?;
-        self.act(machine, Method::POST, "snapshot", json!({})).await
-    }
-
-    pub async fn backups(&self, machine: &Observation<Machine>) -> Result<Vec<Backup>, ProviderError> { self.client.list(path(&machine.identity.id, "backups"), []).await }
-
-    pub async fn restore(&self, machine: &Observation<Machine>, point: RestorePoint) -> Result<Operation, ProviderError> {
-        self.act(machine, Method::POST, &format!("{point}/restore"), json!({})).await
-    }
-
-    pub async fn discard(&self, machine: &Observation<Machine>, point: RestorePoint) -> Result<Operation, ProviderError> { self.act(machine, Method::DELETE, &point.to_string(), json!({})).await }
 }
 
 #[async_trait]
 impl Scope for Account {
     fn provider(&self) -> Provider { PROVIDER }
-
     fn location(&self) -> &Location { &self.location }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
 
     async fn progress(&self, receipt: &Value) -> Result<Progress, ProviderError> {
@@ -275,7 +266,6 @@ impl Scope for Account {
 
 impl Natives<VirtualMachine> for Account {
     fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<VirtualMachine, ProviderError>> { self.client.rows(SERVERS, []) }
-
     async fn fetch(&self, (): (), id: &str) -> Result<Option<VirtualMachine>, ProviderError> { self.server(id).await }
 
     async fn erase<T: Sync>(&self, (): (), machine: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> {

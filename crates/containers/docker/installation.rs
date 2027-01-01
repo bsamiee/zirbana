@@ -16,17 +16,14 @@ use crate::client::hosts::SYSTEM_SOCKET;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const RELEASE: Version = Version::new(29, 10, 2);
-
 pub const GROUP: &str = "docker";
+pub const DISTRIBUTED: [&str; 6] = ["docker.io", "docker-compose-v2", "moby-engine", "docker-cli", "containerd", "runc"];
+pub const PACKAGES: [&str; 7] = ["docker-ce", "docker-ce-cli", "docker-ce-rootless-extras", "containerd.io", "docker-buildx-plugin", "docker-compose-plugin", "docker-model-plugin"];
 
 pub const INSTALLER: Download<'static> = Download {
     url: "https://raw.githubusercontent.com/docker/docker-install/8ad27bd3ac871feabe62f1d926c4067800c1732f/install.sh",
     sha256: hex_literal::hex!("77f623a9f23857ebc45a50e37696fc406e3a60bda4ef17399444f792ecf8895d"),
 };
-
-pub const DISTRIBUTED: [&str; 6] = ["docker.io", "docker-compose-v2", "moby-engine", "docker-cli", "containerd", "runc"];
-
-pub const PACKAGES: [&str; 7] = ["docker-ce", "docker-ce-cli", "docker-ce-rootless-extras", "containerd.io", "docker-buildx-plugin", "docker-compose-plugin", "docker-model-plugin"];
 
 const SOFTWARE: Software<'static> = Software { name: "docker", packages: &PACKAGES, conflicts: Conflicts::Remove };
 
@@ -146,19 +143,6 @@ impl Installation {
 
 pub fn supports(distribution: &Distribution) -> bool { repository(distribution).is_some() }
 
-async fn install(machine: &Machine, receipt: Option<&Path>, release: &Version, within: Duration) -> Result<(), MachineError> {
-    let distribution = Distribution::observe(machine).await?;
-    supports(&distribution).ok_or_else(|| machine.failed(format!("install Docker on {distribution}, for which Docker publishes no packages"), None))?;
-    machine.root().place(receipt.map(|path| (path, Content::file(Vec::new(), 0o644)))).await?;
-    let manager = distribution.package_manager();
-    let packages = PACKAGES.map(|package| match manager {
-        Some(PackageManager::Apt) if package.starts_with("docker-ce") => format!("{package}=5:{release}-*"),
-        Some(PackageManager::Dnf) if package.starts_with("docker-ce") => format!("{package}-{release}"),
-        Some(_) | None => package.to_owned(),
-    });
-    Software { packages: &packages.each_ref().map(String::as_str), ..SOFTWARE }.install(machine, repository, within).await
-}
-
 pub async fn remove(machine: &Machine, receipt: &Path, within: Duration) -> Result<(), MachineError> {
     SOFTWARE.remove(machine, within).await?;
     machine.root().place([(receipt, Content::Absent)]).await.map(drop)
@@ -170,6 +154,19 @@ pub async fn is_partly_removed(machine: &Machine, receipt: &Path) -> Result<bool
     let is_daemon = |package: &&Package| PACKAGES.first().into_iter().chain(&DISTRIBUTED).any(|daemon| package.name == *daemon);
     let is_kept = left.iter().filter(is_daemon).any(|package| package.state != PackageState::Leaving);
     Ok(!is_kept && left.iter().any(|package| PACKAGES.contains(&package.name.as_str())))
+}
+
+async fn install(machine: &Machine, receipt: Option<&Path>, release: &Version, within: Duration) -> Result<(), MachineError> {
+    let distribution = Distribution::observe(machine).await?;
+    supports(&distribution).ok_or_else(|| machine.failed(format!("install Docker on {distribution}, for which Docker publishes no packages"), None))?;
+    machine.root().place(receipt.map(|path| (path, Content::file(Vec::new(), 0o644)))).await?;
+    let manager = distribution.package_manager();
+    let packages = PACKAGES.map(|package| match manager {
+        Some(PackageManager::Apt) if package.starts_with("docker-ce") => format!("{package}=5:{release}-*"),
+        Some(PackageManager::Dnf) if package.starts_with("docker-ce") => format!("{package}-{release}"),
+        Some(_) | None => package.to_owned(),
+    });
+    Software { packages: &packages.each_ref().map(String::as_str), ..SOFTWARE }.install(machine, repository, within).await
 }
 
 fn repository(distribution: &Distribution) -> Option<Repository> {

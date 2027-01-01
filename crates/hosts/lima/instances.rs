@@ -20,9 +20,6 @@ use crate::template::{Allocation, Driver, Template};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const LISTING: &str =
-    r#"{"user":{{with .Config}}{{json .User.Name}}{{else}}null{{end}},"causes":[{{range $index, $error := .Errors}}{{if $index}},{{end}}{{json $error.Error}}{{end}}],{{slice (json .) 1}}"#;
-
 const IMMUTABLE: [&str; 3] = ["arch", "os", "vmType"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -52,8 +49,6 @@ pub struct Instance {
 }
 
 impl Instance {
-    fn forget_lost_agent(&self) -> io::Result<()> { self.files_of_lost_agent.iter().try_for_each(|file| existing(fs_err::remove_file(file)).map(drop)) }
-
     fn change(&self, mut declared: Map<String, Value>) -> Result<Change, LimaError> {
         let current = |setting: &str| self.settings.get(setting).unwrap_or(&Value::Null);
         declared.retain(|setting, value| setting != "images" && value != current(setting));
@@ -65,6 +60,8 @@ impl Instance {
             (None, Status::Stopped | Status::Orphaned) => Ok(Change::Start(declared)),
         }
     }
+
+    fn forget_lost_agent(&self) -> io::Result<()> { self.files_of_lost_agent.iter().try_for_each(|file| existing(fs_err::remove_file(file)).map(drop)) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,21 +198,13 @@ impl Plan<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Lima {
+    const LISTING: &str =
+        r#"{"user":{{with .Config}}{{json .User.Name}}{{else}}null{{end}},"causes":[{{range $index, $error := .Errors}}{{if $index}},{{end}}{{json $error.Error}}{{end}}],{{slice (json .) 1}}"#;
+
     // --- [OBSERVATIONS]
 
-    async fn listing(&self, name: &str) -> Result<Option<Listing>, LimaError> {
-        let listings = self.lines::<Listing>(&["list", "--format", LISTING]).await?;
-        Ok(listings.into_iter().find(|listing| listing.name == name))
-    }
-
-    async fn observe(&self, name: &str) -> Result<Option<Instance>, LimaError> { OptionFuture::from(self.listing(name).await?.map(Listing::inspect)).await.transpose().map(Option::flatten) }
-
-    async fn confirm(&self, name: &str, expected: Option<&Instance>) -> Result<(), LimaError> {
-        (self.observe(name).await?.as_ref() == expected).ok_or_else(|| LimaError::Changed { instance: name.to_owned() })
-    }
-
     pub async fn instances(&self) -> Result<Vec<Result<Instance, LimaError>>, LimaError> {
-        let listings = self.lines::<Listing>(&["list", "--format", LISTING]).await?;
+        let listings = self.lines::<Listing>(&["list", "--format", Self::LISTING]).await?;
         Ok(join_all(listings.into_iter().map(Listing::inspect)).await.into_iter().filter_map(Result::transpose).collect())
     }
 
@@ -234,6 +223,17 @@ impl Lima {
         let (listing, capabilities) = tokio::join!(self.listing(name), self.capabilities());
         let Capabilities { identity, .. } = capabilities?;
         listing?.and_then(|listing| listing.login(identity)).ok_or_else(|| LimaError::NotRunning { instance: name.to_owned() })
+    }
+
+    async fn listing(&self, name: &str) -> Result<Option<Listing>, LimaError> {
+        let listings = self.lines::<Listing>(&["list", "--format", Self::LISTING]).await?;
+        Ok(listings.into_iter().find(|listing| listing.name == name))
+    }
+
+    async fn observe(&self, name: &str) -> Result<Option<Instance>, LimaError> { OptionFuture::from(self.listing(name).await?.map(Listing::inspect)).await.transpose().map(Option::flatten) }
+
+    async fn confirm(&self, name: &str, expected: Option<&Instance>) -> Result<(), LimaError> {
+        (self.observe(name).await?.as_ref() == expected).ok_or_else(|| LimaError::Changed { instance: name.to_owned() })
     }
 
     // --- [CHANGES]
@@ -297,8 +297,5 @@ fn with_settings(mut command: Command, settings: &Map<String, Value>) -> io::Res
     Ok(command)
 }
 
-// --- [CODEC]
-
 fn decode(yaml: &[u8]) -> io::Result<Map<String, Value>> { serde_saphyr::from_slice(yaml).map_err(io::Error::other) }
-
 fn encode(settings: &Map<String, Value>) -> io::Result<String> { serde_saphyr::to_string_with_options(settings, serde_saphyr::ser_options! { quote_all: true }).map_err(io::Error::other) }

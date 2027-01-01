@@ -15,25 +15,11 @@ use uuid::Uuid;
 
 use super::{Store, Stored, failed};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
-
-const RECONNECTION: ExponentialBuilder =
-    ExponentialBuilder::new().with_min_delay(Duration::from_millis(100)).with_max_delay(Duration::from_secs(2)).without_max_times().with_total_delay(Some(Duration::from_secs(10))).with_jitter();
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct Postgres {
     pool: PgPool,
-}
-
-impl fmt::Display for Postgres {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let options = self.pool.connect_options();
-        write!(out, "PostgreSQL {}:{}/{}", options.get_host(), options.get_port(), options.get_database().unwrap_or_else(|| options.get_username()))
-    }
 }
 
 impl Postgres {
@@ -59,6 +45,13 @@ impl Postgres {
         })
         .await?;
         Ok(Self { pool: PgPool::connect_lazy_with(options) })
+    }
+}
+
+impl fmt::Display for Postgres {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let options = self.pool.connect_options();
+        write!(out, "PostgreSQL {}:{}/{}", options.get_host(), options.get_port(), options.get_database().unwrap_or_else(|| options.get_username()))
     }
 }
 
@@ -143,6 +136,9 @@ impl Store for Postgres {
 fn version(id: Uuid) -> UpdateVersion { UpdateVersion { e_tag: None, version: Some(id.to_string()) } }
 
 async fn request<T, Attempt: Future<Output = sqlx::Result<T>> + Send>(attempt: impl FnMut() -> Attempt + Send) -> Result<T> {
+    const REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
+    const RECONNECTION: ExponentialBuilder =
+        ExponentialBuilder::new().with_min_delay(Duration::from_millis(100)).with_max_delay(Duration::from_secs(2)).without_max_times().with_total_delay(Some(Duration::from_secs(10))).with_jitter();
     timeout(REQUEST_TIMEOUT, attempt.retry(RECONNECTION).when(is_disconnected)).await.map_err(|elapsed| failed("PostgreSQL", elapsed))?.map_err(store_error)
 }
 

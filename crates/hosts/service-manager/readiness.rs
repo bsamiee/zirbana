@@ -20,19 +20,6 @@ use crate::errors::ServiceError;
 use crate::service::Readiness;
 use crate::supervision::{Check, Scope};
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-impl CheckError<MachineError> {
-    fn is_final(&self, machine: &Machine) -> bool {
-        match self {
-            Self::Request(_) => true,
-            Self::Reach(_) if machine.is_disconnected() => true,
-            Self::Reach(MachineError::Connection(source)) => !source.is_retryable(),
-            Self::ProcessEnded | Self::Exchange(_) | Self::Answered { .. } | Self::Stalled | Self::Health(_) | Self::Reach(_) => false,
-        }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn wait(machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<(), ServiceError> {
@@ -52,10 +39,6 @@ pub(crate) async fn wait_until_ready_or_exit(ended: impl Future<Output = ()>, ma
     outcome.map_err(not_ready(name, check, within))
 }
 
-fn not_ready(service: &str, check: &Check, within: Duration) -> impl FnOnce(CheckError<MachineError>) -> ServiceError {
-    move |source| ServiceError::NotReady { service: service.to_owned(), check: check.clone(), within, source: Box::new(source) }
-}
-
 pub(crate) async fn is_ready(machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<bool, ServiceError> {
     let probe = match readiness {
         Readiness::Check { check: check @ Check::Command(_), within, .. } => Ok(ask(machine, scope, check, Ipv4Addr::LOCALHOST.into(), *within).await.map_err(not_ready(name, check, *within))),
@@ -65,6 +48,21 @@ pub(crate) async fn is_ready(machine: &Machine, scope: Scope, name: &str, readin
         Ok(Err(error)) if error.is_connection_lost() => Err(error),
         outcome => Ok(matches!(outcome, Ok(Ok(())))),
     }
+}
+
+impl CheckError<MachineError> {
+    fn is_final(&self, machine: &Machine) -> bool {
+        match self {
+            Self::Request(_) => true,
+            Self::Reach(_) if machine.is_disconnected() => true,
+            Self::Reach(MachineError::Connection(source)) => !source.is_retryable(),
+            Self::ProcessEnded | Self::Exchange(_) | Self::Answered { .. } | Self::Stalled | Self::Health(_) | Self::Reach(_) => false,
+        }
+    }
+}
+
+fn not_ready(service: &str, check: &Check, within: Duration) -> impl FnOnce(CheckError<MachineError>) -> ServiceError {
+    move |source| ServiceError::NotReady { service: service.to_owned(), check: check.clone(), within, source: Box::new(source) }
 }
 
 fn probe_timeout(within: Duration) -> Duration { (within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5)) }
@@ -102,8 +100,6 @@ async fn wait_for_main_process_exit() {
         _ => pending().await,
     }
 }
-
-// --- [ANSWERS]
 
 async fn ask(machine: &Machine, scope: Scope, check: &Check, address: IpAddr, left: Duration) -> Result<(), CheckError<MachineError>> {
     let connect = async |port: NonZero<u16>| {

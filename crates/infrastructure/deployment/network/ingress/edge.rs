@@ -45,11 +45,9 @@ use crate::{DeploymentError, FailureClass};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const EVERY_HOSTNAME: &str = "*";
-
 pub(super) const GRACE_PERIOD: Duration = Duration::from_mins(3);
 
-const GRACE_PERIOD_AT_SHUTDOWN: Duration = Duration::from_secs(30);
+const EVERY_HOSTNAME: &str = "*";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -109,7 +107,6 @@ impl Operator<'_> {
 // --- [ROUTES]
 
 fn leads_through(Addressed { zone, route, .. }: &Addressed, tunnel: &Address) -> bool { route.edge.is_some() && tunnel_of(zone) == *tunnel }
-
 fn origin(entrance: &Project) -> String { format!("http://{}:{}", proxy_name(entrance), Entry::Edge.port()) }
 
 fn every_hostname(origin: Option<&str>) -> Result<zirbana_edge::Routes, DeploymentError> {
@@ -118,7 +115,6 @@ fn every_hostname(origin: Option<&str>) -> Result<zirbana_edge::Routes, Deployme
 }
 
 fn foreign<'tunnel>(tunnel: &'tunnel Tunnel, origin: &str) -> impl Iterator<Item = &'tunnel Route> { tunnel.routes.iter().flatten().filter(move |route| route.origin != origin) }
-
 fn diverted<'tunnel>(tunnel: &'tunnel Tunnel, origin: &str, host: &Hostname) -> Option<&'tunnel Route> { foreign(tunnel, origin).find(|route| route.overlaps(host.as_ref())) }
 
 // --- [OBSERVATION]
@@ -154,9 +150,11 @@ impl Operator<'_> {
         ];
         ResourceObservation::from(ObservedState::Current).with_fields(fields.into_iter().flatten().chain(led))
     }
+}
 
-    // --- [OBJECTS]
+// --- [OBJECTS]
 
+impl Operator<'_> {
     pub(crate) async fn create_tunnel(&self, step: &mut Step<'_, Infrastructure, DeploymentError>, state: &Snapshot) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let change = step.change;
         let routes::Tunnel { origin } = step.work::<routes::Tunnel>()?;
@@ -213,51 +211,7 @@ impl Entrances<'_> {
         state.serving_machines().filter(|machine| state.lacking(machine).is_disjoint(&behind)).collect()
     }
 
-    async fn connecting<'run>(&self, tunnel: &'run Address, object: &'run ObjectReference, tunnels: &'run Tunnels) -> Result<Connecting<'run>, DeploymentError> {
-        let connector = tunnels.connector(object, RunParameters { grace_period: GRACE_PERIOD, .. }).await?;
-        let [program, arguments @ ..] = connector.healthcheck();
-        let edge = Project { external_network: Some(edge_network(&self.entrance())), ..self.project.clone() };
-        let probe = Probe { check: Some(Check::Command(NEVec::from((program, arguments.into())))), within: LOADS_WITHIN, .. };
-        let body = ContainerCreateBody {
-            cmd: Some(connector.arguments),
-            env: Some(connector.environment.iter().map(|(name, value)| format!("{name}={}", value.expose_secret())).collect()),
-            stop_timeout: i64::try_from(GRACE_PERIOD_AT_SHUTDOWN.as_secs()).ok(),
-            networking_config: Some(NetworkingConfig { endpoints_config: Some(HashMap::from([(edge.network().name, EndpointSettings::default())])) }),
-            ..ContainerCreateBody::default()
-        };
-        let spec = Gateway::service(&edge, &Component::try_from(tunnel)?, &proxy_name(&self.project), ServiceEngine::Cloudflared, probe, body);
-        let labels = spec.labels(&edge)?.into_iter().sorted().map(|(label, value)| format!("{label}={value}")).join("\n");
-        let name = format!("{}-{:.12}", spec.name, hex::encode(Sha256::digest(labels)));
-        Ok(Connecting {
-            tunnel,
-            tunnels,
-            object,
-            routes: every_hostname(Some(&origin(&self.entrance())))?,
-            metrics: connector.metrics,
-            edge,
-            spec: ContainerSpec { identity: name.clone(), name, ..spec },
-        })
-    }
-
-    fn applied<'state>(&'state self, state: &'state Snapshot) -> &'state Environment { state.declared.as_deref().unwrap_or(self.environment) }
-
-    async fn applied_tunnels(&self, tunnel: &Address, state: &Snapshot) -> Result<Tunnels, DeploymentError> { self.with_environment(self.applied(state)).tunnel_client(tunnel).await }
-
     pub(super) fn recorded_tunnels(&self, state: &Snapshot) -> BTreeSet<Address> { tunnels(self.applied(state)).into_keys().filter(|tunnel| state.object(tunnel).is_some()).collect() }
-
-    async fn connect_at(&self, tunnel: &Address, machines: impl IntoIterator<Item = Id<{ Kind::Machine }>>, tunnels: &Tunnels, within: Duration) -> Result<BTreeSet<Uuid>, DeploymentError> {
-        let state = self.state();
-        let object = state.object(tunnel).ok_or_else(|| refused(tunnel, "does not exist yet"))?;
-        let carrying = self.carrying(&state, tunnel);
-        let (joining, leaving): (Vec<_>, Vec<_>) = machines.into_iter().partition(|machine| carrying.contains(machine));
-        leaving.iter().for_each(|machine| tracing::warn!(%machine, %tunnel, "its entrance does not carry every route behind the tunnel yet, so the tunnel leads past it"));
-        let connecting = OptionFuture::from((!joining.is_empty()).then(|| self.connecting(tunnel, object, tunnels))).await.transpose()?;
-        let settled = self.on_engines(iter::chain(joining, leaving), &state, async |machine, docker| match connecting.as_ref().filter(|_| carrying.contains(machine)) {
-            Some(connecting) => connecting.at(docker, within).await.map(Some),
-            None => end_connectors(docker, |own, _| own == tunnel, GRACE_PERIOD).await.map(|()| None),
-        });
-        DeploymentError::collected(settled.await.into_iter().flatten_ok())
-    }
 
     pub(super) async fn reconnect(&self, tunnel: &Address, machine: &Id<{ Kind::Machine }>) -> Result<bool, DeploymentError> {
         let tunnels = self.applied_tunnels(tunnel, &self.state()).await?;
@@ -305,6 +259,50 @@ impl Entrances<'_> {
         }
         Ok(())
     }
+
+    async fn connecting<'run>(&self, tunnel: &'run Address, object: &'run ObjectReference, tunnels: &'run Tunnels) -> Result<Connecting<'run>, DeploymentError> {
+        const GRACE_PERIOD_AT_SHUTDOWN: Duration = Duration::from_secs(30);
+        let connector = tunnels.connector(object, RunParameters { grace_period: GRACE_PERIOD, .. }).await?;
+        let [program, arguments @ ..] = connector.healthcheck();
+        let edge = Project { external_network: Some(edge_network(&self.entrance())), ..self.project.clone() };
+        let probe = Probe { check: Some(Check::Command(NEVec::from((program, arguments.into())))), within: LOADS_WITHIN, .. };
+        let body = ContainerCreateBody {
+            cmd: Some(connector.arguments),
+            env: Some(connector.environment.iter().map(|(name, value)| format!("{name}={}", value.expose_secret())).collect()),
+            stop_timeout: i64::try_from(GRACE_PERIOD_AT_SHUTDOWN.as_secs()).ok(),
+            networking_config: Some(NetworkingConfig { endpoints_config: Some(HashMap::from([(edge.network().name, EndpointSettings::default())])) }),
+            ..ContainerCreateBody::default()
+        };
+        let spec = Gateway::service(&edge, &Component::try_from(tunnel)?, &proxy_name(&self.project), ServiceEngine::Cloudflared, probe, body);
+        let labels = spec.labels(&edge)?.into_iter().sorted().map(|(label, value)| format!("{label}={value}")).join("\n");
+        let name = format!("{}-{:.12}", spec.name, hex::encode(Sha256::digest(labels)));
+        Ok(Connecting {
+            tunnel,
+            tunnels,
+            object,
+            routes: every_hostname(Some(&origin(&self.entrance())))?,
+            metrics: connector.metrics,
+            edge,
+            spec: ContainerSpec { identity: name.clone(), name, ..spec },
+        })
+    }
+
+    fn applied<'state>(&'state self, state: &'state Snapshot) -> &'state Environment { state.declared.as_deref().unwrap_or(self.environment) }
+    async fn applied_tunnels(&self, tunnel: &Address, state: &Snapshot) -> Result<Tunnels, DeploymentError> { self.with_environment(self.applied(state)).tunnel_client(tunnel).await }
+
+    async fn connect_at(&self, tunnel: &Address, machines: impl IntoIterator<Item = Id<{ Kind::Machine }>>, tunnels: &Tunnels, within: Duration) -> Result<BTreeSet<Uuid>, DeploymentError> {
+        let state = self.state();
+        let object = state.object(tunnel).ok_or_else(|| refused(tunnel, "does not exist yet"))?;
+        let carrying = self.carrying(&state, tunnel);
+        let (joining, leaving): (Vec<_>, Vec<_>) = machines.into_iter().partition(|machine| carrying.contains(machine));
+        leaving.iter().for_each(|machine| tracing::warn!(%machine, %tunnel, "its entrance does not carry every route behind the tunnel yet, so the tunnel leads past it"));
+        let connecting = OptionFuture::from((!joining.is_empty()).then(|| self.connecting(tunnel, object, tunnels))).await.transpose()?;
+        let settled = self.on_engines(iter::chain(joining, leaving), &state, async |machine, docker| match connecting.as_ref().filter(|_| carrying.contains(machine)) {
+            Some(connecting) => connecting.at(docker, within).await.map(Some),
+            None => end_connectors(docker, |own, _| own == tunnel, GRACE_PERIOD).await.map(|()| None),
+        });
+        DeploymentError::collected(settled.await.into_iter().flatten_ok())
+    }
 }
 
 async fn ask(helper: &temporary::Container, url: String) -> Result<Option<Vec<u8>>, DeploymentError> {
@@ -319,11 +317,6 @@ async fn ask(helper: &temporary::Container, url: String) -> Result<Option<Vec<u8
 
 // --- [REMOVAL]
 
-pub(super) async fn end_connectors(docker: &ProjectClient, is_ended: impl Fn(&Address, &str) -> bool, within: Duration) -> Result<(), DeploymentError> {
-    let connectors = members(docker, |component, id| matches!(component, Component::Tunnel(_)) && is_ended(&component.into(), id)).await?;
-    DeploymentError::settled(connectors.iter().map(|connector| end(docker, connector, within))).await
-}
-
 pub(crate) async fn end(docker: &ProjectClient, connector: &str, within: Duration) -> Result<(), DeploymentError> {
     if docker.container(connector).await?.is_some_and(|connector| connector.is_running()) {
         let helper = temporary::Container::beside(docker, connector).await?;
@@ -333,6 +326,11 @@ pub(crate) async fn end(docker: &ProjectClient, connector: &str, within: Duratio
         DeploymentError::cleaned(finished, helper.close().await.map_err(DeploymentError::from))?;
     }
     Ok(docker.remove_owned([connector]).await?)
+}
+
+pub(super) async fn end_connectors(docker: &ProjectClient, is_ended: impl Fn(&Address, &str) -> bool, within: Duration) -> Result<(), DeploymentError> {
+    let connectors = members(docker, |component, id| matches!(component, Component::Tunnel(_)) && is_ended(&component.into(), id)).await?;
+    DeploymentError::settled(connectors.iter().map(|connector| end(docker, connector, within))).await
 }
 
 fn running_requests(metrics: &[u8]) -> Option<u64> {

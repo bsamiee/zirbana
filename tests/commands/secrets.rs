@@ -38,18 +38,11 @@ use zirbana_state::records::Fingerprint;
 
 use super::{Invocation, Project, WITHIN};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const MARK: &str = "confidential-";
 
-// --- [MARKS]
-
-fn login() -> String { STANDARD.encode(format!("trial:{MARK}registry")) }
-
-fn root_key() -> &'static str {
-    static KEY: OnceLock<String> = OnceLock::new();
-    KEY.get_or_init(|| StateKey::generate().expose_secret().trim().to_owned())
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn marked(bytes: &[u8]) -> BTreeSet<String> {
     let text = String::from_utf8_lossy(bytes).replace(&login(), &format!("{MARK}registry")).replace(root_key(), &format!("{MARK}root-key"));
@@ -64,16 +57,15 @@ async fn refuses_without_a_secret(command: &mut Command, status: ExitCode) -> Ou
     Ok(())
 }
 
-// --- [PEERS]
+// --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn refusing(status: StatusCode) -> io::Result<(String, JoinSet<io::Result<()>>)> {
-    let code = status.canonical_reason().unwrap_or(status.as_str()).replace(' ', "");
-    let router = Router::new().fallback(async move |request: extract::Request| {
-        let headers = request.headers().iter().format_with("\n", |(name, value), out| out(&format_args!("{name}: {}", String::from_utf8_lossy(value.as_bytes()))));
-        (status, format!("<Error><Code>{code}</Code><Message><![CDATA[{} {}\n{headers}]]></Message></Error>", request.method(), request.uri()))
-    });
-    let (endpoint, serving) = served(router).await?;
-    Ok((endpoint.replace("http://", ""), serving))
+// --- [CREDENTIALS]
+
+fn login() -> String { STANDARD.encode(format!("trial:{MARK}registry")) }
+
+fn root_key() -> &'static str {
+    static KEY: OnceLock<String> = OnceLock::new();
+    KEY.get_or_init(|| StateKey::generate().expose_secret().trim().to_owned())
 }
 
 fn supplied(peer: &str) -> impl Iterator<Item = (&'static str, String)> {
@@ -100,6 +92,18 @@ fn supplied(peer: &str) -> impl Iterator<Item = (&'static str, String)> {
         ("OTEL_EXPORTER_OTLP_HEADERS", format!("authorization={MARK}exporter")),
         ("ZIRBANA_ROOT_KEY", root_key().to_owned()),
     ])
+}
+
+// --- [PEERS]
+
+async fn refusing(status: StatusCode) -> io::Result<(String, JoinSet<io::Result<()>>)> {
+    let code = status.canonical_reason().unwrap_or(status.as_str()).replace(' ', "");
+    let router = Router::new().fallback(async move |request: extract::Request| {
+        let headers = request.headers().iter().format_with("\n", |(name, value), out| out(&format_args!("{name}: {}", String::from_utf8_lossy(value.as_bytes()))));
+        (status, format!("<Error><Code>{code}</Code><Message><![CDATA[{} {}\n{headers}]]></Message></Error>", request.method(), request.uri()))
+    });
+    let (endpoint, serving) = served(router).await?;
+    Ok((endpoint.replace("http://", ""), serving))
 }
 
 // --- [DEFINITIONS]
@@ -176,6 +180,8 @@ fn recorded() -> Outcome<Snapshot> {
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [OUTPUTS]
 
 #[tokio::test]
 async fn only_config_and_the_requested_program_print_their_inputs() -> Outcome {

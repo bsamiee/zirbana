@@ -19,9 +19,11 @@ use super::rates::dollars;
 #[cfg(target_os = "linux")]
 mod lists;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const GIBIBYTE: Decimal = Decimal::from_parts(1 << 30, 0, 0, false, 0);
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn tiers(listed: &[(&str, &str)]) -> Outcome<Vec<Tier>> { listed.iter().map(|(from, amount)| Ok(Tier { from: from.parse()?, amount: amount.parse()?, .. })).collect() }
 
@@ -31,14 +33,12 @@ fn sold(name: &str, unit: &str, listed: &[(&str, &str)]) -> Outcome<Product> {
 }
 
 fn term(currency: Currency, amount: u32, years: u32) -> Outcome<Term> { Ok(Term { id: format!("{years}y"), currency, amount: amount.into(), count: years.try_into()?, period: Year, .. }) }
-
 fn euro() -> Currency { "EUR".parse().unwrap_or(Currency::USD) }
-
 fn prepaid(terms: Vec<Term>) -> Partial<Price> { Price { product: "plan".to_owned(), charge: Charge::Prepaid { terms } }.into() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [READING]
+// --- [UNITS]
 
 #[rstest]
 #[case::aws_server("Hrs", &[("0", "0.5")], (None, Some(Hour)), &[("0", "0.5")])]
@@ -78,7 +78,7 @@ fn a_price_in_two_currencies_or_units_is_none() -> Outcome {
     Ok(())
 }
 
-// --- [PRICES]
+// --- [ORDERS]
 
 #[rstest]
 #[case::pieces("Hrs", &[("0", "0.1")], Pieces(3.into()), "219")]

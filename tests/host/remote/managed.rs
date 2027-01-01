@@ -50,18 +50,25 @@ use crate::support::{Invocation, WITHIN};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const TAKEN: &str = "2026-12-24T03:00:00Z";
-
 const REGION: &str = "nyc3";
-
 const SIZE: &str = "db-s-1vcpu-1gb";
-
 const RANGE: &str = "203.0.113.0/24";
-
 const OPERATOR: &str = "192.0.2.1";
 
-const POOLER_PORT: u16 = 25_061;
+// --- [TYPES] ---------------------------------------------------------------------------
 
-const SERVE: &str = r#"umask 077
+#[derive(Debug, Clone)]
+struct Host {
+    account: Arc<Shelf>,
+    container: String,
+    address: String,
+    network: Network,
+    _joined: Arc<Endpoint>,
+}
+
+impl Host {
+    fn start(account: &Arc<Shelf>, own: &OwnServer, network: &Network, authority: &CertifiedIssuer<'_, KeyPair>) -> Outcome<Self> {
+        const SERVE: &str = r#"umask 077
 cat >/tmp/server.pem
 printf '%s\n' "$1" >/tmp/logins.txt
 : >/tmp/pools.ini
@@ -94,27 +101,6 @@ ALTER SYSTEM SET ssl = on;
 SELECT pg_reload_conf();
 SQL
 exec pgbouncer --daemon /tmp/pgbouncer.ini"#;
-
-const FOLLOW: &str = r#"psql --username=postgres --dbname=postgres -Xq --set=ON_ERROR_STOP=1 --command="ALTER ROLE doadmin PASSWORD '$1'"
-printf %s "$2" >/tmp/pools.ini
-printf 'local pgbouncer postgres trust\n%s' "$3" >/tmp/pools.conf
-exec psql --host=/tmp --port=25061 --username=postgres --dbname=pgbouncer -Xq --command=RELOAD"#;
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [SERVERS]
-
-#[derive(Debug, Clone)]
-struct Host {
-    account: Arc<Shelf>,
-    container: String,
-    address: String,
-    network: Network,
-    _joined: Arc<Endpoint>,
-}
-
-impl Host {
-    fn start(account: &Arc<Shelf>, own: &OwnServer, network: &Network, authority: &CertifiedIssuer<'_, KeyPair>) -> Outcome<Self> {
         let (container, joined, key) = (own.container(), network.join(&own.container())?, KeyPair::generate()?);
         let address = joined.address.to_string();
         let certificate = CertificateParams::new([address.clone()])?.signed_by(&key, authority)?;
@@ -133,7 +119,15 @@ impl Host {
         ordered.unwrap_or_default()
     }
 
+    fn admitted(&self) -> BTreeSet<String> { listed(&self.cluster(), "rules").iter().map(|rule| text(rule, "value").to_owned()).collect() }
+    fn pools(&self) -> BTreeMap<String, Option<u64>> { listed(&self.cluster(), "pools").iter().map(|pool| (text(pool, "user").to_owned(), pool["size"].as_u64())).collect() }
+
     fn follow(&self) -> io::Result<()> {
+        const POOLER_PORT: u16 = 25_061;
+        const FOLLOW: &str = r#"psql --username=postgres --dbname=postgres -Xq --set=ON_ERROR_STOP=1 --command="ALTER ROLE doadmin PASSWORD '$1'"
+printf %s "$2" >/tmp/pools.ini
+printf 'local pgbouncer postgres trust\n%s' "$3" >/tmp/pools.conf
+exec psql --host=/tmp --port=25061 --username=postgres --dbname=pgbouncer -Xq --command=RELOAD"#;
         let cluster = self.cluster();
         let databases = listed(&cluster, "pools").iter().map(|pool| format!("{} = host=127.0.0.1 port={PORT} dbname={} pool_size={}\n", text(pool, "name"), text(pool, "db"), pool["size"])).join("");
         let logins = listed(&cluster, "pools").iter().map(|pool| format!("hostssl {} {} all scram-sha-256\n", pool["name"], pool["user"])).join("");
@@ -155,13 +149,7 @@ impl Host {
     fn administer(&self, database: &str, statements: &str) -> io::Result<String> {
         docker(&["exec", "--interactive", &self.container, "psql", "--username=postgres", "--dbname", database, "-XAtq", "--set=ON_ERROR_STOP=1"], statements)
     }
-
-    fn admitted(&self) -> BTreeSet<String> { listed(&self.cluster(), "rules").iter().map(|rule| text(rule, "value").to_owned()).collect() }
-
-    fn pools(&self) -> BTreeMap<String, Option<u64>> { listed(&self.cluster(), "pools").iter().map(|pool| (text(pool, "user").to_owned(), pool["size"].as_u64())).collect() }
 }
-
-// --- [SUPPLIER]
 
 #[derive(Clone, derive_more::Debug)]
 struct Supplier {
@@ -171,22 +159,6 @@ struct Supplier {
     hosts: Arc<nonpoison::Mutex<Vec<Host>>>,
     first: Host,
     turn: Arc<Mutex<()>>,
-}
-
-#[async_trait]
-impl Cloud for Supplier {
-    async fn answer(&self, request: Request<Bytes>) -> Reply {
-        let _turn = self.turn.lock().await;
-        if request.uri().path() == "/" {
-            return reply(StatusCode::OK, OPERATOR);
-        }
-        let hosts = if self.account.writes(&request) { self.hosts.lock().clone() } else { Vec::new() };
-        let answer = self.account.answer(request).await;
-        let followed = unblocked(move || hosts.iter().try_for_each(Host::follow)).await;
-        followed.map_or_else(|error| reply(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()), |()| answer)
-    }
-
-    fn is_near(&self) -> bool { false }
 }
 
 impl Supplier {
@@ -206,6 +178,8 @@ impl Supplier {
         Ok(supplier)
     }
 
+    fn servers(&self) -> BTreeMap<String, Value> { self.account.change(|objects| objects.rows("databases").map(|(place, server)| (place.clone(), server.clone())).collect()) }
+
     fn trust(&self, authority: &CertifiedIssuer<'_, KeyPair>) { self.account.change(|objects| objects.publish("ca", &json!({ "certificate": BASE64_STANDARD.encode(authority.pem()) }))); }
 
     async fn back_up(&self, network: &Network) -> Outcome<Host> {
@@ -220,11 +194,23 @@ impl Supplier {
         });
         Ok(copy)
     }
-
-    fn servers(&self) -> BTreeMap<String, Value> { self.account.change(|objects| objects.rows("databases").map(|(place, server)| (place.clone(), server.clone())).collect()) }
 }
 
-// --- [METRICS]
+#[async_trait]
+impl Cloud for Supplier {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let _turn = self.turn.lock().await;
+        if request.uri().path() == "/" {
+            return reply(StatusCode::OK, OPERATOR);
+        }
+        let hosts = if self.account.writes(&request) { self.hosts.lock().clone() } else { Vec::new() };
+        let answer = self.account.answer(request).await;
+        let followed = unblocked(move || hosts.iter().try_for_each(Host::follow)).await;
+        followed.map_or_else(|error| reply(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()), |()| answer)
+    }
+
+    fn is_near(&self) -> bool { false }
+}
 
 #[derive(Deserialize)]
 struct Sampled {
@@ -243,8 +229,6 @@ struct Reading {
 
 fn listed<'cluster>(cluster: &'cluster Value, field: &str) -> &'cluster [Value] { cluster[field].as_array().map_or_default(Vec::as_slice) }
 
-// --- [REQUESTS]
-
 fn deletes_a_server(request: &Request<Bytes>) -> bool { *request.method() == Method::DELETE && matches!(request.uri().path().split('/').collect_vec()[..], [_, _, "databases", _]) }
 
 fn grows_a_pool(account: &Shelf, request: &Request<Bytes>) -> bool {
@@ -252,8 +236,6 @@ fn grows_a_pool(account: &Shelf, request: &Request<Bytes>) -> bool {
     let asked = read::<Value>(request.body()).ok().as_ref().and_then(size);
     account.change(|objects| objects.get(request.uri().path().trim_start_matches("/v2/")).and_then(size)).is_some_and(|size| asked > Some(size))
 }
-
-// --- [PROGRAMS]
 
 async fn measured<const MACHINES: usize>(shop: &Deployment<MACHINES>, source: &str) -> Outcome<BTreeSet<String>> {
     let (_, Sampled { machines }) = shop.engine(&["metrics", "production"]).answered().await?;
@@ -287,13 +269,9 @@ fn at_supplier<const MACHINES: usize>(booting: impl Future<Output = Outcome<Depl
 async fn managed<const MACHINES: usize>(purpose: &str, machines: [&str; MACHINES]) -> Outcome<Deployment<MACHINES>> { Deployment::over(Network::public()?, purpose, machines).await }
 
 fn running(name: &str) -> App { client(name, ServiceEngine::Postgres).processes("serve", idle()) }
-
 fn storing(name: &str) -> App { running(name).resources("db", postgres()) }
-
 fn offered() -> digitalocean::Postgres { digitalocean::postgres(REGION, SIZE) }
-
 fn rows<'app>(apps: impl IntoIterator<Item = &'app App>) -> Instance { instance(ResourceKind::Postgres, "rows").serves(apps).hosted(offered().admits(RANGE)) }
-
 fn sources<const COUNT: usize>(machines: [&Machine; COUNT], range: &str) -> BTreeSet<String> { machines.iter().map(|machine| machine.address().to_string()).chain([range.to_owned()]).collect() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -327,8 +305,6 @@ fn a_database_ordered_at_a_supplier_waits_for_its_authority_and_admits_the_engin
         let plan = shop.review().await?;
         assert!(plan.drift.differences.values().flatten().any(|field| field.name == "endpoint.authority"), "the supplier signs with another authority: {plan:?}");
         supplier.trust(&supplier.authority);
-
-        // --- [ANOTHER_ADDRESS]
 
         let machine = async |operation: &str, on: &Machine| shop.engine(&["machine", operation, "production", &on.handle().address()]).text().await;
         let calling = async |on: &Machine| on.psql(store.address(), DIRECT, "SELECT host(inet_client_addr()), filled FROM seeded").await;
@@ -421,8 +397,6 @@ fn queues_commit_with_their_app_and_a_restore_waits_for_a_yes_to_the_jobs_a_part
             "another apply leaves the pools of the app and of the sender as they are, and lets in who is declared: the machine, the range and the runner"
         );
 
-        // --- [RESTORE]
-
         let login = async || query("SELECT session_user").await;
         let (archived, mut lost) = (login().await?, web.inside(store.address(), "printenv ZIRBANA_DB_URL").await?.parse::<Url>()?);
         first.administer("postgres", "CREATE DATABASE discarded OWNER doadmin")?;
@@ -484,8 +458,6 @@ fn a_database_is_sanitized_on_a_copy_that_goes_although_its_leader_stopped_besid
         let original = supplier.servers();
         let is_named = async || Outcome::Ok(shop.state().await?.record(&"operation/instance:rows".parse()?).is_some());
 
-        // --- [LEADER]
-
         supplier.back_up(&shop.network).await?;
         shop.install_controller(web).await?;
         shop.deploy(&serving(shop.production().backup(policy.clone().sanitized(BackupSchedule::new("1d", "30d"))))).await?;
@@ -498,8 +470,6 @@ fn a_database_is_sanitized_on_a_copy_that_goes_although_its_leader_stopped_besid
         let left = async || Outcome::Ok((made().await?, supplier.servers(), is_named().await?));
         shop.until(2 * WITHIN, left, |(made, servers, is_named)| (*made, servers, *is_named) == (1, &original, false)).await?;
         shop.stop_controller(web, || ()).await?;
-
-        // --- [WITHOUT_A_MACHINE]
 
         let (copy, elsewhere) = (supplier.back_up(&Network::open("bridge")?).await?, cluster("main", kubernetes().egress(RANGE)));
         shop.declare(&serving(environment("production").place(place(&customers).on(&elsewhere)).clusters(elsewhere).backup(policy)))?;

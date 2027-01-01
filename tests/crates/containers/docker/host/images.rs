@@ -19,7 +19,13 @@ use super::{Outcome, Shop};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const USERS: &str = "ann:$2y$05$T1bUff/Pw2oIjkdgkZ.1..hL/wYIQMDY10K1.fC7IpstMVreEUYKu";
+pub(super) async fn imported(shop: &Shop, repository: &str, volumes: &[&str]) -> Outcome<(Platform, PinnedImage)> {
+    let platform = shop.daemon().await?.platform;
+    let image = shop.import_image(&packed(repository, platform.clone(), volumes).await?, &platform).await?;
+    let name = Reference::with_tag("docker.io".to_owned(), repository.to_owned(), "first".to_owned());
+    shop.tag_image(image.id.as_ref(), &name.whole()).await?;
+    Ok((platform, PinnedImage::new(&name, image.id)))
+}
 
 fn unique() -> String { format!("zirbana-docker-images/{}", Uuid::new_v4().simple()) }
 
@@ -36,14 +42,6 @@ async fn packed(repository: &str, platform: Platform, volumes: &[&str]) -> Outco
         files.append_data(&mut header, "repository", content.as_slice())
     };
     Ok(Layout::pack([(platform, config, write)]).await?)
-}
-
-pub(super) async fn imported(shop: &Shop, repository: &str, volumes: &[&str]) -> Outcome<(Platform, PinnedImage)> {
-    let platform = shop.daemon().await?.platform;
-    let image = shop.import_image(&packed(repository, platform.clone(), volumes).await?, &platform).await?;
-    let name = Reference::with_tag("docker.io".to_owned(), repository.to_owned(), "first".to_owned());
-    shop.tag_image(image.id.as_ref(), &name.whole()).await?;
-    Ok((platform, PinnedImage::new(&name, image.id)))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -81,6 +79,7 @@ async fn pruning_preserves_every_tag_of_an_image_in_use() -> Outcome<()> {
 
 #[tokio::test]
 async fn a_private_image_is_pulled_with_the_login_of_its_registry_alone() -> Outcome<()> {
+    const USERS: &str = "ann:$2y$05$T1bUff/Pw2oIjkdgkZ.1..hL/wYIQMDY10K1.fC7IpstMVreEUYKu";
     let (shop, host) = (Shop::open("images")?, Service::registry(Some(USERS))?.address);
     let layout = packed(&format!("{host}/apps"), shop.daemon().await?.platform, &[]).await?;
     let target = Reference::with_tag(host.clone(), "apps".to_owned(), "private".to_owned());

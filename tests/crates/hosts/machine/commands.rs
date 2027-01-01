@@ -14,9 +14,11 @@ use zirbana_machine::files::Content;
 use zirbana_machine::{Machine, MachineError};
 use zirbana_terminal::process::ExitStatus;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const DEADLINE: Duration = Duration::from_secs(5);
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn fifo(folder: &Path, name: &str) -> Result<(PathBuf, pipe::Receiver, pipe::Sender), Box<dyn Error>> {
     let path = folder.join(name);

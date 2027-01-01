@@ -11,13 +11,15 @@ use crate::accounts::{OWNER, WEB, ZONE, account, stock_azure};
 use crate::incus::silent;
 use crate::machines::powered;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const SINCE: Timestamp = Timestamp::constant(1_798_538_400, 0);
 const STARTS: Timestamp = Timestamp::constant(1_799_042_400, 0);
-const STARTS_BY: Timestamp = Timestamp::constant(1_799_128_800, 0);
 const ENDS: Timestamp = Timestamp::constant(1_799_388_000, 0);
+
 const SUMMARY: &str = "The virtual machine is unavailable";
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn impaired(since: Option<Timestamp>, reason: Option<&str>) -> Health { Health::Impaired { since, reason: reason.map(str::to_owned) } }
 
@@ -46,6 +48,7 @@ fn maintained(scheduling: Value) -> Shelf {
 }
 
 fn announced(kind: EventKind) -> Report {
+    const STARTS_BY: Timestamp = Timestamp::constant(1_799_128_800, 0);
     Report { events: Some(vec![Event { kind, description: Some("FAILURE_GPU".to_owned()), starts: Some(STARTS), starts_by: Some(STARTS_BY), ends: Some(ENDS), .. }]), .. }
 }
 

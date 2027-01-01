@@ -14,10 +14,9 @@ use zirbana_reverse_proxy::tcp::{Upstream, forward};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PATIENCE: Duration = Duration::from_secs(10);
-
 const SHORT: Duration = Duration::from_millis(500);
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Forwarded {
     address: SocketAddr,
@@ -47,6 +46,8 @@ impl Forwarded {
         early.read_u8().await
     }
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn closed() -> io::Result<SocketAddr> { TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?.local_addr() }
 

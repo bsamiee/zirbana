@@ -26,6 +26,49 @@ pub struct Updates {
     pub retries_kernel: bool,
 }
 
+impl Updates {
+    pub(crate) async fn start(&self, machine: &Machine, units: &Units, within: Duration) -> Result<(), ServiceError> {
+        const LOCK: &str = "/run/security-updates.lock";
+        const RESUME: &str = r#"
+            test "$EXIT_CODE$EXIT_STATUS" != exited0 || exit 0
+            failed=0
+            for service do
+                if runs_replaced_code "$service"; then systemctl restart -- "$service"; else systemctl start -- "$service"; fi || failed=1
+            done
+            exit "$failed""#;
+        let unit = UnitName::new(UNIT, UnitType::Service);
+        let starting = async {
+            if let Some(Execution { is_running: true, .. }) = units.execution(&unit).await? {
+                return Ok(());
+            }
+            let distribution = Distribution::observe(machine).await?;
+            let unsupported = || machine.failed(format!("find the security updates of {}", distribution.name), Some(io::Error::from(ErrorKind::Unsupported).into()));
+            let (exec_start, after) = Source::of(&distribution).ok_or_else(unsupported)?.prepare(machine, &self.packages).await?;
+            let states = self.services.iter().map(async |service| {
+                let unit = UnitName::new(service, UnitType::Service);
+                let status = units.status(&unit).await?;
+                Ok::<_, ServiceError>((status.is_active() || status.active == Some(ActiveState::Failed)).then(|| unit.to_string()))
+            });
+            let services = join_all(states).await.into_iter().filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?;
+            let resume = NEVec::try_from_vec(services).map(|services| Exec::from(script(&[RUNS_REPLACED_CODE, RESUME].join("\n"), services)));
+            let program = ServiceUnit {
+                name: UNIT.to_owned(),
+                r#type: ServiceType::Oneshot,
+                exec_start: exec_start.into_iter().map(Exec::from).collect(),
+                exec_start_post: resume.iter().cloned().collect(),
+                exec_stop_post: resume.into_iter().collect(),
+                remain_after_exit: Some(true),
+                timeout_start: Some(Limit::At(within)),
+                environment: BTreeMap::from([("DEBIAN_FRONTEND", "noninteractive"), ("LC_ALL", "C")].map(|(variable, value)| (variable.to_owned(), value.to_owned()))),
+                ..
+            };
+            units.install(&[Unit { definition: program.into(), options: UnitOptions { after, .. }, .. }]).await?;
+            units.begin_restart(&unit).await
+        };
+        machine.root().while_locked(LOCK, starting).await?
+    }
+}
+
 enum Source {
     Archive { releases: Vec<String> },
     Repositories { plugin: &'static str, selection: &'static str },
@@ -39,9 +82,11 @@ impl Source {
                 let releases = [("Ubuntu", "security"), ("UbuntuESM", "infra-security"), ("UbuntuESMApps", "apps-security")];
                 Some(Self::Archive { releases: releases.map(|(origin, suite)| format!("o={origin},a={codename}-{suite},l={origin}")).into() })
             }
+
             ("almalinux" | "ol" | "rhel" | "rocky", _) => Some(Self::Repositories { plugin: "dnf-plugins-core", selection: "--security" }),
             ("fedora", _) => Some(Self::Repositories { plugin: "dnf5-plugins", selection: "--security" }),
             ("centos", _) => Some(Self::Repositories { plugin: "dnf-plugins-core", selection: "" }),
+
             _ => None,
         }
     }
@@ -93,46 +138,3 @@ fn command(line: &str) -> NEVec<String> {
 }
 
 fn script(text: &str, subjects: impl IntoIterator<Item = String>) -> NEVec<String> { NEVec::from(("sh".to_owned(), ["-c", text, "sh"].map(str::to_owned).into_iter().chain(subjects).collect())) }
-
-impl Updates {
-    pub(crate) async fn start(&self, machine: &Machine, units: &Units, within: Duration) -> Result<(), ServiceError> {
-        const LOCK: &str = "/run/security-updates.lock";
-        const RESUME: &str = r#"
-            test "$EXIT_CODE$EXIT_STATUS" != exited0 || exit 0
-            failed=0
-            for service do
-                if runs_replaced_code "$service"; then systemctl restart -- "$service"; else systemctl start -- "$service"; fi || failed=1
-            done
-            exit "$failed""#;
-        let unit = UnitName::new(UNIT, UnitType::Service);
-        let starting = async {
-            if let Some(Execution { is_running: true, .. }) = units.execution(&unit).await? {
-                return Ok(());
-            }
-            let distribution = Distribution::observe(machine).await?;
-            let unsupported = || machine.failed(format!("find the security updates of {}", distribution.name), Some(io::Error::from(ErrorKind::Unsupported).into()));
-            let (exec_start, after) = Source::of(&distribution).ok_or_else(unsupported)?.prepare(machine, &self.packages).await?;
-            let states = self.services.iter().map(async |service| {
-                let unit = UnitName::new(service, UnitType::Service);
-                let status = units.status(&unit).await?;
-                Ok::<_, ServiceError>((status.is_active() || status.active == Some(ActiveState::Failed)).then(|| unit.to_string()))
-            });
-            let services = join_all(states).await.into_iter().filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?;
-            let resume = NEVec::try_from_vec(services).map(|services| Exec::from(script(&[RUNS_REPLACED_CODE, RESUME].join("\n"), services)));
-            let program = ServiceUnit {
-                name: UNIT.to_owned(),
-                r#type: ServiceType::Oneshot,
-                exec_start: exec_start.into_iter().map(Exec::from).collect(),
-                exec_start_post: resume.iter().cloned().collect(),
-                exec_stop_post: resume.into_iter().collect(),
-                remain_after_exit: Some(true),
-                timeout_start: Some(Limit::At(within)),
-                environment: BTreeMap::from([("DEBIAN_FRONTEND", "noninteractive"), ("LC_ALL", "C")].map(|(variable, value)| (variable.to_owned(), value.to_owned()))),
-                ..
-            };
-            units.install(&[Unit { definition: program.into(), options: UnitOptions { after, .. }, .. }]).await?;
-            units.begin_restart(&unit).await
-        };
-        machine.root().while_locked(LOCK, starting).await?
-    }
-}

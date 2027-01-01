@@ -30,6 +30,21 @@ use crate::state::{Identities, Snapshot};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Deploying<'_> {
+    async fn require_unused(&self, address: &Address, is_left: impl Fn(&Address, &IpAddr) -> bool) -> Result<(), DeploymentError> {
+        let connected = self.hosts.values().filter_map(|host| Some((&host.machine.id, host.runtime.get()?.connection.config().host.parse::<IpAddr>().ok()?)));
+        let logins = connected.filter(|(machine, dialed)| is_left(&(*machine).into(), dialed)).map(|(machine, _)| machine).collect::<Vec<_>>();
+        logins
+            .is_empty()
+            .ok_or_else(|| refused(address, format!("stays, as SSH reaches {} through it alone. Give them an address outside of it, or a `jump` host that has one", logins.iter().format(", "))))?;
+        self.claimed.claim.update(Snapshot::settle_paths).await?;
+        let current = self.claimed.claim.current().await?;
+        let callers = current.callers_through(is_left);
+        callers.is_empty().ok_or_else(|| {
+            let reason = Pending::Awaiting(format!("{} still use it", callers.iter().format(", ")));
+            ChangeError { address: address.clone(), request: None, fault: Fault::Unfinished(reason) }.into()
+        })
+    }
+
     // --- [MEMBERSHIPS]
 
     pub(super) async fn change_membership(&self, name: &Name, id: Uuid, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
@@ -141,6 +156,33 @@ impl Deploying<'_> {
         }
     }
 
+    pub(super) async fn leave_ranges(&self, id: Uuid, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
+        let state = self.claimed.state();
+        let mesh = state.mesh(id);
+        let Some(peers) = mesh.wireguard() else { return Ok(()) };
+        let range = IpNet::V4(peers.declared.range);
+        let is_current = |address: &IpAddr| range.contains(address);
+        let addresses = mesh.present().flat_map(|(_, joined)| joined.membership.addresses.iter().copied());
+        let former = addresses.filter(|address| !is_current(address)).collect::<BTreeSet<_>>();
+        if former.is_empty() {
+            return Ok(());
+        }
+        self.require_unused(&step.change.address, |_, address| former.contains(address)).await?;
+        step.admit().await?;
+        let members = peers.declared.members.clone();
+        let untold = self.connect(Peers { ranges: NEBTreeSet::new(peers.declared.range), ..peers }).await?;
+        let told = members.keys().map(Id::name).filter(|member| !untold.contains::<str>(member.as_ref())).collect::<BTreeSet<_>>();
+        for (machine, _) in mesh.present().filter(|(machine, _)| told.contains(machine)) {
+            let member = Address::from(StepKind::Membership(machine, &id));
+            let narrowed = |joined: JoinedMesh| match NEBTreeSet::try_from_set(joined.membership.addresses.iter().copied().filter(is_current).collect()) {
+                Some(addresses) => JoinedMesh { membership: Membership { addresses, ranges: [range].into(), ..joined.membership }, ..joined },
+                None => joined,
+            };
+            self.claimed.claim.record(&member, |record| record.revise_outputs::<MembershipRequest>(narrowed)).await?;
+        }
+        Ok(())
+    }
+
     async fn connect(&self, peers: Peers<'_>) -> Result<BTreeSet<String>, DeploymentError> {
         const THREE_HANDSHAKES: Duration = Duration::from_secs(15);
         let turn = self.claimed.shared.meshes.lock().await;
@@ -184,49 +226,5 @@ impl Deploying<'_> {
             Some((machine.clone(), current.or_else(|| recorded.as_ref()?.get(machine).cloned())?))
         });
         hosts.collect()
-    }
-
-    pub(super) async fn leave_ranges(&self, id: Uuid, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
-        let state = self.claimed.state();
-        let mesh = state.mesh(id);
-        let Some(peers) = mesh.wireguard() else { return Ok(()) };
-        let range = IpNet::V4(peers.declared.range);
-        let is_current = |address: &IpAddr| range.contains(address);
-        let addresses = mesh.present().flat_map(|(_, joined)| joined.membership.addresses.iter().copied());
-        let former = addresses.filter(|address| !is_current(address)).collect::<BTreeSet<_>>();
-        if former.is_empty() {
-            return Ok(());
-        }
-        self.require_unused(&step.change.address, |_, address| former.contains(address)).await?;
-        step.admit().await?;
-        let members = peers.declared.members.clone();
-        let untold = self.connect(Peers { ranges: NEBTreeSet::new(peers.declared.range), ..peers }).await?;
-        let told = members.keys().map(Id::name).filter(|member| !untold.contains::<str>(member.as_ref())).collect::<BTreeSet<_>>();
-        for (machine, _) in mesh.present().filter(|(machine, _)| told.contains(machine)) {
-            let member = Address::from(StepKind::Membership(machine, &id));
-            let narrowed = |joined: JoinedMesh| match NEBTreeSet::try_from_set(joined.membership.addresses.iter().copied().filter(is_current).collect()) {
-                Some(addresses) => JoinedMesh { membership: Membership { addresses, ranges: [range].into(), ..joined.membership }, ..joined },
-                None => joined,
-            };
-            self.claimed.claim.record(&member, |record| record.revise_outputs::<MembershipRequest>(narrowed)).await?;
-        }
-        Ok(())
-    }
-
-    // --- [USERS]
-
-    async fn require_unused(&self, address: &Address, is_left: impl Fn(&Address, &IpAddr) -> bool) -> Result<(), DeploymentError> {
-        let connected = self.hosts.values().filter_map(|host| Some((&host.machine.id, host.runtime.get()?.connection.config().host.parse::<IpAddr>().ok()?)));
-        let logins = connected.filter(|(machine, dialed)| is_left(&(*machine).into(), dialed)).map(|(machine, _)| machine).collect::<Vec<_>>();
-        logins
-            .is_empty()
-            .ok_or_else(|| refused(address, format!("stays, as SSH reaches {} through it alone. Give them an address outside of it, or a `jump` host that has one", logins.iter().format(", "))))?;
-        self.claimed.claim.update(Snapshot::settle_paths).await?;
-        let current = self.claimed.claim.current().await?;
-        let callers = current.callers_through(is_left);
-        callers.is_empty().ok_or_else(|| {
-            let reason = Pending::Awaiting(format!("{} still use it", callers.iter().format(", ")));
-            ChangeError { address: address.clone(), request: None, fault: Fault::Unfinished(reason) }.into()
-        })
     }
 }

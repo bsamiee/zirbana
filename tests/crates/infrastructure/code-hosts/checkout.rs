@@ -15,15 +15,7 @@ use zirbana_faults::Fault;
 
 use crate::{SUBMODULE_HOST, with_repository};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn write_file(folder: &Path, path: &str, text: &str) -> Outcome<PathBuf> {
-    let file = folder.join(path);
-    fs_err::create_dir_all(file.parent().ok_or("missing parent directory")?)?;
-    fs_err::write(&file, text)?;
-    fs_err::set_permissions(&file, Permissions::from_mode(0o700))?;
-    Ok(file)
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn files(root: &Path) -> Outcome<BTreeMap<PathBuf, Vec<u8>>> {
     let files = WalkDir::new(root).into_iter().filter_ok(|entry| entry.file_type().is_file());
@@ -32,6 +24,16 @@ fn files(root: &Path) -> Outcome<BTreeMap<PathBuf, Vec<u8>>> {
         Ok((path.strip_prefix(root)?.to_owned(), fs_err::read(path)?))
     });
     contents.collect()
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn write_file(folder: &Path, path: &str, text: &str) -> Outcome<PathBuf> {
+    let file = folder.join(path);
+    fs_err::create_dir_all(file.parent().ok_or("missing parent directory")?)?;
+    fs_err::write(&file, text)?;
+    fs_err::set_permissions(&file, Permissions::from_mode(0o700))?;
+    Ok(file)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

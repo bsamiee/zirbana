@@ -30,8 +30,6 @@ use crate::{DeploymentError, FailureClass};
 
 pub(super) const LINKS: &str = "/run/zirbana/volumes";
 
-const STARTS_WITHIN: Duration = Duration::from_secs(60);
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
@@ -45,53 +43,19 @@ pub(crate) struct SharedVolume<'run> {
 }
 
 impl<'run> SharedVolume<'run> {
+    pub(crate) fn find(operator: &'run Operator<'run>, state: &'run Snapshot, volume: &Address) -> Result<Self, DeploymentError> {
+        state.volumes.at(volume).and_then(|recorded| Self::of(operator, state, recorded)).ok_or_else(|| refused(volume, "is on no shared filesystem"))
+    }
+
     pub(super) fn of(operator: &'run Operator<'run>, state: &'run Snapshot, recorded: VolumeEntry<'run>) -> Option<Self> {
         let (filesystem, (_, directory)) = recorded.shared_filesystem().zip(recorded.directory())?;
         Some(Self { operator, state, id: recorded.id()?, recorded, filesystem, directory })
-    }
-
-    pub(crate) fn find(operator: &'run Operator<'run>, state: &'run Snapshot, volume: &Address) -> Result<Self, DeploymentError> {
-        state.volumes.at(volume).and_then(|recorded| Self::of(operator, state, recorded)).ok_or_else(|| refused(volume, "is on no shared filesystem"))
     }
 
     pub(crate) fn refuse(&self, reason: impl Display) -> DeploymentError { refused(&self.id.into(), reason) }
 
     pub(crate) async fn open<C: zirbana_volumes::Kind>(&self, machine: &Machine, mount: &Mount) -> Result<zirbana_volumes::Volume<C>, DeploymentError> {
         Directory { owner: self.id.into(), mount: mount.clone(), id: self.directory }.open(machine).await
-    }
-}
-
-impl Directory {
-    async fn assign(&self, machine: &Machine) -> Result<(), DeploymentError> { Ok(self.open::<Data>(machine).await?.assign().await?) }
-
-    async fn unassign(&self, machine: &Machine) -> Result<(), DeploymentError> {
-        match self.mount.volume::<Data>(machine, self.id).await? {
-            Some(mut assigned) => Ok(assigned.unassign().await?),
-            None => Ok(()),
-        }
-    }
-
-    pub(crate) async fn while_here<T>(&self, machine: &Machine, work: impl Future<Output = Result<T, DeploymentError>>) -> Result<Option<T>, DeploymentError> {
-        let working = async {
-            machine.root().place([(link(self.id), Content::Link(self.path())), (boot(self.id), Content::Absent)]).await?;
-            work.await
-        };
-        self.mount.while_assigned(machine, self.id, STARTS_WITHIN, working).await?.transpose()
-    }
-
-    pub(super) async fn claim(&self, machine: &Machine) -> Result<(), DeploymentError> {
-        if let Some(mut volume) = self.mount.volume::<Data>(machine, self.id).await? {
-            volume.claim().await?;
-        }
-        let linked = self.while_here(machine, async { Ok(()) }).await?;
-        linked.ok_or_else(|| DeploymentError::reported(FailureClass::Refused, "another machine has this volume, so no program starts with it here"))
-    }
-
-    async fn connect(&self, machine: &Machine) -> Result<(), DeploymentError> {
-        let (link, files) = (link(self.id), self.path());
-        let at_boot = Content::file(format!("L+ {} - - - - {}\n", link.display(), files.display()), 0o644);
-        machine.root().place([(boot(self.id), at_boot), (link, Content::Link(files))]).await?;
-        Ok(())
     }
 }
 
@@ -121,12 +85,42 @@ impl Snapshot {
 
 // --- [MACHINES]
 
-impl Claimed<'_> {
-    fn placed<'state>(&'state self, state: &'state Snapshot, address: &Address) -> Result<(SharedVolume<'state>, Id<{ Kind::Machine }>), DeploymentError> {
-        let [volume @ Segment::Volume(_), Segment::Machine(on)] = address.segments() else { return Err(refused(address, "names no volume of a machine")) };
-        Ok((SharedVolume::find(self, state, &volume.clone().into())?, on.clone().into()))
+impl Directory {
+    pub(crate) async fn while_here<T>(&self, machine: &Machine, work: impl Future<Output = Result<T, DeploymentError>>) -> Result<Option<T>, DeploymentError> {
+        const STARTS_WITHIN: Duration = Duration::from_secs(60);
+        let working = async {
+            machine.root().place([(link(self.id), Content::Link(self.path())), (boot(self.id), Content::Absent)]).await?;
+            work.await
+        };
+        self.mount.while_assigned(machine, self.id, STARTS_WITHIN, working).await?.transpose()
     }
 
+    pub(super) async fn claim(&self, machine: &Machine) -> Result<(), DeploymentError> {
+        if let Some(mut volume) = self.mount.volume::<Data>(machine, self.id).await? {
+            volume.claim().await?;
+        }
+        let linked = self.while_here(machine, async { Ok(()) }).await?;
+        linked.ok_or_else(|| DeploymentError::reported(FailureClass::Refused, "another machine has this volume, so no program starts with it here"))
+    }
+
+    async fn assign(&self, machine: &Machine) -> Result<(), DeploymentError> { Ok(self.open::<Data>(machine).await?.assign().await?) }
+
+    async fn unassign(&self, machine: &Machine) -> Result<(), DeploymentError> {
+        match self.mount.volume::<Data>(machine, self.id).await? {
+            Some(mut assigned) => Ok(assigned.unassign().await?),
+            None => Ok(()),
+        }
+    }
+
+    async fn connect(&self, machine: &Machine) -> Result<(), DeploymentError> {
+        let (link, files) = (link(self.id), self.path());
+        let at_boot = Content::file(format!("L+ {} - - - - {}\n", link.display(), files.display()), 0o644);
+        machine.root().place([(boot(self.id), at_boot), (link, Content::Link(files))]).await?;
+        Ok(())
+    }
+}
+
+impl Claimed<'_> {
     pub(crate) async fn mount_volume(&self, docker: &ProjectClient, address: &Address) -> Result<(), DeploymentError> {
         let (state, machine) = (self.state(), &docker.host().machine);
         let (SharedVolume { id, recorded, filesystem, directory, .. }, on) = self.placed(&state, address)?;
@@ -151,6 +145,11 @@ impl Claimed<'_> {
         leave(&state, on.name(), &docker.host().machine, Some(docker), [recorded]).await?;
         self.change_mounts(recorded.key, |volume| volume.leave(on.name())).await?;
         self.lift_volume_fence(id, &on).await
+    }
+
+    fn placed<'state>(&'state self, state: &'state Snapshot, address: &Address) -> Result<(SharedVolume<'state>, Id<{ Kind::Machine }>), DeploymentError> {
+        let [volume @ Segment::Volume(_), Segment::Machine(on)] = address.segments() else { return Err(refused(address, "names no volume of a machine")) };
+        Ok((SharedVolume::find(self, state, &volume.clone().into())?, on.clone().into()))
     }
 
     async fn change_mounts(&self, key: &VolumeKey, change: impl FnOnce(&mut StoredVolume)) -> Result<(), DeploymentError> {
@@ -186,13 +185,13 @@ impl Claimed<'_> {
     }
 }
 
-pub(super) fn exclusive<'state>(state: &'state Snapshot, on: &Name) -> impl Iterator<Item = VolumeEntry<'state>> {
-    state.volumes.iter().filter(move |volume| volume.shared_filesystem().is_some() && volume.machine() == Some(on))
-}
-
 pub(crate) fn assigned(state: &Snapshot, on: &Id<{ Kind::Machine }>) -> BTreeMap<PathBuf, Directory> {
     let directories = exclusive(state, on.name()).filter_map(|volume| state.directory(volume, on.name())?.ok());
     directories.map(|directory| (link(directory.id), directory)).collect()
+}
+
+pub(super) fn exclusive<'state>(state: &'state Snapshot, on: &Name) -> impl Iterator<Item = VolumeEntry<'state>> {
+    state.volumes.iter().filter(move |volume| volume.shared_filesystem().is_some() && volume.machine() == Some(on))
 }
 
 // --- [REMOVAL]
@@ -232,9 +231,9 @@ pub(crate) async fn leave<'state>(
 
 pub(crate) fn link(directory: Uuid) -> PathBuf { Path::new(LINKS).join(directory.to_string()) }
 
-fn boot(directory: Uuid) -> PathBuf { PathBuf::from(format!("/etc/tmpfiles.d/zirbana-volume-{directory}.conf")) }
-
 pub(crate) async fn disconnect(machine: &Machine, directories: impl IntoIterator<Item = Uuid>) -> Result<(), DeploymentError> {
     machine.root().place(directories.into_iter().flat_map(|directory| [link(directory), boot(directory)]).map(|path| (path, Content::Absent))).await?;
     Ok(())
 }
+
+fn boot(directory: Uuid) -> PathBuf { PathBuf::from(format!("/etc/tmpfiles.d/zirbana-volume-{directory}.conf")) }

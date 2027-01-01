@@ -30,56 +30,13 @@ use crate::state::work::databases;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [USAGE]
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Container {
-    host: String,
-    name: String,
-}
+// --- [METRICS]
 
 #[derive(Debug, Default)]
 pub(crate) struct Usage {
     cpu: Option<BTreeMap<Container, f64>>,
     memory: Option<BTreeMap<Container, f64>>,
     requests: Option<Vec<StoredSeries>>,
-}
-
-impl Monitors<'_> {
-    async fn fresh<'observer, F: Filter<Record: DeserializeOwned>>(&self, observers: impl Iterator<Item = &'observer Id<{ Kind::Machine }>>, filter: F) -> Option<Vec<F::Record>> {
-        let observers = observers.collect::<BTreeSet<_>>();
-        if observers.is_empty() {
-            return Some(Vec::new());
-        }
-        let query = Query { origin: self.operator.origin(), since: Some(before(Timestamp::now(), freshness(self.period()), 1)), ..Query::from(filter) };
-        let read = self.query(&observers, query).await.inspect_err(|error| tracing::warn!(%error, "could not read how much the copies of a process are used"));
-        read.ok().map(|(records, _)| records)
-    }
-
-    async fn utilization(&self, processes: &[Address], metric: &str, limit: &str, measure: fn(&Sample) -> Option<f64>) -> Option<BTreeMap<Container, f64>> {
-        let members = processes.iter().flat_map(|process| self.state.replicas_of(process).serving());
-        let filter = CopyFilter { metric: metric.to_owned(), share_of: Some(limit.to_owned()) };
-        let copies = self.fresh(members.filter_map(|(_, member)| member.on.try_as_machine_ref()), filter).await?.into_iter();
-        Some(copies.filter_map(|copy| Some((Container { host: copy.service.host?, name: copy.service.container? }, measure(copy.reading.as_ref()?)?))).collect())
-    }
-}
-
-impl Operator<'_> {
-    pub(crate) async fn usage(&self, state: &Snapshot, ranges: &BTreeMap<ProcessReference, &Policy<quantities::Duration>>) -> Usage {
-        let monitors = &self.monitors(state);
-        let followed = |is_followed: fn(&Target<quantities::Duration>) -> bool| {
-            ranges.iter().filter(|(_, policy)| policy.targets().iter().any(is_followed)).map(|(process, _)| Address::from(process)).collect_vec()
-        };
-        let (cpu, memory) = (followed(|target| matches!(target, Target::Cpu(_))), followed(|target| matches!(target, Target::Memory(_))));
-        let requested = followed(|target| matches!(target, Target::Requests(_)));
-        let received = SeriesFilter { metric: Some("route.requests".to_owned()), step: SignedDuration::try_from(monitors.period()).ok() };
-        let (cpu, memory, requests) = tokio::join!(
-            monitors.utilization(&cpu, CONTAINER_CPU_TIME, "container.cpu.limit", |reading| reading.rate),
-            monitors.utilization(&memory, CONTAINER_MEMORY_WORKING_SET, "container.memory.usage.limit", |reading| reading.value),
-            monitors.fresh(requested.iter().flat_map(|process| state.entrances_to(process)), received),
-        );
-        Usage { cpu, memory, requests }
-    }
 }
 
 impl Usage {
@@ -101,7 +58,43 @@ impl Usage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Container {
+    host: String,
+    name: String,
+}
+
 // --- [QUEUES]
+
+#[derive(Debug, Default)]
+pub(crate) struct QueueHistory {
+    former: VecDeque<QueueReading>,
+    current: Option<QueueReading>,
+}
+
+impl QueueHistory {
+    pub(crate) fn backlogs(&self, process: &Address) -> Option<Vec<Backlog>> {
+        let current = self.current.as_ref()?;
+        Some(current.backlogs(process, self.former.front().unwrap_or(current)))
+    }
+
+    pub(crate) fn servers(&self, state: &Snapshot) -> BTreeSet<Id<{ Kind::Machine }>> {
+        let databases = self.current.iter().flat_map(|reading| reading.queues.keys()).map(|queue| &queue.database);
+        databases.filter_map(|database| state.writing_machine(&database.instance).cloned()).collect()
+    }
+
+    pub(crate) async fn read(&mut self, operator: &Operator<'_>, state: &Snapshot, app: &App, most: NonZero<u32>) -> Result<(), DeploymentError> {
+        const COMPARED_AFTER: Duration = Duration::from_secs(10);
+        const COMPARED_WITHIN: Duration = Duration::from_mins(1);
+        self.former.extend(self.current.take());
+        let is_older = |reading: Option<&QueueReading>, than: Duration| reading.is_some_and(|reading| reading.at.elapsed() > than);
+        while is_older(self.former.get(1), COMPARED_AFTER) || is_older(self.former.front(), COMPARED_WITHIN) {
+            self.former.pop_front();
+        }
+        self.current = Some(QueueReading::read(operator, state, app, most, self.former.back()).await?);
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Queue {
@@ -155,37 +148,44 @@ impl QueueReading {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct QueueHistory {
-    former: VecDeque<QueueReading>,
-    current: Option<QueueReading>,
-}
-
-impl QueueHistory {
-    pub(crate) async fn read(&mut self, operator: &Operator<'_>, state: &Snapshot, app: &App, most: NonZero<u32>) -> Result<(), DeploymentError> {
-        const COMPARED_AFTER: Duration = Duration::from_secs(10);
-        const COMPARED_WITHIN: Duration = Duration::from_mins(1);
-        self.former.extend(self.current.take());
-        let is_older = |reading: Option<&QueueReading>, than: Duration| reading.is_some_and(|reading| reading.at.elapsed() > than);
-        while is_older(self.former.get(1), COMPARED_AFTER) || is_older(self.former.front(), COMPARED_WITHIN) {
-            self.former.pop_front();
-        }
-        self.current = Some(QueueReading::read(operator, state, app, most, self.former.back()).await?);
-        Ok(())
-    }
-
-    pub(crate) fn backlogs(&self, process: &Address) -> Option<Vec<Backlog>> {
-        let current = self.current.as_ref()?;
-        Some(current.backlogs(process, self.former.front().unwrap_or(current)))
-    }
-
-    pub(crate) fn servers(&self, state: &Snapshot) -> BTreeSet<Id<{ Kind::Machine }>> {
-        let databases = self.current.iter().flat_map(|reading| reading.queues.keys()).map(|queue| &queue.database);
-        databases.filter_map(|database| state.writing_machine(&database.instance).cloned()).collect()
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Operator<'_> {
+    pub(crate) async fn usage(&self, state: &Snapshot, ranges: &BTreeMap<ProcessReference, &Policy<quantities::Duration>>) -> Usage {
+        let monitors = &self.monitors(state);
+        let followed = |is_followed: fn(&Target<quantities::Duration>) -> bool| {
+            ranges.iter().filter(|(_, policy)| policy.targets().iter().any(is_followed)).map(|(process, _)| Address::from(process)).collect_vec()
+        };
+        let (cpu, memory) = (followed(|target| matches!(target, Target::Cpu(_))), followed(|target| matches!(target, Target::Memory(_))));
+        let requested = followed(|target| matches!(target, Target::Requests(_)));
+        let received = SeriesFilter { metric: Some("route.requests".to_owned()), step: SignedDuration::try_from(monitors.period()).ok() };
+        let (cpu, memory, requests) = tokio::join!(
+            monitors.utilization(&cpu, CONTAINER_CPU_TIME, "container.cpu.limit", |reading| reading.rate),
+            monitors.utilization(&memory, CONTAINER_MEMORY_WORKING_SET, "container.memory.usage.limit", |reading| reading.value),
+            monitors.fresh(requested.iter().flat_map(|process| state.entrances_to(process)), received),
+        );
+        Usage { cpu, memory, requests }
+    }
+}
+
+impl Monitors<'_> {
+    async fn fresh<'observer, F: Filter<Record: DeserializeOwned>>(&self, observers: impl Iterator<Item = &'observer Id<{ Kind::Machine }>>, filter: F) -> Option<Vec<F::Record>> {
+        let observers = observers.collect::<BTreeSet<_>>();
+        if observers.is_empty() {
+            return Some(Vec::new());
+        }
+        let query = Query { origin: self.operator.origin(), since: Some(before(Timestamp::now(), freshness(self.period()), 1)), ..Query::from(filter) };
+        let read = self.query(&observers, query).await.inspect_err(|error| tracing::warn!(%error, "could not read how much the copies of a process are used"));
+        read.ok().map(|(records, _)| records)
+    }
+
+    async fn utilization(&self, processes: &[Address], metric: &str, limit: &str, measure: fn(&Sample) -> Option<f64>) -> Option<BTreeMap<Container, f64>> {
+        let members = processes.iter().flat_map(|process| self.state.replicas_of(process).serving());
+        let filter = CopyFilter { metric: metric.to_owned(), share_of: Some(limit.to_owned()) };
+        let copies = self.fresh(members.filter_map(|(_, member)| member.on.try_as_machine_ref()), filter).await?.into_iter();
+        Some(copies.filter_map(|copy| Some((Container { host: copy.service.host?, name: copy.service.container? }, measure(copy.reading.as_ref()?)?))).collect())
+    }
+}
 
 fn requests(series: &[StoredSeries], process: &Address, entrances: &BTreeSet<&Name>) -> Requests {
     let target = process.to_string();

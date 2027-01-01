@@ -17,35 +17,12 @@ use zirbana_object_storage::servers::{Access, CREATE_ONLY, Desired, Engine, Gran
 
 use super::{Failure, Key, Started, swept};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PAGE: &str = "https://shop.example";
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn bucket_name() -> String { format!("files.app-{}", Uuid::new_v4().simple()) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn user_of(bucket: &str) -> &str { bucket.split_once('.').map_or(bucket, |(_, user)| user) }
-
-fn granted<'request>(bucket: &'request str, spec: &BucketSpec, grant: Grant<'request>) -> Desired<'request> {
-    Desired { buckets: [(bucket, Management::Create(spec.clone()))].into(), users: [(user_of(bucket), Some(grant))].into() }
-}
-
-fn owned<'request>(bucket: &'request str, spec: &BucketSpec, key: &'request Key) -> Desired<'request> { granted(bucket, spec, Grant { bucket, key: key.access(), .. }) }
-
-fn left(bucket: &str) -> Desired<'_> { Desired { buckets: [(bucket, Management::Relinquish)].into(), users: [(user_of(bucket), None)].into() } }
-
-fn beside_peer<'request>(Desired { buckets, users }: Desired<'request>, bucket: &'request str, peer: &'request Key) -> Desired<'request> {
-    Desired { buckets, users: users.into_iter().chain([("peer", Some(Grant { bucket, key: peer.access(), .. }))]).collect() }
-}
+fn code<T>(reply: Result<T, impl ProvideErrorMetadata>) -> Option<String> { reply.err()?.code().map(str::to_owned) }
 
 async fn can_read_report(s3: &aws_sdk_s3::Client, bucket: &str) -> bool { s3.get_object().bucket(bucket).key("report").send().await.is_ok() }
-
-async fn store_report(started: &Started, bucket: &str, spec: &BucketSpec, key: &Key) -> Result<(), Failure> {
-    started.server.converge(&owned(bucket, spec, key)).await?;
-    started.by(key).put_object().bucket(bucket).key("report").body(ByteStream::from_static(b"report")).send().await?;
-    Ok(())
-}
 
 async fn attach_policy(administrator: &aws_sdk_s3::Client, policy: &str, user: &str) -> Result<(), Failure> {
     let query = format!("policyName={policy}&userOrGroup={user}&isGroup=false");
@@ -56,8 +33,6 @@ async fn attach_policy(administrator: &aws_sdk_s3::Client, policy: &str, user: &
     request.send().await?;
     Ok(())
 }
-
-fn code<T>(reply: Result<T, impl ProvideErrorMetadata>) -> Option<String> { reply.err()?.code().map(str::to_owned) }
 
 async fn rights(s3: &aws_sdk_s3::Client, bucket: &str) -> Result<[bool; 3], Failure> {
     let (_, create_only) = CREATE_ONLY;
@@ -80,6 +55,27 @@ async fn expirations(s3: &aws_sdk_s3::Client, bucket: &str) -> Result<BTreeSet<(
     Ok(rules.rules().iter().filter_map(expiring).collect())
 }
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn bucket_name() -> String { format!("files.app-{}", Uuid::new_v4().simple()) }
+
+fn granted<'request>(bucket: &'request str, spec: &BucketSpec, grant: Grant<'request>) -> Desired<'request> {
+    Desired { buckets: [(bucket, Management::Create(spec.clone()))].into(), users: [(user_of(bucket), Some(grant))].into() }
+}
+
+fn owned<'request>(bucket: &'request str, spec: &BucketSpec, key: &'request Key) -> Desired<'request> { granted(bucket, spec, Grant { bucket, key: key.access(), .. }) }
+fn left(bucket: &str) -> Desired<'_> { Desired { buckets: [(bucket, Management::Relinquish)].into(), users: [(user_of(bucket), None)].into() } }
+
+fn beside_peer<'request>(Desired { buckets, users }: Desired<'request>, bucket: &'request str, peer: &'request Key) -> Desired<'request> {
+    Desired { buckets, users: users.into_iter().chain([("peer", Some(Grant { bucket, key: peer.access(), .. }))]).collect() }
+}
+
+async fn store_report(started: &Started, bucket: &str, spec: &BucketSpec, key: &Key) -> Result<(), Failure> {
+    started.server.converge(&owned(bucket, spec, key)).await?;
+    started.by(key).put_object().bucket(bucket).key("report").body(ByteStream::from_static(b"report")).send().await?;
+    Ok(())
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [CHANGES]
@@ -90,6 +86,7 @@ async fn a_change_cut_at_any_request_keeps_its_app_connected_and_opens_to_whom_i
     #[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine,
     #[values(Fault::LostRequest, Fault::LostReply, Fault::CrashBefore, Fault::CrashAfter)] fault: Fault,
 ) -> Result<(), Failure> {
+    const PAGE: &str = "https://shop.example";
     let started = Started::on(engine)?;
     let (server, s3) = (&started.server, started.s3());
     let private = BucketSpec { unfinished_upload_days: Some(BucketSpec::UNFINISHED_UPLOAD_DAYS), ..BucketSpec::default() };
@@ -221,8 +218,6 @@ async fn everyone_reaches_a_bucket_as_far_as_its_owner_its_lock_and_their_grant_
     Ok(())
 }
 
-// --- [ADOPTED_BUCKETS]
-
 #[tokio::test]
 async fn an_adopted_bucket_is_read_by_whom_its_policy_admits_whatever_its_acls_say() -> Result<(), Failure> {
     let started = Started::on(Engine::Seaweedfs)?;
@@ -244,8 +239,6 @@ async fn an_adopted_bucket_is_read_by_whom_its_policy_admits_whatever_its_acls_s
     put("late").acl(ObjectCannedAcl::PublicRead).send().await?;
     Ok(())
 }
-
-// --- [LOCKED_BUCKETS]
 
 #[rstest]
 #[case::seaweedfs(Engine::Seaweedfs, None)]

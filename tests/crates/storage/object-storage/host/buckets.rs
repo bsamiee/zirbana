@@ -14,16 +14,15 @@ use zirbana_object_storage::buckets::{Bucket, BucketSpec, Versions};
 
 use super::{Failure, config, every_fault};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const ARCHIVE: &str =
-    "<LifecycleConfiguration><Rule><ID>archive</ID><Filter><Prefix>archive/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>90</Days></Expiration></Rule></LifecycleConfiguration>";
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 struct ConcurrentBucketWriter(SharedHttpConnector);
 
 impl HttpConnector for ConcurrentBucketWriter {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        const ARCHIVE: &str =
+            "<LifecycleConfiguration><Rule><ID>archive</ID><Filter><Prefix>archive/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>90</Days></Expiration></Rule></LifecycleConfiguration>";
         let (upstream, uri) = (self.0.clone(), request.uri().to_owned());
         let body = request.body().bytes().and_then(|bytes| str::from_utf8(bytes).ok()).unwrap_or_default();
         let following = match body.split_once("<Tags>").and_then(|(_, rest)| rest.split_once("</Tags>")) {
@@ -43,12 +42,7 @@ impl HttpConnector for ConcurrentBucketWriter {
     }
 }
 
-fn account(endpoint: &str, point: &Arc<Failpoint>) -> ObjectStorage {
-    let client = aws_smithy_http_client::Builder::new().build_http();
-    let shared = http_client_fn(move |settings, components| SharedHttpConnector::new(ConcurrentBucketWriter(client.http_connector(settings, components))));
-    let config = config(AccessKey { id: "testing", secret: "testing", session_token: None }, endpoint, point).http_client(wire::sdk(shared, point)).build();
-    ObjectStorage::open(Provider::Aws, &config)
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn reconcile_bucket(buckets: &dyn Supplier<Bucket>, name: &str, spec: &BucketSpec, owner: Uuid) -> Result<ObjectReference, Failure> {
     buckets.create((name, spec), owner).await?;
@@ -56,6 +50,15 @@ async fn reconcile_bucket(buckets: &dyn Supplier<Bucket>, name: &str, spec: &Buc
     let reference = ObjectReference::new::<Bucket>(bucket.identity, Some(owner));
     buckets.change(&reference, spec, Uuid::new_v4()).await?;
     Ok(reference)
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn account(endpoint: &str, point: &Arc<Failpoint>) -> ObjectStorage {
+    let client = aws_smithy_http_client::Builder::new().build_http();
+    let shared = http_client_fn(move |settings, components| SharedHttpConnector::new(ConcurrentBucketWriter(client.http_connector(settings, components))));
+    let config = config(AccessKey { id: "testing", secret: "testing", session_token: None }, endpoint, point).http_client(wire::sdk(shared, point)).build();
+    ObjectStorage::open(Provider::Aws, &config)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

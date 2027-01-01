@@ -20,14 +20,6 @@ use zirbana_postgres_tests::{Database, PASSWORD, SharedServer, sqlstate};
 
 use super::{converted, id, renames, same};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const FIRST: &str = "first";
-
-const SECOND: &str = "second";
-
-const PROTECTION: &str = "ALTER TABLE ? ENABLE ROW LEVEL SECURITY; CREATE POLICY own ON ? USING (owner = current_user)";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Release {
@@ -40,8 +32,6 @@ struct Release {
 }
 
 impl Release {
-    fn needed(&self) -> BTreeSet<String> { self.needed.iter().map(|&version| version.to_owned()).collect() }
-
     async fn new([former, current]: [&str; 2], renames: Renames) -> Result<Self, Box<dyn Error>> {
         let server = SharedServer::of_this_run()?;
         let [database, blank] = [server.database("versions").await?, server.database("blank").await?];
@@ -54,6 +44,14 @@ impl Release {
     }
 
     async fn of_note(schemas: [&str; 2]) -> Result<Self, Box<dyn Error>> { Self::new(schemas, renames(&[("public.sale.note", same("remark"))])?).await }
+
+    fn needed(&self) -> BTreeSet<String> { self.needed.iter().map(|&version| version.to_owned()).collect() }
+
+    async fn columns(&self, table: &str) -> Result<String, sqlx::Error> {
+        self.database.value(format!("SELECT string_agg(attname, ' ' ORDER BY attnum) FROM pg_attribute WHERE attrelid = '{table}'::regclass AND attnum > 0 AND NOT attisdropped")).await
+    }
+
+    // --- [VERSIONS]
 
     async fn declare(&mut self, sql: &str, renames: Renames) -> Result<(), sqlx::Error> {
         (self.declared, self.renames) = (self.blank.describe(sql).await?, renames);
@@ -114,15 +112,7 @@ impl Release {
         self.change().await?;
         Ok(self.run(&reviewed.after).await?)
     }
-
-    // --- [ROWS]
-
-    async fn columns(&self, table: &str) -> Result<String, sqlx::Error> {
-        self.database.value(format!("SELECT string_agg(attname, ' ' ORDER BY attnum) FROM pg_attribute WHERE attrelid = '{table}'::regclass AND attnum > 0 AND NOT attisdropped")).await
-    }
 }
-
-// --- [NAMES]
 
 #[derive(Clone, Copy)]
 struct Names {
@@ -132,12 +122,6 @@ struct Names {
     view: &'static str,
     scale: u32,
 }
-
-const CUSTOMER: Names = Names { table: "customer", name: "name", amount: "amount", view: "ranked", scale: 1 };
-
-const ACCOUNT: Names = Names { table: "account", name: "title", amount: "cents", view: "rated", scale: 100 };
-
-const CLIENT: Names = Names { table: "client", name: "heading", amount: "total", view: "listed", scale: 1_000 };
 
 impl Names {
     fn schema(&self) -> String {
@@ -159,22 +143,20 @@ impl Names {
     }
 
     fn insert(&self, id: u32, person: &str, amount: u32) -> String { format!("INSERT INTO {} (id, {}, {}) VALUES ({id}, '{person}', {})", self.table, self.name, self.amount, amount * self.scale) }
-
     fn read(&self) -> String { format!("SELECT string_agg(concat_ws(' ', {}, {}, place), ', ' ORDER BY id) FROM {}, {}", self.name, self.amount, self.table, self.view) }
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
-async fn renamed_column([former, current]: [&str; 2], renamed: Renamed) -> Result<Release, Box<dyn Error>> {
-    let table = |column: &str, data_type: &str| {
-        format!(
-            "CREATE DOMAIN present AS text CHECK (VALUE IS NOT NULL); CREATE DOMAIN positive AS int CHECK (VALUE > 0);
-             CREATE TABLE sale (region text DEFAULT 'us', {column} {data_type}) PARTITION BY LIST (region);
-             CREATE TABLE sale_us PARTITION OF sale FOR VALUES IN ('us'); CREATE TABLE sale_eu PARTITION OF sale FOR VALUES IN ('eu')"
-        )
-    };
-    Release::new([&table("note", former), &table("remark", current)], renames(&[("public.sale.note", renamed)])?).await
-}
+const FIRST: &str = "first";
+const SECOND: &str = "second";
+const PROTECTION: &str = "ALTER TABLE ? ENABLE ROW LEVEL SECURITY; CREATE POLICY own ON ? USING (owner = current_user)";
+
+const CUSTOMER: Names = Names { table: "customer", name: "name", amount: "amount", view: "ranked", scale: 1 };
+const ACCOUNT: Names = Names { table: "account", name: "title", amount: "cents", view: "rated", scale: 100 };
+const CLIENT: Names = Names { table: "client", name: "heading", amount: "total", view: "listed", scale: 1_000 };
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn filling(steps: &[Step], lock_timeout: Duration) -> Result<Backfill<'_>, String> {
     let [Step { mode: Mode::Backfill { relation, columns }, .. }, ..] = steps else { return Err(format!("{steps:?} begin with no backfill")) };
@@ -193,6 +175,19 @@ async fn write(pool: &PgPool, [note, amount]: [&str; 2], rows: i64, longest: &Ce
         Ok(())
     };
     writing.buffer_unordered(4).try_for_each(watching).await
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+async fn renamed_column([former, current]: [&str; 2], renamed: Renamed) -> Result<Release, Box<dyn Error>> {
+    let table = |column: &str, data_type: &str| {
+        format!(
+            "CREATE DOMAIN present AS text CHECK (VALUE IS NOT NULL); CREATE DOMAIN positive AS int CHECK (VALUE > 0);
+             CREATE TABLE sale (region text DEFAULT 'us', {column} {data_type}) PARTITION BY LIST (region);
+             CREATE TABLE sale_us PARTITION OF sale FOR VALUES IN ('us'); CREATE TABLE sale_eu PARTITION OF sale FOR VALUES IN ('eu')"
+        )
+    };
+    Release::new([&table("note", former), &table("remark", current)], renames(&[("public.sale.note", renamed)])?).await
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

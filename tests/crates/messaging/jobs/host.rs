@@ -14,12 +14,13 @@ mod store;
 mod streams;
 mod typescript;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const ORDERS: &str = "orders";
 const EVENTS: &str = "events";
 const MAIL: &str = "mail";
 
-fn events() -> QueueDefinition { stream(EVENTS, StreamStorage::default()) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn code<T>(answer: Result<T, JobsError>) -> Option<ErrorCode> { answer.err().and_then(|refusal| refusal.code()) }
+fn events() -> QueueDefinition { stream(EVENTS, StreamStorage::default()) }

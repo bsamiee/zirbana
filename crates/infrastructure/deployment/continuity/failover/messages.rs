@@ -63,8 +63,6 @@ impl Operator<'_> {
             }
         }
 
-        // --- [RECEIPTS]
-
         let replaced = formers.iter().map(|(database, former)| (database.clone(), Participant::Restored { former: Some(former.progress.clone()), copy: serving.get(database) }));
         let others = serving.iter().filter(|(database, _)| !formers.contains_key(*database)).map(|(database, progress)| (database.clone(), Participant::Serving(progress.clone())));
         let participants = replaced.chain(others).collect::<BTreeMap<_, _>>();
@@ -80,8 +78,6 @@ impl Operator<'_> {
             })
         });
         let found = found.collect::<Vec<_>>();
-
-        // --- [MESSAGES]
 
         let unsent = stream::iter(formers.iter().filter(|(_, former)| !former.sent.is_empty())).then(async |(database, former)| {
             let ids = former.sent.iter().map(|message| message.id).collect::<Vec<_>>();

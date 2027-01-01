@@ -19,7 +19,16 @@ cfg_select! {
         pub mod servers;
         #[cfg(feature = "transfers")]
         pub mod transfers;
+    }
+    _ => {}
+}
 
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use endpoint::{ChecksumMode, Endpoint, PORT, REGION};
+
+cfg_select! {
+    feature = "client" => {
         #[cfg(feature = "transfers")]
         pub use archives::{BucketArchive, BucketCapture, BucketChanges, BucketError, BucketRestore, BucketSnapshot, RestoreConditions};
         pub use capabilities::{Capabilities, Enforcement, ObjectProperty, Versioning};
@@ -28,7 +37,3 @@ cfg_select! {
     }
     _ => {}
 }
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-pub use endpoint::{ChecksumMode, Endpoint, PORT, REGION};

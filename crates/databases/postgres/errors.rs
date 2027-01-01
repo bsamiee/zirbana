@@ -68,14 +68,6 @@ pub enum PostgresError {
     Cleanup { failure: Box<Self>, cleanup: Box<Self> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-#[display("extension {name} {version} is missing on the server, and the database needs it for {}", objects.iter().format(", "))]
-pub struct NeededExtension {
-    pub name: String,
-    pub version: String,
-    pub objects: NEVec<String>,
-}
-
 impl PostgresError {
     pub(crate) fn refused(subject: impl Display, reason: impl Display) -> Self { Self::Refused { subject: subject.to_string(), reason: reason.to_string() } }
 
@@ -93,13 +85,10 @@ impl PostgresError {
         reasons.is_empty().ok_or_else(|| Self::refused(subject, reasons))
     }
 
-    pub(crate) fn with_session_context(self, role: &str, database: &str) -> Self {
-        match self {
-            Self::Independent(failures) => Self::Independent(failures.into_nonempty_iter().map(|failure| failure.with_session_context(role, database)).collect()),
-            Self::Query(error) => Self::Session { role: role.to_owned(), database: database.to_owned(), error },
-            Self::Cleanup { failure, cleanup } => Self::Cleanup { failure: Box::new(failure.with_session_context(role, database)), cleanup },
-            _ => self,
-        }
+    pub(crate) fn decode<'output, T: Deserialize<'output>>(tool: &'static str, mut json: serde_json::Deserializer<impl serde_json::de::Read<'output>>) -> Result<T, Self> {
+        let value = serde_path_to_error::deserialize(&mut json)
+            .and_then(|value| json.end().map(|()| value).map_err(|source| serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source)));
+        value.map_err(|source| Self::Decode { tool, source })
     }
 
     pub fn kind(&self) -> ErrorKind {
@@ -131,14 +120,6 @@ impl PostgresError {
 
     pub fn is_transient(&self) -> bool { matches!(self.kind(), ErrorKind::HostUnreachable | ErrorKind::ResourceBusy) }
 
-    pub(crate) fn with_remaining_steps<'step>(self, steps: impl Iterator<Item = &'step Step>) -> Self {
-        match self {
-            Self::SchemaApply { database, statement, source, blockers, .. } => Self::SchemaApply { database, statement, source, blockers, remaining: steps.cloned().collect() },
-            Self::Cleanup { failure, cleanup } => Self::Cleanup { failure: Box::new(failure.with_remaining_steps(steps)), cleanup },
-            _ => self,
-        }
-    }
-
     pub fn query(&self) -> Option<&sqlx::Error> {
         match self {
             Self::Independent(failures) => failures.first().query(),
@@ -149,17 +130,27 @@ impl PostgresError {
         }
     }
 
-    pub(crate) fn decode<'output, T: Deserialize<'output>>(tool: &'static str, mut json: serde_json::Deserializer<impl serde_json::de::Read<'output>>) -> Result<T, Self> {
-        let value = serde_path_to_error::deserialize(&mut json)
-            .and_then(|value| json.end().map(|()| value).map_err(|source| serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source)));
-        value.map_err(|source| Self::Decode { tool, source })
-    }
+    pub fn code(&self) -> Option<&str> { self.database_error().map(PgDatabaseError::code) }
 
     pub(crate) fn is_unreachable(&self) -> bool { self.query().map(kind) == Some(ErrorKind::HostUnreachable) }
-
     pub(crate) fn database_error(&self) -> Option<&PgDatabaseError> { postgres_error(self.query()?) }
 
-    pub fn code(&self) -> Option<&str> { self.database_error().map(PgDatabaseError::code) }
+    pub(crate) fn with_session_context(self, role: &str, database: &str) -> Self {
+        match self {
+            Self::Independent(failures) => Self::Independent(failures.into_nonempty_iter().map(|failure| failure.with_session_context(role, database)).collect()),
+            Self::Query(error) => Self::Session { role: role.to_owned(), database: database.to_owned(), error },
+            Self::Cleanup { failure, cleanup } => Self::Cleanup { failure: Box::new(failure.with_session_context(role, database)), cleanup },
+            _ => self,
+        }
+    }
+
+    pub(crate) fn with_remaining_steps<'step>(self, steps: impl Iterator<Item = &'step Step>) -> Self {
+        match self {
+            Self::SchemaApply { database, statement, source, blockers, .. } => Self::SchemaApply { database, statement, source, blockers, remaining: steps.cloned().collect() },
+            Self::Cleanup { failure, cleanup } => Self::Cleanup { failure: Box::new(failure.with_remaining_steps(steps)), cleanup },
+            _ => self,
+        }
+    }
 
     pub(crate) fn cleaned<T>(outcome: Result<T, Self>, cleanup: Result<(), Self>) -> Result<T, Self> {
         match (outcome, cleanup) {
@@ -177,6 +168,14 @@ impl From<DockerError> for PostgresError {
 
 impl From<sqlx::Error> for PostgresError {
     fn from(source: sqlx::Error) -> Self { Self::Query(Box::new(source)) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[display("extension {name} {version} is missing on the server, and the database needs it for {}", objects.iter().format(", "))]
+pub struct NeededExtension {
+    pub name: String,
+    pub version: String,
+    pub objects: NEVec<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

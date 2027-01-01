@@ -25,10 +25,6 @@ use crate::state::work::observed::Observed;
 use crate::state::work::{Infrastructure, Receipt};
 use crate::{DeploymentError, FailureClass, during};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const TURN: Duration = Duration::from_secs(5);
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Relocation<'run> {
@@ -39,8 +35,6 @@ struct Relocation<'run> {
 }
 
 impl Relocation<'_> {
-    // --- [STAGES]
-
     async fn advance(&self, stage: MoveStage) -> Result<Next<MoveStage, ()>, DeploymentError> {
         let exchange = MessageExchange::read(&self.claimed, iter::empty::<&Instance<()>>(), self.claimed.claim.into(), |_| true).await;
         let databases = exchange.databases(None);
@@ -80,6 +74,7 @@ impl Relocation<'_> {
     }
 
     async fn relocate(&self, ends: [&Database; 2], senders: &[&Database]) -> Result<Option<String>, DeploymentError> {
+        const TURN: Duration = Duration::from_secs(5);
         let relocated = self.between(ends, async |moving| {
             let mut arrival = moving.run(TURN).await?;
             for sender in senders {
@@ -106,8 +101,6 @@ impl Relocation<'_> {
             Err(failure) => Err(failure),
         }
     }
-
-    // --- [CONNECTIONS]
 
     async fn between<T>(&self, [from, to]: [&Database; 2], work: impl AsyncFnOnce(&mut Move<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let (former, destination, schema) = (from.to_string(), to.to_string(), Schema::default());

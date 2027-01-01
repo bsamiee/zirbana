@@ -18,21 +18,23 @@ use proptest::sample::{Index, select};
 use proptest::{bool::weighted, option, property_test};
 use rstest::rstest;
 use tokio::{runtime::Builder, task::yield_now};
+use zirbana_docker::containers::comparison::Difference;
 use zirbana_docker::containers::files::{FileUpdate, Upload, UploadChange};
+use zirbana_docker::containers::health::Probe;
 use zirbana_docker::containers::{Container, Exit, Provenance, Revision, State, succession::Order, temporary::IMAGES};
 use zirbana_docker::networks::{self, Membership};
+use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{Adjustment, Applied, Change, Desired, Interruption, Plan, Step};
 use zirbana_docker::volumes::directory;
 use zirbana_docker::{ConflictReason, ContainerSpec, DockerError, Label, Namespace, Owner, Project, Resource, SharedNetwork};
-use zirbana_docker::{containers::comparison::Difference, containers::health::Probe, projects::Observation};
 use zirbana_registry::sha256;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const FAILED: Exit = Exit { status: 1, cause: None };
 const PORT: NonZero<u16> = NonZero::new(80).unwrap();
 
-// --- [DECLARATIONS]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Service {
@@ -45,6 +47,47 @@ struct Service {
 impl Service {
     fn excludes(&self, other: &Self) -> bool { self.port.is_some() && self.port == other.port || self.volume.is_some() && self.volume == other.volume }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn planned(desired: &Desired, observed: &Observation) -> Result<Plan, DockerError> { Plan::new(&project(), desired, observed) }
+fn on_web(desired: &Desired, observed: &Observation) -> Result<Step, Box<dyn Error>> { Ok(planned(desired, observed)?.step(&named("web")).cloned().ok_or("web is not planned")?) }
+fn service(resource: &Resource) -> Option<&str> { if let Resource::Container(name) = resource { name.rsplit('.').next() } else { None } }
+fn differences(step: &Step) -> Vec<&Difference> { step.members().iter().flat_map(|member| &member.reasons).collect() }
+
+fn refused(planned: Result<Plan, DockerError>) -> Result<BTreeMap<String, ConflictReason>, DockerError> {
+    match planned {
+        Err(DockerError::Conflict(conflicts)) => Ok(conflicts.into_iter().map(|conflict| (conflict.resource.name().to_owned(), conflict.reason)).collect()),
+        planned => planned.map(|_| BTreeMap::new()),
+    }
+}
+
+fn performed(parts: Vec<Plan>, before: BTreeMap<&'static str, Service>, after: &BTreeMap<&'static str, Service>, pauses: Vec<u8>) -> io::Result<(BTreeMap<&'static str, Service>, Vec<String>)> {
+    let (held, broken, turn) = (RefCell::new(before), RefCell::new(Vec::new()), RefCell::new(pauses.into_iter()));
+    let apply = async |step: Step| {
+        let pause = turn.borrow_mut().next().unwrap_or_default();
+        for _ in 0..pause {
+            yield_now().await;
+        }
+        let named = |is_concerned| step.resources.iter().filter(|_| is_concerned).filter_map(service).collect::<BTreeSet<_>>();
+        let [leaving, arriving] = [step.is_removal(), matches!(step.change, Change::Install(_))].map(named);
+        let mut beside = held.borrow_mut();
+        beside.retain(|name, _| !leaving.contains(name) && !arriving.contains(name));
+        let arriving = after.iter().filter(|(name, _)| arriving.contains(*name));
+        let is_early = |service: &Service| beside.values().any(|other| service.excludes(other));
+        broken.borrow_mut().extend(arriving.clone().filter(|(_, service)| is_early(service)).map(|(name, _)| format!("{name} starts beside {beside:?}")));
+        beside.extend(arriving);
+        Ok::<_, NEVec<io::Error>>(vec![String::new(); step.resources.len().get()])
+    };
+    let performing = join_all(parts.into_iter().map(|part| part.execute(const { NonZero::new(4).unwrap() }, &apply)));
+    let applied = Builder::new_current_thread().build()?.block_on(performing);
+    let withheld = applied.into_iter().flat_map(|applied| applied.withheld.into_keys()).map(|resource| format!("{resource} was left as it was"));
+    Ok((held.into_inner(), broken.into_inner().into_iter().chain(withheld).collect()))
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+// --- [DECLARATIONS]
 
 fn services() -> impl Strategy<Value = BTreeMap<&'static str, Service>> {
     let settings = (option::weighted(0.8, 8001_u16..8003), option::weighted(0.6, select(&["orders", "pages"])), 0_u8..2);
@@ -59,12 +102,10 @@ fn services() -> impl Strategy<Value = BTreeMap<&'static str, Service>> {
 }
 
 fn project() -> Project { Project::new(Namespace::new("plan"), "shop") }
-
 fn session(engine: &str) -> Owner { Owner { home: "home".to_owned(), session: "shop".to_owned(), engine: engine.to_owned() } }
-
 fn shared() -> SharedNetwork { SharedNetwork { owner: project().name, peer: "reports".to_owned() } }
-
 fn web(service: Service) -> ContainerSpec { spec("web", service) }
+fn specs(services: &BTreeMap<&'static str, Service>) -> Vec<ContainerSpec> { services.iter().map(|(name, &service)| spec(name, service)).collect() }
 
 fn spec(name: &str, Service { port, volume, revision, is_shared }: Service) -> ContainerSpec {
     let project = project();
@@ -75,8 +116,6 @@ fn spec(name: &str, Service { port, volume, revision, is_shared }: Service) -> C
     spec.sharing(&project, is_shared.then(shared))
 }
 
-fn specs(services: &BTreeMap<&'static str, Service>) -> Vec<ContainerSpec> { services.iter().map(|(name, &service)| spec(name, service)).collect() }
-
 fn on(host: HostConfig) -> ContainerSpec {
     let mut web = web(Service { .. });
     web.body.host_config = Some(host);
@@ -84,7 +123,6 @@ fn on(host: HostConfig) -> ContainerSpec {
 }
 
 fn mount(typ: MountType, source: &str) -> Mount { Mount { typ: Some(typ), source: Some(source.to_owned()), target: Some("/data".to_owned()), ..Mount::default() } }
-
 fn mounting(mount: Mount) -> HostConfig { HostConfig { mounts: Some(vec![mount]), ..HostConfig::default() } }
 
 fn reading(folder: &str, writes_below: bool) -> ContainerSpec {
@@ -108,10 +146,10 @@ fn reserving(host: u8) -> EndpointSettings {
 }
 
 fn provenance(revision: &str) -> Provenance { Provenance { labels: [("revision".to_owned(), revision.to_owned())].into(), variables: [("REVISION".to_owned(), revision.to_owned())].into() } }
-
 fn upload(path: &str, content: &str, on_change: UploadChange) -> Upload { Upload { path: path.to_owned(), bytes: content.as_bytes().to_vec().into(), on_change, .. } }
-
 fn files(read: &str, updated_by_its_owner: &str) -> Vec<Upload> { vec![upload("/etc/read", read, UploadChange::Recreate), upload("/etc/updated", updated_by_its_owner, UploadChange::Keep)] }
+fn converging(specs: impl IntoIterator<Item = ContainerSpec>) -> Desired { Desired { containers: specs.into_iter().map(NEVec::new).collect(), .. } }
+fn named(name: &str) -> Resource { Resource::Container(project().container_name(name)) }
 
 // --- [OBSERVATIONS]
 
@@ -162,50 +200,6 @@ fn volume(owner: &Project, folder: &str) -> Result<Volume, DockerError> {
     let name = project().container_name("orders");
     let request = owner.volume(name.clone(), "web", Some(directory(Path::new(folder))?));
     Ok(Volume { name, driver: request.driver.unwrap_or_default(), labels: request.labels.unwrap_or_default(), options: request.driver_opts.unwrap_or_default(), ..Volume::default() })
-}
-
-// --- [PLANS]
-
-fn planned(desired: &Desired, observed: &Observation) -> Result<Plan, DockerError> { Plan::new(&project(), desired, observed) }
-
-fn converging(specs: impl IntoIterator<Item = ContainerSpec>) -> Desired { Desired { containers: specs.into_iter().map(NEVec::new).collect(), .. } }
-
-fn named(name: &str) -> Resource { Resource::Container(project().container_name(name)) }
-
-fn on_web(desired: &Desired, observed: &Observation) -> Result<Step, Box<dyn Error>> { Ok(planned(desired, observed)?.step(&named("web")).cloned().ok_or("web is not planned")?) }
-
-fn service(resource: &Resource) -> Option<&str> { if let Resource::Container(name) = resource { name.rsplit('.').next() } else { None } }
-
-fn differences(step: &Step) -> Vec<&Difference> { step.members().iter().flat_map(|member| &member.reasons).collect() }
-
-fn refused(planned: Result<Plan, DockerError>) -> Result<BTreeMap<String, ConflictReason>, DockerError> {
-    match planned {
-        Err(DockerError::Conflict(conflicts)) => Ok(conflicts.into_iter().map(|conflict| (conflict.resource.name().to_owned(), conflict.reason)).collect()),
-        planned => planned.map(|_| BTreeMap::new()),
-    }
-}
-
-fn performed(parts: Vec<Plan>, before: BTreeMap<&'static str, Service>, after: &BTreeMap<&'static str, Service>, pauses: Vec<u8>) -> io::Result<(BTreeMap<&'static str, Service>, Vec<String>)> {
-    let (held, broken, turn) = (RefCell::new(before), RefCell::new(Vec::new()), RefCell::new(pauses.into_iter()));
-    let apply = async |step: Step| {
-        let pause = turn.borrow_mut().next().unwrap_or_default();
-        for _ in 0..pause {
-            yield_now().await;
-        }
-        let named = |is_concerned| step.resources.iter().filter(|_| is_concerned).filter_map(service).collect::<BTreeSet<_>>();
-        let [leaving, arriving] = [step.is_removal(), matches!(step.change, Change::Install(_))].map(named);
-        let mut beside = held.borrow_mut();
-        beside.retain(|name, _| !leaving.contains(name) && !arriving.contains(name));
-        let arriving = after.iter().filter(|(name, _)| arriving.contains(*name));
-        let is_early = |service: &Service| beside.values().any(|other| service.excludes(other));
-        broken.borrow_mut().extend(arriving.clone().filter(|(_, service)| is_early(service)).map(|(name, _)| format!("{name} starts beside {beside:?}")));
-        beside.extend(arriving);
-        Ok::<_, NEVec<io::Error>>(vec![String::new(); step.resources.len().get()])
-    };
-    let performing = join_all(parts.into_iter().map(|part| part.execute(const { NonZero::new(4).unwrap() }, &apply)));
-    let applied = Builder::new_current_thread().build()?.block_on(performing);
-    let withheld = applied.into_iter().flat_map(|applied| applied.withheld.into_keys()).map(|resource| format!("{resource} was left as it was"));
-    Ok((held.into_inner(), broken.into_inner().into_iter().chain(withheld).collect()))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

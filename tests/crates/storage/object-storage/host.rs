@@ -36,7 +36,6 @@ impl Key {
     fn new() -> Self { Self { id: Uuid::new_v4().simple().to_string(), secret: Uuid::new_v4().simple().to_string() } }
 
     fn access(&self) -> AccessKey<'_> { AccessKey { id: &self.id, secret: &self.secret, session_token: None } }
-
     fn server(&self, engine: Engine, endpoint: &str, point: &Arc<Failpoint>) -> Server { Server::new(engine, &config(self.access(), endpoint, point).build()).with_concurrency(NonZero::<usize>::MIN) }
 }
 
@@ -60,9 +59,7 @@ impl Started {
     }
 
     fn behind(&self, point: &Arc<Failpoint>) -> Server { self.administrator.server(self.engine, &self.endpoint, point) }
-
     const fn s3(&self) -> &aws_sdk_s3::Client { self.server.storage().s3() }
-
     fn by(&self, key: &Key) -> aws_sdk_s3::Client { key.server(self.engine, &self.endpoint, &Failpoint::off()).storage().s3().clone() }
 
     async fn bucket(&self, has_object_lock: bool) -> Result<String, Failure> {

@@ -23,6 +23,20 @@ pub struct BillingScope {
     pub credential: Option<VariableName>,
 }
 
+impl BillingScope {
+    pub(crate) fn of(ProviderScope { credential, account, region, .. }: ProviderScope<'_>, exports: &BTreeMap<ProviderName, BillingExport>) -> Option<Self> {
+        let account = match account {
+            ProviderAccount::Aws => BilledAccount::Aws { region: home_region(region.unwrap_or_default()) },
+            ProviderAccount::Azure { subscription } => BilledAccount::Azure { subscription: subscription.to_owned() },
+            ProviderAccount::Digitalocean => BilledAccount::Digitalocean,
+            ProviderAccount::Google { project } => BilledAccount::Google { project: project.to_owned(), export: exports.get(project).cloned() },
+            ProviderAccount::Hostinger { .. } => BilledAccount::Hostinger,
+            ProviderAccount::Cloudflare { .. } | ProviderAccount::Incus { .. } | ProviderAccount::Neon { .. } | ProviderAccount::Netbird { .. } | ProviderAccount::Tailscale { .. } => return None,
+        };
+        Some(Self { account, credential: credential.cloned() })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(tag = "provider", rename_all = "kebab-case")]
 pub enum BilledAccount {
@@ -36,20 +50,6 @@ pub enum BilledAccount {
     Google { project: String, export: Option<BillingExport> },
     #[display("{}", Provider::Hostinger)]
     Hostinger,
-}
-
-impl BillingScope {
-    pub(crate) fn of(ProviderScope { credential, account, region, .. }: ProviderScope<'_>, exports: &BTreeMap<ProviderName, BillingExport>) -> Option<Self> {
-        let account = match account {
-            ProviderAccount::Aws => BilledAccount::Aws { region: home_region(region.unwrap_or_default()) },
-            ProviderAccount::Azure { subscription } => BilledAccount::Azure { subscription: subscription.to_owned() },
-            ProviderAccount::Digitalocean => BilledAccount::Digitalocean,
-            ProviderAccount::Google { project } => BilledAccount::Google { project: project.to_owned(), export: exports.get(project).cloned() },
-            ProviderAccount::Hostinger { .. } => BilledAccount::Hostinger,
-            ProviderAccount::Cloudflare { .. } | ProviderAccount::Incus { .. } | ProviderAccount::Neon { .. } | ProviderAccount::Netbird { .. } | ProviderAccount::Tailscale { .. } => return None,
-        };
-        Some(Self { account, credential: credential.cloned() })
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

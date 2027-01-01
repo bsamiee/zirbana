@@ -17,7 +17,6 @@ use crate::{docker, image, unique_name};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const AZURITE_ACCOUNT: &str = "devstoreaccount1";
-
 pub const AZURITE_KEY: &str = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -30,14 +29,8 @@ pub struct Service {
 }
 
 impl Service {
-    fn start(name: &str, port: u16, options: &[&str], command: &[&str], ready: &str) -> io::Result<Self> {
-        let container = unique_name(&format!("zirbana-{name}"))?;
-        docker(&[&["run", "--detach", "--name", &container, "--publish", &format!("127.0.0.1::{port}")], options, &[image(name)?.as_str()], command].concat(), "")?;
-        let address = docker(&["port", &container, &format!("{port}/tcp")], "")?;
-        Self { container, address, port }.wait_ready(ready)
-    }
-
     pub fn moto() -> io::Result<Self> { Self::start("moto", 5000, &[], &[], "/") }
+    pub fn zot() -> io::Result<Self> { Self::start("zot", 5000, &[], &[], "/") }
 
     pub fn pebble(resolver: &str, configuration: &str, options: &[&str]) -> io::Result<Self> {
         let settings = ["--env=PEBBLE_VA_NOSLEEP=1", "--env=PEBBLE_AUTHZREUSE=0", "--env=PEBBLE_WFE_NONCEREJECT=5"];
@@ -63,11 +56,14 @@ impl Service {
         Self::start("seaweedfs", 8333, &key.each_ref().map(String::as_str), &command, "/healthz")
     }
 
-    pub fn zot() -> io::Result<Self> { Self::start("zot", 5000, &[], &[], "/") }
+    fn start(name: &str, port: u16, options: &[&str], command: &[&str], ready: &str) -> io::Result<Self> {
+        let container = unique_name(&format!("zirbana-{name}"))?;
+        docker(&[&["run", "--detach", "--name", &container, "--publish", &format!("127.0.0.1::{port}")], options, &[image(name)?.as_str()], command].concat(), "")?;
+        let address = docker(&["port", &container, &format!("{port}/tcp")], "")?;
+        Self { container, address, port }.wait_ready(ready)
+    }
 
     pub fn url(&self) -> String { format!("http://{}", self.address) }
-
-    // --- [READINESS]
 
     fn wait_ready(self, path: &str) -> io::Result<Self> {
         let deadline = Instant::now() + Duration::from_mins(1);

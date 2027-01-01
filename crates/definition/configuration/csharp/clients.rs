@@ -18,45 +18,6 @@ use crate::errors::RenderError;
 use crate::openapi::{self, Argument, Body, Case, Client, Content, Described, Description, Field, FormEncoding, Items, Key, Operation, Parameter, RequestContent, Results, Status};
 use crate::reader::Files;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const RESERVED: [&str; 14] = [
-    "ApiAnswer",
-    "ApiClientBase",
-    "ApiContent",
-    "ApiException",
-    "ApiStyle",
-    "CancellationToken",
-    "FilePart",
-    "HttpClient",
-    "HttpRequestMessage",
-    "HttpStatusCode",
-    "IProcessConnection",
-    JSON,
-    "Resources",
-    "System",
-];
-
-const TASK: &str = "System.Threading.Tasks.Task";
-
-const STREAM: &str = "System.IO.Stream";
-
-const ARGUMENTS: openapi::Spelling = openapi::Spelling {
-    taken: &["cancellationToken", "configure"],
-    name: |word| identifier(AsLowerCamelCase(word).to_string()),
-    body: STREAM,
-    field: "string",
-    file: "FilePart",
-    has_flat_forms: true,
-    ..
-};
-
-const OPTIONS: &str = "configure, cancellationToken";
-
-const ANSWER: Subject = Subject { parameters: "ApiAnswer answer", key: "(int)answer.Status", content: "answer", member: "Body" };
-
-const EVENT: Subject = Subject { parameters: "string name, ApiContent data", key: "name", content: "data", member: "Data" };
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Subject {
@@ -72,6 +33,12 @@ struct Api {
 }
 
 impl Api {
+    const STREAM: &str = "System.IO.Stream";
+
+    const ANSWER: Subject = Subject { parameters: "ApiAnswer answer", key: "(int)answer.Status", content: "answer", member: "Body" };
+
+    // --- [CALLS]
+
     fn render(mut self, access: &Access<'_>, name: &str, access::Client { key, process, .. }: &access::Client<'_>, description: &Description) -> csharp::Tokens {
         let (client, json) = (&format!("{name}Client"), &format!("{name}Json"));
         let names = unique_names([], description.operations.iter().map(|operation| pascal(&operation.name)));
@@ -111,12 +78,19 @@ impl Api {
         }
     }
 
-    // --- [CALLS]
-
     fn method(&mut self, name: &str, operation: &Operation) -> csharp::Tokens {
+        const ARGUMENTS: openapi::Spelling = openapi::Spelling {
+            taken: &["cancellationToken", "configure"],
+            name: |word| identifier(AsLowerCamelCase(word).to_string()),
+            body: Api::STREAM,
+            field: "string",
+            file: "FilePart",
+            has_flat_forms: true,
+            ..
+        };
         let Operation { description, is_deprecated, method, path, body, accept, results, failures, .. } = operation;
         let arguments = self.client.arguments(operation, &ARGUMENTS);
-        let failure = (!failures.is_empty()).then(|| self.union(&format!("{name}Failure"), &format!("Failures that the description of `{name}Async` states."), &ANSWER, failures));
+        let failure = (!failures.is_empty()).then(|| self.union(&format!("{name}Failure"), &format!("Failures that the description of `{name}Async` states."), &Self::ANSWER, failures));
         let (returns, reading) = self.reading(name, results);
 
         let form = body.iter().filter_map(|body| if let Body { is_required: true, content: RequestContent::Form(encoding, _), .. } = body { Some(encoding.into_str()) } else { None });
@@ -144,11 +118,14 @@ impl Api {
     // --- [ANSWERS]
 
     fn reading(&mut self, name: &str, results: &Results) -> (String, String) {
+        const TASK: &str = "System.Threading.Tasks.Task";
+        const OPTIONS: &str = "configure, cancellationToken";
+        const EVENT: Subject = Subject { parameters: "string name, ApiContent data", key: "name", content: "data", member: "Data" };
         match results {
             Results::One(Case { key, content, .. }) => {
                 let (returns, step) = match content {
                     None => (TASK.to_owned(), format!(".SendAsync({OPTIONS})")),
-                    Some(Content::Bytes) => (format!("Task<{STREAM}>"), format!(".OpenAsync({OPTIONS})")),
+                    Some(Content::Bytes) => (format!("Task<{}>", Self::STREAM), format!(".OpenAsync({OPTIONS})")),
                     Some(content) => {
                         let (annotation, read) = self.content(content);
                         (format!("Task<{annotation}>"), format!(".ReadAsync(static answer => answer.{read}, {OPTIONS})"))
@@ -157,7 +134,7 @@ impl Api {
                 (returns, format!("{}{step}", success(key)))
             }
             Results::Several(cases) => {
-                let union = self.union(&format!("{name}Result"), &format!("Results that the description of `{name}Async` states."), &ANSWER, cases);
+                let union = self.union(&format!("{name}Result"), &format!("Results that the description of `{name}Async` states."), &Self::ANSWER, cases);
                 (format!("Task<{union}>"), format!(".ReadAsync({union}.Read, {OPTIONS})"))
             }
             Results::Stream { key, media_type, items } => {
@@ -232,6 +209,22 @@ impl Api {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn render(path: &Path, access: &Access<'_>, clients: &[access::Client<'_>]) -> Files {
+    const RESERVED: [&str; 14] = [
+        "ApiAnswer",
+        "ApiClientBase",
+        "ApiContent",
+        "ApiException",
+        "ApiStyle",
+        "CancellationToken",
+        "FilePart",
+        "HttpClient",
+        "HttpRequestMessage",
+        "HttpStatusCode",
+        "IProcessConnection",
+        JSON,
+        "Resources",
+        "System",
+    ];
     let own = |name: &str, heading: &str, body: &csharp::Tokens| (path.with_file_name(name), file(&access.heading(heading), body));
     let described = clients.iter().filter_map(|client| if let Calls::OpenApi(description) = client.calls { Some((client, description)) } else { None });
     let apis = described.map(|(client, description)| {
@@ -255,8 +248,6 @@ pub(super) fn render(path: &Path, access: &Access<'_>, clients: &[access::Client
     let stubs = stubs.collect::<Validated<Vec<_>, _>>().ok()?;
     Ok(runtime.into_iter().chain(channels).chain(apis).chain(stubs).collect())
 }
-
-// --- [STEPS]
 
 fn json(annotation: &Annotation) -> String { format!("Json<{annotation}>({})", if annotation.is_nullable { "isNullable: true" } else { "" }) }
 

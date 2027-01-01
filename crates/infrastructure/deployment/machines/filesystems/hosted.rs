@@ -47,8 +47,6 @@ use crate::state::{Identities, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [OBSERVATIONS]
-
 #[derive(Debug, Clone)]
 struct Place {
     range: IpNet,
@@ -72,47 +70,6 @@ pub(crate) struct Reviewed {
     pub(crate) parts: Vec<(Address, ResourceObservation)>,
 }
 
-// --- [WORK]
-
-impl HostedFilesystem {
-    fn declared(filesystem: &SharedFilesystem, environment: &Environment, clients: &BTreeSet<Id<{ Kind::Machine }>>, state: &Snapshot) -> Option<Self> {
-        let source = match &filesystem.source {
-            Source::Nfs { .. } | Source::NfsExport { .. } => return None,
-            Source::AwsEfs(spec) => aws::Efs { subnets: Vec::new(), security_groups: Vec::new(), ..spec.clone() }.into(),
-            Source::AzureFiles(spec) => azure::Files { subnet: None, ..spec.clone() }.into(),
-            Source::GoogleFilestore(_) => filesystem.source.clone(),
-        };
-        let recorded = || state.work_of::<Self>(&(&filesystem.id).into())?.network.as_ref().filter(|network| environment.networks.find(*network).is_some());
-        let joined = || joined(&filesystem.source, environment, clients).next().map(|(network, _)| &network.id);
-        let joins = matches!(&source, Source::GoogleFilestore(google::Filestore { network: None, .. }));
-        Some(Self { source, network: joins.then(|| recorded().or_else(joined)).flatten().cloned() })
-    }
-
-    fn network(&self, identities: Identities<'_>) -> Option<String> {
-        let stated = if let Source::GoogleFilestore(spec) = &self.source { spec.network.as_ref() } else { None };
-        stated.map(ToString::to_string).or_else(|| Some(identities.object(&self.network.as_ref()?.into())?.identity.id.clone()))
-    }
-
-    fn request<'work>(&'work self, network: Option<&'work str>) -> Option<Request<'work>> {
-        let request = |is_zonal: bool, size: Option<Size>, iops: Option<NonZero<u32>>| {
-            let redundancy = if is_zonal { Redundancy::Zonal } else { Redundancy::Regional };
-            Request { redundancy, capacity: size.map(|Size(bytes)| bytes), iops, .. }
-        };
-        Some(match &self.source {
-            Source::Nfs { .. } | Source::NfsExport { .. } => return None,
-            Source::AwsEfs(spec) => Request { throughput: Some(spec.throughput), automatic_backups: spec.automatic_backups, ..request(spec.zone.is_some(), None, None) },
-            Source::AzureFiles(spec) => Request { throughput: spec.throughput.map(Throughput::Provisioned), ..request(spec.redundancy == azure::Redundancy::Local, spec.size, spec.iops) },
-            Source::GoogleFilestore(spec) => {
-                let mode = if spec.reserved_range.is_some() { ConnectMode::PrivateServiceAccess } else { ConnectMode::DirectPeering };
-                let connection = network.map(|network| Connection { network, mode, range: spec.reserved_range.as_deref() });
-                Request { tier: spec.tier.as_deref(), connection, ..request(matches!(spec.location, google::Location::Zone(_)), spec.size, spec.iops) }
-            }
-        })
-    }
-}
-
-// --- [SUPPLIERS]
-
 pub(crate) struct Hosted<'run> {
     address: Address,
     filesystem: &'run SharedFilesystem,
@@ -121,25 +78,10 @@ pub(crate) struct Hosted<'run> {
     object: Option<ObjectReference>,
 }
 
-impl<'run> Operator<'run> {
-    pub(crate) async fn hosted_filesystem(&self, address: &Address, identities: Identities<'_>) -> Result<Hosted<'run>, DeploymentError> {
-        let address = address.owner();
-        let declared = self.environment.shared_filesystems.find(&address);
-        let hosted = declared.and_then(|filesystem| Some((filesystem, HostedFilesystem::declared(filesystem, self.environment, &BTreeSet::new(), identities.state)?)));
-        let (filesystem, work) = hosted.ok_or_else(|| refused(&address, "is not declared at a supplier"))?;
-        let supplier = self.accounts.filesystems::<dyn Offers>(&filesystem.source, &address).await?;
-        let object = identities.acquired(&address, filesystem.source.origin(), Some(supplier.provider()))?;
-        Ok(Hosted { address, filesystem, work, supplier, object })
-    }
-}
-
 impl Hosted<'_> {
     fn refuse(&self, reason: impl Display) -> DeploymentError { refused(&self.address, reason) }
-
     fn filesystems(&self) -> &dyn Supplier<filesystems::SharedFilesystem> { &*self.supplier }
-
     fn mount_targets(&self) -> &dyn Supplier<filesystems::MountTarget> { &*self.supplier }
-
     fn is_borrowed(&self) -> bool { matches!(self.filesystem.source.origin(), Origin::Existing(_)) }
 
     // --- [OBSERVATION]
@@ -308,7 +250,51 @@ fn joined<'environment>(source: &Source, environment: &'environment Environment,
 
 fn network_parts(network: &Id<{ Kind::Network }>, range: &IpNet) -> [Address; 2] { [StepKind::Subnet(network.name(), range), StepKind::Firewall(network.name())].map(Address::from) }
 
+impl HostedFilesystem {
+    fn declared(filesystem: &SharedFilesystem, environment: &Environment, clients: &BTreeSet<Id<{ Kind::Machine }>>, state: &Snapshot) -> Option<Self> {
+        let source = match &filesystem.source {
+            Source::Nfs { .. } | Source::NfsExport { .. } => return None,
+            Source::AwsEfs(spec) => aws::Efs { subnets: Vec::new(), security_groups: Vec::new(), ..spec.clone() }.into(),
+            Source::AzureFiles(spec) => azure::Files { subnet: None, ..spec.clone() }.into(),
+            Source::GoogleFilestore(_) => filesystem.source.clone(),
+        };
+        let recorded = || state.work_of::<Self>(&(&filesystem.id).into())?.network.as_ref().filter(|network| environment.networks.find(*network).is_some());
+        let joined = || joined(&filesystem.source, environment, clients).next().map(|(network, _)| &network.id);
+        let joins = matches!(&source, Source::GoogleFilestore(google::Filestore { network: None, .. }));
+        Some(Self { source, network: joins.then(|| recorded().or_else(joined)).flatten().cloned() })
+    }
+
+    fn network(&self, identities: Identities<'_>) -> Option<String> {
+        let stated = if let Source::GoogleFilestore(spec) = &self.source { spec.network.as_ref() } else { None };
+        stated.map(ToString::to_string).or_else(|| Some(identities.object(&self.network.as_ref()?.into())?.identity.id.clone()))
+    }
+
+    fn request<'work>(&'work self, network: Option<&'work str>) -> Option<Request<'work>> {
+        let request = |is_zonal: bool, size: Option<Size>, iops: Option<NonZero<u32>>| {
+            let redundancy = if is_zonal { Redundancy::Zonal } else { Redundancy::Regional };
+            Request { redundancy, capacity: size.map(|Size(bytes)| bytes), iops, .. }
+        };
+        Some(match &self.source {
+            Source::Nfs { .. } | Source::NfsExport { .. } => return None,
+            Source::AwsEfs(spec) => Request { throughput: Some(spec.throughput), automatic_backups: spec.automatic_backups, ..request(spec.zone.is_some(), None, None) },
+            Source::AzureFiles(spec) => Request { throughput: spec.throughput.map(Throughput::Provisioned), ..request(spec.redundancy == azure::Redundancy::Local, spec.size, spec.iops) },
+            Source::GoogleFilestore(spec) => {
+                let mode = if spec.reserved_range.is_some() { ConnectMode::PrivateServiceAccess } else { ConnectMode::DirectPeering };
+                let connection = network.map(|network| Connection { network, mode, range: spec.reserved_range.as_deref() });
+                Request { tier: spec.tier.as_deref(), connection, ..request(matches!(spec.location, google::Location::Zone(_)), spec.size, spec.iops) }
+            }
+        })
+    }
+}
+
 // --- [MOUNT_TARGETS]
+
+impl Snapshot {
+    pub(crate) fn mount_targets(&self, filesystem: &Address) -> impl Iterator<Item = &Address> {
+        let is_target = |address: &Address| matches!(address.segments(), [_, Segment::Subnet(_)]) && filesystem.contains(address);
+        self.occupied().filter(move |address| is_target(address))
+    }
+}
 
 fn mount_targets<'plan>(connectivity: &'plan Connectivity<'_>, observed: &'plan BTreeMap<Address, Observed>) -> impl Iterator<Item = (Address, MountTarget, Option<&'plan Observed>)> {
     connectivity.environment.shared_filesystems.iter().flat_map(move |filesystem| {
@@ -345,21 +331,34 @@ fn targets(connectivity: &Connectivity<'_>, filesystem: &SharedFilesystem, obser
     chosen.map(|Place { range, subnet, .. }| (part(&range), MountTarget { subnet, security_groups: security_groups.clone() })).collect()
 }
 
-impl Snapshot {
-    pub(crate) fn mount_targets(&self, filesystem: &Address) -> impl Iterator<Item = &Address> {
-        let is_target = |address: &Address| matches!(address.segments(), [_, Segment::Subnet(_)]) && filesystem.contains(address);
-        self.occupied().filter(move |address| is_target(address))
-    }
-}
-
 // --- [OBSERVATION]
 
-impl Operator<'_> {
+impl<'run> Operator<'run> {
+    pub(crate) async fn hosted_filesystem(&self, address: &Address, identities: Identities<'_>) -> Result<Hosted<'run>, DeploymentError> {
+        let address = address.owner();
+        let declared = self.environment.shared_filesystems.find(&address);
+        let hosted = declared.and_then(|filesystem| Some((filesystem, HostedFilesystem::declared(filesystem, self.environment, &BTreeSet::new(), identities.state)?)));
+        let (filesystem, work) = hosted.ok_or_else(|| refused(&address, "is not declared at a supplier"))?;
+        let supplier = self.accounts.filesystems::<dyn Offers>(&filesystem.source, &address).await?;
+        let object = identities.acquired(&address, filesystem.source.origin(), Some(supplier.provider()))?;
+        Ok(Hosted { address, filesystem, work, supplier, object })
+    }
+
     pub(crate) async fn observe_shared_filesystems(&self, state: &Snapshot, selected: impl Fn(&Address) -> bool, priced: Option<Timestamp>) -> Vec<(Address, Result<Reviewed, DeploymentError>)> {
         let environment = self.environment;
         let hosted = environment.shared_filesystems.iter().filter(|filesystem| filesystem.source.provider_scope().is_some());
         let hosted = hosted.map(|filesystem| (Address::from(&filesystem.id), filesystem)).filter(|(address, _)| selected(address));
         each(hosted, self.run.parallel, async |(address, filesystem)| (address, self.review_filesystem(filesystem, state, priced).await)).await
+    }
+
+    pub(crate) async fn estimate_filesystem(&self, address: &Address, state: &Snapshot, at: Timestamp) -> Result<Partial<Price>, DeploymentError> {
+        let hosted = self.hosted_filesystem(address, state.into()).await?;
+        let found = hosted.find().await?;
+        let order = match StepKind::of(address) {
+            Some(StepKind::MountTarget(..)) => Order::MountTarget { subnet: None, filesystem: found.as_ref() },
+            _ => Order::Filesystem { request: hosted.work.request(None).ok_or_else(|| hosted.refuse("is not declared at a supplier"))?, current: found.as_ref() },
+        };
+        Ok(hosted.supplier.quote(order, at).await?.estimate.await)
     }
 
     async fn review_filesystem(&self, filesystem: &SharedFilesystem, state: &Snapshot, priced: Option<Timestamp>) -> Result<Reviewed, DeploymentError> {
@@ -376,16 +375,6 @@ impl Operator<'_> {
             found.as_ref().is_some_and(|found| found.observed.automatic_backups == Some(true)) && matches!(&filesystem.source, Source::AwsEfs(aws::Efs { automatic_backups: Some(false), .. }));
         let parts = iter::once((hosted.address.clone(), observation)).chain(hosted.target_observations(&targets, state)).collect();
         Ok(Reviewed { observed: Observed { found, subnets, targets, supplier: hosted.supplier }, estimate, limits, loses_backups, parts })
-    }
-
-    pub(crate) async fn estimate_filesystem(&self, address: &Address, state: &Snapshot, at: Timestamp) -> Result<Partial<Price>, DeploymentError> {
-        let hosted = self.hosted_filesystem(address, state.into()).await?;
-        let found = hosted.find().await?;
-        let order = match StepKind::of(address) {
-            Some(StepKind::MountTarget(..)) => Order::MountTarget { subnet: None, filesystem: found.as_ref() },
-            _ => Order::Filesystem { request: hosted.work.request(None).ok_or_else(|| hosted.refuse("is not declared at a supplier"))?, current: found.as_ref() },
-        };
-        Ok(hosted.supplier.quote(order, at).await?.estimate.await)
     }
 }
 

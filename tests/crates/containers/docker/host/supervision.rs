@@ -24,7 +24,7 @@ use super::{ENDING, Outcome, Shop, archive, on, restarting, words};
 
 const OUTPUT: NonZero<usize> = NonZero::new(1024).unwrap();
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Supervised {
     shop: Shop,
@@ -45,9 +45,7 @@ impl Supervised {
     }
 }
 
-async fn start() -> Result<Dispatch, DockerError> { Ok(Dispatch::Start) }
-
-async fn unasked() -> Result<Dispatch, DockerError> { Err(io::Error::from(io::ErrorKind::AlreadyExists).into()) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn is_attachment(call: &Call) -> bool { matches!(call, Call::Other { path, .. } if path.ends_with("/attach")) }
 
@@ -56,6 +54,11 @@ async fn elapse(duration: Duration) {
     time::advance(duration + Duration::from_millis(1)).await;
     time::resume();
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+async fn start() -> Result<Dispatch, DockerError> { Ok(Dispatch::Start) }
+async fn unasked() -> Result<Dispatch, DockerError> { Err(io::Error::from(io::ErrorKind::AlreadyExists).into()) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

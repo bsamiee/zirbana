@@ -8,10 +8,6 @@ use uuid::Uuid;
 use super::{Answered, Call, Objects, array, at, found, json_reply, merged, page, text};
 use crate::proxy::reply;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const UNIQUE: [(&str, &str); 7] = [("databases", "name"), ("domains", "name"), ("volumes", "name"), ("vpc_peerings", "name"), ("vpcs", "name"), ("vpcs", "ip_range"), ("subnets", "ip_range")];
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Objects {
@@ -177,6 +173,7 @@ fn complete_action(objects: &mut Objects) -> Value {
 }
 
 fn create(objects: &mut Objects, collection: &str, stated: &Value) -> Answered<Value> {
+    const UNIQUE: [(&str, &str); 7] = [("databases", "name"), ("domains", "name"), ("volumes", "name"), ("vpc_peerings", "name"), ("vpcs", "name"), ("vpcs", "ip_range"), ("subnets", "ip_range")];
     let kind = collection.rsplit('/').next().unwrap_or_default();
     let is_taken = |(unique, field): &(&str, &str)| *unique == kind && objects.values(collection).any(|held| Some(&held[*field]) == stated.get(*field));
     (!UNIQUE.iter().any(is_taken)).ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;

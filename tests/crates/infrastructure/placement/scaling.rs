@@ -18,9 +18,7 @@ use crate::{Failure, Fleet, copies, hourly, in_cluster, office, on, production, 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn pool(name: &str) -> MachinePool { machine_pool(name, droplet("s-2vcpu-4gb").region("fra1").launch(Launch::new("ubuntu-24-04-x64")), 3).connection(MachineConnection::new().user("deploy")) }
-
 fn spending(amount: u32, per: RatePeriod) -> MachinePool { pool("burst").spend(Rate::new(amount, "EUR", per)) }
-
 fn priced(fleet: Fleet) -> Fleet { fleet.each(|limits| limits.cost = hourly(3, "EUR").map(|cost| cost.capped(2_000.into()))) }
 
 fn reserving(fleet: Fleet, available: u64) -> Fleet {
@@ -30,11 +28,8 @@ fn reserving(fleet: Fleet, available: u64) -> Fleet {
 }
 
 fn installed() -> Cluster { cluster("main", k3s("v1.37.4+k3s1", server("box"))) }
-
 fn bursting(pool: MachinePool) -> Environment { production(["web"]).machine_pools(pool) }
-
 fn being(fleet: Fleet, machine: &str, availability: Availability) -> Fleet { fleet.with(machine, |limits| limits.availability = availability) }
-
 fn leaving(fleet: Fleet, availability: Availability) -> Fleet { being(fleet, "box", availability).running(web("mail"), on(&[("box", 1)])) }
 
 fn zoned(fleet: Fleet) -> Fleet {

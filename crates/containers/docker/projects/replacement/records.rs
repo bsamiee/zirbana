@@ -82,7 +82,10 @@ impl Record {
 
 // --- [NAMES]
 
-fn aside_prefix(project: &Project) -> String { format!("{}.", project.namespace.key(Label::Replacement)) }
+impl Project {
+    pub fn runs_currently(&self, container: &ContainerSummary) -> bool { names(container).any(|name| self.is_current(container.labels.as_ref(), name)) }
+    pub(crate) fn is_current(&self, labels: Option<&HashMap<String, String>>, name: &str) -> bool { self.owns(labels) && !is_aside(self, name) }
+}
 
 pub(super) fn is_aside(project: &Project, name: &str) -> bool { name.starts_with(&aside_prefix(project)) }
 
@@ -90,11 +93,7 @@ pub(super) fn aside_name(project: &Project, transaction: Uuid, role: Role, posit
     format!("{}{}.{role}.{position}.{name}", aside_prefix(project), transaction.simple())
 }
 
-impl Project {
-    pub fn runs_currently(&self, container: &ContainerSummary) -> bool { names(container).any(|name| self.is_current(container.labels.as_ref(), name)) }
-
-    pub(crate) fn is_current(&self, labels: Option<&HashMap<String, String>>, name: &str) -> bool { self.owns(labels) && !is_aside(self, name) }
-}
+fn aside_prefix(project: &Project) -> String { format!("{}.", project.namespace.key(Label::Replacement)) }
 
 // --- [READING]
 

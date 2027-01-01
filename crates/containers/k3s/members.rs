@@ -29,20 +29,17 @@ use crate::release::{InvalidVersion, Release, Version};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const BINARY: &str = "/usr/local/bin/k3s";
+pub(crate) const DATA: &str = "/var/lib/rancher/k3s";
 pub(crate) const KUBECONFIG: &str = "/etc/rancher/k3s/k3s.yaml";
 pub(crate) const SNAPSHOTS: &str = "/var/lib/rancher/k3s/server/db/snapshots";
-
-pub(crate) const DATA: &str = "/var/lib/rancher/k3s";
-const STARTED: &str = "/var/lib/rancher/k3s/started";
-const DATABASE: &str = "/var/lib/rancher/k3s/server/db/etcd";
-const LOG: &str = "/var/lib/rancher/k3s/server/db/etcd/member/wal";
-const CONTENTS: &str = "/var/lib/rancher/k3s/server/db/etcd/member/snap/db";
-const RESET: &str = "/var/lib/rancher/k3s/server/db/reset-flag";
 pub(crate) const TOMBSTONE: &str = "/var/lib/rancher/k3s/server/db/etcd/tombstone";
 
 pub(crate) const RECORDS: &str = r#"records() { grep -zaoE -e '/bootstrap/[0-9a-f]{12}.{1,24}' -e '[{]"id":[0-9]+,"peerURLs":[[][^]]*[]][^}]*[}]' -e '[0-9a-f]{1,16}removed' "$@"; }"#;
 
-const UNITS: &str = "/etc/systemd/system";
+const LOG: &str = "/var/lib/rancher/k3s/server/db/etcd/member/wal";
+const RESET: &str = "/var/lib/rancher/k3s/server/db/reset-flag";
+const STARTED: &str = "/var/lib/rancher/k3s/started";
+
 const DESCRIPTION: &str = concat!("Lightweight Kubernetes, installed by ", env!("CARGO_PKG_NAME"));
 
 const POLICY: &str = "k3s-selinux";
@@ -74,6 +71,7 @@ impl Database {
             id: u64,
             name: String,
         }
+        const CONTENTS: &str = "/var/lib/rancher/k3s/server/db/etcd/member/snap/db";
         const READ: &str = r#"
             test -f "$1" || exit 0
             records "$1"
@@ -130,6 +128,7 @@ impl Expiration {
         struct Listing {
             certificates: Option<Vec<Certificate>>,
         }
+
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct Certificate {
@@ -138,6 +137,7 @@ impl Expiration {
             residual_time: i64,
             status: Status,
         }
+
         #[derive(Deserialize)]
         #[serde(rename_all = "UPPERCASE")]
         enum Status {
@@ -211,25 +211,17 @@ impl Host {
         }))
     }
 
-    pub(crate) const fn has_expired(&self) -> bool { matches!(self.expiration, Some(Expiration::Passed(_))) }
-
-    pub(crate) fn release(&self) -> Result<Option<Version>, InvalidVersion> { self.started.as_ref().map(|started| started.release.clone()).transpose() }
-
-    pub(crate) fn is_idle(&self) -> bool { self.activity == Activity::Stopped || self.has_expired() }
-
-    pub(crate) fn is_reset(&self) -> bool { self.database.as_ref().is_some_and(|database| database.is_reset) }
-
-    pub(crate) fn tokens(&self) -> impl Iterator<Item = &Token> { self.configured.iter().chain(self.started.as_ref().map(|started| &started.token)).chain(&self.token) }
-
-    pub(crate) fn authority(&self) -> Option<&String> { self.token.as_ref()?.authority.as_ref() }
-
-    pub(crate) fn accepts(&self, token: &Token) -> bool { self.started.as_ref().is_some_and(|started| started.token == *token) }
-
     pub fn holds(&self, member: &str) -> bool { self.database.as_ref().is_some_and(|database| database.member.as_deref() == Some(member)) }
 
-    pub(crate) fn key(&self) -> Option<&TokenHash> { Some(&self.database.as_ref()?.key.as_ref()?.token) }
-
+    pub(crate) const fn has_expired(&self) -> bool { matches!(self.expiration, Some(Expiration::Passed(_))) }
+    pub(crate) fn is_idle(&self) -> bool { self.activity == Activity::Stopped || self.has_expired() }
+    pub(crate) fn is_reset(&self) -> bool { self.database.as_ref().is_some_and(|database| database.is_reset) }
+    pub(crate) fn accepts(&self, token: &Token) -> bool { self.started.as_ref().is_some_and(|started| started.token == *token) }
     pub(crate) fn opens_with(&self, token: &Token) -> bool { self.key().is_none_or(|key| token.hash == *key) }
+    pub(crate) fn release(&self) -> Result<Option<Version>, InvalidVersion> { self.started.as_ref().map(|started| started.release.clone()).transpose() }
+    pub(crate) fn tokens(&self) -> impl Iterator<Item = &Token> { self.configured.iter().chain(self.started.as_ref().map(|started| &started.token)).chain(&self.token) }
+    pub(crate) fn authority(&self) -> Option<&String> { self.token.as_ref()?.authority.as_ref() }
+    pub(crate) fn key(&self) -> Option<&TokenHash> { Some(&self.database.as_ref()?.key.as_ref()?.token) }
 
     pub(crate) fn sealed(&self) -> Option<&TokenHash> {
         let is_open = self.activity == Activity::Running && !self.has_expired();
@@ -260,8 +252,13 @@ impl State {
             (Some("inactive" | "failed") | None, false) => Activity::Stopped,
             (Some(_), _) | (None, true) => Activity::Changing,
         };
-        let logged = |field: &str| fields.get(field).map(|line| message(line));
+        let logged = |field: &str| fields.get(field).map(|line| Self::message(line));
         Ok(Self { activity, fatal: logged("Fatal"), last: logged("Last") })
+    }
+
+    fn message(line: &str) -> String {
+        let text = line.split_once("msg=").map_or(line, |(_, text)| text);
+        String::deserialize(&mut serde_json::Deserializer::from_str(text)).unwrap_or_else(|_| text.to_owned())
     }
 }
 
@@ -303,38 +300,6 @@ impl Member {
     }
 }
 
-fn unit(role: Role, interface: &str, is_enforcing: bool) -> Unit {
-    const HAS_CLUSTER: &str = r#"test -e "$0" || test -d "$1" || { echo 'level=error msg="this host has neither a cluster to join nor a database"'; exit 1; }"#;
-    const RECORD: &str = r#"mkdir -p "${0%/*}" && umask 077 && { cat "$1" && echo && date +%s && "$2" --version && cat "$3"; } >"$0""#;
-    const OPEN_FILES: u64 = 1_048_576;
-    let script = |script: &str, arguments: &[&str]| Exec::from(NEVec::from(("/bin/sh".to_owned(), iter::chain(["-c", script], arguments.iter().copied()).map(str::to_owned).collect::<Vec<_>>())));
-    let options = [role.to_string(), format!("--flannel-iface={interface}")].into_iter().chain(is_enforcing.then(|| "--selinux".to_owned()));
-    let UnitName { prefix: name, .. } = role.unit();
-    let environment_files = ["/etc/default", "/etc/sysconfig"].map(|folder| EnvironmentFile { path: Path::new(folder).join(&name), is_optional: true });
-    let service = ServiceUnit {
-        name,
-        r#type: ServiceType::Notify,
-        exec_condition: vec![script(HAS_CLUSTER, &[ENTRY, LOG])],
-        exec_start_pre: vec![script(RECORD, &[STARTED, REVISION, BINARY, TOKEN])],
-        exec_start: vec![Exec::from(NEVec::from((BINARY.to_owned(), options.collect::<Vec<_>>())))],
-        exec_start_post: (role == Role::Server).then(|| script(r#"rm -f -- "$0""#, &[ENTRY])).into_iter().collect(),
-        restart: Some(Restart::Always),
-        restart_delay: Some(Duration::from_secs(5)),
-        timeout_start: Some(Limit::Infinity),
-        kill_mode: Some(KillMode::Process),
-        environment_files: environment_files.into(),
-        delegate: Some(true),
-        tasks_max: Some(Limit::Infinity),
-        limit_core: Some(Limit::Infinity),
-        limit_nofile: NonZero::new(OPEN_FILES).map(Limit::At),
-        limit_nproc: Some(Limit::Infinity),
-        ..
-    };
-    let network = BTreeSet::from([UnitName::new("network-online", UnitType::Target)]);
-    let options = UnitOptions { description: Some(DESCRIPTION.to_owned()), wants: network.clone(), after: network, start_limit_interval: Some(Limit::At(Duration::ZERO)), .. };
-    Unit { definition: service.into(), options, wanted_by: [UnitName::new("multi-user", UnitType::Target)].into() }
-}
-
 // --- [REMOVAL]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -353,85 +318,6 @@ impl Data {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [PREPARATION]
-
-async fn installed(machine: &Machine) -> Result<Option<Role>, K3sError> {
-    const TRACES: [&str; 2] = ["/var/lib/rancher/k3s/server/tls", "/var/lib/rancher/k3s/agent/containerd"];
-    let units = Role::VARIANTS.iter().map(|&role| (role, Path::new(UNITS).join(role.unit().to_string()))).collect::<Vec<_>>();
-    let nodes = machine.observe::<Vec<u8>>(units.iter().map(|(_, path)| path.as_path()).chain(TRACES.iter().map(Path::new))).await?;
-    let is_ours = |path: &Path| matches!(nodes.get(path), Some(Node::File(file)) if String::from_utf8_lossy(&file.content).contains(DESCRIPTION));
-    let role = units.iter().find(|(_, path)| is_ours(path)).map(|(role, _)| *role);
-    let foreign = nodes.keys().find(|path| !is_ours(path) && (role.is_none() || units.iter().any(|(_, unit)| unit == *path)));
-    foreign.map_or(Ok(role), |path| Err(K3sError::Foreign { host: machine.host().into_owned(), path: path.clone() }))
-}
-
-fn unsuitable(machine: &Machine, reason: Unsuitable) -> K3sError { K3sError::Unsuitable { host: machine.host().into_owned(), reason } }
-
-async fn load_modules(machine: &Machine, traffic: Traffic, platform: &Platform, distribution: &Distribution, within: Duration) -> Result<(), K3sError> {
-    const LOAD: &str = r#"for module do test -d "/sys/module/$module" || modprobe -- "$module" 2>/dev/null || printf '%s\n' "$module"; done"#;
-    let load = async || machine.text(shell(LOAD).args(["br_netfilter", traffic.module()])).await;
-    let missing = match (load().await?, distribution.package_manager()) {
-        (missing, Some(PackageManager::Dnf)) if !missing.is_empty() => {
-            machine.ensure_packages(&[&format!("kernel-modules-extra-{}", platform.kernel)], within).await?;
-            load().await?
-        }
-        (missing, _) => missing,
-    };
-    missing.is_empty().ok_or_else(|| unsuitable(machine, Unsuitable::Modules(missing.lines().map(str::to_owned).collect())))
-}
-
-async fn install_policy(machine: &Machine, distribution: &Distribution, within: Duration) -> Result<bool, K3sError> {
-    let enforcing = machine.read("/sys/fs/selinux/enforce").await?;
-    if enforcing.is_none_or(|enforcing| enforcing.trim_ascii() != b"1") {
-        return Ok(false);
-    }
-    let major = distribution.version.as_deref().and_then(|version| version.split('.').next()?.parse::<u16>().ok());
-    let policy = match (distribution.package_manager(), major) {
-        (Some(PackageManager::Dnf), Some(9..=36)) => "centos/9",
-        (Some(PackageManager::Dnf), Some(37..)) => "centos/8",
-        _ => return Err(unsuitable(machine, Unsuitable::Policy(distribution.name.clone()))),
-    };
-    let base = format!("baseurl=https://rpm.rancher.io/k3s/stable/common/{policy}/noarch");
-    let settings = ["[rancher-k3s-common-stable]", "name=Rancher K3s Common (stable)", &base, "enabled=1", "gpgcheck=1", "repo_gpgcheck=0", "gpgkey=https://rpm.rancher.io/public.key"];
-    machine.place([(REPOSITORY, Content::file(format!("{}\n", settings.iter().format("\n")), 0o644))]).await?;
-    machine.ensure_packages(&[POLICY], within).await?;
-    Ok(true)
-}
-
-async fn agent_options(machine: &Machine) -> Result<BTreeSet<String>, MachineError> {
-    let help = machine.text([BINARY, "agent", "--help"]).await?;
-    Ok(help.lines().filter_map(|line| line.trim_start().strip_prefix("--")?.split([' ', ',']).next()).map(str::to_owned).collect())
-}
-
-// --- [ACTIVATION]
-
-pub(crate) async fn start(machine: &Machine, role: Role, within: Duration) -> Result<(), K3sError> {
-    let (machine, unit) = (machine.root(), role.unit());
-    let units = Units::connect(&machine, Scope::System).await?;
-    units.enable([&unit]).await?;
-    let restarted = timeout(within, units.restart([&unit])).await;
-    let State { activity, fatal, last } = State::read(&machine, role).await?;
-    let host = machine.host().into_owned();
-    match (activity, restarted) {
-        (Activity::Running, _) => Ok(()),
-        (_, Err(_)) => Err(K3sError::NotReady { host, role, reason: last }),
-        (_, Ok(Err(failure))) if !matches!(failure, ServiceError::Job { .. }) => Err(failure.into()),
-        (_, Ok(_)) => Err(K3sError::Failed { host, role, reason: fatal.or(last) }),
-    }
-}
-
-pub(crate) async fn begin(machine: &Machine, within: Duration) -> Result<(), K3sError> {
-    let Some(role) = installed(&machine.root()).await? else { return Ok(()) };
-    match start(machine, role, within).await {
-        Err(K3sError::NotReady { .. } | K3sError::Failed { .. }) => Ok(()),
-        started => started,
-    }
-}
-
-pub(crate) async fn configure(machine: &Machine, token: &Token) -> Result<(), K3sError> { Ok(machine.root().place(Phase::Voting.files(token)).await.map(drop)?) }
-
-// --- [END]
 
 pub async fn halt(machine: &Machine, grace: Duration) -> Result<(), K3sError> {
     const END: &str = r#"
@@ -466,9 +352,37 @@ pub async fn halt(machine: &Machine, grace: Duration) -> Result<(), K3sError> {
     NEVec::try_from_vec(printed.lines().map(str::to_owned).collect()).map_or(Ok(()), |left| Err(K3sError::StillRunning { host: machine.host().into_owned(), left }))
 }
 
+// --- [ACTIVATION]
+
+pub(crate) async fn start(machine: &Machine, role: Role, within: Duration) -> Result<(), K3sError> {
+    let (machine, unit) = (machine.root(), role.unit());
+    let units = Units::connect(&machine, Scope::System).await?;
+    units.enable([&unit]).await?;
+    let restarted = timeout(within, units.restart([&unit])).await;
+    let State { activity, fatal, last } = State::read(&machine, role).await?;
+    let host = machine.host().into_owned();
+    match (activity, restarted) {
+        (Activity::Running, _) => Ok(()),
+        (_, Err(_)) => Err(K3sError::NotReady { host, role, reason: last }),
+        (_, Ok(Err(failure))) if !matches!(failure, ServiceError::Job { .. }) => Err(failure.into()),
+        (_, Ok(_)) => Err(K3sError::Failed { host, role, reason: fatal.or(last) }),
+    }
+}
+
+pub(crate) async fn begin(machine: &Machine, within: Duration) -> Result<(), K3sError> {
+    let Some(role) = installed(&machine.root()).await? else { return Ok(()) };
+    match start(machine, role, within).await {
+        Err(K3sError::NotReady { .. } | K3sError::Failed { .. }) => Ok(()),
+        started => started,
+    }
+}
+
+pub(crate) async fn configure(machine: &Machine, token: &Token) -> Result<(), K3sError> { Ok(machine.root().place(Phase::Voting.files(token)).await.map(drop)?) }
+
 // --- [REMOVAL]
 
 pub(crate) async fn clear(machine: &Machine) -> Result<(), K3sError> {
+    const DATABASE: &str = "/var/lib/rancher/k3s/server/db/etcd";
     let machine = machine.root();
     Units::connect(&machine, Scope::System).await?.stop([Role::Server.unit()]).await?;
     Ok(machine.place([ENTRY, DATABASE, RESET].map(|path| (path, Content::Absent))).await.map(drop)?)
@@ -520,9 +434,85 @@ pub(crate) async fn remove(machine: &Machine, retained: &BTreeSet<Data>, grace: 
     Ok(Units::connect(&machine, Scope::System).await?.remove([role.unit()]).await?)
 }
 
-// --- [REPLIES]
+// --- [PREPARATION]
 
-fn message(line: &str) -> String {
-    let text = line.split_once("msg=").map_or(line, |(_, text)| text);
-    String::deserialize(&mut serde_json::Deserializer::from_str(text)).unwrap_or_else(|_| text.to_owned())
+async fn installed(machine: &Machine) -> Result<Option<Role>, K3sError> {
+    const UNITS: &str = "/etc/systemd/system";
+    const TRACES: [&str; 2] = ["/var/lib/rancher/k3s/server/tls", "/var/lib/rancher/k3s/agent/containerd"];
+    let units = Role::VARIANTS.iter().map(|&role| (role, Path::new(UNITS).join(role.unit().to_string()))).collect::<Vec<_>>();
+    let nodes = machine.observe::<Vec<u8>>(units.iter().map(|(_, path)| path.as_path()).chain(TRACES.iter().map(Path::new))).await?;
+    let is_ours = |path: &Path| matches!(nodes.get(path), Some(Node::File(file)) if String::from_utf8_lossy(&file.content).contains(DESCRIPTION));
+    let role = units.iter().find(|(_, path)| is_ours(path)).map(|(role, _)| *role);
+    let foreign = nodes.keys().find(|path| !is_ours(path) && (role.is_none() || units.iter().any(|(_, unit)| unit == *path)));
+    foreign.map_or(Ok(role), |path| Err(K3sError::Foreign { host: machine.host().into_owned(), path: path.clone() }))
+}
+
+fn unsuitable(machine: &Machine, reason: Unsuitable) -> K3sError { K3sError::Unsuitable { host: machine.host().into_owned(), reason } }
+
+async fn load_modules(machine: &Machine, traffic: Traffic, platform: &Platform, distribution: &Distribution, within: Duration) -> Result<(), K3sError> {
+    const LOAD: &str = r#"for module do test -d "/sys/module/$module" || modprobe -- "$module" 2>/dev/null || printf '%s\n' "$module"; done"#;
+    let load = async || machine.text(shell(LOAD).args(["br_netfilter", traffic.module()])).await;
+    let missing = match (load().await?, distribution.package_manager()) {
+        (missing, Some(PackageManager::Dnf)) if !missing.is_empty() => {
+            machine.ensure_packages(&[&format!("kernel-modules-extra-{}", platform.kernel)], within).await?;
+            load().await?
+        }
+        (missing, _) => missing,
+    };
+    missing.is_empty().ok_or_else(|| unsuitable(machine, Unsuitable::Modules(missing.lines().map(str::to_owned).collect())))
+}
+
+async fn install_policy(machine: &Machine, distribution: &Distribution, within: Duration) -> Result<bool, K3sError> {
+    let enforcing = machine.read("/sys/fs/selinux/enforce").await?;
+    if enforcing.is_none_or(|enforcing| enforcing.trim_ascii() != b"1") {
+        return Ok(false);
+    }
+    let major = distribution.version.as_deref().and_then(|version| version.split('.').next()?.parse::<u16>().ok());
+    let policy = match (distribution.package_manager(), major) {
+        (Some(PackageManager::Dnf), Some(9..=36)) => "centos/9",
+        (Some(PackageManager::Dnf), Some(37..)) => "centos/8",
+        _ => return Err(unsuitable(machine, Unsuitable::Policy(distribution.name.clone()))),
+    };
+    let base = format!("baseurl=https://rpm.rancher.io/k3s/stable/common/{policy}/noarch");
+    let settings = ["[rancher-k3s-common-stable]", "name=Rancher K3s Common (stable)", &base, "enabled=1", "gpgcheck=1", "repo_gpgcheck=0", "gpgkey=https://rpm.rancher.io/public.key"];
+    machine.place([(REPOSITORY, Content::file(format!("{}\n", settings.iter().format("\n")), 0o644))]).await?;
+    machine.ensure_packages(&[POLICY], within).await?;
+    Ok(true)
+}
+
+async fn agent_options(machine: &Machine) -> Result<BTreeSet<String>, MachineError> {
+    let help = machine.text([BINARY, "agent", "--help"]).await?;
+    Ok(help.lines().filter_map(|line| line.trim_start().strip_prefix("--")?.split([' ', ',']).next()).map(str::to_owned).collect())
+}
+
+fn unit(role: Role, interface: &str, is_enforcing: bool) -> Unit {
+    const HAS_CLUSTER: &str = r#"test -e "$0" || test -d "$1" || { echo 'level=error msg="this host has neither a cluster to join nor a database"'; exit 1; }"#;
+    const RECORD: &str = r#"mkdir -p "${0%/*}" && umask 077 && { cat "$1" && echo && date +%s && "$2" --version && cat "$3"; } >"$0""#;
+    const OPEN_FILES: u64 = 1_048_576;
+    let script = |script: &str, arguments: &[&str]| Exec::from(NEVec::from(("/bin/sh".to_owned(), iter::chain(["-c", script], arguments.iter().copied()).map(str::to_owned).collect::<Vec<_>>())));
+    let options = [role.to_string(), format!("--flannel-iface={interface}")].into_iter().chain(is_enforcing.then(|| "--selinux".to_owned()));
+    let UnitName { prefix: name, .. } = role.unit();
+    let environment_files = ["/etc/default", "/etc/sysconfig"].map(|folder| EnvironmentFile { path: Path::new(folder).join(&name), is_optional: true });
+    let service = ServiceUnit {
+        name,
+        r#type: ServiceType::Notify,
+        exec_condition: vec![script(HAS_CLUSTER, &[ENTRY, LOG])],
+        exec_start_pre: vec![script(RECORD, &[STARTED, REVISION, BINARY, TOKEN])],
+        exec_start: vec![Exec::from(NEVec::from((BINARY.to_owned(), options.collect::<Vec<_>>())))],
+        exec_start_post: (role == Role::Server).then(|| script(r#"rm -f -- "$0""#, &[ENTRY])).into_iter().collect(),
+        restart: Some(Restart::Always),
+        restart_delay: Some(Duration::from_secs(5)),
+        timeout_start: Some(Limit::Infinity),
+        kill_mode: Some(KillMode::Process),
+        environment_files: environment_files.into(),
+        delegate: Some(true),
+        tasks_max: Some(Limit::Infinity),
+        limit_core: Some(Limit::Infinity),
+        limit_nofile: NonZero::new(OPEN_FILES).map(Limit::At),
+        limit_nproc: Some(Limit::Infinity),
+        ..
+    };
+    let network = BTreeSet::from([UnitName::new("network-online", UnitType::Target)]);
+    let options = UnitOptions { description: Some(DESCRIPTION.to_owned()), wants: network.clone(), after: network, start_limit_interval: Some(Limit::At(Duration::ZERO)), .. };
+    Unit { definition: service.into(), options, wanted_by: [UnitName::new("multi-user", UnitType::Target)].into() }
 }

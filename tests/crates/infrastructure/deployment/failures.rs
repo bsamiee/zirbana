@@ -24,15 +24,10 @@ use crate::environments::holder;
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn deploying(error: impl Into<DeploymentError>) -> DeploymentError { error.into().at(Segment::Environment(literal!(Name, "production"))).during("start the services") }
-
 fn stopped(fault: Fault) -> DeploymentError { deploying(ChangeError { address: Segment::Machine(literal!(Name, "web")).into(), request: None, fault }) }
-
 fn occupied(reason: ConflictReason) -> DeploymentError { deploying(DockerError::from(Conflict { resource: Resource::Container("shop.web".to_owned()), reason })) }
-
 fn held(partition: &str) -> StateFailure { StateFailure::Held { partition: partition.to_owned(), address: None, holder: Box::new(holder()) } }
-
 fn unread(source: impl Into<Box<dyn Error + Send + Sync>>) -> StateFailure { object_store::Error::Generic { store: "account", source: source.into() }.into() }
-
 fn signed_out() -> ProviderError { ProviderError::sdk(Provider::Aws, "issue credentials")(CredentialsError::not_loaded("the login ended")) }
 
 // --- [TESTS] ---------------------------------------------------------------------------

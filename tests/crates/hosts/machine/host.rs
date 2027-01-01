@@ -11,7 +11,7 @@ mod connections;
 mod facts;
 mod files;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn start() -> Result<(Container, Machine), Box<dyn Error>> {
     let (container, client) = Container::start().await?;

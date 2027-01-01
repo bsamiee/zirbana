@@ -10,8 +10,9 @@ use zirbana::declaration::Lookup;
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, grouped};
 use zirbana::hosting::HostedService;
+use zirbana::names::Name;
+use zirbana::provider::{ProviderScope, neon};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
-use zirbana::{names::Name, provider::ProviderScope, provider::neon};
 use zirbana_accounts::{Observation, Supplier};
 use zirbana_managed_databases::DatabaseService;
 use zirbana_managed_databases::servers::{self, AdministratorSource, Capacity, Engine, Login, Route, Server, SourceChange, SuspendTimeout};
@@ -50,12 +51,6 @@ mod sessions;
 // --- [RECORDS]
 
 impl Snapshot {
-    pub(crate) fn hosted_server(&self, address: &Address) -> Option<&HostedServer> { self.record(address)?.live().find_map(|request| request.work_of::<HostedServer>()) }
-
-    pub(crate) fn is_hosted(&self, server: &Name) -> bool { self.hosted_server(&self.services.address(server).child(Segment::Runtime)).is_some() }
-
-    pub(crate) fn hosted_servers(&self) -> impl Iterator<Item = &HostedServer> { self.records.keys().filter_map(|address| self.hosted_server(address)) }
-
     pub fn database_endpoint<Machine>(&self, instance: &Instance<Hosting<Machine>>) -> Option<DatabaseEndpoint> {
         let endpoint = self.hosted_endpoint(instance.name())?.clone();
         let pool = match self.outputs::<HostedServer>(&instance.address().child(Segment::Runtime))?.details.pools.as_ref()? {
@@ -72,6 +67,10 @@ impl Snapshot {
         };
         Some(DatabaseEndpoint { pool, ..endpoint.into() })
     }
+
+    pub(crate) fn hosted_server(&self, address: &Address) -> Option<&HostedServer> { self.record(address)?.live().find_map(|request| request.work_of::<HostedServer>()) }
+    pub(crate) fn is_hosted(&self, server: &Name) -> bool { self.hosted_server(&self.services.address(server).child(Segment::Runtime)).is_some() }
+    pub(crate) fn hosted_servers(&self) -> impl Iterator<Item = &HostedServer> { self.records.keys().filter_map(|address| self.hosted_server(address)) }
 }
 
 impl HostedServer {
@@ -88,13 +87,13 @@ impl HostedServer {
         own.shares_place(declared)
     }
 
-    async fn service(&self, accounts: &Accounts) -> Result<Arc<dyn DatabaseService>, DeploymentError> { Ok(accounts.database_account(&self.resource, &self.provider).await?) }
-
     pub(super) fn require_version(&self, address: &Address, server: &Observation<Server>) -> Result<(), DeploymentError> {
         let runs = server.observed.runs(Engine::Postgres) && server.observed.major() == Some(self.major);
         runs.ok_or_else(|| refused(address, format!("does not run PostgreSQL {}. Declare the major it runs, or upgrade it at its provider", self.major)))?;
         (self.major >= OLDEST_MAJOR).ok_or_else(|| refused(address, format!("runs PostgreSQL {}, and {OLDEST_MAJOR} is the first version the engine manages. Upgrade it at its provider", self.major)))
     }
+
+    async fn service(&self, accounts: &Accounts) -> Result<Arc<dyn DatabaseService>, DeploymentError> { Ok(accounts.database_account(&self.resource, &self.provider).await?) }
 }
 
 // --- [DECLARATIONS]
@@ -104,15 +103,6 @@ pub(crate) fn managed<Machine>(instance: &Instance<Hosting<Machine>>) -> Option<
 pub(crate) fn origin<'run, P>(environment: &'run Environment, instance: &Instance<P>) -> &'run Origin {
     let declared = instance.declared.as_ref().and_then(|id| environment.instances.find(id));
     declared.map_or(const { &Origin::Create }, |declared| &declared.origin)
-}
-
-fn capacity(provider: &HostedService) -> Capacity {
-    let suspend_timeout = if let HostedService::NeonPostgres(server) = provider { server.suspend_timeout } else { None };
-    let suspend_timeout = suspend_timeout.map(|timeout| match timeout {
-        neon::SuspendTimeout::Never => SuspendTimeout::Never,
-        neon::SuspendTimeout::After(idle) => SuspendTimeout::After(SignedDuration::from_secs(idle.seconds())),
-    });
-    Capacity { size: provider.terms().size.map_or_default(Cow::into_owned), suspend_timeout, .. }
 }
 
 pub(crate) fn unsupported<Machine>(instance: &Instance<Hosting<Machine>>) -> Option<Refusal> {
@@ -145,8 +135,6 @@ impl Operator<'_> {
         }
     }
 }
-
-// --- [DISCOVERY]
 
 async fn find(servers: &dyn Supplier<Server>, address: &Address, id: &str) -> Result<Observation<Server>, DeploymentError> {
     servers.read(zirbana_accounts::Lookup::Id(id)).await?.ok_or_else(|| refused(address, "was not found at its declared native identity"))
@@ -194,6 +182,15 @@ impl Claimed<'_> {
         let PasswordLogin { user, password } = state.services.stored(instance)?.administrator()?;
         Ok(Login { user: user.clone(), password: SecretString::clone(password) })
     }
+}
+
+fn capacity(provider: &HostedService) -> Capacity {
+    let suspend_timeout = if let HostedService::NeonPostgres(server) = provider { server.suspend_timeout } else { None };
+    let suspend_timeout = suspend_timeout.map(|timeout| match timeout {
+        neon::SuspendTimeout::Never => SuspendTimeout::Never,
+        neon::SuspendTimeout::After(idle) => SuspendTimeout::After(SignedDuration::from_secs(idle.seconds())),
+    });
+    Capacity { size: provider.terms().size.map_or_default(Cow::into_owned), suspend_timeout, .. }
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

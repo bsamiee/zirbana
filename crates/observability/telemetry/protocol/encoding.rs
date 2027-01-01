@@ -8,8 +8,6 @@ use crate::Protocol;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [MESSAGES]
-
 impl Protocol {
     pub(crate) fn encode(self, message: &(impl Message + Serialize)) -> serde_json::Result<Vec<u8>> {
         match self {
@@ -26,11 +24,16 @@ impl Protocol {
     }
 }
 
-// --- [JSON]
-
 pub(crate) fn read_json<T: DeserializeOwned>(text: &[u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
     let mut json = serde_json::Deserializer::from_slice(text);
     serde_path_to_error::deserialize(&mut json).and_then(|value| json.end().map(|()| value).map_err(|source| serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source)))
+}
+
+#[cfg(any(feature = "export", feature = "prometheus", feature = "receive"))]
+pub(crate) fn excerpt(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (start, _) = text.split_at(text.floor_char_boundary(4096));
+    (!start.is_empty()).then(|| start.to_owned())
 }
 
 fn converted(message: Value, name: &str) -> Value {
@@ -52,13 +55,4 @@ fn converted(message: Value, name: &str) -> Value {
         Value::Integer(whole) if is_double => i128::from(whole).to_string().parse().map_or(Value::Integer(whole), Value::Float),
         plain => plain,
     }
-}
-
-// --- [CONTENT]
-
-#[cfg(any(feature = "export", feature = "prometheus", feature = "receive"))]
-pub(crate) fn excerpt(text: &str) -> Option<String> {
-    let text = text.trim();
-    let (start, _) = text.split_at(text.floor_char_boundary(4096));
-    (!start.is_empty()).then(|| start.to_owned())
 }

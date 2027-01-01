@@ -18,6 +18,15 @@ struct Sku {
     prices: Vec<Listed>,
 }
 
+impl From<Sku> for Product {
+    fn from(Sku { id, display_name, attributes, prices }: Sku) -> Self {
+        let rows = prices.iter().map(|price| Some((price.tier()?, price.currency.as_str(), price.unit.as_str()))).collect::<Option<Vec<_>>>();
+        let display_name = display_name.map(|name| ("display_name".to_owned(), name));
+        let attributes = attributes.into_iter().map(|Attribute { name, value }| (name, value)).chain(display_name);
+        Self { name: id, attributes: attributes.collect(), unit_price: rows.and_then(|rows| UnitPrice::listed(Measure::Gigabyte, rows)), .. }
+    }
+}
+
 #[derive(Deserialize)]
 struct Attribute {
     name: String,
@@ -54,14 +63,5 @@ impl PriceList for Team {
     async fn read(&self, query: Query<'_>, _: Date) -> Result<Vec<Product>, ProviderError> {
         let skus = self.client.list::<Sku>(["catalog", "product-groups", query.service, "skus"], [("page_size", "100")]).await?;
         Ok(skus.into_iter().map(Product::from).filter(|product| query.selects(product)).collect())
-    }
-}
-
-impl From<Sku> for Product {
-    fn from(Sku { id, display_name, attributes, prices }: Sku) -> Self {
-        let rows = prices.iter().map(|price| Some((price.tier()?, price.currency.as_str(), price.unit.as_str()))).collect::<Option<Vec<_>>>();
-        let display_name = display_name.map(|name| ("display_name".to_owned(), name));
-        let attributes = attributes.into_iter().map(|Attribute { name, value }| (name, value)).chain(display_name);
-        Self { name: id, attributes: attributes.collect(), unit_price: rows.and_then(|rows| UnitPrice::listed(Measure::Gigabyte, rows)), .. }
     }
 }

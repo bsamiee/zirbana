@@ -2,7 +2,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{assert_matches, error::Error};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, ErrorKind, Read};
-use std::{path::PathBuf, sync::Arc, sync::nonpoison::Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, nonpoison::Mutex};
 
 use axum::extract::{Path, Query};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE};
@@ -27,16 +28,17 @@ use zirbana_registry::credentials::CredentialError;
 use zirbana_registry::layout::Layer;
 use zirbana_registry::{AuthConfig, Client, Connection, Credential, Credentials, Host, Layout, PinnedImage, RegistryError, platforms, sha256};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ANN: &str = "YW5uOm9uZQ==";
+const INDEX: &str = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 type Outcome<T> = Result<T, Box<dyn Error>>;
-
 type Entries = BTreeMap<PathBuf, Vec<u8>>;
-
 type Found = Result<Option<PinnedImage>, RegistryError>;
-
 type Refusal = fn(&str, usize) -> Option<StatusCode>;
-
 type StandBy = fn(Client, &Peer, &Peer) -> Outcome<Client>;
 
 struct Peer {
@@ -79,11 +81,18 @@ impl Credentials for Logins {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn blob_path(id: &str) -> PathBuf { PathBuf::from("blobs").join(id.replace(':', "/")) }
+
+async fn pulled(client: &Client, image: &PinnedImage) -> Result<Vec<PathBuf>, RegistryError> {
+    let read = client.unpack(image, |_: &Value, mut layers| {
+        layers.iter_mut().map(|files| files.entries()?.map(|entry| Ok(entry?.path()?.into_owned())).collect::<io::Result<Vec<_>>>()).collect::<io::Result<Vec<_>>>()
+    });
+    Ok(read.await?.1.concat())
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-const ANN: &str = "YW5uOm9uZQ==";
-
-const INDEX: &str = r#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#;
 
 // --- [SERVERS]
 
@@ -114,20 +123,15 @@ fn content(held: &Entries, id: &str) -> Response {
 }
 
 fn absent(code: &str) -> Response { (StatusCode::NOT_FOUND, Json(json!({ "errors": [{ "code": code }] }))).into_response() }
-
 fn limited(seconds: &'static str) -> Response { (StatusCode::TOO_MANY_REQUESTS, [(RETRY_AFTER, seconds)]).into_response() }
 
 // --- [CLIENTS]
 
 fn client() -> Client { Client::default() }
-
 fn mirrored(client: Client, registry: &Peer, mirror: &Peer) -> Outcome<Client> { Ok(client.with_mirrors(BTreeMap::from([(registry.host.parse()?, mirror.host.parse()?)]))) }
-
 fn copied(client: Client, _: &Peer, copy: &Peer) -> Outcome<Client> { Ok(client.with_copies(format!("{}/apps", copy.host).parse()?)) }
 
 // --- [IMAGES]
-
-fn blob_path(id: &str) -> PathBuf { PathBuf::from("blobs").join(id.replace(':', "/")) }
 
 async fn packed(platforms: impl IntoIterator<Item = Platform>) -> Result<Layout, RegistryError> {
     let labels = (0..16).map(|index| (format!("label.{index}"), index.to_string())).collect::<HashMap<_, _>>();
@@ -159,13 +163,6 @@ fn archived(entries: &Entries) -> io::Result<Vec<u8>> {
         archive.append_data(&mut header, path, bytes.as_slice())?;
     }
     archive.into_inner()
-}
-
-async fn pulled(client: &Client, image: &PinnedImage) -> Result<Vec<PathBuf>, RegistryError> {
-    let read = client.unpack(image, |_: &Value, mut layers| {
-        layers.iter_mut().map(|files| files.entries()?.map(|entry| Ok(entry?.path()?.into_owned())).collect::<io::Result<Vec<_>>>()).collect::<io::Result<Vec<_>>>()
-    });
-    Ok(read.await?.1.concat())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

@@ -1,7 +1,9 @@
 use core::{fmt::Display, time::Duration};
 use std::collections::{BTreeMap, btree_map::Entry};
+#[cfg(feature = "layout")]
+use std::io;
 use std::io::ErrorKind;
-use std::{sync::Arc, sync::nonpoison::Mutex};
+use std::sync::{Arc, nonpoison::Mutex};
 
 use itertools::Itertools;
 use oci_spec::distribution::Reference;
@@ -9,17 +11,14 @@ use oci_spec::image::{Arch, Descriptor, Digest, Os, Platform};
 use serde::de::DeserializeOwned;
 use tokio::time::sleep;
 #[cfg(feature = "layout")]
-use {
-    crate::layout::{self, Layout},
-    futures::future,
-    std::io,
-    tokio::task,
-};
+use {futures::future, tokio::task};
 
 use crate::connection::{Connection, Registry};
 use crate::content::{Content, StandIn, all, first_of};
 use crate::credentials::{AuthConfig, Credential, Credentials, Host};
 use crate::errors::RegistryError;
+#[cfg(feature = "layout")]
+use crate::layout::{self, Layout};
 use crate::manifest::{Document, Variant};
 use crate::reference::PinnedImage;
 use crate::repository::Repository;
@@ -53,26 +52,12 @@ pub struct Client {
 
 impl Client {
     pub fn new(credentials: impl Credentials + 'static) -> Self { Self { credentials: Some(Arc::new(credentials)), .. } }
-
     pub fn with_connections(self, connections: BTreeMap<Host, Connection>) -> Self { Self { connections, registries: Mutex::default(), ..self } }
-
     pub fn with_mirrors(self, mirrors: BTreeMap<Host, Host>) -> Self { Self { mirrors, ..self } }
-
     pub fn with_copies(self, repository: Reference) -> Self { Self { copies: Some(repository), ..self } }
 
     pub fn connection(&self, host: &Host) -> Option<&Connection> { self.connections.get(host).or_else(|| host.is_loopback().then_some(&Connection::Http)) }
-
     pub fn credentials(&self) -> Arc<dyn Credentials> { self.credentials.clone().unwrap_or_else(|| Arc::new(AuthConfig::default())) }
-
-    fn others(&self, image: &PinnedImage) -> Vec<(StandIn, PinnedImage)> {
-        let PinnedImage { reference, digest } = image;
-        let host = Host::from(reference);
-        let mirror = self.mirrors.get(&host).cloned().or_else(|| host.mirror());
-        let mirror = mirror.map(|mirror| (StandIn::Mirror, Reference::with_digest(mirror.to_string(), reference.repository().to_owned(), digest.to_string())));
-        let copy = self.copies.iter().map(|repository| (StandIn::Copy, repository.clone_with_digest(digest.to_string())));
-        let others = mirror.into_iter().chain(copy).filter(|(_, other)| (other.registry(), other.repository()) != (reference.registry(), reference.repository()));
-        others.map(|(place, other)| (place, PinnedImage::new(&other, digest.clone()))).collect()
-    }
 
     pub(crate) fn open(&self, reference: &Reference) -> Result<Repository, RegistryError> { Ok(Repository::new(self.registry(Host::from(reference))?, reference.clone())) }
 
@@ -87,6 +72,16 @@ impl Client {
             Entry::Occupied(registry) => Ok(Arc::clone(registry.get())),
             Entry::Vacant(place) => Ok(Arc::clone(place.insert(Arc::new(Registry::open(host, connection, self.credentials.clone())?)))),
         }
+    }
+
+    fn others(&self, image: &PinnedImage) -> Vec<(StandIn, PinnedImage)> {
+        let PinnedImage { reference, digest } = image;
+        let host = Host::from(reference);
+        let mirror = self.mirrors.get(&host).cloned().or_else(|| host.mirror());
+        let mirror = mirror.map(|mirror| (StandIn::Mirror, Reference::with_digest(mirror.to_string(), reference.repository().to_owned(), digest.to_string())));
+        let copy = self.copies.iter().map(|repository| (StandIn::Copy, repository.clone_with_digest(digest.to_string())));
+        let others = mirror.into_iter().chain(copy).filter(|(_, other)| (other.registry(), other.repository()) != (reference.registry(), reference.repository()));
+        others.map(|(place, other)| (place, PinnedImage::new(&other, digest.clone()))).collect()
     }
 
     // --- [READING]

@@ -5,7 +5,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::{error::Report, io};
 
 use bollard::models::{HealthConfig, HealthStatusEnum, HealthcheckResult, ImageConfig, PortSummaryTypeEnum};
-use futures::{FutureExt, StreamExt, future, future::OptionFuture};
+use futures::future::{self, OptionFuture};
+use futures::{FutureExt, StreamExt};
 use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
@@ -97,6 +98,12 @@ impl<'probe> Prober<'probe> {
 
     pub(crate) async fn wait(&mut self, name: &str, container: Container) -> Result<(), DockerError> { self.until_ready(container, Duration::MAX).await?.require_ready(name) }
 
+    pub(crate) async fn close(&mut self) {
+        if let Some(Err(error)) = OptionFuture::from(self.helper.take().map(temporary::Container::close)).await {
+            tracing::warn!(error = %Report::new(&error), "could not remove a probe's helper container, which ends with its connection");
+        }
+    }
+
     async fn until_ready(&mut self, mut container: Container, patience: Duration) -> Result<Returned, DockerError> {
         let (begun, within, mut last) = (Instant::now(), self.probe.within, NotReady::Unprobed);
         let asking = async {
@@ -186,13 +193,9 @@ impl<'probe> Prober<'probe> {
             slot => Ok(slot.insert(temporary::Container::beside(self.client, &container.id).await?)),
         }
     }
-
-    pub(crate) async fn close(&mut self) {
-        if let Some(Err(error)) = OptionFuture::from(self.helper.take().map(temporary::Container::close)).await {
-            tracing::warn!(error = %Report::new(&error), "could not remove a probe's helper container, which ends with its connection");
-        }
-    }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Container {
     pub(crate) fn has_run_for(&self, time: Duration, now: Timestamp) -> bool {
@@ -201,8 +204,6 @@ impl Container {
 
     pub(crate) fn ended(&self) -> NotReady { NotReady::Exited { exit: self.inspection.state.as_ref().map(recorded_exit), output: None } }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ProjectClient {
     pub async fn wait_ready(&self, spec: &ContainerSpec, container: &str) -> Result<(), DockerError> {
@@ -239,13 +240,6 @@ impl ProjectClient {
 }
 
 impl Docker {
-    pub(super) async fn acquire_probe(&self, check: Option<&Check>) -> Result<(), DockerError> {
-        match check {
-            Some(Check::Http { .. } | Check::Grpc { .. } | Check::Tcp(_)) => self.acquire(&temporary::IMAGES.curl, None).await.map(drop),
-            Some(Check::Command(_)) | None => Ok(()),
-        }
-    }
-
     pub(crate) async fn with_output(&self, container: &str, refusal: NotReady) -> NotReady {
         let reading = async || self.tail_logs(container, 8, Duration::from_secs(5)).await.ok();
         match refusal {
@@ -254,7 +248,18 @@ impl Docker {
             refusal => refusal,
         }
     }
+
+    pub(super) async fn acquire_probe(&self, check: Option<&Check>) -> Result<(), DockerError> {
+        match check {
+            Some(Check::Http { .. } | Check::Grpc { .. } | Check::Tcp(_)) => self.acquire(&temporary::IMAGES.curl, None).await.map(drop),
+            Some(Check::Command(_)) | None => Ok(()),
+        }
+    }
 }
+
+pub fn check(image: &ImageConfig) -> Option<Check> { repeated_check(image.healthcheck.as_ref()?.test.as_deref()?, image.shell.as_deref()).map(Check::Command) }
+
+pub(crate) fn unchecked() -> HealthConfig { HealthConfig { test: Some(vec!["NONE".to_owned()]), ..HealthConfig::default() } }
 
 fn failure(container: &Container, words: &NEVec<String>, check: &HealthcheckResult) -> Option<NotReady> {
     let started = check.start.as_deref()?.parse::<Timestamp>().ok()?;
@@ -282,8 +287,6 @@ async fn ask_grpc(commands: Commands<'_>, server: SocketAddr, service: Option<&s
     let served = answered.and_then(|health| health.map_err(|refused| Report::new(refused).to_string()));
     Ok(served.map_err(|reason| NotReady::Unhealthy { server, reason }))
 }
-
-pub(crate) fn unchecked() -> HealthConfig { HealthConfig { test: Some(vec!["NONE".to_owned()]), ..HealthConfig::default() } }
 
 fn fetch(server: SocketAddr, path: &str, limit: Duration) -> Vec<String> {
     let url = format!("http://{server}{path}");
@@ -313,8 +316,6 @@ async fn accepts(published: SocketAddr, limit: Duration) -> Result<bool, DockerE
         Ok(Err(_)) | Err(_) => Ok(false),
     }
 }
-
-pub fn check(image: &ImageConfig) -> Option<Check> { repeated_check(image.healthcheck.as_ref()?.test.as_deref()?, image.shell.as_deref()).map(Check::Command) }
 
 fn repeated_check(test: &[String], shell: Option<&[String]>) -> Option<NEVec<String>> {
     match test {

@@ -17,9 +17,11 @@ use crate::support::machines::creates_a_component;
 use crate::support::programs::{httpd, idle, site, unrouted};
 use crate::support::{BUSYBOX, Invocation};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const TASKS: &str = "/history/tasks";
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn task(name: &str, status: u8) -> Process { Process::new().entry(["sh", "-c", &format!("echo {name} >>{TASKS} && exit {status}")]).run(ProcessRun::release()).mounts("/history", volume("history")) }
 

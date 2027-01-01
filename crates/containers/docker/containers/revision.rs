@@ -27,11 +27,6 @@ impl Revision {
         Self { digest, archive, update: None }
     }
 
-    pub(super) fn at(&self, digest: Digest) -> Self {
-        let archive = self.archive.with_file_name(digest.digest()).with_added_extension("tar");
-        Self { digest, archive, update: None }
-    }
-
     pub async fn since(&self, current: &Digest) -> io::Result<Option<FileUpdate>> {
         let (from, to) = (self.at(current.clone()).archive, self.archive.clone());
         task::spawn_blocking(move || difference(&from, &to)).await?
@@ -45,6 +40,11 @@ impl Revision {
             files.filter_map(Result::transpose).collect()
         };
         task::spawn_blocking(listing).await?
+    }
+
+    pub(super) fn at(&self, digest: Digest) -> Self {
+        let archive = self.archive.with_file_name(digest.digest()).with_added_extension("tar");
+        Self { digest, archive, update: None }
     }
 }
 

@@ -48,9 +48,7 @@ pub(crate) const KINDS: [Capabilities; 4] = [SETS, OWNED_SETS, RECORDS, OWNED_RE
 pub(crate) const OURS: [&[&str]; 3] = [&["shop.example.net.", "example.com."], &["192.0.2.1", "192.0.2.2"], &["one"]];
 pub(crate) const THEIRS: [&[&str]; 3] = [&["team.example.net."], &["198.51.100.1", "192.0.2.1"], &["other"]];
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-// --- [ZONES]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub(crate) enum Fault {
@@ -84,9 +82,9 @@ impl InMemoryProvider {
         Arc::new(Self { zone: Observation::new(&id, &id, None, Condition::Ready, zone), capabilities, rows: Mutex::default(), fault: Mutex::default(), is_deleted: AtomicBool::default() })
     }
 
-    pub(crate) async fn client(self: &Arc<Self>) -> Result<ZoneClient, DnsError> { ZoneClient::open(Arc::<Self>::clone(self), &self.zone.observed.domain, Some(&self.zone.identity.id)).await }
+    pub(crate) fn contents(&self) -> BTreeSet<(RecordKey, Ttl, RData)> { values(self.rows.lock().iter().filter_map(|row| row.observed.content.set())) }
 
-    async fn publisher(self: &Arc<Self>) -> Result<Publisher, DnsError> { Ok(Publisher::new(self.client().await?, [])) }
+    pub(crate) async fn client(self: &Arc<Self>) -> Result<ZoneClient, DnsError> { ZoneClient::open(Arc::<Self>::clone(self), &self.zone.observed.domain, Some(&self.zone.identity.id)).await }
 
     pub(crate) fn put(&self, owner: Option<Uuid>, set: &RecordSet) -> Result<(), DnsError> {
         let Capabilities { ownership, separate_records, .. } = self.capabilities;
@@ -108,19 +106,11 @@ impl InMemoryProvider {
 
     pub(crate) fn fail(&self, fault: impl Into<Option<Fault>>) { *self.fault.lock() = fault.into(); }
 
-    pub(crate) fn contents(&self) -> BTreeSet<(RecordKey, Ttl, RData)> { values(self.rows.lock().iter().filter_map(|row| row.observed.content.set())) }
+    async fn publisher(self: &Arc<Self>) -> Result<Publisher, DnsError> { Ok(Publisher::new(self.client().await?, [])) }
 }
 
 #[cfg(target_os = "linux")]
 impl InMemoryProvider {
-    pub(crate) fn put_alias(&self, key: &str) -> Result<(), DnsError> {
-        let alias = row(None, &key.parse()?, Content::Alias { target: "balancer.example.net.".to_owned() });
-        self.rows.lock().push(alias);
-        Ok(())
-    }
-
-    pub(crate) fn set_deleted(&self, is_deleted: bool) { self.is_deleted.store(is_deleted, Ordering::Relaxed); }
-
     pub(crate) fn zone_file(&self) -> Option<String> {
         let lines = |set: &RecordSet| {
             let (name, kind, ttl) = (set.key().name.to_ascii(), set.key().kind, set.ttl().lifetime().as_secs());
@@ -129,19 +119,25 @@ impl InMemoryProvider {
         let is_standing = !self.is_deleted.load(Ordering::Relaxed);
         is_standing.then(|| self.rows.lock().iter().filter_map(|row| row.observed.content.set()).flat_map(lines).join("\n"))
     }
+
+    pub(crate) fn put_alias(&self, key: &str) -> Result<(), DnsError> {
+        let alias = row(None, &key.parse()?, Content::Alias { target: "balancer.example.net.".to_owned() });
+        self.rows.lock().push(alias);
+        Ok(())
+    }
+
+    pub(crate) fn set_deleted(&self, is_deleted: bool) { self.is_deleted.store(is_deleted, Ordering::Relaxed); }
 }
 
 #[async_trait]
 impl Scope for InMemoryProvider {
     fn provider(&self) -> Provider { Provider::Google }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
 }
 
 #[async_trait]
 impl Supplier<Zone> for InMemoryProvider {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name } }
-
     fn capabilities(&self) -> Capabilities { self.capabilities }
 
     fn list(&self) -> Discovery<'_, Zone> { stream::iter((!self.is_deleted.load(Ordering::Relaxed)).then(|| Ok(self.zone.clone()))).boxed() }
@@ -154,10 +150,6 @@ impl ZoneProvider for InMemoryProvider {
     async fn capacity(&self, _: &Observation<Zone>) -> Result<Capacity, DnsError> { Ok(Capacity { capabilities: self.capabilities, .. }) }
 
     async fn records(&self, _: &Observation<Zone>, _: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> { Ok(self.rows.lock().clone()) }
-
-    async fn apex_ttls(&self, _: &Observation<Zone>) -> Result<ApexTtls, DnsError> { Ok(ApexTtls { name_servers: 300, start_of_authority: None }) }
-
-    async fn set_apex_ttls(&self, _: &Observation<Zone>, _: ApexTtls) -> Result<Operation, DnsError> { Ok(Operation::default()) }
 
     async fn send(&self, _: &Observation<Zone>, writes: &[Write<'_>], owner: Option<Uuid>) -> Result<Operation, DnsError> {
         let rejection = || DnsError::from(Provider::Google.refuse(&self.zone.observed.domain, Refusal::State("the change does not fit the zone")));
@@ -185,14 +177,10 @@ impl ZoneProvider for InMemoryProvider {
         written.iter().filter_map(|write| write.desired.as_ref()).try_for_each(|set| self.put(owner, &held(set)?))?;
         answer
     }
-}
 
-fn row(owner: Option<Uuid>, key: &RecordKey, content: Content) -> Observation<Record> {
-    let (id, ttl) = (Uuid::new_v4().to_string(), content.set().and_then(|set| set.ttl().seconds()));
-    Observation::new(&id, &id, owner.map(Owner::Request), Condition::Ready, Record { key: key.clone(), ttl, content, native: Value::Null })
+    async fn apex_ttls(&self, _: &Observation<Zone>) -> Result<ApexTtls, DnsError> { Ok(ApexTtls { name_servers: 300, start_of_authority: None }) }
+    async fn set_apex_ttls(&self, _: &Observation<Zone>, _: ApexTtls) -> Result<Operation, DnsError> { Ok(Operation::default()) }
 }
-
-// --- [PUBLISHERS]
 
 #[derive(Debug)]
 pub(crate) struct Publisher {
@@ -208,6 +196,13 @@ impl Publisher {
 
     pub(crate) async fn publish(&mut self, desired: impl IntoIterator<Item = RecordSet>) -> Result<(), DnsError> { self.publish_until(usize::MAX, desired).await }
 
+    pub(crate) async fn prove(&mut self) -> Result<(), DnsError> {
+        let [name, zone] = [format!("{PROOFS} TXT"), "example.com. NS".to_owned()].try_map(|key| key.parse::<RecordKey>().map(|key| key.name))?;
+        self.stored = self.zone.challenge(SHOP, &ChallengeLocation { name, zone, aliases: Vec::new() }, ["apex", "wildcard"])?;
+        let proofs = self.stored.records.clone();
+        self.publish(proofs).await
+    }
+
     async fn publish_until(&mut self, mut stores: usize, desired: impl IntoIterator<Item = RecordSet>) -> Result<(), DnsError> {
         let Self { zone, stored } = self;
         let revised = stored.clone().revised(desired);
@@ -220,40 +215,6 @@ impl Publisher {
         assert_eq!(served, *stored, "a program goes on with the value it stored last");
         Ok(())
     }
-
-    pub(crate) async fn prove(&mut self) -> Result<(), DnsError> {
-        let [name, zone] = [format!("{PROOFS} TXT"), "example.com. NS".to_owned()].try_map(|key| key.parse::<RecordKey>().map(|key| key.name))?;
-        self.stored = self.zone.challenge(SHOP, &ChallengeLocation { name, zone, aliases: Vec::new() }, ["apex", "wildcard"])?;
-        let proofs = self.stored.records.clone();
-        self.publish(proofs).await
-    }
-}
-
-pub(crate) fn restored<T: Serialize + for<'text> Deserialize<'text>>(value: &T) -> Result<T, ProviderError> {
-    T::deserialize(json!(value)).map_err(ProviderError::sdk(Provider::Google, "read what was stored"))
-}
-
-// --- [RECORDS]
-
-pub(crate) fn values<'set>(sets: impl IntoIterator<Item = &'set RecordSet>) -> BTreeSet<(RecordKey, Ttl, RData)> {
-    sets.into_iter().flat_map(|set| set.values().iter().map(|value| (set.key().clone(), set.ttl(), value.clone()))).collect()
-}
-
-pub(crate) fn record(name: &str, kind: &str, seconds: u32, texts: &[&str]) -> Result<RecordSet, DnsError> { RecordSet::parse(name, kind, Ttl::Seconds(seconds), texts.iter().copied()) }
-
-pub(crate) fn record_sets([aliases, addresses, texts]: [&'static [&'static str]; 3]) -> impl Strategy<Value = Vec<RecordSet>> {
-    let at = |name: &'static str| {
-        let set = |kind: &'static str, texts: &'static [&'static str], most: usize| {
-            (subsequence(texts, 1..=most), select(vec![300, 600])).prop_filter_map("a record set", move |(chosen, seconds)| record(name, kind, seconds, &chosen).ok())
-        };
-        let others = (option::of(set("A", addresses, addresses.len())), option::of(set("TXT", texts, texts.len())));
-        prop_oneof![
-            2 => Just(Vec::new()),
-            1 => set("CNAME", aliases, 1).prop_map(|alias| vec![alias]),
-            2 => others.prop_map(|(address, text)| address.into_iter().chain(text).collect::<Vec<_>>()),
-        ]
-    };
-    (at(HOST), at("*.example.com")).prop_map(|sets| <[_; 2]>::from(sets).concat())
 }
 
 #[derive(Debug, Clone)]
@@ -276,6 +237,40 @@ impl Call {
             (prop_oneof![record_sets(THEIRS), subsequence(ours, 0..=most)], Just(calls))
         })
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn restored<T: Serialize + for<'text> Deserialize<'text>>(value: &T) -> Result<T, ProviderError> {
+    T::deserialize(json!(value)).map_err(ProviderError::sdk(Provider::Google, "read what was stored"))
+}
+
+pub(crate) fn values<'set>(sets: impl IntoIterator<Item = &'set RecordSet>) -> BTreeSet<(RecordKey, Ttl, RData)> {
+    sets.into_iter().flat_map(|set| set.values().iter().map(|value| (set.key().clone(), set.ttl(), value.clone()))).collect()
+}
+
+fn row(owner: Option<Uuid>, key: &RecordKey, content: Content) -> Observation<Record> {
+    let (id, ttl) = (Uuid::new_v4().to_string(), content.set().and_then(|set| set.ttl().seconds()));
+    Observation::new(&id, &id, owner.map(Owner::Request), Condition::Ready, Record { key: key.clone(), ttl, content, native: Value::Null })
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+pub(crate) fn record(name: &str, kind: &str, seconds: u32, texts: &[&str]) -> Result<RecordSet, DnsError> { RecordSet::parse(name, kind, Ttl::Seconds(seconds), texts.iter().copied()) }
+
+pub(crate) fn record_sets([aliases, addresses, texts]: [&'static [&'static str]; 3]) -> impl Strategy<Value = Vec<RecordSet>> {
+    let at = |name: &'static str| {
+        let set = |kind: &'static str, texts: &'static [&'static str], most: usize| {
+            (subsequence(texts, 1..=most), select(vec![300, 600])).prop_filter_map("a record set", move |(chosen, seconds)| record(name, kind, seconds, &chosen).ok())
+        };
+        let others = (option::of(set("A", addresses, addresses.len())), option::of(set("TXT", texts, texts.len())));
+        prop_oneof![
+            2 => Just(Vec::new()),
+            1 => set("CNAME", aliases, 1).prop_map(|alias| vec![alias]),
+            2 => others.prop_map(|(address, text)| address.into_iter().chain(text).collect::<Vec<_>>()),
+        ]
+    };
+    (at(HOST), at("*.example.com")).prop_map(|sets| <[_; 2]>::from(sets).concat())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

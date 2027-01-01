@@ -103,15 +103,6 @@ pub struct Route {
     pub revisions: BTreeMap<String, Revision>,
 }
 
-impl fmt::Display for Route {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.http {
-            Some(http) => write!(out, "{}{} on {}", http.host.as_deref().unwrap_or("any host "), http.prefix(), self.entry_point.name),
-            None => write!(out, "every connection on {}", self.entry_point.name),
-        }
-    }
-}
-
 impl Route {
     pub fn name(&self) -> String {
         let Some(http) = &self.http else { return self.entry_point.name.clone() };
@@ -119,14 +110,6 @@ impl Route {
         let requests = Sha256::digest([normalize_path(http.prefix()), methods.into_bytes()].concat());
         format!("{}_{}_{}", self.entry_point.name, http.host.as_deref().map_or_default(normalize_hostname), hex::encode(requests))
     }
-
-    fn refusal(&self) -> Option<RouteError> {
-        let revision = self.revisions.keys().find(|revision| revision.contains('@')).map(|revision| RouteError::Revision { revision: revision.clone() });
-        let http = self.http.as_ref().filter(|http| !http.prefix().starts_with('/') || http.prefix().contains(['?', '#']));
-        revision.or_else(|| http.map(|http| RouteError::Path { host: http.host.as_deref().unwrap_or("any host").to_owned(), path: http.prefix().to_owned() }))
-    }
-
-    // --- [BACKENDS]
 
     pub(super) fn backends(&self) -> impl Iterator<Item = &Backend> { self.revisions.values().flat_map(|revision| &revision.backends) }
 
@@ -136,6 +119,21 @@ impl Route {
     }
 
     pub(super) fn requests(&self) -> impl Iterator<Item = HealthRequest> { self.backends().filter_map(|backend| self.request(backend)) }
+
+    fn refusal(&self) -> Option<RouteError> {
+        let revision = self.revisions.keys().find(|revision| revision.contains('@')).map(|revision| RouteError::Revision { revision: revision.clone() });
+        let http = self.http.as_ref().filter(|http| !http.prefix().starts_with('/') || http.prefix().contains(['?', '#']));
+        revision.or_else(|| http.map(|http| RouteError::Path { host: http.host.as_deref().unwrap_or("any host").to_owned(), path: http.prefix().to_owned() }))
+    }
+}
+
+impl fmt::Display for Route {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.http {
+            Some(http) => write!(out, "{}{} on {}", http.host.as_deref().unwrap_or("any host "), http.prefix(), self.entry_point.name),
+            None => write!(out, "every connection on {}", self.entry_point.name),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,26 +163,29 @@ impl Routes {
 
     pub const fn is_empty(&self) -> bool { self.declared.is_empty() }
 
-    pub(super) fn get(&self, name: &str) -> Option<&Route> { self.declared.get(name) }
-
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &Route)> { self.declared.iter().map(|(name, route)| (name.as_str(), route)) }
-
-    pub(super) fn names_beside(&self, other: &Self) -> impl Iterator<Item = &str> { self.declared.keys().filter(move |name| !other.declared.contains_key(*name)).map(String::as_str) }
-
-    pub(super) fn declares(&self, former: &Self) -> bool { self.declared == former.declared }
-
-    // --- [BACKENDS]
-
     pub fn with_backends_of(&self, other: &Self) -> Self {
         let led = |name: &str| other.get(name).map_or_default(|route| route.revisions.clone());
         Self { declared: self.declared.iter().map(|(name, route)| (name.clone(), Route { revisions: led(name), ..route.clone() })).collect(), learned: other.learned.clone() }
     }
 
+    pub fn reachable(&self, next: &Self, open: &BTreeSet<String>, interchangeable: &[EntryPoint<'_>]) -> Self {
+        let answers_at = |route: &Route, entry: &EntryPoint<'_>| route.http.is_some() && route.entry_point.name == entry.name;
+        let visited = interchangeable.iter().filter(|entry| open.contains(entry.name) && next.declared.values().any(|route| answers_at(route, entry)));
+        let shared = self.declared.values().filter(|route| interchangeable.iter().any(|entry| answers_at(route, entry)));
+        let moved = shared.cartesian_product(visited).map(|(route, entry)| Route { entry_point: (*entry).into(), ..route.clone() });
+        let own = self.declared.iter().filter(|(_, route)| open.contains(&route.entry_point.name)).map(|(name, route)| (name.clone(), route.clone()));
+        Self { declared: moved.map(|route| (route.name(), route)).chain(own).collect(), learned: self.learned.clone() }
+    }
+
+    pub(super) fn get(&self, name: &str) -> Option<&Route> { self.declared.get(name) }
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &Route)> { self.declared.iter().map(|(name, route)| (name.as_str(), route)) }
+    pub(super) fn names_beside(&self, other: &Self) -> impl Iterator<Item = &str> { self.declared.keys().filter(move |name| !other.declared.contains_key(*name)).map(String::as_str) }
+    pub(super) fn declares(&self, former: &Self) -> bool { self.declared == former.declared }
+
     pub(super) fn requests(&self) -> impl Iterator<Item = HealthRequest> { self.declared.values().flat_map(Route::requests) }
-
     pub(super) fn learned(&self, request: &HealthRequest) -> Learned { self.learned.get(request).copied().unwrap_or(Learned { is_silent: false, expected: request.probe.expected() }) }
-
     pub(super) fn accepts(&self, request: &HealthRequest, answer: &Result<StatusCode, String>) -> bool { answer.as_ref().is_ok_and(|status| self.learned(request).expected.accepts(*status)) }
+    pub(super) fn refused(&self) -> impl Iterator<Item = HealthRequest> { self.requests().filter(|request| !self.learned.contains_key(request)) }
 
     pub(super) fn settled(&self, former: &Self, answers: &BTreeMap<HealthRequest, Result<StatusCode, String>>) -> Self {
         let served = former.requests().collect::<BTreeSet<_>>();
@@ -197,8 +198,6 @@ impl Routes {
         Self { declared: self.declared.clone(), learned: learned.collect() }
     }
 
-    pub(super) fn refused(&self) -> impl Iterator<Item = HealthRequest> { self.requests().filter(|request| !self.learned.contains_key(request)) }
-
     pub(super) fn deserting(&self, former: &Self) -> impl Iterator<Item = (Vec<HealthRequest>, Vec<Option<HealthRequest>>)> {
         self.declared.iter().filter_map(move |(name, route)| {
             let silent = route.backends().map(|backend| route.request(backend).filter(|request| self.learned(request).is_silent)).collect::<Option<Vec<_>>>().filter(|silent| !silent.is_empty())?;
@@ -206,16 +205,5 @@ impl Routes {
             let leaving = former.get(name).map_or_else(|| vec![None], |former| former.backends().filter(is_leaving).map(|backend| former.request(backend)).collect());
             Some((silent, leaving))
         })
-    }
-
-    // --- [ENTRY_POINTS]
-
-    pub fn reachable(&self, next: &Self, open: &BTreeSet<String>, interchangeable: &[EntryPoint<'_>]) -> Self {
-        let answers_at = |route: &Route, entry: &EntryPoint<'_>| route.http.is_some() && route.entry_point.name == entry.name;
-        let visited = interchangeable.iter().filter(|entry| open.contains(entry.name) && next.declared.values().any(|route| answers_at(route, entry)));
-        let shared = self.declared.values().filter(|route| interchangeable.iter().any(|entry| answers_at(route, entry)));
-        let moved = shared.cartesian_product(visited).map(|(route, entry)| Route { entry_point: (*entry).into(), ..route.clone() });
-        let own = self.declared.iter().filter(|(_, route)| open.contains(&route.entry_point.name)).map(|(name, route)| (name.clone(), route.clone()));
-        Self { declared: moved.map(|route| (route.name(), route)).chain(own).collect(), learned: self.learned.clone() }
     }
 }

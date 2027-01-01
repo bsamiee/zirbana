@@ -26,8 +26,6 @@ use super::work::Infrastructure;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [OBJECTS]
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ServedObject {
@@ -36,14 +34,6 @@ pub(crate) struct ServedObject {
     pub content: Content,
     pub has_certificate: bool,
     pub hosted: Option<Identity>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum Content {
-    Database(String),
-    KeyValue,
-    Bucket(String),
 }
 
 impl ServedObject {
@@ -59,7 +49,13 @@ impl ServedObject {
     }
 }
 
-// --- [SUPPLIES]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Content {
+    Database(String),
+    KeyValue,
+    Bucket(String),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -67,6 +63,15 @@ pub(crate) enum Supply {
     Service(LentService),
     PublicUrl(Url),
     Host(Host<String>),
+}
+
+impl Supply {
+    fn fingerprint(&self) -> Result<Fingerprint, serde_json::Error> {
+        match self {
+            Self::Service(LentService { name, writer, .. }) => Fingerprint::of(&(name, &writer.host, writer.listeners.iter().map(Listener::endpoints).collect::<Vec<_>>())),
+            Self::PublicUrl(_) | Self::Host(_) => Fingerprint::of(self),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,15 +82,6 @@ pub(crate) struct LentService {
     pub writer: Server<String, EnvironmentAddress>,
     pub standbys: Vec<Server<String, EnvironmentAddress>>,
     pub is_hosted: bool,
-}
-
-impl Supply {
-    fn fingerprint(&self) -> Result<Fingerprint, serde_json::Error> {
-        match self {
-            Self::Service(LentService { name, writer, .. }) => Fingerprint::of(&(name, &writer.host, writer.listeners.iter().map(Listener::endpoints).collect::<Vec<_>>())),
-            Self::PublicUrl(_) | Self::Host(_) => Fingerprint::of(self),
-        }
-    }
 }
 
 impl LentService {
@@ -106,8 +102,6 @@ impl LentService {
     }
 }
 
-// --- [DEMANDS]
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Demand {
@@ -127,8 +121,6 @@ impl Sum for Demand {
 impl From<Demand> for zirbana_postgres::Demand {
     fn from(Demand { copies, reserved_connections }: Demand) -> Self { Self { replicas: copies, surge: copies, reserved_connections, poolers: 1 } }
 }
-
-// --- [CREDENTIALS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -159,15 +151,11 @@ impl Credential {
     }
 }
 
-// --- [KEPT_PROGRAMS]
-
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StayingPrograms {
     pub programs: BTreeMap<Address, BTreeSet<Address>>,
     pub yielding: BTreeMap<Address, BTreeSet<Address>>,
 }
-
-// --- [BACKENDS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Backends;
@@ -200,19 +188,14 @@ zirbana::Rewrite! { Infrastructure: Grant<Backends> }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn ends_with_its_program(object: &Address) -> bool { matches!(object.kind(), Kind::Process | Kind::Container) }
+// --- [LEASES]
 
 pub(crate) fn leases(grants: &BTreeMap<Address, Grant<Backends>>) -> impl Iterator<Item = (&Address, &EnvironmentAddress, &Lease<Backends>)> {
     grants.iter().flat_map(|(object, grant)| grant.leases().map(move |(consumer, _, lease)| (object, consumer, lease)))
 }
 
-fn program(address: &Address) -> Option<Address> { matches!(address.root(), Segment::App(_) | Segment::Container(_) | Segment::Daemon(_)).then(|| address.owner()) }
-
 impl Snapshot {
-    // --- [LEASES]
-
     pub(crate) fn ledger(&self) -> Ledger<Backends> { Ledger { grants: self.grants.clone() } }
-
     pub(crate) fn leases(&self) -> impl Iterator<Item = (&Address, &EnvironmentAddress, &Lease<Backends>)> { leases(&self.grants) }
 
     pub(crate) fn leases_on(&self, instance: &Name) -> impl Iterator<Item = (&EnvironmentAddress, &Lease<Backends>)> {
@@ -257,21 +240,13 @@ impl Snapshot {
             None => lent,
         }))
     }
+}
 
-    // --- [KEPT_PROGRAMS]
+// --- [KEPT_PROGRAMS]
 
-    fn needed_by(&self, owners: BTreeSet<Address>) -> BTreeSet<Address> {
-        let needs = |owner: &Address| {
-            let recorded = self.live().filter(|(address, _)| address.root() == owner.root());
-            recorded.flat_map(|(_, request)| request.dependencies.iter().chain(&request.references)).filter_map(program).collect::<Vec<_>>()
-        };
-        let needed = iter::successors(Some(owners), |held| {
-            let next = held.iter().flat_map(&needs).chain(held.iter().cloned()).collect::<BTreeSet<_>>();
-            (next.len() > held.len()).then_some(next)
-        });
-        needed.last().unwrap_or_default()
-    }
+pub(crate) fn ends_with_its_program(object: &Address) -> bool { matches!(object.kind(), Kind::Process | Kind::Container) }
 
+impl Snapshot {
     pub(crate) fn running_programs(&self) -> impl Iterator<Item = (Address, &Address)> {
         let is_program = |address: &Address| matches!(address.segments(), [Segment::App(_), Segment::Release] | [Segment::Container(_) | Segment::Daemon(_)]);
         self.records.iter().filter(move |(address, record)| record.current.is_some() && is_program(address)).filter_map(|(address, _)| Some((program(address)?, address)))
@@ -288,8 +263,24 @@ impl Snapshot {
         StayingPrograms { programs, yielding }
     }
 
-    // --- [TRANSITIONS]
+    fn needed_by(&self, owners: BTreeSet<Address>) -> BTreeSet<Address> {
+        let needs = |owner: &Address| {
+            let recorded = self.live().filter(|(address, _)| address.root() == owner.root());
+            recorded.flat_map(|(_, request)| request.dependencies.iter().chain(&request.references)).filter_map(program).collect::<Vec<_>>()
+        };
+        let needed = iter::successors(Some(owners), |held| {
+            let next = held.iter().flat_map(&needs).chain(held.iter().cloned()).collect::<BTreeSet<_>>();
+            (next.len() > held.len()).then_some(next)
+        });
+        needed.last().unwrap_or_default()
+    }
+}
 
+fn program(address: &Address) -> Option<Address> { matches!(address.root(), Segment::App(_) | Segment::Container(_) | Segment::Daemon(_)).then(|| address.owner()) }
+
+// --- [TRANSITIONS]
+
+impl Snapshot {
     pub(crate) fn keep(&mut self, StayingPrograms { yielding, .. }: &StayingPrograms, is_written: impl Fn(&Address) -> bool) {
         self.yielding.retain(|owner, _| !is_written(owner));
         self.yielding.extend(yielding.iter().filter(|(owner, _)| is_written(owner)).map(|(owner, objects)| (owner.clone(), objects.clone())));

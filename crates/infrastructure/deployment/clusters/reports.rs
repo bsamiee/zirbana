@@ -23,6 +23,20 @@ pub struct ClusterReport {
     pub clusters: BTreeMap<Id<{ Kind::Cluster }>, ClusterStatus>,
 }
 
+impl Display for ClusterReport {
+    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
+        writeln!(out, "Clusters of {}", self.environment)?;
+        self.clusters.iter().try_for_each(|(cluster, ClusterStatus { members, snapshots })| {
+            writeln!(out, "  {cluster}{}", if members.is_empty() { " is not installed yet" } else { "" })?;
+            members.iter().try_for_each(|(machine, MemberStatus { release, votes })| {
+                let release = release.as_deref().unwrap_or("does not answer or never started K3s");
+                writeln!(out, "    {machine}: {release}{}", if *votes { ", votes" } else { "" })
+            })?;
+            snapshots.iter().try_for_each(|snapshot| writeln!(out, "    snapshot {snapshot}"))
+        })
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ClusterStatus {
@@ -52,20 +66,6 @@ impl From<Snapshot> for TakenSnapshot {
     fn from(snapshot: Snapshot) -> Self {
         let is_complete = snapshot.is_complete();
         Self { name: snapshot.name, taken: snapshot.taken, is_complete }
-    }
-}
-
-impl Display for ClusterReport {
-    fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
-        writeln!(out, "Clusters of {}", self.environment)?;
-        self.clusters.iter().try_for_each(|(cluster, ClusterStatus { members, snapshots })| {
-            writeln!(out, "  {cluster}{}", if members.is_empty() { " is not installed yet" } else { "" })?;
-            members.iter().try_for_each(|(machine, MemberStatus { release, votes })| {
-                let release = release.as_deref().unwrap_or("does not answer or never started K3s");
-                writeln!(out, "    {machine}: {release}{}", if *votes { ", votes" } else { "" })
-            })?;
-            snapshots.iter().try_for_each(|snapshot| writeln!(out, "    snapshot {snapshot}"))
-        })
     }
 }
 

@@ -17,6 +17,8 @@ use crate::state::release::{BuildInputs, Release};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [REQUESTS]
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ImageOrigin<'plan> {
     Promoted(&'plan Release),
@@ -59,13 +61,6 @@ pub(crate) struct Supply {
     pub holder: Option<Holder>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct Holder {
-    pub machine: Name,
-    pub docker: Docker,
-    pub name: String,
-}
-
 impl Supply {
     pub(crate) async fn provide(&self, docker: &Docker, platform: &Platform) -> Result<PinnedImage, DockerError> {
         if let Some(holder) = &self.holder {
@@ -73,6 +68,13 @@ impl Supply {
         }
         Ok(self.image.clone())
     }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Holder {
+    pub machine: Name,
+    pub docker: Docker,
+    pub name: String,
 }
 
 pub(crate) struct LostImage {
@@ -84,20 +86,12 @@ impl LostImage {
     pub(super) fn require(&self, capture: &Digest) -> Result<&Sources, DeploymentError> { (self.inputs.capture == *capture).then_some(&self.inputs.sources).ok_or_else(|| self.refusal.clone()) }
 }
 
-// --- [ARTIFACTS]
+// --- [PLANS]
 
 pub(crate) struct Artifact {
     pub supplies: BTreeMap<Name, Supply>,
     pub values: BuildValues,
     pub image: ImagePlan,
-}
-
-pub(crate) enum ImagePlan {
-    Build { capture: Box<Capture>, sources: Result<Sources, Cow<'static, str>>, former: Option<Sources>, choice: BuilderChoice },
-    Copy(PinnedImage, BuildInputs),
-    Finished(PinnedImage, BuildInputs),
-    Open { waits_for: Cow<'static, str>, lost: Option<LostImage> },
-    Supplied(Option<BuildInputs>),
 }
 
 impl Artifact {
@@ -111,4 +105,12 @@ impl Artifact {
     }
 
     pub(crate) fn capture(&self) -> Option<Digest> { if let ImagePlan::Build { capture, .. } = &self.image { Some(capture.digest()) } else { Some(self.inputs()?.capture) } }
+}
+
+pub(crate) enum ImagePlan {
+    Build { capture: Box<Capture>, sources: Result<Sources, Cow<'static, str>>, former: Option<Sources>, choice: BuilderChoice },
+    Copy(PinnedImage, BuildInputs),
+    Finished(PinnedImage, BuildInputs),
+    Open { waits_for: Cow<'static, str>, lost: Option<LostImage> },
+    Supplied(Option<BuildInputs>),
 }

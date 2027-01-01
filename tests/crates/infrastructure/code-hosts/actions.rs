@@ -18,12 +18,26 @@ use zirbana_code_hosts::github::actions::{Context, Event};
 
 use crate::{COMMIT, REPOSITORY, run};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const HEAD: &str = "6dcb09b5b57875f334f61aebed695e2e4193db5e";
 const REQUEST_TOKEN: &str = "actions-request-token";
 const ASSERTION: &str = "header.claims.signature";
 const ISSUED: &str = "issued-store-token";
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn assignments(text: &str) -> BTreeMap<String, String> {
+    let mut lines = text.split('\n');
+    let next = || {
+        let (name, delimiter) = lines.by_ref().find(|line| !line.is_empty())?.split_once("<<")?;
+        let value = lines.by_ref().take_while(|line| *line != delimiter).collect::<Vec<_>>().join("\n");
+        Some((name.to_owned(), value))
+    };
+    iter::from_fn(next).collect()
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn in_job(event: &str, reference: &str, run: impl AsyncFnOnce(Context, &Path) -> Outcome) -> Outcome {
     let folder = TempDir::new()?;
@@ -55,16 +69,6 @@ fn in_job(event: &str, reference: &str, run: impl AsyncFnOnce(Context, &Path) ->
             run(context, &output).await
         })
     })
-}
-
-fn assignments(text: &str) -> BTreeMap<String, String> {
-    let mut lines = text.split('\n');
-    let next = || {
-        let (name, delimiter) = lines.by_ref().find(|line| !line.is_empty())?.split_once("<<")?;
-        let value = lines.by_ref().take_while(|line| *line != delimiter).collect::<Vec<_>>().join("\n");
-        Some((name.to_owned(), value))
-    };
-    iter::from_fn(next).collect()
 }
 
 fn issued(request: &Request<Bytes>) -> Option<Value> {

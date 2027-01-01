@@ -15,20 +15,20 @@ use zirbana_postgres::roles::{Client, IssuedLogin, LoginSpec, LoginState, Princi
 use zirbana_postgres::schema::{Declaration, Desired};
 use zirbana_postgres::{DatabaseSpec, Demand, PostgresError, ServerSpec};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const FREE: u64 = 12 << 30;
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 const fn declared(roles: &RoleNames) -> DatabaseSpec<'_> { DatabaseSpec { name: roles.writer.as_str(), roles, .. } }
+const fn sender(role: &str) -> LoginSpec<'_> { LoginSpec { role, direct_connections: 1, pooled_clients: BTreeMap::new(), .. } }
+const fn admitting(max_connections: u32) -> Capacity { Capacity { max_connections, reserved_connections: 3, free_bytes: Some(FREE) } }
 
 fn request<'spec>(databases: Vec<DatabaseSpec<'spec>>, password: &'spec SecretString) -> ServerSpec<'spec> {
     let credentials = databases.iter().flat_map(|database| database.roles.iter()).map(|role| (role, password)).collect();
     ServerSpec { databases, credentials, .. }
 }
-
-const fn sender(role: &str) -> LoginSpec<'_> { LoginSpec { role, direct_connections: 1, pooled_clients: BTreeMap::new(), .. } }
-
-const fn admitting(max_connections: u32) -> Capacity { Capacity { max_connections, reserved_connections: 3, free_bytes: Some(FREE) } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

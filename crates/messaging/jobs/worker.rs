@@ -30,6 +30,8 @@ mod workflow;
 
 // --- [EXCHANGE]
 
+type Reply = oneshot::Sender<Result<Answer, JobsError>>;
+
 #[derive(Debug)]
 enum Input {
     Tick,
@@ -50,8 +52,6 @@ enum Call {
     Complete(Outcome, Reply),
     Leave,
 }
-
-type Reply = oneshot::Sender<Result<Answer, JobsError>>;
 
 #[derive(Debug)]
 enum Command {
@@ -76,7 +76,7 @@ impl Revocation {
     }
 }
 
-// --- [WORKERS]
+// --- [HANDLES]
 
 #[derive(Debug)]
 pub struct Worker {
@@ -88,22 +88,8 @@ pub struct Worker {
     readiness: sync::Mutex<Receiver<()>>,
 }
 
-#[derive(Debug)]
-pub(crate) struct Link {
-    inputs: UnboundedSender<Input>,
-    stopping: CancellationToken,
-    stopped: Shared<BoxFuture<'static, Result<(), JobsError>>>,
-    #[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "Only a transaction asks for the store of its delivery"))]
-    pub(crate) store: Arc<dyn Any + Send + Sync>,
-}
-
-impl Link {
-    fn tell(&self, delivery: Uuid, call: Call) { drop(self.inputs.send(Input::Called { delivery, call })); }
-}
-
 impl Worker {
     pub const fn id(&self) -> Uuid { self.id }
-
     pub fn activity(&self) -> watch::Receiver<WorkerActivity> { self.activity.clone() }
 
     pub async fn poll(&self, slots: u16) -> Result<Option<Delivery<'static>>, JobsError> {
@@ -118,15 +104,6 @@ impl Worker {
             return event.map(|(envelope, revocation)| Some(Delivery::new(envelope, revocation, Arc::clone(&self.link))));
         }
         self.link.stopped.clone().await.map(|()| None)
-    }
-
-    pub fn shutdown(&self) { self.link.stopping.cancel(); }
-
-    pub async fn close(self) -> Result<(), JobsError> {
-        self.shutdown();
-        let stopped = self.link.stopped.clone();
-        drop(self);
-        stopped.await
     }
 
     pub async fn run<R: IntoOutcome>(self, slots: NonZero<u16>, stop: impl Future<Output = ()>, process: impl AsyncFn(Delivery<'_>) -> R) -> Result<(), JobsError> {
@@ -157,10 +134,32 @@ impl Worker {
         handling.for_each(identity).await;
         ended
     }
+
+    pub fn shutdown(&self) { self.link.stopping.cancel(); }
+
+    pub async fn close(self) -> Result<(), JobsError> {
+        self.shutdown();
+        let stopped = self.link.stopped.clone();
+        drop(self);
+        stopped.await
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) { drop(self.link.inputs.send(Input::Abandoned)); }
+}
+
+#[derive(Debug)]
+pub(crate) struct Link {
+    inputs: UnboundedSender<Input>,
+    stopping: CancellationToken,
+    stopped: Shared<BoxFuture<'static, Result<(), JobsError>>>,
+    #[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "Only a transaction asks for the store of its delivery"))]
+    pub(crate) store: Arc<dyn Any + Send + Sync>,
+}
+
+impl Link {
+    fn tell(&self, delivery: Uuid, call: Call) { drop(self.inputs.send(Input::Called { delivery, call })); }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

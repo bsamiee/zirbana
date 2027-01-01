@@ -61,6 +61,15 @@ pub struct Database {
     pub name: String,
 }
 
+impl FromStr for Database {
+    type Err = InvalidValue;
+
+    fn from_str(text: &str) -> Result<Self, InvalidValue> {
+        let parts = text.split_once('/').and_then(|(instance, name)| Some(Self { instance: Name::try_new(instance).ok()?.into(), name: name.to_owned() }));
+        parts.ok_or_else(|| InvalidValue::new("a database in its service, such as `main/shop_db`", text))
+    }
+}
+
 #[stored(PartialOrd, Ord, schemars::JsonSchema, derive_more::Display)]
 pub enum Selector {
     Database(Database),
@@ -71,15 +80,6 @@ impl FromStr for Selector {
     type Err = InvalidValue;
 
     fn from_str(text: &str) -> Result<Self, InvalidValue> { text.parse().map(Self::Database).or_else(|_| text.parse().map(Self::Resource)) }
-}
-
-impl FromStr for Database {
-    type Err = InvalidValue;
-
-    fn from_str(text: &str) -> Result<Self, InvalidValue> {
-        let parts = text.split_once('/').and_then(|(instance, name)| Some(Self { instance: Name::try_new(instance).ok()?.into(), name: name.to_owned() }));
-        parts.ok_or_else(|| InvalidValue::new("a database in its service, such as `main/shop_db`", text))
-    }
 }
 
 // --- [COPIES]
@@ -99,7 +99,6 @@ pub struct Load {
 
 impl Load {
     pub(crate) fn databases(&self) -> impl Iterator<Item = (&Resource, &docker::Restoration)> { self.resources.iter().filter_map(|resource| Some((resource, resource.restoration.as_ref()?))) }
-
     pub(crate) fn overwritten(&self) -> impl Iterator<Item = &Resource> { self.resources.iter().filter(|resource| resource.restoration.is_none()) }
 
     pub(crate) fn published(&self, cleared: &BTreeMap<Address, Cleared>) -> DataCopy {
@@ -159,7 +158,7 @@ pub struct Cleared {
     pub jobs: BTreeMap<String, Discarded> = BTreeMap::new(),
 }
 
-// --- [RECOVERY]
+// --- [RESTORES]
 
 pub(crate) trait RecoveryStage: Clone {
     const FIRST: Self;
@@ -174,8 +173,6 @@ pub(crate) trait RecoveryStage: Clone {
         }
     }
 }
-
-// --- [RESTORES]
 
 #[stored(schemars::JsonSchema)]
 pub struct Restoration {
@@ -333,25 +330,6 @@ pub enum RestoreStage {
     Ending(CompletedRestore),
 }
 
-impl RecoveryStage for RestoreStage {
-    const FIRST: Self = Self::Reserving;
-
-    fn undo<E: Error>(self, cause: Cause<'_, E>) -> Undo<Self> {
-        let reason = || Some(cause.to_string());
-        match (self, &cause) {
-            (Self::Reserving | Self::Loading { .. }, _) => Undo::Stage(Self::Ending(CompletedRestore { withdrawn: reason(), .. })),
-            (Self::Pausing(Pause { writers, .. }) | Self::Sealing(Pause { writers, .. }), _) =>
-                Undo::Stage(Self::Resuming { pause: Pause { writers, .. }, writes: BTreeMap::new(), withdrawn: reason() }),
-            (Self::Exchanging { .. } | Self::Resuming { .. } | Self::Activating { .. } | Self::Ending(_), Cause::Failed(_)) => Undo::Irreversible,
-            (Self::Exchanging { pause, writes } | Self::Resuming { pause, writes, withdrawn: None }, Cause::Withdrawn(_)) => Undo::Stage(Self::Resuming { pause, writes, withdrawn: reason() }),
-            (Self::Resuming { pause: Pause { deploys, .. }, writes, withdrawn }, Cause::Withdrawn(_)) => Undo::Stage(Self::Resuming { pause: Pause { deploys, .. }, writes, withdrawn }),
-            (Self::Ending(CompletedRestore { writes, withdrawn: Some(_), .. }), Cause::Withdrawn(_)) if writes.is_empty() => Undo::Nothing,
-            (Self::Activating { completed, .. } | Self::Ending(completed), Cause::Withdrawn(_)) =>
-                Undo::Stage(Self::Ending(CompletedRestore { withdrawn: completed.withdrawn.or_else(reason), ..completed })),
-        }
-    }
-}
-
 impl RestoreStage {
     pub(crate) const fn written(&self) -> Option<&BTreeMap<usize, Write>> {
         match self {
@@ -391,6 +369,25 @@ impl RestoreStage {
                 state.conditions.entry(machine).or_default().awaiting.insert(data.clone(), awaited);
             });
         })
+    }
+}
+
+impl RecoveryStage for RestoreStage {
+    const FIRST: Self = Self::Reserving;
+
+    fn undo<E: Error>(self, cause: Cause<'_, E>) -> Undo<Self> {
+        let reason = || Some(cause.to_string());
+        match (self, &cause) {
+            (Self::Reserving | Self::Loading { .. }, _) => Undo::Stage(Self::Ending(CompletedRestore { withdrawn: reason(), .. })),
+            (Self::Pausing(Pause { writers, .. }) | Self::Sealing(Pause { writers, .. }), _) =>
+                Undo::Stage(Self::Resuming { pause: Pause { writers, .. }, writes: BTreeMap::new(), withdrawn: reason() }),
+            (Self::Exchanging { .. } | Self::Resuming { .. } | Self::Activating { .. } | Self::Ending(_), Cause::Failed(_)) => Undo::Irreversible,
+            (Self::Exchanging { pause, writes } | Self::Resuming { pause, writes, withdrawn: None }, Cause::Withdrawn(_)) => Undo::Stage(Self::Resuming { pause, writes, withdrawn: reason() }),
+            (Self::Resuming { pause: Pause { deploys, .. }, writes, withdrawn }, Cause::Withdrawn(_)) => Undo::Stage(Self::Resuming { pause: Pause { deploys, .. }, writes, withdrawn }),
+            (Self::Ending(CompletedRestore { writes, withdrawn: Some(_), .. }), Cause::Withdrawn(_)) if writes.is_empty() => Undo::Nothing,
+            (Self::Activating { completed, .. } | Self::Ending(completed), Cause::Withdrawn(_)) =>
+                Undo::Stage(Self::Ending(CompletedRestore { withdrawn: completed.withdrawn.or_else(reason), ..completed })),
+        }
     }
 }
 
@@ -458,6 +455,8 @@ pub struct FormerData {
     pub data: Data,
     pub location: String,
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 zirbana::Rewrite! {
     Infrastructure:

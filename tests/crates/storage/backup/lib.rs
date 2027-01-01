@@ -26,7 +26,6 @@ pub struct Archives {
 
 impl Archives {
     pub fn new(store: Store) -> io::Result<Self> { Ok(Self { repository: Repository::new(store, "production"), subject: subject("orders"), source: file(b"archive")? }) }
-
     pub fn of(self, contents: &[u8]) -> io::Result<Self> { Ok(Self { source: file(contents)?, ..self }) }
 
     pub fn capture(&self, slot: u64) -> Capture<'_, str> {
@@ -47,12 +46,11 @@ impl Deref for Archives {
     fn deref(&self) -> &Repository { &self.repository }
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [CAPTURES]
 
 pub fn subject(name: &str) -> Subject { Subject { service: "postgres".to_owned(), name: name.to_owned() } }
-
 pub fn contents(length: usize) -> Vec<u8> { (1_u32..).flat_map(u32::to_le_bytes).take(length).collect() }
 
 pub fn file(contents: &[u8]) -> io::Result<NamedTempFile> {
@@ -77,7 +75,7 @@ pub async fn prune_by(repository: &Repository, subject: &Subject, policy: Policy
     repository.prune(subject, policy, || ready(admit()), |request| ready(has_ended(request))).await
 }
 
-// --- [STORE_CONTRACT]
+// --- [CONTRACT]
 
 pub async fn keeps_the_contract(store: Store, large: &[u8]) -> Result<(), Box<dyn Error>> {
     let repository = Repository::new(store.clone(), "sequence/");
@@ -94,26 +92,6 @@ pub async fn keeps_the_contract(store: Store, large: &[u8]) -> Result<(), Box<dy
     let refused = repository.save(Capture { retain_until: Some(Timestamp::now()), ..capture(&orders, Uuid::nil(), source.path()) }).await;
     assert_matches!(refused, Err(RepositoryError::Storage(ProviderError::Refused { refusal: Refusal::Unsupported(_), .. })), "a lock the store cannot keep");
     assert_eq!(repository.find(&orders, &Uuid::nil().into()).await?, None, "refused before the upload");
-    Ok(())
-}
-
-async fn keeps_its_first_contents(repository: &Repository, length: usize) -> Result<(), RepositoryError> {
-    let (orders, id, original) = (subject("orders"), Uuid::new_v4(), contents(length));
-    let (source, longer) = (file(&original)?, file(&contents(length + 1))?);
-    let changed = original.split_last().map(|(last, rest)| file(&[rest, &[last ^ 1]].concat())).transpose()?;
-    let first = || Capture { description: "größe 𝄞 \u{7f}", ..capture(&orders, id, source.path()) };
-    let saved = repository.save(first()).await?;
-    assert_eq!(repository.save(first()).await?, saved, "{length} bytes saved again");
-    assert_eq!(repository.find(&orders, &id.into()).await?.as_ref(), Some(&saved), "{length} bytes read back");
-    let others =
-        [Capture { file: longer.path(), ..first() }, Capture { description: "replica", ..first() }, Capture { captured: Timestamp::MAX, ..first() }, Capture { expiry: Expiry::Never, ..first() }];
-    for other in others.into_iter().chain(changed.as_ref().map(|changed| Capture { file: changed.path(), ..first() })) {
-        let attempt = format!("{other:?}");
-        assert_matches!(repository.save(other).await, Err(RepositoryError::Archive { id: refused, problem: Problem::Conflict, .. }) if refused == id, "{attempt} over {length} bytes");
-    }
-    let damaged = read(repository, &Archive { sha256: [0; 32], ..saved.clone() }).await;
-    assert_matches!(damaged, Err(RepositoryError::Archive { problem: Problem::Damaged { actual }, .. }) if actual == saved.sha256, "{length} bytes under another digest");
-    assert!(read(repository, &saved).await? == original, "restored file differs from {length} archived bytes");
     Ok(())
 }
 
@@ -147,7 +125,11 @@ pub async fn a_cut_backup_keeps_what_it_reports(
     for _ in 0..2 {
         assert_matches!(backup(&repository).await?.findings.as_slice(), [], "retention finishes after {outcome:?}");
         let current = repository.list(Some(&orders), Versions::Current).await?;
-        assert_matches!((current.archives.as_slice(), current.unread.as_slice()), ([newest, previous], []) if [newest.id.uuid, previous.id.uuid] == [third, second], "one day of archives after {outcome:?}");
+        assert_matches!(
+            (current.archives.as_slice(), current.unread.as_slice()),
+            ([newest, previous], []) if [newest.id.uuid, previous.id.uuid] == [third, second],
+            "one day of archives after {outcome:?}",
+        );
         for (archive, original) in current.archives.iter().zip([large, small.as_slice()]) {
             assert!(read(&repository, archive).await? == *original, "archive {} differs from its file", archive.id);
         }
@@ -181,6 +163,26 @@ pub async fn holds_its_archives(repository: &Repository, sizes: &[&[u8]]) -> Res
         assert!(current.iter().any(|archive| archive.id == locked.id), "a refused removal hides the archive: {current:?}");
         assert!(read(repository, &locked).await? == *contents, "the locked archive differs from its file");
     }
+    Ok(())
+}
+
+async fn keeps_its_first_contents(repository: &Repository, length: usize) -> Result<(), RepositoryError> {
+    let (orders, id, original) = (subject("orders"), Uuid::new_v4(), contents(length));
+    let (source, longer) = (file(&original)?, file(&contents(length + 1))?);
+    let changed = original.split_last().map(|(last, rest)| file(&[rest, &[last ^ 1]].concat())).transpose()?;
+    let first = || Capture { description: "größe 𝄞 \u{7f}", ..capture(&orders, id, source.path()) };
+    let saved = repository.save(first()).await?;
+    assert_eq!(repository.save(first()).await?, saved, "{length} bytes saved again");
+    assert_eq!(repository.find(&orders, &id.into()).await?.as_ref(), Some(&saved), "{length} bytes read back");
+    let others =
+        [Capture { file: longer.path(), ..first() }, Capture { description: "replica", ..first() }, Capture { captured: Timestamp::MAX, ..first() }, Capture { expiry: Expiry::Never, ..first() }];
+    for other in others.into_iter().chain(changed.as_ref().map(|changed| Capture { file: changed.path(), ..first() })) {
+        let attempt = format!("{other:?}");
+        assert_matches!(repository.save(other).await, Err(RepositoryError::Archive { id: refused, problem: Problem::Conflict, .. }) if refused == id, "{attempt} over {length} bytes");
+    }
+    let damaged = read(repository, &Archive { sha256: [0; 32], ..saved.clone() }).await;
+    assert_matches!(damaged, Err(RepositoryError::Archive { problem: Problem::Damaged { actual }, .. }) if actual == saved.sha256, "{length} bytes under another digest");
+    assert!(read(repository, &saved).await? == original, "restored file differs from {length} archived bytes");
     Ok(())
 }
 

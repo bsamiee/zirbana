@@ -40,7 +40,13 @@ use crate::state::work::workloads;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SUPPLIERS]
+pub(crate) trait Suppliers {
+    fn value(&self, issuer: &Issuer<'_>, property: Property) -> Result<Option<SecretString>, DeploymentError> { Err(issuer.unsupplied(property)) }
+    fn connections(&self, _: &App) -> Result<Vec<(VariableName, SecretString)>, DeploymentError> { Ok(Vec::new()) }
+    fn authorities(&self) -> &str { CONTAINER_AUTHORITIES }
+    fn certificates(&self) -> BTreeMap<String, String> { BTreeMap::new() }
+    fn shared_inputs(&self) -> Inputs { Inputs::default() }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Endpoint {
@@ -66,18 +72,6 @@ impl Issuer<'_> {
         };
         DeploymentError::unsupplied(address, property.member())
     }
-}
-
-pub(crate) trait Suppliers {
-    fn value(&self, issuer: &Issuer<'_>, property: Property) -> Result<Option<SecretString>, DeploymentError> { Err(issuer.unsupplied(property)) }
-
-    fn connections(&self, _: &App) -> Result<Vec<(VariableName, SecretString)>, DeploymentError> { Ok(Vec::new()) }
-
-    fn authorities(&self) -> &str { CONTAINER_AUTHORITIES }
-
-    fn certificates(&self) -> BTreeMap<String, String> { BTreeMap::new() }
-
-    fn shared_inputs(&self) -> Inputs { Inputs::default() }
 }
 
 pub(crate) struct Unstarted;
@@ -129,8 +123,6 @@ impl<'held> LocalValues<'held> {
 
     pub(crate) fn trusting(self, authorities: String) -> Self { Self { servers: Servers { authorities: authorities.into(), ..self.servers }, ..self } }
 
-    fn requested(&self, app: &App) -> Result<&'held App, DeploymentError> { Ok(self.apps.require(&app.id)?) }
-
     pub(crate) fn connection(&self, app: &App, key: &Key) -> Result<Option<(&'held Name, BTreeMap<Property, String>)>, DeploymentError> {
         let app = self.requested(app)?;
         let binding = self.bindings.get(self.values.view, app, key)?;
@@ -141,11 +133,11 @@ impl<'held> LocalValues<'held> {
         });
         Ok(Some((service.instance.name(), values.collect::<Result<_, _>>()?)))
     }
+
+    fn requested(&self, app: &App) -> Result<&'held App, DeploymentError> { Ok(self.apps.require(&app.id)?) }
 }
 
 impl Suppliers for LocalValues<'_> {
-    fn connections(&self, app: &App) -> Result<Vec<(VariableName, SecretString)>, DeploymentError> { Ok(self.bindings.connect(self.values.view, self.requested(app)?, &self.servers)?) }
-
     fn value(&self, issuer: &Issuer<'_>, property: Property) -> Result<Option<SecretString>, DeploymentError> {
         match issuer {
             Issuer::Connection(app, key) => Ok(self.bindings.field(self.values.view, self.requested(app)?, (key, property), &self.servers)?),
@@ -162,12 +154,10 @@ impl Suppliers for LocalValues<'_> {
         }
     }
 
+    fn connections(&self, app: &App) -> Result<Vec<(VariableName, SecretString)>, DeploymentError> { Ok(self.bindings.connect(self.values.view, self.requested(app)?, &self.servers)?) }
     fn authorities(&self) -> &str { &self.servers.authorities }
-
     fn certificates(&self) -> BTreeMap<String, String> { self.servers.certificates() }
 }
-
-// --- [VALUES]
 
 #[derive(Clone, Copy)]
 pub(crate) struct Values<'held> {
@@ -175,50 +165,23 @@ pub(crate) struct Values<'held> {
     pub secrets: &'held BTreeMap<String, SecretString>,
 }
 
-impl<'held> Deref for Values<'held> {
-    type Target = View<'held>;
-
-    fn deref(&self) -> &View<'held> { self.view }
-}
-
-enum Supply<'value> {
-    Issued(Issuer<'value>, Property),
-    Authority(&'value App, &'value Key),
-    Secret(&'value VariableName),
-    Text(Cow<'value, str>),
-}
-
 impl<'held> Values<'held> {
-    fn named(self) -> impl Iterator<Item = (Address, Socket)> {
-        let processes = self.document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| (app, ProcessReference { app: app.id.clone(), process: name.clone() }, process)));
-        let processes = processes.filter_map(|(app, reference, process)| Some((Address::from(&reference), reference.hostname().to_string(), app.serving_port(process)?)));
-        let containers = self.environment.containers.iter().filter_map(|container| Some((Address::from(&container.id), container.id.name().to_string(), container.port?)));
-        processes.chain(containers).map(|(workload, hostname, port)| (workload, Socket { host: url::Host::Domain(hostname), port }))
-    }
-
-    // --- [PROGRAMS]
-
-    fn reading(self, address: Address, reads: impl Fn(Destination<'held>) -> bool) -> Program<'held> {
-        let inputs = self.view.program(&address).map_or_default(|program| program.inputs);
-        Program { owner: address, inputs: inputs.into_iter().filter(|input| reads(input.destination)).collect(), values: self }
-    }
-
+    pub(crate) fn is_bound<S, O>(self, daemon: &Daemon<S, O>) -> bool { !daemon.after.is_empty() || self.daemon(daemon).is_deferred() }
     pub(crate) fn process(self, app: &App, name: &Name) -> Program<'held> { self.reading(Address::from(&app.id).child(Segment::Process(name.clone())), |_| true) }
+    pub(crate) fn environment(self, app: &App, name: &Name) -> Program<'held> { self.reading(Address::from(&app.id).child(Segment::Process(name.clone())), |destination| !destination.is_typed()) }
+    pub(crate) fn reader(self, app: &App) -> Program<'held> { self.reading(Address::from(&app.id), Destination::is_typed) }
+    pub(crate) fn container<O, I>(self, container: &Container<O, I>) -> Program<'held> { self.reading(Address::from(&container.id), |_| true) }
+    pub(crate) fn daemon<S, O>(self, daemon: &Daemon<S, O>) -> Program<'held> { self.reading(Address::from(&daemon.id), |_| true) }
+    pub(crate) fn programs(self) -> impl Iterator<Item = Program<'held>> { self.view.running().map(move |program| Program { owner: program.address, inputs: program.inputs, values: self }) }
 
     pub(crate) fn command(self, app: &App, process: Option<&Name>) -> Program<'held> {
         self.reading(Address::from(&app.id).join(process.cloned().map(Segment::Process)), |destination| !matches!(destination, Destination::File(..)))
     }
 
-    pub(crate) fn environment(self, app: &App, name: &Name) -> Program<'held> { self.reading(Address::from(&app.id).child(Segment::Process(name.clone())), |destination| !destination.is_typed()) }
-
     pub(crate) fn build(self, app: &App) -> [Program<'held>; 2] {
         let artifacts = Address::from(&app.id).child(Segment::Artifacts);
         [self.reading(artifacts.clone(), |destination| matches!(destination, Destination::Argument(_))), self.reading(artifacts, |destination| matches!(destination, Destination::Mount(..)))]
     }
-
-    pub(crate) fn is_bound<S, O>(self, daemon: &Daemon<S, O>) -> bool { !daemon.after.is_empty() || self.daemon(daemon).is_deferred() }
-
-    pub(crate) fn reader(self, app: &App) -> Program<'held> { self.reading(Address::from(&app.id), Destination::is_typed) }
 
     pub(crate) fn endpoint(self, app: &App, key: &Key, suppliers: &dyn Suppliers) -> Result<(BTreeMap<Property, SecretString>, BTreeMap<String, String>), DeploymentError> {
         let connections = self.reading(Address::from(&app.id), |destination| matches!(destination, Destination::Connection(_, request, _) if request == key));
@@ -230,18 +193,26 @@ impl<'held> Values<'held> {
         Ok((DeploymentError::collected(fields.flatten_ok())?, program.certificates(suppliers)?))
     }
 
-    pub(crate) fn container<O, I>(self, container: &Container<O, I>) -> Program<'held> { self.reading(Address::from(&container.id), |_| true) }
+    fn named(self) -> impl Iterator<Item = (Address, Socket)> {
+        let processes = self.document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| (app, ProcessReference { app: app.id.clone(), process: name.clone() }, process)));
+        let processes = processes.filter_map(|(app, reference, process)| Some((Address::from(&reference), reference.hostname().to_string(), app.serving_port(process)?)));
+        let containers = self.environment.containers.iter().filter_map(|container| Some((Address::from(&container.id), container.id.name().to_string(), container.port?)));
+        processes.chain(containers).map(|(workload, hostname, port)| (workload, Socket { host: url::Host::Domain(hostname), port }))
+    }
 
-    pub(crate) fn daemon<S, O>(self, daemon: &Daemon<S, O>) -> Program<'held> { self.reading(Address::from(&daemon.id), |_| true) }
-
-    pub(crate) fn programs(self) -> impl Iterator<Item = Program<'held>> { self.view.running().map(move |program| Program { owner: program.address, inputs: program.inputs, values: self }) }
-
-    // --- [SOURCES]
+    fn reading(self, address: Address, reads: impl Fn(Destination<'held>) -> bool) -> Program<'held> {
+        let inputs = self.view.program(&address).map_or_default(|program| program.inputs);
+        Program { owner: address, inputs: inputs.into_iter().filter(|input| reads(input.destination)).collect(), values: self }
+    }
 
     fn secret(self, name: &VariableName) -> Option<&'held str> { self.secrets.get(name.as_ref()).map(ExposeSecret::expose_secret) }
 }
 
-// --- [PROGRAMS]
+impl<'held> Deref for Values<'held> {
+    type Target = View<'held>;
+
+    fn deref(&self) -> &View<'held> { self.view }
+}
 
 #[derive(Default)]
 pub(crate) struct Inputs {
@@ -267,16 +238,15 @@ pub(crate) struct Program<'held> {
 
 impl<'held> Program<'held> {
     pub(crate) const fn owner(&self) -> &Address { &self.owner }
-
     pub(crate) fn inputs(&self) -> &[Input<'held>] { &self.inputs }
-
     pub(crate) fn fields(&self) -> impl Iterator<Item = Field<'held>> { self.inputs.iter().flat_map(|input| input.content.fields()) }
+    pub(crate) fn authorities(&self) -> impl Iterator<Item = &EndpointAuthority<'held>> { self.inputs.iter().flat_map(|input| input.content.authorities()) }
+    pub(crate) fn pending(&self) -> impl Iterator<Item = Destination<'held>> { self.inputs.iter().filter(|input| self.is_pending(input)).map(|input| input.destination) }
+    pub(crate) fn is_deferred(&self) -> bool { self.pending().next().is_some() }
 
     pub(crate) fn connections(&self) -> impl Iterator<Item = (&'held App, &'held Key)> {
         self.fields().filter_map(|field| if let Supplier::Connection { app, key, .. } = field.supplier { Some((app, key)) } else { None })
     }
-
-    pub(crate) fn authorities(&self) -> impl Iterator<Item = &EndpointAuthority<'held>> { self.inputs.iter().flat_map(|input| input.content.authorities()) }
 
     pub(crate) fn requirements(&self) -> impl Iterator<Item = (Secret, Subject)> {
         self.inputs.iter().flat_map(|input| {
@@ -284,8 +254,6 @@ impl<'held> Program<'held> {
             input.content.secrets().map(move |name| (Secret::Named(name.clone()), subject.clone()))
         })
     }
-
-    pub(crate) fn pending(&self) -> impl Iterator<Item = Destination<'held>> { self.inputs.iter().filter(|input| self.is_pending(input)).map(|input| input.destination) }
 
     pub(crate) fn without<Value>(mut self, supplied: &BTreeMap<String, Value>) -> Self {
         self.inputs.retain(|input| !supplied.contains_key(&input.name()));
@@ -295,12 +263,6 @@ impl<'held> Program<'held> {
     pub(crate) fn settled(self) -> Self {
         let inputs = self.inputs.iter().filter(|input| !self.is_pending(input)).cloned().collect();
         Self { inputs, ..self }
-    }
-
-    pub(crate) fn is_deferred(&self) -> bool { self.pending().next().is_some() }
-
-    fn is_pending(&self, input: &Input<'held>) -> bool {
-        input.content.authorities().next().is_some() || input.content.sources().any(|(_, source)| matches!(self.supply(source), Ok(Supply::Issued(..) | Supply::Authority(..))))
     }
 
     pub(crate) fn unavailable(&self) -> Vec<Refusal> {
@@ -354,7 +316,25 @@ impl<'held> Program<'held> {
         DeploymentError::collected(read.flatten_ok())
     }
 
-    // --- [SOURCES]
+    pub(crate) fn specification(&self, key: &SecretString) -> Result<workloads::Program, serde_json::Error> {
+        let read = |input: &Input<'held>| (input.content.to_string(), input.content.sources().map(|(_, source)| self.known(source)).collect_vec());
+        let (files, variables): (Vec<_>, Vec<_>) = self.inputs.iter().partition_map(|input| match input.destination.try_as_file() {
+            Some(place) => Either::Left((input, place)),
+            None => Either::Right(input),
+        });
+        let files = files.into_iter().map(|(input, (path, file))| {
+            let identity = sealed(key, &(&file.owner, mode(&input.content, file), file.change, read(input)))?;
+            Ok::<_, serde_json::Error>((path.to_owned(), workloads::ProgramFile { source: input.content.to_string(), identity }))
+        });
+        let sources = variables.iter().filter(|input| !input.destination.is_typed()).map(|input| (input.name(), input.content.to_string()));
+        let environment = variables.iter().map(|input| (input.name(), read(input))).collect::<BTreeMap<_, _>>();
+        let environment = environment.first_key_value().map(|_| sealed(key, &environment)).transpose()?;
+        Ok(workloads::Program { environment, sources: sources.collect(), files: files.collect::<Result<_, _>>()? })
+    }
+
+    fn is_pending(&self, input: &Input<'held>) -> bool {
+        input.content.authorities().next().is_some() || input.content.sources().any(|(_, source)| matches!(self.supply(source), Ok(Supply::Issued(..) | Supply::Authority(..))))
+    }
 
     fn supply<'value>(&'value self, source: &'value Source<'held>) -> Result<Supply<'value>, String> {
         let (owner, view) = (&self.owner, self.values.view);
@@ -432,29 +412,20 @@ impl<'held> Program<'held> {
             Supply::Secret(name) => self.values.secret(name).map(str::to_owned),
         })
     }
+}
 
-    pub(crate) fn specification(&self, key: &SecretString) -> Result<workloads::Program, serde_json::Error> {
-        let read = |input: &Input<'held>| (input.content.to_string(), input.content.sources().map(|(_, source)| self.known(source)).collect_vec());
-        let (files, variables): (Vec<_>, Vec<_>) = self.inputs.iter().partition_map(|input| match input.destination.try_as_file() {
-            Some(place) => Either::Left((input, place)),
-            None => Either::Right(input),
-        });
-        let files = files.into_iter().map(|(input, (path, file))| {
-            let identity = sealed(key, &(&file.owner, mode(&input.content, file), file.change, read(input)))?;
-            Ok::<_, serde_json::Error>((path.to_owned(), workloads::ProgramFile { source: input.content.to_string(), identity }))
-        });
-        let sources = variables.iter().filter(|input| !input.destination.is_typed()).map(|input| (input.name(), input.content.to_string()));
-        let environment = variables.iter().map(|input| (input.name(), read(input))).collect::<BTreeMap<_, _>>();
-        let environment = environment.first_key_value().map(|_| sealed(key, &environment)).transpose()?;
-        Ok(workloads::Program { environment, sources: sources.collect(), files: files.collect::<Result<_, _>>()? })
-    }
+enum Supply<'value> {
+    Issued(Issuer<'value>, Property),
+    Authority(&'value App, &'value Key),
+    Secret(&'value VariableName),
+    Text(Cow<'value, str>),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [INPUTS]
-
 pub(crate) fn mode(content: &Content<'_>, file: &ProgramFile) -> u32 { file.mode.unwrap_or(if content.is_public() { FileMode::PUBLIC } else { FileMode::PRIVATE }).bits() }
+pub(crate) fn authority_path(folder: &str, app: &App, key: &Key) -> String { format!("{folder}{}.{key}.pem", app.id.name()) }
+pub(crate) fn plain_variables(values: BTreeMap<String, SecretString>) -> BTreeMap<String, String> { values.into_iter().map(|(name, value)| (name, value.expose_secret().to_owned())).collect() }
 
 fn bytes<'held, E: From<Refusal>>(input: &Input<'held>, read: &impl Fn(&Site, &Source<'held>) -> Result<Option<String>, E>) -> Result<Option<Vec<u8>>, E> {
     match input.destination {
@@ -469,9 +440,3 @@ fn variable<'held, E: From<Refusal>>(content: &Content<'held>, read: &impl Fn(&S
     let is_text = text.as_ref().is_none_or(|text| !text.contains('\0'));
     is_text.then_some(text).ok_or_else(|| content.at.clone().refuse("the resolved text holds a NUL character").into())
 }
-
-// --- [ADDRESSES]
-
-pub(crate) fn authority_path(folder: &str, app: &App, key: &Key) -> String { format!("{folder}{}.{key}.pem", app.id.name()) }
-
-pub(crate) fn plain_variables(values: BTreeMap<String, SecretString>) -> BTreeMap<String, String> { values.into_iter().map(|(name, value)| (name, value.expose_secret().to_owned())).collect() }

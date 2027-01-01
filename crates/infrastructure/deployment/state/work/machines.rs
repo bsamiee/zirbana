@@ -104,4 +104,6 @@ pub struct UnitSecrets {
     pub registration: Option<Registration>,
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 zirbana::Rewrite! { Infrastructure: Policy }

@@ -62,9 +62,9 @@ pub struct ClusterIdentity {
     pub nodes: BTreeMap<Id<{ Kind::Machine }>, NodeName> = BTreeMap::new(),
 }
 
-zirbana::Rewrite! { Infrastructure: NodeName, Recovery, Reserved, Snapshot }
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+zirbana::Rewrite! { Infrastructure: NodeName, Recovery, Reserved, Snapshot }
 
 pub(crate) fn reserved(scheduling::Reserved { compute, .. }: &scheduling::Reserved) -> Reserved {
     Reserved { memory: compute.memory.map(|size| size.0), millicpus: compute.cpus.map(Cpus::thousandths) }

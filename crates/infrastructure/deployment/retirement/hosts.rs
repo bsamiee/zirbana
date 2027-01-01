@@ -94,16 +94,6 @@ impl Survey<'_> {
         Ok(leaving.into_iter().filter(|(name, _)| !stranded.contains_key(name)).collect())
     }
 
-    fn dependents(&self, emptied: &BTreeMap<&Name, BTreeSet<&str>>) -> BTreeMap<Address, BTreeSet<Address>> {
-        let state = self.state;
-        let stored = state.services.instances.iter().flat_map(|(name, instance)| state.service_volumes(name).map(move |volume| (name, instance, volume)));
-        let stored = stored.filter_map(|(name, instance, volume)| {
-            let on = volume.machine()?;
-            emptied.get(on).is_none_or(|removed| !removed.contains(volume.name())).then(|| (Address::from(StepKind::Machine(on)), [instance.address(name)]))
-        });
-        grouped(running(state).map(|(on, program)| (Address::from(on), [program])).chain(stored))
-    }
-
     pub(super) fn allocations(&self, reached: &BTreeMap<Name, Runtime>, emptied: &BTreeMap<&Name, BTreeSet<&str>>) -> Vec<Outcome> {
         let (state, named, dependents) = (self.state, self.operator.environment, self.dependents(emptied));
         let allocated = state.occupied().filter(|address| matches!(address.segments(), [Segment::Machine(_)])).cloned().collect::<BTreeSet<_>>();
@@ -132,8 +122,20 @@ impl Survey<'_> {
         declared.chain(dropped).collect()
     }
 
-    // --- [OBSERVATION]
+    fn dependents(&self, emptied: &BTreeMap<&Name, BTreeSet<&str>>) -> BTreeMap<Address, BTreeSet<Address>> {
+        let state = self.state;
+        let stored = state.services.instances.iter().flat_map(|(name, instance)| state.service_volumes(name).map(move |volume| (name, instance, volume)));
+        let stored = stored.filter_map(|(name, instance, volume)| {
+            let on = volume.machine()?;
+            emptied.get(on).is_none_or(|removed| !removed.contains(volume.name())).then(|| (Address::from(StepKind::Machine(on)), [instance.address(name)]))
+        });
+        grouped(running(state).map(|(on, program)| (Address::from(on), [program])).chain(stored))
+    }
+}
 
+// --- [OBSERVATION]
+
+impl Survey<'_> {
     pub(super) async fn reach(&self) -> (BTreeMap<Name, Runtime>, BTreeMap<Name, ServiceManager>, Vec<(Address, Result<Effect, DeploymentError>)>) {
         let (operator, recorded) = (self.operator, self.as_recorded());
         let open = async |machine: &Machine| {

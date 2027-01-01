@@ -14,18 +14,67 @@ use crate::pgbouncer::{OPEN_FILES, count, listed};
 use crate::replication::Timeline;
 use crate::server::unbracketed;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const LONGEST_DATABASE: usize = 58;
-
-const COMMENT: &str = "; ";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Routes {
     pub timeline: Option<Timeline>,
     pub names: BTreeMap<String, Route>,
+}
+
+impl Routes {
+    const COMMENT: &str = "; ";
+
+    pub fn fixed<Name: Into<String>>(databases: impl IntoIterator<Item = Name>, host: &Host<String>, port: NonZero<u16>) -> Self {
+        let route = Route { host: host.clone(), port, traffic: Traffic::Open };
+        Self { timeline: None, names: databases.into_iter().map(Into::<String>::into).flat_map(|database| Access::ALL.map(|access| (access.name(&database), route.clone()))).collect() }
+    }
+
+    pub fn with_traffic(self, traffic: Traffic) -> Self { Self { names: self.names.into_iter().map(|(name, route)| (name, Route { traffic, ..route })).collect(), ..self } }
+
+    // --- [CHANGES]
+
+    pub(crate) fn order(&self, held: &Self) -> Ordering {
+        match (self.timeline, held.timeline) {
+            (_, None) => Ordering::Greater,
+            (None, Some(_)) => Ordering::Less,
+            (Some(own), Some(held)) if own.system != held.system => Ordering::Greater,
+            (Some(own), Some(held)) => own.id.cmp(&held.id),
+        }
+    }
+
+    pub(crate) fn supersede(&self, held: &Self) -> Result<(), PostgresError> {
+        (self.order(held) != Ordering::Less).ok_or_else(|| PostgresError::refused("pooler", format_args!("follows {}, and these routes are from before", held.timeline.iter().format(""))))
+    }
+
+    pub(crate) fn due(&self, is_due: impl Fn(&str, &Route) -> bool) -> Vec<String> { self.names.iter().filter(|(name, route)| is_due(name, route)).map(|(name, _)| name.clone()).collect() }
+
+    pub(crate) fn is_drained(&self, live: &Live) -> bool {
+        let is_open = |name: &str| live.routes.names.get(name).is_some_and(|held| !held.traffic.waits());
+        self.due(|name, route| route.traffic == Traffic::Draining && (is_open(name) || live.is_used(name))).is_empty()
+    }
+
+    // --- [FILE]
+
+    pub(crate) fn read(file: &str) -> Self {
+        file.lines().find_map(|line| PostgresError::decode::<Self>("routes of the pooler", serde_json::Deserializer::from_str(line.strip_prefix(Self::COMMENT)?)).ok()).unwrap_or_default()
+    }
+
+    pub(crate) fn render(&self) -> Result<String, PostgresError> {
+        const LONGEST_DATABASE: usize = 58;
+        let is_servable = |name: &str| name.len() <= LONGEST_DATABASE && ![POOLER, "*", ""].contains(&name) && !name.contains(|letter: char| "'\"~".contains(letter) || letter.is_control());
+        let refused = self.names.keys().map(|name| Access::parse(name).0).filter(|name| !is_servable(name)).dedup();
+        PostgresError::unless("pooler", refused.map(|name| format!("cannot serve database `{name}`, as its names have room for {LONGEST_DATABASE} bytes without quotes and `~`")))?;
+        let entries = self.names.iter().format_with("", |(name, Route { host, port, .. }), write| {
+            let (database, access) = Access::parse(name);
+            let mode = match access {
+                Access::Session => format!("session reserve_pool_size={OPEN_FILES} server_lifetime=1"),
+                Access::Transaction | Access::Reading => "transaction".to_owned(),
+            };
+            write(&format_args!("'{name}' = host='{}' port={port} dbname='{database}' pool_mode={mode}\n", unbracketed(host)))
+        });
+        Ok(format!("{}{}\n{entries}", Self::COMMENT, serde_json::to_string(self).map_err(io::Error::from)?))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,58 +128,6 @@ impl Live {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Routes {
-    pub fn fixed<Name: Into<String>>(databases: impl IntoIterator<Item = Name>, host: &Host<String>, port: NonZero<u16>) -> Self {
-        let route = Route { host: host.clone(), port, traffic: Traffic::Open };
-        Self { timeline: None, names: databases.into_iter().map(Into::<String>::into).flat_map(|database| Access::ALL.map(|access| (access.name(&database), route.clone()))).collect() }
-    }
-
-    pub fn with_traffic(self, traffic: Traffic) -> Self { Self { names: self.names.into_iter().map(|(name, route)| (name, Route { traffic, ..route })).collect(), ..self } }
-
-    // --- [CHANGES]
-
-    pub(crate) fn order(&self, held: &Self) -> Ordering {
-        match (self.timeline, held.timeline) {
-            (_, None) => Ordering::Greater,
-            (None, Some(_)) => Ordering::Less,
-            (Some(own), Some(held)) if own.system != held.system => Ordering::Greater,
-            (Some(own), Some(held)) => own.id.cmp(&held.id),
-        }
-    }
-
-    pub(crate) fn supersede(&self, held: &Self) -> Result<(), PostgresError> {
-        (self.order(held) != Ordering::Less).ok_or_else(|| PostgresError::refused("pooler", format_args!("follows {}, and these routes are from before", held.timeline.iter().format(""))))
-    }
-
-    pub(crate) fn due(&self, is_due: impl Fn(&str, &Route) -> bool) -> Vec<String> { self.names.iter().filter(|(name, route)| is_due(name, route)).map(|(name, _)| name.clone()).collect() }
-
-    pub(crate) fn is_drained(&self, live: &Live) -> bool {
-        let is_open = |name: &str| live.routes.names.get(name).is_some_and(|held| !held.traffic.waits());
-        self.due(|name, route| route.traffic == Traffic::Draining && (is_open(name) || live.is_used(name))).is_empty()
-    }
-
-    // --- [FILE]
-
-    pub(crate) fn render(&self) -> Result<String, PostgresError> {
-        let is_servable = |name: &str| name.len() <= LONGEST_DATABASE && ![POOLER, "*", ""].contains(&name) && !name.contains(|letter: char| "'\"~".contains(letter) || letter.is_control());
-        let refused = self.names.keys().map(|name| Access::parse(name).0).filter(|name| !is_servable(name)).dedup();
-        PostgresError::unless("pooler", refused.map(|name| format!("cannot serve database `{name}`, as its names have room for {LONGEST_DATABASE} bytes without quotes and `~`")))?;
-        let entries = self.names.iter().format_with("", |(name, Route { host, port, .. }), write| {
-            let (database, access) = Access::parse(name);
-            let mode = match access {
-                Access::Session => format!("session reserve_pool_size={OPEN_FILES} server_lifetime=1"),
-                Access::Transaction | Access::Reading => "transaction".to_owned(),
-            };
-            write(&format_args!("'{name}' = host='{}' port={port} dbname='{database}' pool_mode={mode}\n", unbracketed(host)))
-        });
-        Ok(format!("{COMMENT}{}\n{entries}", serde_json::to_string(self).map_err(io::Error::from)?))
-    }
-
-    pub(crate) fn read(file: &str) -> Self {
-        file.lines().find_map(|line| PostgresError::decode::<Self>("routes of the pooler", serde_json::Deserializer::from_str(line.strip_prefix(COMMENT)?)).ok()).unwrap_or_default()
-    }
-}
 
 fn host(text: String) -> Host<String> {
     match text.parse() {

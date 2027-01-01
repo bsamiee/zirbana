@@ -44,11 +44,8 @@ struct Call {
 
 impl Call {
     fn route(&self) -> (&str, Vec<&str>) { (self.method.as_str(), self.path.iter().map(String::as_str).collect()) }
-
     fn parameter(&self, field: &str) -> Option<&str> { self.parameters(field).next() }
-
     fn parameters(&self, field: &str) -> impl Iterator<Item = &str> { self.query.iter().filter(move |(name, _)| name == field).map(|(_, value)| value.as_str()) }
-
     fn token(&self) -> &str { self.headers.get(AUTHORIZATION).and_then(|login| login.to_str().ok()?.strip_prefix("Bearer ")).unwrap_or_default() }
 
     fn pagination(&self, default_size: usize) -> [usize; 2] {
@@ -76,22 +73,46 @@ pub struct Objects {
 }
 
 impl Objects {
-    // --- [OFFERS]
-
-    fn template(&self, kind: &str) -> Option<&Value> { self.templates.iter().find_map(|(name, object)| name.eq_ignore_ascii_case(kind).then_some(object)) }
-
     pub fn publish(&mut self, kind: &str, stated: &Value) { self.templates.insert(kind.to_owned(), merged(self.template(kind).cloned().unwrap_or_default(), stated)); }
 
+    fn template(&self, kind: &str) -> Option<&Value> { self.templates.iter().find_map(|(name, object)| name.eq_ignore_ascii_case(kind).then_some(object)) }
     fn page_size(&self, default: usize) -> usize { self.template("pageSize").and_then(Value::as_u64).and_then(|size| size.try_into().ok()).unwrap_or(default) }
 
     // --- [RESOURCES]
+
+    pub fn get(&self, place: &str) -> Option<&Value> { self.resources.get(&self.key(place)) }
+
+    pub fn rows(&self, collection: &str) -> impl Iterator<Item = (&String, &Value)> {
+        let collection = self.key(collection);
+        self.resources.iter().filter(move |(place, _)| place.rsplit_once('/').is_some_and(|(parent, _)| parent == collection))
+    }
+
+    pub fn counts(&self) -> HashMap<String, usize> {
+        let kinds = self.resources.keys().filter_map(|place| place.rsplit('/').nth(1)).filter(|kind| !["actions", "operations"].contains(kind));
+        kinds.map(str::to_owned).counts()
+    }
+
+    pub fn stock(&mut self, place: &str, stated: &Value) { drop(self.create(place, stated)); }
+
+    pub fn edit(&mut self, place: &str, stated: &Value) -> Option<&Value> {
+        let held = self.resources.get_mut(&self.key(place))?;
+        *held = merged(held.take(), stated);
+        Some(held)
+    }
+
+    pub fn remove(&mut self, place: &str) -> Option<Value> {
+        let place = self.key(place);
+        let held = self.resources.remove(&place)?;
+        self.resources.retain(|other, _| other.strip_prefix(&place).is_none_or(|rest| !rest.starts_with('/')));
+        Some(held)
+    }
 
     fn key(&self, place: &str) -> String {
         let place = place.trim_start_matches('/');
         if matches!(self.identity, Identity::Path) { place.to_ascii_lowercase() } else { place.to_owned() }
     }
 
-    pub fn stock(&mut self, place: &str, stated: &Value) { drop(self.create(place, stated)); }
+    fn values(&self, collection: &str) -> impl Iterator<Item = &Value> { self.rows(collection).map(|(_, object)| object) }
 
     fn create(&mut self, place: &str, stated: &Value) -> Value {
         let (parent, name) = place.rsplit_once('/').unwrap_or(("", place));
@@ -115,38 +136,19 @@ impl Objects {
         self.sequence
     }
 
-    pub fn get(&self, place: &str) -> Option<&Value> { self.resources.get(&self.key(place)) }
-
-    pub fn rows(&self, collection: &str) -> impl Iterator<Item = (&String, &Value)> {
-        let collection = self.key(collection);
-        self.resources.iter().filter(move |(place, _)| place.rsplit_once('/').is_some_and(|(parent, _)| parent == collection))
-    }
-
-    fn values(&self, collection: &str) -> impl Iterator<Item = &Value> { self.rows(collection).map(|(_, object)| object) }
-
-    pub fn counts(&self) -> HashMap<String, usize> {
-        let kinds = self.resources.keys().filter_map(|place| place.rsplit('/').nth(1)).filter(|kind| !["actions", "operations"].contains(kind));
-        kinds.map(str::to_owned).counts()
-    }
-
-    pub fn edit(&mut self, place: &str, stated: &Value) -> Option<&Value> {
-        let held = self.resources.get_mut(&self.key(place))?;
-        *held = merged(held.take(), stated);
-        Some(held)
-    }
-
-    pub fn remove(&mut self, place: &str) -> Option<Value> {
-        let place = self.key(place);
-        let held = self.resources.remove(&place)?;
-        self.resources.retain(|other, _| other.strip_prefix(&place).is_none_or(|rest| !rest.starts_with('/')));
-        Some(held)
-    }
-
     // --- [REFUSALS]
 
     pub fn hide(&mut self, place: &str, status: StatusCode) { self.hidden.insert(place.to_owned(), status); }
-
     pub fn show(&mut self, place: &str) { self.hidden.remove(place); }
+}
+
+macro_rules! providers {
+    ($($provider:ident: $identity:expr,)*) => {$(
+        pub fn $provider(prepare: impl Fn(&mut Objects) + Send + Sync + 'static) -> Self {
+            let templates = include_bytes!(concat!("providers/", stringify!($provider), ".json"));
+            Self { templates, identity: $identity, respond: $provider::answer, prepare: Box::new(prepare), objects: Mutex::default() }
+        }
+    )*};
 }
 
 #[derive(Debug)]
@@ -157,15 +159,6 @@ pub struct Shelf {
     #[debug(skip)]
     prepare: Box<dyn Fn(&mut Objects) + Send + Sync>,
     objects: Mutex<Objects>,
-}
-
-macro_rules! providers {
-    ($($provider:ident: $identity:expr,)*) => {$(
-        pub fn $provider(prepare: impl Fn(&mut Objects) + Send + Sync + 'static) -> Self {
-            let templates = include_bytes!(concat!("providers/", stringify!($provider), ".json"));
-            Self { templates, identity: $identity, respond: $provider::answer, prepare: Box::new(prepare), objects: Mutex::default() }
-        }
-    )*};
 }
 
 impl Shelf {
@@ -225,7 +218,6 @@ impl Cloud for Shelf {
 #[async_trait]
 impl Cloud for Arc<Shelf> {
     async fn answer(&self, request: Request<Bytes>) -> Reply { Shelf::answer(self, request).await }
-
     async fn reset(&self) -> Outcome { Shelf::reset(self).await }
 }
 
@@ -243,9 +235,7 @@ fn merged(held: Value, stated: &Value) -> Value {
 }
 
 fn at<'value>(value: &'value Value, pointer: &str) -> &'value Value { value.pointer(pointer).unwrap_or(&Value::Null) }
-
 fn array<'value>(value: &'value Value, pointer: &str) -> &'value [Value] { at(value, pointer).as_array().map_or_default(Vec::as_slice) }
-
 fn text<'value>(value: &'value Value, pointer: &str) -> &'value str { at(value, pointer).as_str().unwrap_or_default() }
 
 fn page<T>(token: Option<&str>, size: usize, rows: impl IntoIterator<Item = T>) -> (Vec<T>, Option<String>) {
@@ -255,7 +245,6 @@ fn page<T>(token: Option<&str>, size: usize, rows: impl IntoIterator<Item = T>) 
 }
 
 fn json_reply(status: StatusCode, body: &Value) -> Reply { reply(status, body.to_string()) }
-
 fn found(body: &Value) -> Reply { json_reply(StatusCode::OK, body) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

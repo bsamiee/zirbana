@@ -14,9 +14,11 @@ use zirbana_monitoring::alerts::{Alert, AlertIdentity, AlertState, Delivery, Del
 
 use crate::{Answer, ENDED, Event, FIRING, Failure, REFUSED, REQUEST_TIMEOUT, Request, SHOP, Site, TAKEN, Transport, UNCONFIRMED, WEB, alert, at, evaluation, silence, subject};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const HOUR: i64 = 3_600;
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn requests<Evidence: Serialize>(transport: Transport, firing: Alert<Evidence>) -> Result<Vec<Request>, Failure> {
     let site = Site::open(transport).await?;

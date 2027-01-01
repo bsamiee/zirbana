@@ -116,6 +116,23 @@ impl ProjectClient {
 // --- [EXCHANGE]
 
 impl ProjectClient {
+    pub(crate) async fn start(&self, spec: &ContainerSpec, id: &str) -> Result<(), DockerError> {
+        if !spec.started {
+            return Ok(());
+        }
+        self.launch(id).await?;
+        self.wait_ready(spec, id).await
+    }
+
+    pub(in crate::projects) async fn resume(&self, spec: &ContainerSpec, held: &Container) -> Result<String, DockerError> {
+        if held.is_active() {
+            return self.wait_ready(spec, &held.id).await.map(|()| held.id.clone());
+        }
+        self.upload(&held.id, &spec.uploads).await?;
+        let started = self.launch_or_renew(held).await?;
+        DockerError::undone(self.wait_ready(spec, &started.id).await, self.stop(&started.id)).await.map(|()| started.id)
+    }
+
     async fn exchange(&self, members: &NEVec<Member>, caller: &mpsc::Sender<Question>) -> Result<Vec<String>, DockerError> {
         let keeps_predecessor = members.iter().any(|member| member.spec.keeps_predecessor);
         let is_lost = |failure: &DockerError| failure.allocated_port().is_some_and(|port| !members.iter().any(|member| member.spec.states_port(port)));
@@ -237,23 +254,22 @@ impl ProjectClient {
     }
 }
 
-impl ProjectClient {
-    pub(crate) async fn start(&self, spec: &ContainerSpec, id: &str) -> Result<(), DockerError> {
-        if !spec.started {
-            return Ok(());
-        }
-        self.launch(id).await?;
-        self.wait_ready(spec, id).await
-    }
+fn abandoned(spec: &ContainerSpec) -> DockerError { DockerError::NotReady { name: spec.name.clone(), reason: NotReady::Abandoned } }
 
-    pub(in crate::projects) async fn resume(&self, spec: &ContainerSpec, held: &Container) -> Result<String, DockerError> {
-        if held.is_active() {
-            return self.wait_ready(spec, &held.id).await.map(|()| held.id.clone());
-        }
-        self.upload(&held.id, &spec.uploads).await?;
-        let started = self.launch_or_renew(held).await?;
-        DockerError::undone(self.wait_ready(spec, &started.id).await, self.stop(&started.id)).await.map(|()| started.id)
+async fn awaited<T>(caller: &mpsc::Sender<Question>, spec: &ContainerSpec, work: BoxFuture<'_, Result<T, DockerError>>) -> Result<T, DockerError> {
+    tokio::select! {
+        biased;
+        () = caller.closed() => Err(abandoned(spec)),
+        done = work => done,
     }
+}
+
+async fn released<'candidate>(caller: &mpsc::Sender<Question>, candidates: impl Iterator<Item = &'candidate Candidate>) -> Result<(), DockerError> {
+    let (specs, stopping): (Vec<_>, Vec<_>) = candidates.filter_map(|candidate| Some((&candidate.spec, candidate.predecessor.clone().filter(Container::is_active)?))).unzip();
+    let Some(spec) = specs.first() else { return Ok(()) };
+    let (answer, answered) = oneshot::channel();
+    drop(caller.send(Question { stopping, answer }).await);
+    answered.await.map_err(|_| abandoned(spec))
 }
 
 // --- [RETURNS]
@@ -342,22 +358,4 @@ impl ProjectClient {
         let is_stated = |port: NonZero<u16>| requested(former.inspection.host_config.as_ref()).any(|published| published.port == Some(port));
         refused.allocated_port().filter(|&port| !is_aside(&self.project, name) && (is_drawn(port) || !is_stated(port)))
     }
-}
-
-fn abandoned(spec: &ContainerSpec) -> DockerError { DockerError::NotReady { name: spec.name.clone(), reason: NotReady::Abandoned } }
-
-async fn awaited<T>(caller: &mpsc::Sender<Question>, spec: &ContainerSpec, work: BoxFuture<'_, Result<T, DockerError>>) -> Result<T, DockerError> {
-    tokio::select! {
-        biased;
-        () = caller.closed() => Err(abandoned(spec)),
-        done = work => done,
-    }
-}
-
-async fn released<'candidate>(caller: &mpsc::Sender<Question>, candidates: impl Iterator<Item = &'candidate Candidate>) -> Result<(), DockerError> {
-    let (specs, stopping): (Vec<_>, Vec<_>) = candidates.filter_map(|candidate| Some((&candidate.spec, candidate.predecessor.clone().filter(Container::is_active)?))).unzip();
-    let Some(spec) = specs.first() else { return Ok(()) };
-    let (answer, answered) = oneshot::channel();
-    drop(caller.send(Question { stopping, answer }).await);
-    answered.await.map_err(|_| abandoned(spec))
 }

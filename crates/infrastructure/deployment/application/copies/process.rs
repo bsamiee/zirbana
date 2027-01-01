@@ -32,7 +32,6 @@ use crate::state::work::workloads::Exclusive;
 // --- [VALUES] --------------------------------------------------------------------------
 
 static UNKNOWN: Status = Status { .. };
-
 static UNSTARTED: Progress = Progress { .. };
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -84,17 +83,13 @@ pub(crate) struct ProcessCopy<'state> {
 }
 
 impl ProcessCopy<'_> {
-    pub(super) const fn is_foreign(&self) -> bool { self.fitting.is_none() }
-
-    pub(super) fn container(&self) -> &str { self.member.container(self.name) }
-
     pub(crate) fn release(&self) -> Uuid { self.fitting.unwrap_or(self.member.release) }
-
+    pub(super) const fn is_foreign(&self) -> bool { self.fitting.is_none() }
+    pub(super) fn container(&self) -> &str { self.member.container(self.name) }
     pub(super) fn is_visited(&self) -> bool { self.is_reached && self.state == State::Serving }
+    pub(super) fn ending(&self) -> Option<Step> { self.target.retains_work().then_some(Step::Discard).or_else(|| self.target.is_gone().then_some(Step::Forget)) }
 
     fn is_updated(&self) -> bool { self.settled.is_some_and(|(_, release)| release == self.member.settings) }
-
-    pub(super) fn ending(&self) -> Option<Step> { self.target.retains_work().then_some(Step::Discard).or_else(|| self.target.is_gone().then_some(Step::Forget)) }
 }
 
 // --- [ROUNDS]
@@ -216,40 +211,15 @@ impl<'state> Process<'state> {
         })
     }
 
-    // --- [VERSIONS]
-
-    pub(super) const fn is_undeclared(&self) -> bool { self.releases.candidate.is_none() && self.declared.stable.is_none() }
-
-    pub(super) fn deadline(&self, copy: &ProcessCopy<'_>) -> Timestamp {
-        copy.member.copies.deadline(self.declared[copy.version].as_ref().map_or(Ready::within(), |declared| declared.run.keep.starts_within()))
-    }
-
-    pub(super) fn counted(&self, on: &ComputeTarget, version: Version) -> Option<&'state String> {
-        let is_counted = |copy: &&ProcessCopy<'_>| copy.member.copies.number.is_none() && copy.member.on == *on && copy.version == version && !copy.is_foreign();
-        self.copies.values().find(is_counted).map(|copy| copy.name)
-    }
-
-    pub(super) fn is_former(&self, copy: &ProcessCopy<'_>) -> bool { self.replicas.is_former(copy.member, self.releases.candidate.map(|release| release.release)) }
-
-    fn is_renewing(&self, version: Version) -> bool { self.copies.values().any(|copy| copy.member.service == Service::Serving && copy.version == version && copy.replacement.is_some()) }
-
-    // --- [PLACES]
-
-    fn excludes(&self) -> bool {
-        let Versions { candidate, stable } = &self.declared;
-        let versions = candidate.as_ref().or(stable.as_ref()).zip(stable.as_ref().or(candidate.as_ref()));
-        let is_contended = versions.is_some_and(|(next, former)| !next.exclusive.is_disjoint(&former.exclusive));
-        is_contended || self.state.volumes.mounted_by(&self.address).next().is_some()
-    }
-
-    fn surge(&self) -> usize {
-        let strategy = self.releases.candidate.or(self.releases.stable).and_then(|release| release.contents.strategy());
-        strategy.map_or(self.desired, |strategy| strategy.surge(self.desired))
-    }
-
-    fn stands_aside(&self) -> bool { !self.excludes() && self.surge() > 0 }
-
     pub(crate) fn has_to_stop(&self) -> bool { self.desired > 0 && !self.stands_aside() }
+    pub(crate) fn is_short(&self, on: &ComputeTarget) -> bool { self.places.get(on).is_some_and(|place| place.serving < place.placed) }
+    pub(crate) fn is_even_beside(&self, on: &ComputeTarget) -> bool { self.places.iter().all(|(other, place)| *other == on || place.serving == place.placed) }
+    pub(crate) fn serves(&self, release: Uuid) -> bool { self.copies.values().any(|copy| copy.member.service == Service::Serving && copy.release() == release) }
+
+    pub(crate) fn is_starting(&self) -> bool {
+        let is_begun = |copy: &ProcessCopy<'_>| matches!(copy.member.service, Service::Starting { .. }) && copy.target.retains_work();
+        self.copies.values().any(is_begun) || self.places.iter().any(|(on, place)| place.serving < place.placed && place.target.accepts_work() && self.unprepared(on).is_none())
+    }
 
     pub(crate) fn unprepared(&self, on: &ComputeTarget) -> Option<Address> {
         let (state, next) = (self.state, self.led.destination());
@@ -268,18 +238,49 @@ impl<'state> Process<'state> {
         (!is_prepared).then_some(runtime).or_else(missing)
     }
 
-    fn is_open(&self, on: &ComputeTarget) -> bool { !self.withheld.contains(on) && !self.status.is_closed(on) && self.unprepared(on).is_none() }
+    pub(super) const fn is_undeclared(&self) -> bool { self.releases.candidate.is_none() && self.declared.stable.is_none() }
+    pub(super) fn is_former(&self, copy: &ProcessCopy<'_>) -> bool { self.replicas.is_former(copy.member, self.releases.candidate.map(|release| release.release)) }
 
-    fn placed(&self) -> impl Iterator<Item = (&'state ComputeTarget, &Standing<'state>)> { self.places.iter().filter(|(_, place)| place.placed > 0).map(|(on, place)| (*on, place)) }
+    pub(super) fn is_unseen(&self) -> bool {
+        let is_silent = |copy: &ProcessCopy<'_>| copy.is_reached && copy.member.service == Service::Serving && copy.state == State::Draining;
+        !self.status.is_down && !self.is_undeclared() && self.copies.values().any(is_silent) && !self.copies.values().any(ProcessCopy::is_visited)
+    }
 
-    pub(crate) fn is_short(&self, on: &ComputeTarget) -> bool { self.places.get(on).is_some_and(|place| place.serving < place.placed) }
+    pub(super) fn is_left(&self) -> bool {
+        let has_left = |copy: &ProcessCopy<'_>| matches!(copy.member.service, Service::Leaving { .. } | Service::Stopped) || copy.target.availability == Availability::Absent;
+        self.is_undeclared() || self.copies.values().any(has_left)
+    }
 
-    pub(crate) fn is_even_beside(&self, on: &ComputeTarget) -> bool { self.places.iter().all(|(other, place)| *other == on || place.serving == place.placed) }
+    pub(super) fn is_settled(&self, operator: &Operator<'_>) -> bool {
+        if self.status.is_down {
+            return self.copies.is_empty();
+        }
+        let is_open = self.releases.candidate.is_some();
+        let is_current = |copy: &ProcessCopy<'_>| match copy.member.service {
+            Service::Starting { .. } | Service::Leaving { .. } => false,
+            Service::Stopped => is_open && !copy.is_foreign() && copy.replacement.is_none(),
+            Service::Serving => {
+                let is_held = copy.replacement.is_none() || copy.member.copies.number.is_some() && !self.stands_aside();
+                is_held && copy.member.copies.wanted == copy.member.copies.ready && copy.is_updated()
+            }
+        };
+        let is_through = |copy: &ProcessCopy<'_>| match copy.target.availability {
+            Availability::Active | Availability::Cordoned { .. } => is_current(copy),
+            Availability::Ordered { .. } | Availability::Off { .. } | Availability::Lost { .. } => true,
+            Availability::Absent => false,
+        };
+        let count = |copies: fn(&Standing<'_>) -> usize| self.places.values().map(copies).sum::<usize>();
+        let is_met = if is_open { count(|place| place.serving) == count(|place| place.placed) } else { self.places.values().all(|place| place.serving == place.placed) };
+        !self.is_undeclared() && self.withheld.is_empty() && is_met && self.copies.values().all(is_through) && self.workers().returning.is_empty() && self.is_published(operator)
+    }
 
-    fn is_even(&self) -> bool {
-        self.releases.candidate.is_none()
-            && self.copies.values().all(|copy| (copy.member.service != Service::Serving || !copy.is_foreign()) && matches!(copy.replacement, Some(Replacement::Withheld) | None))
-            && self.placed().all(|(on, place)| place.target.accepts_work() && self.is_open(on))
+    pub(super) fn deadline(&self, copy: &ProcessCopy<'_>) -> Timestamp {
+        copy.member.copies.deadline(self.declared[copy.version].as_ref().map_or(Ready::within(), |declared| declared.run.keep.starts_within()))
+    }
+
+    pub(super) fn counted(&self, on: &ComputeTarget, version: Version) -> Option<&'state String> {
+        let is_counted = |copy: &&ProcessCopy<'_>| copy.member.copies.number.is_none() && copy.member.on == *on && copy.version == version && !copy.is_foreign();
+        self.copies.values().find(is_counted).map(|copy| copy.name)
     }
 
     pub(super) fn unmeasured(&self) -> impl Iterator<Item = (&'state ComputeTarget, ReleaseVersion<'state>, &Run<()>)> {
@@ -288,36 +289,23 @@ impl<'state> Process<'state> {
         clusters.filter_map(move |(on, _)| next.map(|(release, declared)| (on, release, &declared.run)))
     }
 
-    // --- [PLANNING]
-
-    pub(super) fn is_unseen(&self) -> bool {
-        let is_silent = |copy: &ProcessCopy<'_>| copy.is_reached && copy.member.service == Service::Serving && copy.state == State::Draining;
-        !self.status.is_down && !self.is_undeclared() && self.copies.values().any(is_silent) && !self.copies.values().any(ProcessCopy::is_visited)
+    pub(super) fn drawn_port(&self, member: &Member, error: &DeploymentError) -> Option<NonZero<u16>> {
+        let port = error.find().and_then(DockerError::allocated_port)?;
+        let is_stated = self.declared.both().into_iter().flatten().any(|declared| declared.run.published == Some(port));
+        (!is_stated && member.ports.values().contains(&port)).then_some(port)
     }
 
-    fn members(&self, on: &ComputeTarget, version: Version) -> Vec<copies::Member<String>> {
-        let published = self.declared[version].as_ref().and_then(|declared| declared.run.published);
-        let has_app_port = |member: &Member| member.ports.values().any(|&port| Some(port) == published);
-        let own = self.copies.values().filter(|copy| copy.member.on == *on && copy.version == version);
-        let own = own.sorted_by_key(|copy| (has_app_port(copy.member), Reverse((copy.member.since, copy.member.copies.number))));
-        let copies = own.flat_map(|copy| {
-            let is_due = copy.replacement == Some(Replacement::Due);
-            let (ready, rest) = match copy.state {
-                State::Serving | State::Ready => (copy.member.copies.serving(), State::Draining),
-                State::Stopped if !is_due => (0, State::Stopped),
-                State::Stopped | State::Draining => (0, State::Draining),
-            };
-            let is_busy = self.status.busy.as_ref().is_some_and(|busy| busy.contains(copy.name));
-            let standing = match copy.replacement {
-                _ if copy.is_foreign() => copies::Standing::Superseded,
-                Some(Replacement::Due) => copies::Standing::Superseded,
-                Some(Replacement::Beside) => copies::Standing::Outdated,
-                Some(Replacement::Withheld) | None => copies::Standing::Current,
-            };
-            let one = |state: State| copies::Member { id: copy.name.clone(), state, standing, is_busy };
-            iter::repeat_n(one(copy.state), ready).chain(iter::repeat_n(one(rest), copy.member.copies.count() - ready))
-        });
-        copies.collect()
+    pub(super) fn finding(&self, version: Version, copy: &ProcessCopy<'_>, error: DeploymentError) -> Finding {
+        let part = match version {
+            _ if self.is_renewing(version) && (copy.member.copies.number.is_none() || copy.replacement.is_none()) => Part::Successor,
+            Version::Stable if self.releases.candidate.is_some() => Part::Former,
+            Version::Stable | Version::Candidate => Part::Present,
+        };
+        match Finding::new(Some(&copy.member.on), error) {
+            Finding::Wait(Subject::Process, Waiting { awaited: Awaited::Repair, reason, .. }) if part != Part::Present && !self.status.is_down =>
+                Finding::Wait(Subject::Copy(copy.name.clone()), Waiting { part, awaited: Awaited::Repair, reason: reason.during(format!("start {part} on {}", copy.member.on)) }),
+            finding => finding,
+        }
     }
 
     pub(super) fn workload(&self, beside: Option<&Assignment>) -> Workload<ComputeTarget, String> {
@@ -398,8 +386,6 @@ impl<'state> Process<'state> {
         Ok(Round { starting: starting.sorted().collect(), members: members.into_iter().flatten().chain(ending).collect(), drained, steps: steps.into_iter().flatten().collect() })
     }
 
-    fn may_go_on(&self, copy: &ProcessCopy<'_>) -> bool { copy.is_reached && !self.status.is_closed(&copy.member.on) && !self.status.copies().contains(&copy.name.as_str()) }
-
     pub(super) fn looks(&self, platform: &impl Platform) -> BTreeMap<String, Step> {
         let Versions { candidate, stable } = self.releases;
         let is_compared = self.declared.candidate.is_none() || self.copies.values().any(|copy| copy.version == Version::Candidate);
@@ -415,8 +401,6 @@ impl<'state> Process<'state> {
         });
         steps.collect()
     }
-
-    // --- [ANSWERS]
 
     pub(super) fn waits(&self) -> Vec<Waiting> {
         let away = |on: &ComputeTarget, availability: &Availability| Waiting::stated(Part::Present, Awaited::Machine, format_args!("waits for {on}, which is {availability}"));
@@ -450,60 +434,53 @@ impl<'state> Process<'state> {
         begun.chain(missing).chain(short).collect()
     }
 
-    pub(super) fn is_settled(&self, operator: &Operator<'_>) -> bool {
-        if self.status.is_down {
-            return self.copies.is_empty();
-        }
-        let is_open = self.releases.candidate.is_some();
-        let is_current = |copy: &ProcessCopy<'_>| match copy.member.service {
-            Service::Starting { .. } | Service::Leaving { .. } => false,
-            Service::Stopped => is_open && !copy.is_foreign() && copy.replacement.is_none(),
-            Service::Serving => {
-                let is_held = copy.replacement.is_none() || copy.member.copies.number.is_some() && !self.stands_aside();
-                is_held && copy.member.copies.wanted == copy.member.copies.ready && copy.is_updated()
-            }
-        };
-        let is_through = |copy: &ProcessCopy<'_>| match copy.target.availability {
-            Availability::Active | Availability::Cordoned { .. } => is_current(copy),
-            Availability::Ordered { .. } | Availability::Off { .. } | Availability::Lost { .. } => true,
-            Availability::Absent => false,
-        };
-        let count = |copies: fn(&Standing<'_>) -> usize| self.places.values().map(copies).sum::<usize>();
-        let is_met = if is_open { count(|place| place.serving) == count(|place| place.placed) } else { self.places.values().all(|place| place.serving == place.placed) };
-        !self.is_undeclared() && self.withheld.is_empty() && is_met && self.copies.values().all(is_through) && self.workers().returning.is_empty() && self.is_published(operator)
+    fn is_renewing(&self, version: Version) -> bool { self.copies.values().any(|copy| copy.member.service == Service::Serving && copy.version == version && copy.replacement.is_some()) }
+    fn stands_aside(&self) -> bool { !self.excludes() && self.surge() > 0 }
+    fn is_open(&self, on: &ComputeTarget) -> bool { !self.withheld.contains(on) && !self.status.is_closed(on) && self.unprepared(on).is_none() }
+    fn placed(&self) -> impl Iterator<Item = (&'state ComputeTarget, &Standing<'state>)> { self.places.iter().filter(|(_, place)| place.placed > 0).map(|(on, place)| (*on, place)) }
+    fn may_go_on(&self, copy: &ProcessCopy<'_>) -> bool { copy.is_reached && !self.status.is_closed(&copy.member.on) && !self.status.copies().contains(&copy.name.as_str()) }
+
+    fn excludes(&self) -> bool {
+        let Versions { candidate, stable } = &self.declared;
+        let versions = candidate.as_ref().or(stable.as_ref()).zip(stable.as_ref().or(candidate.as_ref()));
+        let is_contended = versions.is_some_and(|(next, former)| !next.exclusive.is_disjoint(&former.exclusive));
+        is_contended || self.state.volumes.mounted_by(&self.address).next().is_some()
     }
 
-    pub(crate) fn serves(&self, release: Uuid) -> bool { self.copies.values().any(|copy| copy.member.service == Service::Serving && copy.release() == release) }
-
-    pub(crate) fn is_starting(&self) -> bool {
-        let is_begun = |copy: &ProcessCopy<'_>| matches!(copy.member.service, Service::Starting { .. }) && copy.target.retains_work();
-        self.copies.values().any(is_begun) || self.places.iter().any(|(on, place)| place.serving < place.placed && place.target.accepts_work() && self.unprepared(on).is_none())
+    fn surge(&self) -> usize {
+        let strategy = self.releases.candidate.or(self.releases.stable).and_then(|release| release.contents.strategy());
+        strategy.map_or(self.desired, |strategy| strategy.surge(self.desired))
     }
 
-    pub(super) fn is_left(&self) -> bool {
-        let has_left = |copy: &ProcessCopy<'_>| matches!(copy.member.service, Service::Leaving { .. } | Service::Stopped) || copy.target.availability == Availability::Absent;
-        self.is_undeclared() || self.copies.values().any(has_left)
+    fn is_even(&self) -> bool {
+        self.releases.candidate.is_none()
+            && self.copies.values().all(|copy| (copy.member.service != Service::Serving || !copy.is_foreign()) && matches!(copy.replacement, Some(Replacement::Withheld) | None))
+            && self.placed().all(|(on, place)| place.target.accepts_work() && self.is_open(on))
     }
 
-    // --- [SETBACKS]
-
-    pub(super) fn drawn_port(&self, member: &Member, error: &DeploymentError) -> Option<NonZero<u16>> {
-        let port = error.find().and_then(DockerError::allocated_port)?;
-        let is_stated = self.declared.both().into_iter().flatten().any(|declared| declared.run.published == Some(port));
-        (!is_stated && member.ports.values().contains(&port)).then_some(port)
-    }
-
-    pub(super) fn finding(&self, version: Version, copy: &ProcessCopy<'_>, error: DeploymentError) -> Finding {
-        let part = match version {
-            _ if self.is_renewing(version) && (copy.member.copies.number.is_none() || copy.replacement.is_none()) => Part::Successor,
-            Version::Stable if self.releases.candidate.is_some() => Part::Former,
-            Version::Stable | Version::Candidate => Part::Present,
-        };
-        match Finding::new(Some(&copy.member.on), error) {
-            Finding::Wait(Subject::Process, Waiting { awaited: Awaited::Repair, reason, .. }) if part != Part::Present && !self.status.is_down =>
-                Finding::Wait(Subject::Copy(copy.name.clone()), Waiting { part, awaited: Awaited::Repair, reason: reason.during(format!("start {part} on {}", copy.member.on)) }),
-            finding => finding,
-        }
+    fn members(&self, on: &ComputeTarget, version: Version) -> Vec<copies::Member<String>> {
+        let published = self.declared[version].as_ref().and_then(|declared| declared.run.published);
+        let has_app_port = |member: &Member| member.ports.values().any(|&port| Some(port) == published);
+        let own = self.copies.values().filter(|copy| copy.member.on == *on && copy.version == version);
+        let own = own.sorted_by_key(|copy| (has_app_port(copy.member), Reverse((copy.member.since, copy.member.copies.number))));
+        let copies = own.flat_map(|copy| {
+            let is_due = copy.replacement == Some(Replacement::Due);
+            let (ready, rest) = match copy.state {
+                State::Serving | State::Ready => (copy.member.copies.serving(), State::Draining),
+                State::Stopped if !is_due => (0, State::Stopped),
+                State::Stopped | State::Draining => (0, State::Draining),
+            };
+            let is_busy = self.status.busy.as_ref().is_some_and(|busy| busy.contains(copy.name));
+            let standing = match copy.replacement {
+                _ if copy.is_foreign() => copies::Standing::Superseded,
+                Some(Replacement::Due) => copies::Standing::Superseded,
+                Some(Replacement::Beside) => copies::Standing::Outdated,
+                Some(Replacement::Withheld) | None => copies::Standing::Current,
+            };
+            let one = |state: State| copies::Member { id: copy.name.clone(), state, standing, is_busy };
+            iter::repeat_n(one(copy.state), ready).chain(iter::repeat_n(one(rest), copy.member.copies.count() - ready))
+        });
+        copies.collect()
     }
 }
 

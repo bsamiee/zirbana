@@ -17,8 +17,6 @@ use crate::secrets::Source;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DELIVERY]
-
 #[record(derive_more::From)]
 pub enum Delivery {
     #[serde(rename = "github.delivery")]
@@ -114,8 +112,6 @@ text! {
     Runner(named "the label of a GitHub Actions runner such as `ubuntu-latest`") where |label: &str| !label.is_empty() && label.trim() == label;
     ReleaseVersion(named "an exact engine version such as `1.2.3` or `1.2.3-alpha.1`") where |version: &str| semver::Version::parse(version).is_ok();
 }
-
-// --- [SCHEDULES]
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::AsRef, derive_more::Display, crate::Rewrite)]
 #[schemars(with = "String", rename = "github.Cron", description = "Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`.")]

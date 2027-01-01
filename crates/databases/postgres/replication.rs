@@ -26,7 +26,6 @@ pub(crate) const SCHEMA: SchemaObjects<'static> =
     SchemaObjects { name: "wal_positions", declaration: include_str!("replication/wal_positions.sql"), rows: "", privileges: Privileges::PublicRoutines, .. };
 
 pub(crate) const SWITCHOVER: i64 = i64::from_be_bytes(*b"failover");
-
 pub(crate) const UNARCHIVED: &str = "unarchived_wal";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -138,6 +137,7 @@ pub async fn is_followed(connection: &mut PgConnection, position: Lsn) -> Result
 }
 
 pub async fn archive_again(connection: &mut PgConnection, since: Lsn) -> Result<(), PostgresError> { Ok(execute(connection, archiving_again(since)).await?) }
+pub async fn archived_through(connection: &mut PgConnection) -> Result<Option<Timestamp>, PostgresError> { Ok(RecoveryPoint::observe(connection).await?.archived_through) }
 
 pub(crate) fn control_file(printed: &str) -> BTreeMap<&str, &str> { printed.lines().filter_map(|line| line.split_once(':')).map(|(name, value)| (name, value.trim())).collect() }
 
@@ -153,8 +153,6 @@ pub(crate) fn archiving_again(since: Lsn) -> String {
         ) TO PROGRAM 'set -e; cd pg_wal/archive_status; while read -r name; do [ ! -e $name.done ] || mv $name.done $name.ready; done; sync .'; SELECT pg_reload_conf()"#
     )
 }
-
-pub async fn archived_through(connection: &mut PgConnection) -> Result<Option<Timestamp>, PostgresError> { Ok(RecoveryPoint::observe(connection).await?.archived_through) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

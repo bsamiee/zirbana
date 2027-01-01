@@ -5,7 +5,7 @@ use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use zirbana_jobs::postgres::{GroupStatistics, OutboxStatistics, QueueStatistics, Statistics, WorkerStatistics};
 use zirbana_telemetry::metrics::{Point, points};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn readings(statistics: &Statistics) -> BTreeMap<(String, String), f64> {
     let metrics = statistics.metrics().collect::<Vec<_>>();

@@ -129,23 +129,6 @@ impl<'up> Driver<'up> {
         self.state.update.take().map_or(Ok(()), |lines| reply(&Update { session: &self.state.session, lines: &lines }))
     }
 
-    async fn close(mut self, followed: Result<(), DeploymentError>) -> Result<(), DeploymentError> {
-        let lease = self.state.revision.as_ref().and_then(|revision| revision.declared.lease.clone());
-        let (mut attempt, running) = core::mem::take(&mut self.state).end();
-        if let Some(basis) = running {
-            basis.inputs.supersede(|_, _| true);
-            attempt = loop {
-                if let Some(ended) = self.next().await.into_iter().find_map(Event::try_as_attempted) {
-                    break ended;
-                }
-            };
-        }
-        _ = OptionFuture::from(lease.map(async |lease| lease.docker.shutdown().await)).await;
-        finish(attempt.relays, followed).await
-    }
-
-    // --- [COMMANDS]
-
     fn perform(&self, command: Command) {
         let (run, host) = (self.watched.clone(), self.host);
         match command {
@@ -182,6 +165,21 @@ impl<'up> Driver<'up> {
                 environment.discard().await.unwrap_or_else(|failure| tracing::warn!(error = %failure, "could not remove the images of earlier edits, which stay until the next one"));
             }),
         }
+    }
+
+    async fn close(mut self, followed: Result<(), DeploymentError>) -> Result<(), DeploymentError> {
+        let lease = self.state.revision.as_ref().and_then(|revision| revision.declared.lease.clone());
+        let (mut attempt, running) = core::mem::take(&mut self.state).end();
+        if let Some(basis) = running {
+            basis.inputs.supersede(|_, _| true);
+            attempt = loop {
+                if let Some(ended) = self.next().await.into_iter().find_map(Event::try_as_attempted) {
+                    break ended;
+                }
+            };
+        }
+        _ = OptionFuture::from(lease.map(async |lease| lease.docker.shutdown().await)).await;
+        finish(attempt.relays, followed).await
     }
 }
 

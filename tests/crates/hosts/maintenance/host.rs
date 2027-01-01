@@ -13,9 +13,11 @@ use zirbana_maintenance::{Answer, Boot, Failure, Maintenance, Next, Stop, System
 use zirbana_ssh_tests::Container;
 use zirbana_terminal::process::ExitStatus;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const LIMIT: Duration = Duration::from_mins(10);
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Host {
     container: Container,
@@ -61,7 +63,6 @@ impl Host {
     }
 
     async fn program(&self, path: &str, script: &str) -> Result<(), Box<dyn Error>> { Ok(self.machine.root().place([(Path::new(path), Content::file(script, 0o755))]).await.map(drop)?) }
-
     async fn text(&self, path: &str) -> Result<String, Box<dyn Error>> { Ok(String::from_utf8(self.machine.root().read(path).await?.unwrap_or_default())?) }
 }
 

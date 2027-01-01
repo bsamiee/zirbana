@@ -37,24 +37,6 @@ use crate::state::{Claim, Snapshot, environment_address};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-impl TaskRun {
-    pub(crate) fn latest(record: &Record<Infrastructure>) -> Option<Self> {
-        let started = match &record.latest {
-            Some(request) => Attempt::of(request)?.try_as_started_ref(),
-            None => record.outputs_of::<workloads::Process>()?.as_ref(),
-        };
-        started.cloned()
-    }
-
-    pub(crate) fn machine(&self) -> Option<&Id<{ Kind::Machine }>> { self.target.as_ref()?.try_as_machine_ref() }
-
-    pub(crate) fn has_succeeded(&self) -> bool { self.exit.as_ref().is_some_and(Exit::is_success) }
-}
-
-impl Attempt {
-    pub(crate) fn of(request: &Request<Infrastructure>) -> Option<&Self> { request.receipt_of::<workloads::Process>() }
-}
-
 #[skip_serializing_none]
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +48,30 @@ pub struct Repetition {
     moves: BTreeMap<Address, Address>,
     pub last: TaskRun,
     pub output: Option<String>,
+}
+
+impl Repetition {
+    pub(crate) fn without_output(self) -> Self { Self { output: None, ..self } }
+
+    pub(crate) async fn apply(self, operator: &Operator<'_>) -> Result<Applied, DeploymentError> {
+        let Self { backend, environment, task, request, moves, last, .. } = self;
+        operator.require_own(&backend, &environment)?;
+        let address = Address::from(&task);
+        let changed = || DeploymentError::stale(&environment, format!("{address} or its last run changed after review"));
+        let scope = Scope::write([Address::from(&task.app)]).reading([environment_address(), Segment::Backup.into()]);
+        let closing = operator.reviewed(scope, format!("repeat {task} {environment}"), async |review| {
+            let state = review.state();
+            state.unreviewed_move(&moves).is_none().ok_or_else(changed)?;
+            let dependencies = state.intent(operator)?.dependencies;
+            let waiting = writers::waiting(&state, &dependencies);
+            (!waiting.contains_key(&Address::from(&task.app))).ok_or_else(|| refused(&address, "waits for data restoration"))?;
+            let (open, current, _) = operator.run.bounded(async || operator.unfinished(&state, &task).await).await?;
+            (open.id == request && current == last).ok_or_else(changed)?;
+            review.accept().await?.claim.run_again(&address, open, Some(&operator.document.apps)).await
+        });
+        closing.await?;
+        Box::pin(operator.apply(&BTreeSet::from([task.app]))).await
+    }
 }
 
 impl fmt::Display for Repetition {
@@ -88,6 +94,25 @@ impl fmt::Display for Repetition {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [RUNS]
+
+impl TaskRun {
+    pub(crate) fn latest(record: &Record<Infrastructure>) -> Option<Self> {
+        let started = match &record.latest {
+            Some(request) => Attempt::of(request)?.try_as_started_ref(),
+            None => record.outputs_of::<workloads::Process>()?.as_ref(),
+        };
+        started.cloned()
+    }
+
+    pub(crate) fn machine(&self) -> Option<&Id<{ Kind::Machine }>> { self.target.as_ref()?.try_as_machine_ref() }
+    pub(crate) fn has_succeeded(&self) -> bool { self.exit.as_ref().is_some_and(Exit::is_success) }
+}
+
+impl Attempt {
+    pub(crate) fn of(request: &Request<Infrastructure>) -> Option<&Self> { request.receipt_of::<workloads::Process>() }
+}
 
 pub(crate) fn data_shares<'held, P>(dependencies: &Dependencies, instances: &'held [Instance<P>], task: &Address) -> Vec<(&'held Instance<P>, &'held Share)> {
     let needed = dependencies.connections().filter_map(|(consumer, source)| (consumer.contains(task) && source.kind() != Kind::Cache).then_some(source)).collect::<BTreeSet<_>>();
@@ -152,13 +177,6 @@ impl Claim {
 
 // --- [SEEDS]
 
-fn seeds(app: &App) -> impl Iterator<Item = (Address, Address)> {
-    app.processes().filter_map(move |(name, process)| {
-        let Trigger::Seed(key) = &process.run else { return None };
-        Some((Address::from(&ProcessReference { app: app.id.clone(), process: name.clone() }), app.address(key)?))
-    })
-}
-
 impl Claimed<'_, Context<'_>> {
     pub(crate) async fn intend_seeds(&self, created: &BTreeSet<&Address>) -> Result<(), DeploymentError> {
         if created.is_empty() {
@@ -185,6 +203,13 @@ impl Snapshot {
             self.records.entry(seed.clone()).or_default().intend(&seed, request).map(drop).map_err(DeploymentError::from)
         })
     }
+}
+
+fn seeds(app: &App) -> impl Iterator<Item = (Address, Address)> {
+    app.processes().filter_map(move |(name, process)| {
+        let Trigger::Seed(key) = &process.run else { return None };
+        Some((Address::from(&ProcessReference { app: app.id.clone(), process: name.clone() }), app.address(key)?))
+    })
 }
 
 // --- [RESULTS]
@@ -285,30 +310,6 @@ impl Operator<'_> {
         };
         (!last.has_succeeded()).ok_or_else(idle)?;
         Ok((request, last, output))
-    }
-}
-
-impl Repetition {
-    pub(crate) fn without_output(self) -> Self { Self { output: None, ..self } }
-
-    pub(crate) async fn apply(self, operator: &Operator<'_>) -> Result<Applied, DeploymentError> {
-        let Self { backend, environment, task, request, moves, last, .. } = self;
-        operator.require_own(&backend, &environment)?;
-        let address = Address::from(&task);
-        let changed = || DeploymentError::stale(&environment, format!("{address} or its last run changed after review"));
-        let scope = Scope::write([Address::from(&task.app)]).reading([environment_address(), Segment::Backup.into()]);
-        let closing = operator.reviewed(scope, format!("repeat {task} {environment}"), async |review| {
-            let state = review.state();
-            state.unreviewed_move(&moves).is_none().ok_or_else(changed)?;
-            let dependencies = state.intent(operator)?.dependencies;
-            let waiting = writers::waiting(&state, &dependencies);
-            (!waiting.contains_key(&Address::from(&task.app))).ok_or_else(|| refused(&address, "waits for data restoration"))?;
-            let (open, current, _) = operator.run.bounded(async || operator.unfinished(&state, &task).await).await?;
-            (open.id == request && current == last).ok_or_else(changed)?;
-            review.accept().await?.claim.run_again(&address, open, Some(&operator.document.apps)).await
-        });
-        closing.await?;
-        Box::pin(operator.apply(&BTreeSet::from([task.app]))).await
     }
 }
 

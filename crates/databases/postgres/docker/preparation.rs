@@ -26,8 +26,6 @@ use crate::roles::random_password;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const VERBOSE: [&str; 2] = ["-v", "VERBOSITY=verbose"];
-
 const DERIVE: &[u8] = include_bytes!("preparation/derive.sql");
 
 const HOSTED: Scope = Scope { is_template: true, has_settings: false };
@@ -39,6 +37,35 @@ pub struct Preparation {
     pub sanitize: BTreeMap<PathBuf, Vec<u8>>,
     pub omit: BTreeSet<String>,
     pub statements: Vec<String>,
+}
+
+impl Preparation {
+    pub(super) async fn apply(&self, database: Session<'_>) -> Result<Prepared, PostgresError> {
+        let prepared = self.run(database).await?;
+        let is_rewritten = !self.sanitize.is_empty() || prepared.cleared.iter().any(|cleared| matches!(cleared, Cleared::Rows(_)));
+        database.psql(if is_rewritten { DERIVE } else { b"" }, &[]).await.map(|_| prepared)
+    }
+
+    async fn run(&self, database: Session<'_>) -> Result<Prepared, PostgresError> {
+        const VERBOSE: [&str; 2] = ["-v", "VERBOSITY=verbose"];
+        let Self { sanitize, omit, statements } = self;
+        database.psql(include_bytes!("preparation/memberships.sql"), &[]).await?;
+        let names = sanitize.keys().map(|name| name.display().to_string()).collect_vec();
+        let scripts = iter::zip(&names, sanitize.values()).map(|(name, sql)| upload(&format!("{WORKING_DIRECTORY}/{name}"), sql.clone())).collect_vec();
+        database.commands.client.docker.upload(database.commands.container, &scripts).await?;
+        let (limits, restricted) = (limits(), format!("\\restrict {}", random_password().expose_secret()));
+        let unfiltered: &[_] = match database.rights {
+            Rights::Superuser => &[("anon.nosuperuser", "off"), ("event_triggers", "off"), ("lc_messages", "C"), ("role", ADMINISTRATOR)],
+            Rights::Administrator => &[("row_security", "off")],
+        };
+        let arguments = VERBOSE.into_iter().chain(["-c", restricted.as_str()]).chain(names.iter().flat_map(|name| ["-f", name.as_str()])).collect_vec();
+        Session { settings: &[&limits, unfiltered], ..database }.psql(b"", &arguments).await?;
+        let atomic = [VERBOSE.as_slice(), &["--single-transaction"]].concat();
+        let emptied = database.read_lines::<Cleared>(include_bytes!("preparation/omit.sql"), &[VERBOSE, ["-v", &format!("omit={}", json!(omit))]].concat()).await?;
+        let detached = database.read_lines(include_bytes!("preparation/detach.sql"), &atomic).await?;
+        let replies = stream::iter(statements).then(|statement| database.read_lines(statement.as_bytes(), &atomic)).try_concat().await?;
+        Ok(Prepared { cleared: [emptied, detached].concat(), replies })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -75,39 +102,24 @@ pub struct ServerCopy<'server> {
     pub captured: Timestamp,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [PREPARATION]
-
-impl Preparation {
-    pub(super) async fn apply(&self, database: Session<'_>) -> Result<Prepared, PostgresError> {
-        let prepared = self.run(database).await?;
-        let is_rewritten = !self.sanitize.is_empty() || prepared.cleared.iter().any(|cleared| matches!(cleared, Cleared::Rows(_)));
-        database.psql(if is_rewritten { DERIVE } else { b"" }, &[]).await.map(|_| prepared)
-    }
-
-    async fn run(&self, database: Session<'_>) -> Result<Prepared, PostgresError> {
-        let Self { sanitize, omit, statements } = self;
-        database.psql(include_bytes!("preparation/memberships.sql"), &[]).await?;
-        let names = sanitize.keys().map(|name| name.display().to_string()).collect_vec();
-        let scripts = iter::zip(&names, sanitize.values()).map(|(name, sql)| upload(&format!("{WORKING_DIRECTORY}/{name}"), sql.clone())).collect_vec();
-        database.commands.client.docker.upload(database.commands.container, &scripts).await?;
-        let (limits, restricted) = (limits(), format!("\\restrict {}", random_password().expose_secret()));
-        let unfiltered: &[_] = match database.rights {
-            Rights::Superuser => &[("anon.nosuperuser", "off"), ("event_triggers", "off"), ("lc_messages", "C"), ("role", ADMINISTRATOR)],
-            Rights::Administrator => &[("row_security", "off")],
+impl ServerCopy<'_> {
+    pub async fn sanitize(self, docker: &ProjectClient, image: &PinnedImage, preparation: &Preparation, output: &mut (impl AsyncWrite + Unpin)) -> Result<(Snapshot, Prepared), PostgresError> {
+        let Self { connection, captured } = self;
+        let id = docker.acquire(image, None).await?.id.to_string();
+        let available = available_extensions(docker, &id).await?;
+        let sanitizing = async |session: Session<'_>| {
+            drop(session.describe(None, HOSTED).await?.replica.narrowed(&available)?);
+            let system = session.read(b"SELECT system_identifier FROM pg_control_system()").await?;
+            let snapshot = Snapshot { database: connection.database.to_owned(), captured, system, image: image.to_string(), settings: BTreeMap::new(), excluded: BTreeSet::new() };
+            session.sanitize(snapshot, Some(&available), preparation, output).await
         };
-        let arguments = VERBOSE.into_iter().chain(["-c", restricted.as_str()]).chain(names.iter().flat_map(|name| ["-f", name.as_str()])).collect_vec();
-        Session { settings: &[&limits, unfiltered], ..database }.psql(b"", &arguments).await?;
-        let atomic = [VERBOSE.as_slice(), &["--single-transaction"]].concat();
-        let emptied = database.read_lines::<Cleared>(include_bytes!("preparation/omit.sql"), &[VERBOSE, ["-v", &format!("omit={}", json!(omit))]].concat()).await?;
-        let detached = database.read_lines(include_bytes!("preparation/detach.sql"), &atomic).await?;
-        let replies = stream::iter(statements).then(|statement| database.read_lines(statement.as_bytes(), &atomic)).try_concat().await?;
-        Ok(Prepared { cleared: [emptied, detached].concat(), replies })
+        connection.with_client(docker, id, sanitizing).await.map_err(PostgresError::without_rows)
     }
 }
 
-// --- [SANITIZED_ARCHIVES]
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [ARCHIVES]
 
 pub async fn sanitize(
     docker: &ProjectClient,
@@ -124,21 +136,6 @@ pub async fn sanitize(
     };
     let sanitized = TemporaryServer { image, settings: &snapshot.settings, storage: Storage::Unsynced }.with_server(docker, sanitizing).await;
     sanitized.map_err(PostgresError::without_rows)
-}
-
-impl ServerCopy<'_> {
-    pub async fn sanitize(self, docker: &ProjectClient, image: &PinnedImage, preparation: &Preparation, output: &mut (impl AsyncWrite + Unpin)) -> Result<(Snapshot, Prepared), PostgresError> {
-        let Self { connection, captured } = self;
-        let id = docker.acquire(image, None).await?.id.to_string();
-        let available = available_extensions(docker, &id).await?;
-        let sanitizing = async |session: Session<'_>| {
-            drop(session.describe(None, HOSTED).await?.replica.narrowed(&available)?);
-            let system = session.read(b"SELECT system_identifier FROM pg_control_system()").await?;
-            let snapshot = Snapshot { database: connection.database.to_owned(), captured, system, image: image.to_string(), settings: BTreeMap::new(), excluded: BTreeSet::new() };
-            session.sanitize(snapshot, Some(&available), preparation, output).await
-        };
-        connection.with_client(docker, id, sanitizing).await.map_err(PostgresError::without_rows)
-    }
 }
 
 impl Connection<'_> {
@@ -162,11 +159,6 @@ impl Connection<'_> {
     }
 }
 
-async fn available_extensions(docker: &ProjectClient, image: &str) -> Result<BTreeSet<String>, PostgresError> {
-    let server = TemporaryServer { image, settings: &BTreeMap::new(), storage: Storage::Memory };
-    server.with_server(docker, async |session| session.read::<Capabilities>(Capabilities::QUERY.as_bytes()).await).await.map(|capabilities| capabilities.extensions)
-}
-
 impl Session<'_> {
     async fn sanitize(
         self,
@@ -182,6 +174,11 @@ impl Session<'_> {
         let dump = Dump { snapshot: Snapshot { settings: BTreeMap::new(), ..snapshot }, session: self, jobs: JOBS, scope, available, .. };
         dump.write(output).await.map(|sanitized| (sanitized, prepared))
     }
+}
+
+async fn available_extensions(docker: &ProjectClient, image: &str) -> Result<BTreeSet<String>, PostgresError> {
+    let server = TemporaryServer { image, settings: &BTreeMap::new(), storage: Storage::Memory };
+    server.with_server(docker, async |session| session.read::<Capabilities>(Capabilities::QUERY.as_bytes()).await).await.map(|capabilities| capabilities.extensions)
 }
 
 // --- [FAILURES]

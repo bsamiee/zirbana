@@ -15,8 +15,6 @@ use crate::{records::presentation::PresentationFormat, zones::Zone};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [REFERRALS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Referral {
     pub servers: BTreeSet<Name>,
@@ -85,8 +83,6 @@ impl Referrals {
     }
 }
 
-// --- [DELEGATIONS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Delegation {
     #[serde(flatten)]
@@ -132,11 +128,6 @@ impl Delegation {
         Ok(Duration::from_secs(ttl.unwrap_or_default().into()))
     }
 
-    pub(crate) fn referring(self) -> Self {
-        let by_server = self.referrals.by_server.into_iter().filter(|(_, referral)| !referral.as_ref().is_ok_and(|referral| referral.serves_zone)).collect();
-        Self { referrals: Referrals { by_server, ..self.referrals }, ..self }
-    }
-
     pub async fn share(&self, resolver: &TokioResolver, zone: &Zone) -> Result<Share, DnsError> {
         let own = NameServers::locate(resolver, zone.servers()?, &BTreeMap::new()).await;
         let named = self.referrals.by_server.values().flatten().flat_map(|referral| &referral.servers).collect::<BTreeSet<_>>();
@@ -153,6 +144,11 @@ impl Delegation {
                 comparisons.into_iter().collect::<Result<Vec<_>, _>>().map(|_| Share::None).map_err(unread)
             }
         }
+    }
+
+    pub(crate) fn referring(self) -> Self {
+        let by_server = self.referrals.by_server.into_iter().filter(|(_, referral)| !referral.as_ref().is_ok_and(|referral| referral.serves_zone)).collect();
+        Self { referrals: Referrals { by_server, ..self.referrals }, ..self }
     }
 
     fn answered(&self) -> Result<Vec<&Referral>, DnsError> { self.referrals.by_server.values().map(Result::as_ref).collect::<Result<_, _>>().map_err(|_| self.referrals.unanswered()) }
@@ -182,11 +178,11 @@ pub enum Share {
     None,
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 impl Zone {
     pub async fn share(&self, resolver: &TokioResolver) -> Result<Share, DnsError> { Delegation::read(resolver, &self.domain).await?.share(resolver, self).await }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn enclosing_zone(resolver: &TokioResolver, closest: Name) -> Result<(Name, BTreeSet<Name>), DnsError> {
     let subject = closest.clone();

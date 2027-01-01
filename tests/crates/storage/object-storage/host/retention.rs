@@ -15,10 +15,12 @@ use zirbana_object_storage::servers::{Engine, Server};
 
 use super::{Failure, Started, every_fault};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
-const KEY: &str = "ledger";
 const DAY: i64 = Duration::from_hours(24).as_secs().cast_signed();
+const KEY: &str = "ledger";
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 struct SmallPages;
@@ -34,7 +36,7 @@ impl Intercept for SmallPages {
     }
 }
 
-fn paged(server: &Server) -> ObjectStorage { server.storage().configured(|config| config.interceptor(SmallPages)) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn apply_retention(storage: &ObjectStorage, name: &str, days: u16) -> Result<(), ProviderError> {
     let bucket = storage.bucket(name).await?.ok_or_else(|| storage.provider().refuse(name, Refusal::Absent))?;
@@ -53,6 +55,10 @@ async fn read_retention(s3: &aws_sdk_s3::Client, name: &str, (id, begun): &(Stri
     let (mode, until) = retention.and_then(|retention| retention.mode.zip(retention.retain_until_date)).ok_or("a retention without a mode or an end")?;
     Ok((mode, (until.secs() - begun.secs() + 60) / DAY))
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn paged(server: &Server) -> ObjectStorage { server.storage().configured(|config| config.interceptor(SmallPages)) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

@@ -16,6 +16,15 @@ use super::{BOUND, ENDING, Outcome, Shop};
 
 const RECONNECTION: Duration = Duration::from_secs(3);
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn held(session: &Shop) -> io::Result<BTreeSet<String>> {
+    let label = format!("label={}={}", session.project.namespace.key(Label::Project), session.project);
+    let kinds = [["ps", "--no-trunc", "--all"].as_slice(), &["network", "ls", "--no-trunc"], &["volume", "ls"]];
+    let listed = kinds.map(|kind| docker(&[kind, &["--quiet", "--filter", &label]].concat(), ""));
+    Ok(listed.into_iter().collect::<io::Result<Vec<_>>>()?.iter().flat_map(|ids| ids.lines()).map(str::to_owned).collect())
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn started(session: &Shop) -> Outcome<BTreeSet<String>> {
@@ -24,13 +33,6 @@ async fn started(session: &Shop) -> Outcome<BTreeSet<String>> {
     worker.body.labels = Some([(session.project.namespace.key(Label::Manager), "worker".to_owned())].into());
     session.install(&worker).await?;
     Ok(held(session)?)
-}
-
-fn held(session: &Shop) -> io::Result<BTreeSet<String>> {
-    let label = format!("label={}={}", session.project.namespace.key(Label::Project), session.project);
-    let kinds = [["ps", "--no-trunc", "--all"].as_slice(), &["network", "ls", "--no-trunc"], &["volume", "ls"]];
-    let listed = kinds.map(|kind| docker(&[kind, &["--quiet", "--filter", &label]].concat(), ""));
-    Ok(listed.into_iter().collect::<io::Result<Vec<_>>>()?.iter().flat_map(|ids| ids.lines()).map(str::to_owned).collect())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

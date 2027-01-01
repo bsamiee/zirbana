@@ -11,6 +11,17 @@ pub(super) struct Message {
     blocks: Vec<Section>,
 }
 
+impl From<&Notification> for Message {
+    fn from(notification: &Notification) -> Self {
+        const SECTION_LIMIT: usize = 3_000;
+        const MESSAGE_LIMIT: usize = 50;
+        let summary = notification.summary().to_string().chars().take(SECTION_LIMIT).collect::<String>();
+        let sections =
+            notification.message(MESSAGE_LIMIT * SECTION_LIMIT).chars().chunks(SECTION_LIMIT).into_iter().map(|part| Section { text: PlainText { text: part.collect(), emoji: false } }).collect();
+        Self { text: summary.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"), blocks: sections }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "section")]
 struct Section {
@@ -22,15 +33,4 @@ struct Section {
 struct PlainText {
     text: String,
     emoji: bool,
-}
-
-impl From<&Notification> for Message {
-    fn from(notification: &Notification) -> Self {
-        const SECTION_LIMIT: usize = 3_000;
-        const MESSAGE_LIMIT: usize = 50;
-        let summary = notification.summary().to_string().chars().take(SECTION_LIMIT).collect::<String>();
-        let sections =
-            notification.message(MESSAGE_LIMIT * SECTION_LIMIT).chars().chunks(SECTION_LIMIT).into_iter().map(|part| Section { text: PlainText { text: part.collect(), emoji: false } }).collect();
-        Self { text: summary.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"), blocks: sections }
-    }
 }

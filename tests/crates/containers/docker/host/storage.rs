@@ -14,7 +14,7 @@ use zirbana_registry::sha256;
 
 use super::{ENDING, ORDERS, Outcome, STORED, Shop, archive, images::imported, on, orders, refusal};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn volumes(shop: &Shop, id: &str) -> Outcome<Vec<String>> { Ok(shop.container(id).await?.and_then(|held| held.inspection.mounts).into_iter().flatten().filter_map(|mount| mount.name).collect()) }
 

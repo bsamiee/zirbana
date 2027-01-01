@@ -27,40 +27,6 @@ const PROVIDER: Provider = Provider::Netbird;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [GROUPS]
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-struct Reference {
-    id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-struct Target {
-    id: String,
-    #[serde(rename = "type")]
-    kind: String,
-}
-
-impl Target {
-    fn peer(id: &str) -> Self { Self { id: id.to_owned(), kind: "peer".to_owned() } }
-}
-
-#[serde_with::apply(Vec => #[serde_as(as = "DefaultOnNull")] #[serde(default)])]
-#[serde_with::serde_as]
-#[derive(Debug, Clone, Deserialize)]
-struct Group {
-    id: String,
-    name: String,
-    peers: Vec<Reference>,
-    resources: Vec<Target>,
-}
-
-impl Group {
-    fn owner(&self) -> Option<Uuid> { self.name.rsplit_once('-')?.1.parse().ok() }
-}
-
-// --- [MANAGEMENT_API]
-
 #[derive(Debug, Clone)]
 pub struct Client {
     api: http::Client,
@@ -76,26 +42,20 @@ impl Client {
     }
 
     pub fn in_groups(self, groups: BTreeSet<String>) -> Self { Self { groups, ..self } }
-
     pub fn listening_on(self, port: NonZero<u16>) -> Self { Self { port: Some(port), ..self } }
 }
 
 #[async_trait]
 impl Scope for Client {
     fn provider(&self) -> Provider { PROVIDER }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.api.url([])?.into())) }
 }
 
 impl Natives<PeerDetails> for Client {
     fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<PeerDetails, ProviderError>> { self.api.rows(["peers"], []) }
-
     async fn fetch(&self, (): (), id: &str) -> Result<Option<PeerDetails>, ProviderError> { self.api.find(["peers", id]).await }
-
     async fn erase<T: Sync>(&self, (): (), found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { self.api.delete(["peers", &found.identity.id]).await }
 }
-
-// --- [PEERS]
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PeerDetails {
@@ -115,15 +75,47 @@ pub struct PeerDetails {
     groups: Option<Vec<Group>>,
 }
 
+impl PeerDetails {
+    fn owner(&self) -> Option<Uuid> { self.groups.iter().flatten().find_map(Group::owner) }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct LocalFlags {
     #[serde(default)]
     block_inbound: bool,
 }
 
-impl PeerDetails {
-    fn owner(&self) -> Option<Uuid> { self.groups.iter().flatten().find_map(Group::owner) }
+#[serde_with::apply(Vec => #[serde_as(as = "DefaultOnNull")] #[serde(default)])]
+#[serde_with::serde_as]
+#[derive(Debug, Clone, Deserialize)]
+struct Group {
+    id: String,
+    name: String,
+    peers: Vec<Reference>,
+    resources: Vec<Target>,
 }
+
+impl Group {
+    fn owner(&self) -> Option<Uuid> { self.name.rsplit_once('-')?.1.parse().ok() }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct Reference {
+    id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct Target {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+impl Target {
+    fn peer(id: &str) -> Self { Self { id: id.to_owned(), kind: "peer".to_owned() } }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Kind<Client> for Peer {
     type Native = PeerDetails;

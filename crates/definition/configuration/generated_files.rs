@@ -22,7 +22,6 @@ use crate::errors::{ProjectError, WriteError, inaccessible, taken};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const RECORD: &str = ".zirbana/generated.json";
 const RULES: &str = ".gitignore";
 const IGNORE_ALL: &str = "*\n";
 
@@ -58,11 +57,12 @@ struct File<'run> {
 
 impl File<'_> {
     fn is_current(&self) -> bool { self.desired.is_some_and(|(_, text)| self.present.as_deref() == Some(text.as_bytes())) }
-
     fn is_ours(&self) -> bool { self.recorded.is_some() || self.is_current() || self.present.as_deref().is_some_and(is_signed) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [RECONCILIATION]
 
 impl SourceTree<'_> {
     pub async fn write<'app>(&self, apps: &[App], files: impl IntoIterator<Item = (&'app Name, impl AsRef<Path>, String)>) -> Result<Written, WriteError> {
@@ -79,6 +79,7 @@ impl SourceTree<'_> {
 }
 
 fn reconcile(root: &Path, unwritten: &BTreeSet<Name>, files: Vec<(PathBuf, (Name, String))>) -> Result<Written, WriteError> {
+    const RECORD: &str = ".zirbana/generated.json";
     let location = &root.join(RECORD);
     let Some((_lock, recorded)) = lock_record(location, files.is_empty()).map_err(inaccessible(location))? else { return Ok(Written::default()) };
     let files = files.into_iter().map(|(path, file)| match relative(root, &root.join(path)) {

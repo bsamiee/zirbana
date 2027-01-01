@@ -9,14 +9,6 @@ use crate::host::Host;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Coverage {
-    Lookups,
-    Reads,
-    Partial,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Reads {
@@ -41,4 +33,12 @@ impl Reads {
                 path.ancestors().any(|place| self.paths.contains(place)) || path.parent() == Some(Path::new("")) && FileRole::of(path).is_some_and(FileRole::is_manifest),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Coverage {
+    Lookups,
+    Reads,
+    Partial,
 }

@@ -67,29 +67,6 @@ pub struct FixtureRequest {
     pub instance: Isolation,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Subject {
-    App(Name),
-    Resources(BTreeMap<Key, Request>, LocalServices),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RequestFields {
-    app: Option<Name>,
-    resources: Option<Vec<ResourceEntry>>,
-    #[serde(default)]
-    instance: Isolation,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResourceEntry {
-    key: Key,
-    request: Request,
-    local: Option<LocalServices>,
-}
-
 impl TryFrom<RequestFields> for FixtureRequest {
     type Error = String;
 
@@ -113,6 +90,29 @@ impl TryFrom<RequestFields> for FixtureRequest {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subject {
+    App(Name),
+    Resources(BTreeMap<Key, Request>, LocalServices),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestFields {
+    app: Option<Name>,
+    resources: Option<Vec<ResourceEntry>>,
+    #[serde(default)]
+    instance: Isolation,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResourceEntry {
+    key: Key,
+    request: Request,
+    local: Option<LocalServices>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -147,7 +147,7 @@ impl FixtureValues {
     }
 }
 
-// --- [HOLDER]
+// --- [BROKER]
 
 struct Leased {
     held: Arc<Mutex<Held<UnixStream>>>,
@@ -290,6 +290,25 @@ impl Broker for Holder<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub async fn serve(run: &Run, host: &Host, stream: impl AsyncRead + AsyncWrite) -> Result<(), DeploymentError> {
+    let run = run.watched(|event| {
+        if let Progress::Change { phase: Phase::Advanced { activity: Some(activity) }, .. } = event {
+            tracing::warn!("a fixture waits: {activity}");
+        }
+    });
+    let ((holding, mut held), mut lost) = (unbounded_channel::<Held<UnixStream>>(), None);
+    let closed = async {
+        lost = Some(held.recv().await?.closed().await);
+        Some(())
+    };
+    let (served, unreleased) = answer(stream, &Holder { run, host, runtime: OnceCell::new(), holding }, closed).await;
+    let served = served.err().map(during(LEASE)).into_iter().chain(unreleased.into_iter().map(|error| error.during(LEASE)));
+    match lost {
+        Some(source) => Err(DeploymentError::from(source).during("hold the session")),
+        None => DeploymentError::all(served),
+    }
+}
+
 fn temporary(document: &Document) -> Document {
     let local = &document.local.environment;
     let overrides = local.overrides.iter().map(|row| Override { resources: BTreeMap::new(), ..row.clone() }).collect();
@@ -329,24 +348,5 @@ async fn end(lease: Arc<Mutex<Held<UnixStream>>>) -> Result<(), DeploymentError>
     match Arc::into_inner(lease) {
         Some(lease) => lease.into_inner().release().await.map_err(during(LEASE)),
         None => Ok(()),
-    }
-}
-
-pub async fn serve(run: &Run, host: &Host, stream: impl AsyncRead + AsyncWrite) -> Result<(), DeploymentError> {
-    let run = run.watched(|event| {
-        if let Progress::Change { phase: Phase::Advanced { activity: Some(activity) }, .. } = event {
-            tracing::warn!("a fixture waits: {activity}");
-        }
-    });
-    let ((holding, mut held), mut lost) = (unbounded_channel::<Held<UnixStream>>(), None);
-    let closed = async {
-        lost = Some(held.recv().await?.closed().await);
-        Some(())
-    };
-    let (served, unreleased) = answer(stream, &Holder { run, host, runtime: OnceCell::new(), holding }, closed).await;
-    let served = served.err().map(during(LEASE)).into_iter().chain(unreleased.into_iter().map(|error| error.during(LEASE)));
-    match lost {
-        Some(source) => Err(DeploymentError::from(source).during("hold the session")),
-        None => DeploymentError::all(served),
     }
 }

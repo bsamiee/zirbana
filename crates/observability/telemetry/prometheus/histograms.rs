@@ -18,8 +18,6 @@ const SCHEMAS: RangeInclusive<i32> = -4..=8;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [EXPLICIT]
-
 pub(super) fn explicit(histogram: &borrowed::Histogram<'_>, time: u64) -> Result<HistogramDataPoint, SeriesFault> {
     let (count, totals) = match &histogram.counts {
         BucketCount::Int { sample_count, buckets } => (*sample_count, buckets.iter().map(|bucket| (bucket.upper_bound, bucket.cumulative_count)).collect::<Vec<_>>()),
@@ -35,8 +33,6 @@ pub(super) fn explicit(histogram: &borrowed::Histogram<'_>, time: u64) -> Result
     explicit_bounds.pop();
     Ok(HistogramDataPoint { count, sum, bucket_counts, explicit_bounds, exemplars: exemplars(bucket_exemplars(histogram), time), ..HistogramDataPoint::default() })
 }
-
-// --- [EXPONENTIAL]
 
 pub(super) fn exponential(histogram: &NativeHistogram<'_>, classic: Option<&borrowed::Histogram<'_>>, time: u64) -> Result<ExponentialHistogramDataPoint, SeriesFault> {
     let NativeHistogram { schema: scale, zero_threshold, sample_sum, .. } = *histogram;
@@ -72,6 +68,28 @@ pub(super) fn exponential(histogram: &NativeHistogram<'_>, classic: Option<&borr
     })
 }
 
+pub(super) fn summary(summary: &Summary) -> Result<SummaryDataPoint, SeriesFault> {
+    let shares = summary.quantile.iter().map(|share| ValueAtQuantile { quantile: share.quantile, value: share.value });
+    let quantile_values = shares.sorted_by(|first, second| first.quantile.total_cmp(&second.quantile)).collect::<Vec<_>>();
+    let is_valid = quantile_values.iter().all(|share| (0.0..=1.0).contains(&share.quantile)) && quantile_values.array_windows().all(|[first, second]| first.quantile < second.quantile);
+    is_valid.ok_or(SeriesFault::Distribution)?;
+    Ok(SummaryDataPoint { count: summary.sample_count.ok_or(SeriesFault::Count)?, sum: summary.sample_sum.map_or(0.0, Number::as_f64), quantile_values, ..SummaryDataPoint::default() })
+}
+
+pub(super) fn exemplars<'scrape, 'text: 'scrape>(exemplars: impl IntoIterator<Item = &'scrape borrowed::Exemplar<'text>>, time: u64) -> Vec<Exemplar> {
+    let converted = |exemplar: &borrowed::Exemplar<'_>| {
+        let labels = exemplar.label.iter().map(|label| (&*label.name, &*label.value));
+        let (mut identifiers, others): (BTreeMap<_, _>, Vec<_>) = labels.partition_map(|(name, value)| match hex::decode(value) {
+            Ok(id) if matches!((name, id.len()), ("trace_id", 16) | ("span_id", 8)) && id.iter().any(|byte| *byte != 0) => Either::Left((name, id)),
+            _ => Either::Right((name, value)),
+        });
+        let [trace_id, span_id] = ["trace_id", "span_id"].map(|name| identifiers.remove(name).unwrap_or_default());
+        let time_unix_nano = exemplar.timestamp.as_ref().and_then(timestamp_nanos).unwrap_or(time);
+        Exemplar { trace_id, span_id, filtered_attributes: attributes(others), time_unix_nano, value: Some(exemplar::Value::AsDouble(exemplar.value)) }
+    };
+    exemplars.into_iter().map(converted).collect()
+}
+
 fn accumulated(deltas: &[i64]) -> Result<Vec<u64>, SeriesFault> {
     let mut count = 0_u64;
     let counts = deltas.iter().map(|delta| {
@@ -97,40 +115,12 @@ fn finite_buckets(scale: i32, spans: &[BucketSpan], counts: &[u64]) -> Option<(B
     Some((Buckets { offset: i32::try_from(first - 1).ok()?, bucket_counts }, infinite))
 }
 
-// --- [SUMMARIES]
-
-pub(super) fn summary(summary: &Summary) -> Result<SummaryDataPoint, SeriesFault> {
-    let shares = summary.quantile.iter().map(|share| ValueAtQuantile { quantile: share.quantile, value: share.value });
-    let quantile_values = shares.sorted_by(|first, second| first.quantile.total_cmp(&second.quantile)).collect::<Vec<_>>();
-    let is_valid = quantile_values.iter().all(|share| (0.0..=1.0).contains(&share.quantile)) && quantile_values.array_windows().all(|[first, second]| first.quantile < second.quantile);
-    is_valid.ok_or(SeriesFault::Distribution)?;
-    Ok(SummaryDataPoint { count: summary.sample_count.ok_or(SeriesFault::Count)?, sum: summary.sample_sum.map_or(0.0, Number::as_f64), quantile_values, ..SummaryDataPoint::default() })
-}
-
-// --- [COUNTS]
-
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "Only exact nonnegative integers strictly below 2^64 are converted")]
 fn whole(count: f64) -> Result<u64, SeriesFault> { (count >= 0.0 && count < 2.0_f64.powi(u64::BITS.cast_signed()) && count.fract() == 0.0).then_some(count as u64).ok_or(SeriesFault::Fraction) }
-
-// --- [EXEMPLARS]
 
 fn bucket_exemplars<'scrape, 'text>(histogram: &'scrape borrowed::Histogram<'text>) -> Vec<&'scrape borrowed::Exemplar<'text>> {
     match &histogram.counts {
         BucketCount::Int { buckets, .. } => buckets.iter().filter_map(|bucket| bucket.exemplar.as_ref()).collect(),
         BucketCount::Float { buckets, .. } => buckets.iter().filter_map(|bucket| bucket.exemplar.as_ref()).collect(),
     }
-}
-
-pub(super) fn exemplars<'scrape, 'text: 'scrape>(exemplars: impl IntoIterator<Item = &'scrape borrowed::Exemplar<'text>>, time: u64) -> Vec<Exemplar> {
-    let converted = |exemplar: &borrowed::Exemplar<'_>| {
-        let labels = exemplar.label.iter().map(|label| (&*label.name, &*label.value));
-        let (mut identifiers, others): (BTreeMap<_, _>, Vec<_>) = labels.partition_map(|(name, value)| match hex::decode(value) {
-            Ok(id) if matches!((name, id.len()), ("trace_id", 16) | ("span_id", 8)) && id.iter().any(|byte| *byte != 0) => Either::Left((name, id)),
-            _ => Either::Right((name, value)),
-        });
-        let [trace_id, span_id] = ["trace_id", "span_id"].map(|name| identifiers.remove(name).unwrap_or_default());
-        let time_unix_nano = exemplar.timestamp.as_ref().and_then(timestamp_nanos).unwrap_or(time);
-        Exemplar { trace_id, span_id, filtered_attributes: attributes(others), time_unix_nano, value: Some(exemplar::Value::AsDouble(exemplar.value)) }
-    };
-    exemplars.into_iter().map(converted).collect()
 }

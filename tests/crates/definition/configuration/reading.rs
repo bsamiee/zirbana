@@ -21,13 +21,13 @@ use crate::programs::{Failure, Project, ROOT, build_dotnet, run_command, write};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const READERS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tests/crates/definition/configuration/readers");
 const ENDPOINT: [(Property, &str); 5] =
     [(Property::Host, "127.0.0.1"), (Property::Port, "8080"), (Property::Url, "http://127.0.0.1:8080/"), (Property::Tls, "false"), (Property::PublicUrl, "http://web.localhost:8787/")];
-const KEYS: &str = "app async base bool class constructor crate dataclass decode entries environment event fault field fields fixtures from func gen import int lambda match name none object port \
-    process queries reader record resource resources secret self source static str string super t then toJSON toString type value values variables x1Y2 zirbana zirbanaUrl";
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+type Given = Result<String, Option<&'static str>>;
+type Row = [String; 4];
 
 struct Variable<'app> {
     app: &'app str,
@@ -41,8 +41,6 @@ struct Variable<'app> {
 impl Variable<'_> {
     fn outcome(&self, given: &Given) -> Given { if self.is_nullable && *given == Err(None) { Ok("absent".to_owned()) } else { given.clone() } }
 }
-
-type Given = Result<String, Option<&'static str>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Seconds(u64);
@@ -67,13 +65,84 @@ record! {
     }
 }
 
-type Row = [String; 4];
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn spelled(name: &str) -> String { name.replace(['_', '-'], "").to_lowercase() }
+fn row(app: &str, form: &str, name: &str, text: String) -> Row { [app.to_owned(), form.to_owned(), spelled(name), text] }
+
+fn wanted((language, library): (Language, Library), apps: &[App], held: &[(&Variable<'_>, Given)]) -> BTreeSet<Row> {
+    let (is_script, has_secret_type) = (matches!(language, Language::TypeScript | Language::JavaScript | Language::Python), !matches!(language, Language::TypeScript | Language::JavaScript));
+    let leased = apps.iter().filter(|app| (is_script || library == Library::Referenced) && !matches!(app.source, Source::Files(_)));
+    let requests = leased.clone().flat_map(|app| app.resources.iter().filter(|(_, request)| request.options().is_some()).map(move |(key, request)| (app, key, app.fixture(request))));
+    let fixtures = requests.map(|(app, key, request)| row(app.id.name().as_ref(), "fixture", key.as_ref(), json!([key, request, {}]).to_string()));
+    let running = leased.filter(|_| language != Language::Rust).flat_map(|app| app.processes().map(move |(name, process)| (app, name, process)));
+    let processes = running.flat_map(|(app, name, process)| {
+        let endpoint = app
+            .serving_port(process)
+            .into_iter()
+            .flat_map(|_| ENDPOINT.into_iter().chain([(Property::Authority, "absent")]))
+            .map(move |(property, text)| (format!("{name}{property}"), text.to_owned()));
+        iter::once((name.to_string(), name.to_string())).chain(endpoint).map(move |(part, text)| row(app.id.name().as_ref(), "process", &part, text))
+    });
+    let alone = held.iter().into_group_map_by(|(variable, _)| (variable.app, "alone", variable.entry));
+    let whole = held.iter().into_group_map_by(|(variable, _)| (variable.app, "whole", ""));
+    let read = iter::chain(alone, whole).flat_map(|((app, form, entry), rows)| {
+        let faults = rows.iter().filter_map(|(variable, given)| match variable.outcome(given) {
+            Ok(_) => None,
+            Err(None) => Some(format!("{} is not set", variable.name)),
+            Err(Some(text)) => Some(format!("{} holds {text:?}", variable.name)),
+        });
+        let faults = faults.sorted_unstable().collect_vec();
+        if faults.is_empty() {
+            let is_printed = has_secret_type || rows.iter().any(|(variable, _)| entry.is_empty() || !variable.property.is_empty());
+            let values = rows.iter().filter_map(|(variable, given)| Some(row(app, form, &format!("{}{}", variable.entry, variable.property), variable.outcome(given).ok()?)));
+            values.chain(is_printed.then(|| row(app, "printed", entry, String::new()))).collect()
+        } else {
+            let advice = (app == "server").then(|| "start it with `zirbana exec app".to_owned());
+            vec![row(app, &format!("{form} refused"), entry, faults.into_iter().chain(advice).join(", "))]
+        }
+    });
+    read.chain(fixtures).chain(processes).collect()
+}
+
+fn read(program: &mut Command, held: &[(&Variable<'_>, Given)]) -> Result<BTreeSet<Row>, Failure> {
+    for (variable, given) in held {
+        let name = if variable.app == "server" { variable.name.to_string() } else { format!("{}/{}", variable.app, variable.name) };
+        match given {
+            Ok(text) => program.env(name, text),
+            Err(Some(text)) => program.env(name, text),
+            Err(None) => program.env_remove(name),
+        };
+    }
+    let endpoint = ENDPOINT.map(|(property, text)| (format!("leased/{property}"), text));
+    let printed = run_command(program.envs(endpoint))?;
+    let rows = printed.split('\x1E').filter_map(|line| line.split('\x1F').collect_array::<4>()).map(|[app, form, name, text]| {
+        let is_safe = || {
+            let shown = held.iter().filter(|(variable, _)| variable.app == app && (name.is_empty() || spelled(variable.entry) == spelled(name)));
+            let mut numbers = shown.filter(|(variable, _)| matches!(variable.encoding, Encoding::Port | Encoding::Integer));
+            !text.contains("hush") && numbers.all(|(_, given)| given.as_ref().is_ok_and(|number| text.contains(number)))
+        };
+        let text = match form {
+            "printed" if is_safe() => String::new(),
+            "fixture" => zirbana::decoding::read::<Value>(text.as_bytes())?.to_string(),
+            "alone refused" | "whole refused" => {
+                let parts = text.split([',', ':']).map(str::trim_start);
+                parts.filter(|part| part.starts_with("ZIRBANA_") || part.contains("zirbana exec")).sorted_unstable().join(", ")
+            }
+            _ => text.to_owned(),
+        };
+        Ok::<_, Failure>(row(app, form, name, text))
+    });
+    rows.collect()
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 // --- [INPUTS]
 
 fn definition(language: Language) -> io::Result<Document> {
+    const KEYS: &str = "app async base bool class constructor crate dataclass decode entries environment event fault field fields fixtures from func gen import int lambda match name none object port \
+        process queries reader record resource resources secret self source static str string super t then toJSON toString type value values variables x1Y2 zirbana zirbanaUrl";
     let own = |name: &str| match language {
         Language::TypeScript | Language::JavaScript => app(name, node(format!("apps/{name}"))),
         Language::Python => app(name, python(format!("apps/{name}"))),
@@ -146,6 +215,8 @@ fn given(&Variable { encoding, is_nullable, .. }: &Variable<'_>, index: usize, r
     )
 }
 
+fn unparsed(variable: &str, value: &str) -> Fault { Fault { variable: variable.to_owned(), reason: Reason::Malformed { value: value.to_owned(), expected: Seconds::EXPECTED } } }
+
 // --- [PROGRAMS]
 
 fn write_apps(folder: &Path, (language, library): (Language, Library), document: &Document) -> Result<(), Failure> {
@@ -170,6 +241,7 @@ fn csproj(output: &str, items: &str) -> String {
 }
 
 fn built(folder: &Path, (language, library): (Language, Library), document: &Document, variables: &[Variable<'_>]) -> Result<Command, Failure> {
+    const READERS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../tests/crates/definition/configuration/readers");
     write_apps(folder, (language, library), document)?;
     let apps = &document.apps;
     let mut program = match language {
@@ -239,80 +311,6 @@ fn rust_fields(variables: &[Variable<'_>]) -> String {
         (*app, format!("{constant} {field} {:?} [{part}{absent}];", format!("{entry}{property}")))
     });
     fields.into_group_map().into_iter().map(|(app, fields)| format!("{app} {{ {} }}", fields.join(" "))).join("\n")
-}
-
-// --- [OUTCOMES]
-
-fn unparsed(variable: &str, value: &str) -> Fault { Fault { variable: variable.to_owned(), reason: Reason::Malformed { value: value.to_owned(), expected: Seconds::EXPECTED } } }
-
-fn spelled(name: &str) -> String { name.replace(['_', '-'], "").to_lowercase() }
-
-fn row(app: &str, form: &str, name: &str, text: String) -> Row { [app.to_owned(), form.to_owned(), spelled(name), text] }
-
-fn wanted((language, library): (Language, Library), apps: &[App], held: &[(&Variable<'_>, Given)]) -> BTreeSet<Row> {
-    let (is_script, has_secret_type) = (matches!(language, Language::TypeScript | Language::JavaScript | Language::Python), !matches!(language, Language::TypeScript | Language::JavaScript));
-    let leased = apps.iter().filter(|app| (is_script || library == Library::Referenced) && !matches!(app.source, Source::Files(_)));
-    let requests = leased.clone().flat_map(|app| app.resources.iter().filter(|(_, request)| request.options().is_some()).map(move |(key, request)| (app, key, app.fixture(request))));
-    let fixtures = requests.map(|(app, key, request)| row(app.id.name().as_ref(), "fixture", key.as_ref(), json!([key, request, {}]).to_string()));
-    let running = leased.filter(|_| language != Language::Rust).flat_map(|app| app.processes().map(move |(name, process)| (app, name, process)));
-    let processes = running.flat_map(|(app, name, process)| {
-        let endpoint = app
-            .serving_port(process)
-            .into_iter()
-            .flat_map(|_| ENDPOINT.into_iter().chain([(Property::Authority, "absent")]))
-            .map(move |(property, text)| (format!("{name}{property}"), text.to_owned()));
-        iter::once((name.to_string(), name.to_string())).chain(endpoint).map(move |(part, text)| row(app.id.name().as_ref(), "process", &part, text))
-    });
-    let alone = held.iter().into_group_map_by(|(variable, _)| (variable.app, "alone", variable.entry));
-    let whole = held.iter().into_group_map_by(|(variable, _)| (variable.app, "whole", ""));
-    let read = iter::chain(alone, whole).flat_map(|((app, form, entry), rows)| {
-        let faults = rows.iter().filter_map(|(variable, given)| match variable.outcome(given) {
-            Ok(_) => None,
-            Err(None) => Some(format!("{} is not set", variable.name)),
-            Err(Some(text)) => Some(format!("{} holds {text:?}", variable.name)),
-        });
-        let faults = faults.sorted_unstable().collect_vec();
-        if faults.is_empty() {
-            let is_printed = has_secret_type || rows.iter().any(|(variable, _)| entry.is_empty() || !variable.property.is_empty());
-            let values = rows.iter().filter_map(|(variable, given)| Some(row(app, form, &format!("{}{}", variable.entry, variable.property), variable.outcome(given).ok()?)));
-            values.chain(is_printed.then(|| row(app, "printed", entry, String::new()))).collect()
-        } else {
-            let advice = (app == "server").then(|| "start it with `zirbana exec app".to_owned());
-            vec![row(app, &format!("{form} refused"), entry, faults.into_iter().chain(advice).join(", "))]
-        }
-    });
-    read.chain(fixtures).chain(processes).collect()
-}
-
-fn read(program: &mut Command, held: &[(&Variable<'_>, Given)]) -> Result<BTreeSet<Row>, Failure> {
-    for (variable, given) in held {
-        let name = if variable.app == "server" { variable.name.to_string() } else { format!("{}/{}", variable.app, variable.name) };
-        match given {
-            Ok(text) => program.env(name, text),
-            Err(Some(text)) => program.env(name, text),
-            Err(None) => program.env_remove(name),
-        };
-    }
-    let endpoint = ENDPOINT.map(|(property, text)| (format!("leased/{property}"), text));
-    let printed = run_command(program.envs(endpoint))?;
-    let rows = printed.split('\x1E').filter_map(|line| line.split('\x1F').collect_array::<4>()).map(|[app, form, name, text]| {
-        let is_safe = || {
-            let shown = held.iter().filter(|(variable, _)| variable.app == app && (name.is_empty() || spelled(variable.entry) == spelled(name)));
-            let mut numbers = shown.filter(|(variable, _)| matches!(variable.encoding, Encoding::Port | Encoding::Integer));
-            !text.contains("hush") && numbers.all(|(_, given)| given.as_ref().is_ok_and(|number| text.contains(number)))
-        };
-        let text = match form {
-            "printed" if is_safe() => String::new(),
-            "fixture" => zirbana::decoding::read::<Value>(text.as_bytes())?.to_string(),
-            "alone refused" | "whole refused" => {
-                let parts = text.split([',', ':']).map(str::trim_start);
-                parts.filter(|part| part.starts_with("ZIRBANA_") || part.contains("zirbana exec")).sorted_unstable().join(", ")
-            }
-            _ => text.to_owned(),
-        };
-        Ok::<_, Failure>(row(app, form, name, text))
-    });
-    rows.collect()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

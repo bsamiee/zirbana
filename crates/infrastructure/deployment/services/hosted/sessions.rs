@@ -36,8 +36,6 @@ pub(crate) struct HostedClient<'run> {
 }
 
 impl HostedClient<'_> {
-    // --- [COPIES]
-
     pub(crate) async fn order_copy(&self, address: &Address, point: Point, state: &Snapshot) -> Result<CopyOrder, DeploymentError> {
         match self.service.capabilities().administrator {
             AdministratorSource::Caller => state.services.stored(self.configuration.name())?.administrator().map(drop)?,
@@ -59,8 +57,6 @@ impl HostedClient<'_> {
         let Copied { client, administrator, cutoff } = step.bounded(order.complete(self.client, password, request, step.remaining()?)).await??;
         Ok((Self { client, ..self }, administrator, cutoff))
     }
-
-    // --- [SESSIONS]
 
     pub(crate) async fn administer<T>(
         &self,
@@ -97,8 +93,6 @@ impl HostedClient<'_> {
         self.administer(state, Some(step), reading).await
     }
 
-    // --- [POOLS]
-
     pub(crate) async fn close_pools(&self, users: impl IntoIterator<Item: AsRef<str>>) -> Result<(), DeploymentError> {
         let failures = self.pooler(Route::Public).close(users).await;
         DeploymentError::all(failures.into_iter().map(|(pool, error)| DeploymentError::from(error).during(format!("remove pool {pool}"))))
@@ -106,8 +100,6 @@ impl HostedClient<'_> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [CLIENTS]
 
 impl<'run> Operator<'run> {
     pub(crate) async fn hosted_client(&self, state: &Snapshot, runtime: &Address) -> Result<HostedClient<'run>, DeploymentError> {
@@ -140,12 +132,6 @@ impl<'run> Operator<'run> {
     }
 }
 
-// --- [LOGINS]
-
-fn recorded_password<'state>(state: &'state Snapshot, instance: &Name) -> Option<&'state SecretString> { Some(&state.services.instances.get(instance)?.administrator()?.password) }
-
-// --- [TRUST]
-
 pub(crate) fn tls(trust: Trust) -> Tls {
     match trust {
         Trust::Authority(certificates) => Tls::Authority(certificates),
@@ -154,3 +140,5 @@ pub(crate) fn tls(trust: Trust) -> Tls {
         Trust::Unknown => Tls::Require,
     }
 }
+
+fn recorded_password<'state>(state: &'state Snapshot, instance: &Name) -> Option<&'state SecretString> { Some(&state.services.instances.get(instance)?.administrator()?.password) }

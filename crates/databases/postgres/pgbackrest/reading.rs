@@ -13,9 +13,123 @@ use super::{ArchiveError, Recovery, Stanza};
 use crate::errors::PostgresError;
 use crate::replication::{Lsn, Position};
 
-// --- [VALUES] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
-const TIMES: &str = r#"
+// --- [READER]
+
+#[derive(Debug, Clone, Copy)]
+pub struct Reader<'run, Run> {
+    pub stanza: &'run Stanza,
+    pub concurrency: NonZero<usize>,
+    pub run: Run,
+}
+
+impl<Run: AsyncFn(&'static str, &[&str]) -> Result<Vec<u8>, PostgresError>> Reader<'_, Run> {
+    pub async fn archive(&self, known: &Archive, writer: Option<Writer>) -> Result<Archive, PostgresError> {
+        let listing = self.clusters().await?.into_iter().map(async |cluster| {
+            let known = known.clusters.iter().find(|known| (known.system, &known.id) == (cluster.system, &cluster.id));
+            Ok::<_, PostgresError>(Cluster { timelines: self.timelines_of(&cluster, known).await?, ..cluster })
+        });
+        let listed = Archive { clusters: join_all(listing).await.into_iter().collect::<Result<_, _>>()?, writer };
+        let dating = listed.with_writer().map(async |(cluster, writer)| self.dated(cluster, writer).await);
+        Ok(Archive { clusters: join_all(dating).await.into_iter().collect::<Result<_, _>>()?, writer })
+    }
+
+    pub async fn clusters(&self) -> Result<Vec<Cluster>, PostgresError> {
+        let Some(Description { db, backup, .. }) = self.described(&[]).await? else { return Ok(Vec::new()) };
+        let mut backups = backup.into_iter().map(|backup| (backup.database.id, backup)).into_group_map();
+        let clusters = db.into_iter().map(|Database { id, system_id, version }| {
+            let backups = backups.remove(&id).unwrap_or_default().into_iter().map(|backup| backup.of(system_id)).collect();
+            Cluster { id: format!("{version}-{id}"), system: system_id, version, timelines: BTreeMap::new(), backups }
+        });
+        Ok(clusters.collect())
+    }
+
+    pub async fn available(&self, recovery: &Recovery) -> Result<Recovery, PostgresError> {
+        let (target, BaseBackup { label, position, .. }) = (recovery.target(), recovery.backup());
+        if self.clusters().await?.iter().flat_map(|cluster| &cluster.backups).any(|backup| backup.label == *label) {
+            return Ok(recovery.clone());
+        }
+        let refused = |reason: fmt::Arguments<'_>| PostgresError::refused(self.stanza, format_args!("no longer has base backup {label}, and {reason}"));
+        let other = target.resolve(&self.archive(&Archive::default(), None).await?).map_err(|unreached| refused(format_args!("{unreached}")))?;
+        let is_same_line = (other.timeline(), other.backup().position.system) == (recovery.timeline(), position.system);
+        let is_followed = is_same_line.ok_or_else(|| refused(format_args!("another one leads to {target} along timeline {} alone. Resolve the target again", other.timeline())));
+        is_followed.map(|()| other)
+    }
+
+    pub async fn databases_beside(&self, recovery: &Recovery, databases: &[&str]) -> Result<Vec<u32>, PostgresError> {
+        const FIRST_USER_OID: u32 = 16384;
+        let label = &recovery.backup().label;
+        let backups = self.described(&[&format!("--set={label}")]).await?.map_or_default(|described| described.backup);
+        let tablespaces = backups.iter().flat_map(|backup| backup.tablespace.iter().flatten());
+        PostgresError::unless(format_args!("base backup {label}"), tablespaces.map(|tablespace| format!("holds tablespace `{}`, whose folder the running server uses", tablespace.name)))?;
+        let is_left_out = |name: &str| !databases.is_empty() && !databases.contains(&name);
+        let others = backups.iter().flat_map(|backup| &backup.databases).filter(|other| other.oid >= FIRST_USER_OID && is_left_out(&other.name));
+        Ok(others.map(|other| other.oid).collect())
+    }
+
+    pub async fn stanzas(&self) -> Result<Vec<Stanza>, PostgresError> { Ok(self.names(&["backup"]).await?.into_iter().filter_map(|name| Stanza::try_from(name).ok()).collect()) }
+
+    pub async fn timelines(&self, system: u64) -> Result<BTreeSet<u32>, PostgresError> {
+        let clusters = self.clusters().await?.into_iter().filter(|cluster| cluster.system == system);
+        let listing = clusters.map(async |cluster| self.names(&[&self.folder(&cluster)]).await);
+        let names = join_all(listing).await.into_iter().collect::<Result<Vec<_>, _>>()?.concat();
+        Ok(names.iter().filter_map(|name| history(name).or_else(|| Segment::first_in(name).map(|directory| directory.timeline))).collect())
+    }
+
+    pub(crate) async fn pgbackrest(&self, command: &'static str, arguments: &[&str]) -> Result<Vec<u8>, PostgresError> {
+        (self.run)(command, &[&["pgbackrest", command, &self.stanza_option()], arguments].concat()).await
+    }
+
+    fn stanza_option(&self) -> String { format!("--stanza={}", self.stanza) }
+    fn folder(&self, cluster: &Cluster) -> String { format!("archive/{}/{}", self.stanza, cluster.id) }
+
+    async fn timelines_of(&self, cluster: &Cluster, known: Option<&Cluster>) -> Result<BTreeMap<u32, Timeline>, PostgresError> {
+        let folder = self.folder(cluster);
+        let (complete, names) = match known {
+            None => (Vec::new(), self.names(&["--recurse", &folder]).await?),
+            Some(known) => {
+                let names = self.names(&[&folder]).await?;
+                let (complete, open) = known.split(names.iter().filter_map(|name| Segment::first_in(name)));
+                let nested = self.nested(&folder, open).await?;
+                (complete, names.into_iter().chain(nested).collect())
+            }
+        };
+        let reading = names.iter().filter_map(|name| history(name)).map(async |timeline| {
+            let file = self.pgbackrest("repo-get", &[&format!("{folder}/{timeline:08X}.history")]).await?;
+            let forks = forks(&String::from_utf8_lossy(&file)).ok_or_else(|| PostgresError::refused("archive", format_args!("holds an unreadable history of timeline {timeline}")))?;
+            Ok::<_, PostgresError>((timeline, forks))
+        });
+        let mut forks = stream::iter(reading).buffer_unordered(self.concurrency.get()).try_collect::<BTreeMap<_, _>>().await?;
+        let mut wal = contiguous(&complete, &names).into_group_map();
+        let timelines = chain!(wal.keys(), forks.keys()).copied().collect::<BTreeSet<_>>();
+        let timelines = timelines.into_iter().map(|timeline| {
+            let listed = Timeline { forks: forks.remove(&timeline), wal: wal.remove(&timeline).unwrap_or_default(), ..Timeline::default() };
+            (timeline, listed.recalling(known.and_then(|known| known.timelines.get(&timeline))))
+        });
+        Ok(timelines.collect())
+    }
+
+    async fn nested(&self, folder: &str, directories: impl IntoIterator<Item = Segment>) -> Result<Vec<String>, PostgresError> {
+        let listing = directories.into_iter().map(async |directory| self.names(&[&format!("{folder}/{}", directory.directory())]).await);
+        stream::iter(listing).buffer_unordered(self.concurrency.get()).try_concat().await
+    }
+
+    async fn names(&self, arguments: &[&str]) -> Result<Vec<String>, PostgresError> {
+        let listed = self.pgbackrest("repo-ls", &[&["--output=json"], arguments].concat()).await?;
+        let listed = PostgresError::decode::<BTreeMap<String, StoredEntry>>("pgbackrest repo-ls", Deserializer::from_slice(&listed))?;
+        Ok(listed.into_keys().filter_map(|path| Some(path.rsplit('/').next()?.to_owned())).collect())
+    }
+
+    async fn dated(&self, cluster: &Cluster, writer: Option<Writer>) -> Result<Cluster, PostgresError> {
+        let cluster = cluster.clone().with_times(writer.and_then(|writer| cluster.confirmed_by(&writer)));
+        let reading = cluster.undated().map(async |(timeline, position)| Ok::<_, PostgresError>((timeline, position, self.times(&cluster, timeline, position).await?)));
+        let times = stream::iter(reading).buffer_unordered(self.concurrency.get()).try_collect::<Vec<_>>().await?;
+        Ok(cluster.with_times(times))
+    }
+
+    async fn times(&self, cluster: &Cluster, timeline: u32, position: Lsn) -> Result<Times, PostgresError> {
+        const TIMES: &str = r#"
 staged=$(mktemp --directory)
 trap 'rm --recursive --force "$staged"' EXIT
 folder=$1/${2%????????}
@@ -31,14 +145,26 @@ zstd --decompress --force --quiet --stdout "$staged/stored" >"$staged/$2"
     }
     END { for (side in times) printf "%s\"%s\":\"%s\"", count++ ? "," : "{", side, times[side]; print count ? "}" : "{}" }'
 "#;
+        let (option, folder, position_text) = (self.stanza_option(), self.folder(cluster), position.to_string());
+        let mut times = Times::default();
+        for segment in cluster.segments_before(timeline, position) {
+            let read = (self.run)("repo-get", &["bash", "-ec", TIMES, &option, &folder, &segment.to_string(), &position_text]).await?;
+            let Times { before, after } = PostgresError::decode("pg_waldump", Deserializer::from_slice(&read))?;
+            times = Times { before, after: times.after.or(after) };
+            if before.is_some() {
+                break;
+            }
+        }
+        Ok(times)
+    }
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy)]
-pub struct Reader<'run, Run> {
-    pub stanza: &'run Stanza,
-    pub concurrency: NonZero<usize>,
-    pub run: Run,
+    async fn described(&self, arguments: &[&str]) -> Result<Option<Description>, PostgresError> {
+        let described = self.pgbackrest("info", &[&["--output=json"], arguments].concat()).await?;
+        let described = PostgresError::decode::<Vec<Description>>("pgbackrest info", Deserializer::from_slice(&described))?.into_iter().next();
+        let failed = described.iter().flat_map(|described| &described.repo).find(|repository| repository.status.code == Status::FAILED);
+        let failed = failed.map(|repository| ArchiveError::new(self.stanza, "info", None, repository.status.message.clone()));
+        failed.map_or(Ok(described), |failed| Err(failed.into()))
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -167,140 +293,6 @@ enum StoredEntry {
 struct Seconds(#[serde(with = "jiff::fmt::serde::timestamp::second::required")] Timestamp);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl<Run: AsyncFn(&'static str, &[&str]) -> Result<Vec<u8>, PostgresError>> Reader<'_, Run> {
-    pub async fn archive(&self, known: &Archive, writer: Option<Writer>) -> Result<Archive, PostgresError> {
-        let listing = self.clusters().await?.into_iter().map(async |cluster| {
-            let known = known.clusters.iter().find(|known| (known.system, &known.id) == (cluster.system, &cluster.id));
-            Ok::<_, PostgresError>(Cluster { timelines: self.timelines_of(&cluster, known).await?, ..cluster })
-        });
-        let listed = Archive { clusters: join_all(listing).await.into_iter().collect::<Result<_, _>>()?, writer };
-        let dating = listed.with_writer().map(async |(cluster, writer)| self.dated(cluster, writer).await);
-        Ok(Archive { clusters: join_all(dating).await.into_iter().collect::<Result<_, _>>()?, writer })
-    }
-
-    pub async fn clusters(&self) -> Result<Vec<Cluster>, PostgresError> {
-        let Some(Description { db, backup, .. }) = self.described(&[]).await? else { return Ok(Vec::new()) };
-        let mut backups = backup.into_iter().map(|backup| (backup.database.id, backup)).into_group_map();
-        let clusters = db.into_iter().map(|Database { id, system_id, version }| {
-            let backups = backups.remove(&id).unwrap_or_default().into_iter().map(|backup| backup.of(system_id)).collect();
-            Cluster { id: format!("{version}-{id}"), system: system_id, version, timelines: BTreeMap::new(), backups }
-        });
-        Ok(clusters.collect())
-    }
-
-    pub async fn available(&self, recovery: &Recovery) -> Result<Recovery, PostgresError> {
-        let (target, BaseBackup { label, position, .. }) = (recovery.target(), recovery.backup());
-        if self.clusters().await?.iter().flat_map(|cluster| &cluster.backups).any(|backup| backup.label == *label) {
-            return Ok(recovery.clone());
-        }
-        let refused = |reason: fmt::Arguments<'_>| PostgresError::refused(self.stanza, format_args!("no longer has base backup {label}, and {reason}"));
-        let other = target.resolve(&self.archive(&Archive::default(), None).await?).map_err(|unreached| refused(format_args!("{unreached}")))?;
-        let is_same_line = (other.timeline(), other.backup().position.system) == (recovery.timeline(), position.system);
-        let is_followed = is_same_line.ok_or_else(|| refused(format_args!("another one leads to {target} along timeline {} alone. Resolve the target again", other.timeline())));
-        is_followed.map(|()| other)
-    }
-
-    pub async fn databases_beside(&self, recovery: &Recovery, databases: &[&str]) -> Result<Vec<u32>, PostgresError> {
-        const FIRST_USER_OID: u32 = 16384;
-        let label = &recovery.backup().label;
-        let backups = self.described(&[&format!("--set={label}")]).await?.map_or_default(|described| described.backup);
-        let tablespaces = backups.iter().flat_map(|backup| backup.tablespace.iter().flatten());
-        PostgresError::unless(format_args!("base backup {label}"), tablespaces.map(|tablespace| format!("holds tablespace `{}`, whose folder the running server uses", tablespace.name)))?;
-        let is_left_out = |name: &str| !databases.is_empty() && !databases.contains(&name);
-        let others = backups.iter().flat_map(|backup| &backup.databases).filter(|other| other.oid >= FIRST_USER_OID && is_left_out(&other.name));
-        Ok(others.map(|other| other.oid).collect())
-    }
-
-    pub async fn stanzas(&self) -> Result<Vec<Stanza>, PostgresError> { Ok(self.names(&["backup"]).await?.into_iter().filter_map(|name| Stanza::try_from(name).ok()).collect()) }
-
-    pub async fn timelines(&self, system: u64) -> Result<BTreeSet<u32>, PostgresError> {
-        let clusters = self.clusters().await?.into_iter().filter(|cluster| cluster.system == system);
-        let listing = clusters.map(async |cluster| self.names(&[&self.folder(&cluster)]).await);
-        let names = join_all(listing).await.into_iter().collect::<Result<Vec<_>, _>>()?.concat();
-        Ok(names.iter().filter_map(|name| history(name).or_else(|| Segment::first_in(name).map(|directory| directory.timeline))).collect())
-    }
-
-    // --- [LISTINGS]
-
-    async fn timelines_of(&self, cluster: &Cluster, known: Option<&Cluster>) -> Result<BTreeMap<u32, Timeline>, PostgresError> {
-        let folder = self.folder(cluster);
-        let (complete, names) = match known {
-            None => (Vec::new(), self.names(&["--recurse", &folder]).await?),
-            Some(known) => {
-                let names = self.names(&[&folder]).await?;
-                let (complete, open) = known.split(names.iter().filter_map(|name| Segment::first_in(name)));
-                let nested = self.nested(&folder, open).await?;
-                (complete, names.into_iter().chain(nested).collect())
-            }
-        };
-        let reading = names.iter().filter_map(|name| history(name)).map(async |timeline| {
-            let file = self.pgbackrest("repo-get", &[&format!("{folder}/{timeline:08X}.history")]).await?;
-            let forks = forks(&String::from_utf8_lossy(&file)).ok_or_else(|| PostgresError::refused("archive", format_args!("holds an unreadable history of timeline {timeline}")))?;
-            Ok::<_, PostgresError>((timeline, forks))
-        });
-        let mut forks = stream::iter(reading).buffer_unordered(self.concurrency.get()).try_collect::<BTreeMap<_, _>>().await?;
-        let mut wal = contiguous(&complete, &names).into_group_map();
-        let timelines = chain!(wal.keys(), forks.keys()).copied().collect::<BTreeSet<_>>();
-        let timelines = timelines.into_iter().map(|timeline| {
-            let listed = Timeline { forks: forks.remove(&timeline), wal: wal.remove(&timeline).unwrap_or_default(), ..Timeline::default() };
-            (timeline, listed.recalling(known.and_then(|known| known.timelines.get(&timeline))))
-        });
-        Ok(timelines.collect())
-    }
-
-    async fn nested(&self, folder: &str, directories: impl IntoIterator<Item = Segment>) -> Result<Vec<String>, PostgresError> {
-        let listing = directories.into_iter().map(async |directory| self.names(&[&format!("{folder}/{}", directory.directory())]).await);
-        stream::iter(listing).buffer_unordered(self.concurrency.get()).try_concat().await
-    }
-
-    async fn names(&self, arguments: &[&str]) -> Result<Vec<String>, PostgresError> {
-        let listed = self.pgbackrest("repo-ls", &[&["--output=json"], arguments].concat()).await?;
-        let listed = PostgresError::decode::<BTreeMap<String, StoredEntry>>("pgbackrest repo-ls", Deserializer::from_slice(&listed))?;
-        Ok(listed.into_keys().filter_map(|path| Some(path.rsplit('/').next()?.to_owned())).collect())
-    }
-
-    // --- [TIMES]
-
-    async fn dated(&self, cluster: &Cluster, writer: Option<Writer>) -> Result<Cluster, PostgresError> {
-        let cluster = cluster.clone().with_times(writer.and_then(|writer| cluster.confirmed_by(&writer)));
-        let reading = cluster.undated().map(async |(timeline, position)| Ok::<_, PostgresError>((timeline, position, self.times(&cluster, timeline, position).await?)));
-        let times = stream::iter(reading).buffer_unordered(self.concurrency.get()).try_collect::<Vec<_>>().await?;
-        Ok(cluster.with_times(times))
-    }
-
-    async fn times(&self, cluster: &Cluster, timeline: u32, position: Lsn) -> Result<Times, PostgresError> {
-        let (option, folder, position_text) = (self.stanza_option(), self.folder(cluster), position.to_string());
-        let mut times = Times::default();
-        for segment in cluster.segments_before(timeline, position) {
-            let read = (self.run)("repo-get", &["bash", "-ec", TIMES, &option, &folder, &segment.to_string(), &position_text]).await?;
-            let Times { before, after } = PostgresError::decode("pg_waldump", Deserializer::from_slice(&read))?;
-            times = Times { before, after: times.after.or(after) };
-            if before.is_some() {
-                break;
-            }
-        }
-        Ok(times)
-    }
-
-    // --- [COMMANDS]
-
-    async fn described(&self, arguments: &[&str]) -> Result<Option<Description>, PostgresError> {
-        let described = self.pgbackrest("info", &[&["--output=json"], arguments].concat()).await?;
-        let described = PostgresError::decode::<Vec<Description>>("pgbackrest info", Deserializer::from_slice(&described))?.into_iter().next();
-        let failed = described.iter().flat_map(|described| &described.repo).find(|repository| repository.status.code == Status::FAILED);
-        let failed = failed.map(|repository| ArchiveError::new(self.stanza, "info", None, repository.status.message.clone()));
-        failed.map_or(Ok(described), |failed| Err(failed.into()))
-    }
-
-    pub(crate) async fn pgbackrest(&self, command: &'static str, arguments: &[&str]) -> Result<Vec<u8>, PostgresError> {
-        (self.run)(command, &[&["pgbackrest", command, &self.stanza_option()], arguments].concat()).await
-    }
-
-    fn stanza_option(&self) -> String { format!("--stanza={}", self.stanza) }
-
-    fn folder(&self, cluster: &Cluster) -> String { format!("archive/{}/{}", self.stanza, cluster.id) }
-}
 
 // --- [NAMES]
 

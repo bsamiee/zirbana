@@ -22,37 +22,25 @@ use super::WITHIN;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [REPORTS]
+pub(crate) trait Invocation {
+    fn through(&mut self, socket: &Path) -> &mut Self;
+    fn start(&mut self) -> Outcome<Running>;
+    fn as_json(&mut self) -> &mut Self;
+
+    async fn within(&mut self, limit: Duration) -> Outcome<Output> { self.start()?.ended(limit).await }
+    async fn text(&mut self) -> Outcome<String> { self.start()?.text().await }
+    async fn answer<T: DeserializeOwned>(&mut self) -> Outcome<T> { self.as_json().start()?.answer().await }
+    async fn answered<T: DeserializeOwned>(&mut self) -> Outcome<(ExitCode, T)> { self.as_json().start()?.answered().await }
+    async fn recorded<T: DeserializeOwned>(&mut self) -> Outcome<T> { self.as_json().start()?.recorded().await }
+    async fn report(&mut self) -> Outcome<Report> { self.as_json().start()?.report().await }
+    async fn refused(&mut self, status: ExitCode) -> Outcome<String> { self.start()?.refused(status).await }
+}
 
 #[derive(Debug)]
 pub(crate) struct Report {
     pub(crate) outcome: releases::Outcome,
     pub(crate) exit: ExitStatus,
     told: String,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
-enum Answered {
-    Applied(Box<releases::Outcome>),
-    PartialPlan(Unplanned),
-    Receipt(RunHandle),
-}
-
-#[derive(Deserialize)]
-struct Unplanned {
-    failures: Vec<DeploymentError>,
-    unscheduled: Option<DeploymentError>,
-}
-
-impl Answered {
-    fn outcome(self) -> Result<releases::Outcome, String> {
-        match self {
-            Self::Applied(outcome) => Ok(*outcome),
-            Self::PartialPlan(Unplanned { failures, unscheduled }) => Ok(releases::Outcome { failures: iter::chain(failures, unscheduled).collect(), ..releases::Outcome::default() }),
-            Self::Receipt(RunHandle { id, .. }) => Err(format!("run {id} answers with its receipt alone, as it was refused or goes on elsewhere")),
-        }
-    }
 }
 
 impl Report {
@@ -75,8 +63,6 @@ pub(crate) struct Variant<T> {
     pub(crate) value: T,
 }
 
-// --- [PROGRAMS]
-
 #[must_use]
 pub(crate) struct Running {
     name: String,
@@ -86,7 +72,48 @@ pub(crate) struct Running {
 }
 
 impl Running {
-    // --- [EVENTS]
+    pub(crate) async fn until<T>(&mut self, event: impl Future<Output = T>) -> Outcome<T> {
+        let reached = tokio::select! {
+            biased;
+            reached = timeout(WITHIN, event) => reached.map_err(|elapsed| elapsed.to_string()),
+            () = self.drained() => Err("the program ended first".to_owned()),
+        };
+        reached.map_err(|reason| self.failure(reason).into())
+    }
+
+    pub(crate) fn signal(&self, signal: Signal) -> Outcome { signal_client(&self.client, signal) }
+
+    pub(crate) async fn ended(mut self, limit: Duration) -> Outcome<Output> {
+        drop(self.client.stdin.take());
+        let ending = async {
+            self.drained().await;
+            self.client.wait().await
+        };
+        let ended = timeout(limit, ending).await;
+        let status = ended.map_err(|_| self.failure(format_args!("the program goes on after {limit:?}")))??;
+        Ok(Output { status, stdout: self.printed, stderr: self.told })
+    }
+
+    pub(crate) async fn text(self) -> Outcome<String> { succeeded(self.ended(WITHIN).await?) }
+    pub(crate) async fn answer<T: DeserializeOwned>(self) -> Outcome<T> { Ok(read(self.text().await?.as_bytes())?) }
+
+    pub(crate) async fn answered<T: DeserializeOwned>(self) -> Outcome<(ExitCode, T)> {
+        let output = self.ended(WITHIN).await?;
+        let answer = read(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
+        Ok((ExitCode::try_from(output.status)?, answer))
+    }
+
+    pub(crate) async fn recorded<T: DeserializeOwned>(self) -> Outcome<T> { Ok(self.answer::<Variant<T>>().await?.value) }
+    pub(crate) async fn report(self) -> Outcome<Report> { Report::read(&self.ended(WITHIN).await?) }
+
+    pub(crate) async fn refused(self, status: ExitCode) -> Outcome<String> {
+        let name = self.name.clone();
+        let output = self.ended(WITHIN).await?;
+        (ExitCode::try_from(output.status) == Ok(status)).ok_or_else(|| format!("{status:?} is expected of `{name}`: {output:?}"))?;
+        Ok(String::from_utf8(output.stderr)?)
+    }
+
+    pub(crate) async fn killed(mut self) -> Outcome { Ok(self.client.kill().await?) }
 
     pub(super) async fn receive(&mut self) -> bool {
         let Self { client: Child { stdout, stderr, .. }, printed, told, .. } = self;
@@ -104,78 +131,33 @@ impl Running {
         let last = told.lines().rev().take(40).collect_vec();
         format!("{}: {reason}. The last it told:\n{}", self.name, last.iter().rev().join("\n"))
     }
+}
 
-    pub(crate) async fn until<T>(&mut self, event: impl Future<Output = T>) -> Outcome<T> {
-        let reached = tokio::select! {
-            biased;
-            reached = timeout(WITHIN, event) => reached.map_err(|elapsed| elapsed.to_string()),
-            () = self.drained() => Err("the program ended first".to_owned()),
-        };
-        reached.map_err(|reason| self.failure(reason).into())
+#[derive(Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+enum Answered {
+    Applied(Box<releases::Outcome>),
+    PartialPlan(Unplanned),
+    Receipt(RunHandle),
+}
+
+impl Answered {
+    fn outcome(self) -> Result<releases::Outcome, String> {
+        match self {
+            Self::Applied(outcome) => Ok(*outcome),
+            Self::PartialPlan(Unplanned { failures, unscheduled }) => Ok(releases::Outcome { failures: iter::chain(failures, unscheduled).collect(), ..releases::Outcome::default() }),
+            Self::Receipt(RunHandle { id, .. }) => Err(format!("run {id} answers with its receipt alone, as it was refused or goes on elsewhere")),
+        }
     }
+}
 
-    pub(crate) fn signal(&self, signal: Signal) -> Outcome { signal_client(&self.client, signal) }
-
-    // --- [ANSWERS]
-
-    pub(crate) async fn killed(mut self) -> Outcome { Ok(self.client.kill().await?) }
-
-    pub(crate) async fn ended(mut self, limit: Duration) -> Outcome<Output> {
-        drop(self.client.stdin.take());
-        let ending = async {
-            self.drained().await;
-            self.client.wait().await
-        };
-        let ended = timeout(limit, ending).await;
-        let status = ended.map_err(|_| self.failure(format_args!("the program goes on after {limit:?}")))??;
-        Ok(Output { status, stdout: self.printed, stderr: self.told })
-    }
-
-    pub(crate) async fn text(self) -> Outcome<String> { succeeded(self.ended(WITHIN).await?) }
-
-    pub(crate) async fn answer<T: DeserializeOwned>(self) -> Outcome<T> { Ok(read(self.text().await?.as_bytes())?) }
-
-    pub(crate) async fn answered<T: DeserializeOwned>(self) -> Outcome<(ExitCode, T)> {
-        let output = self.ended(WITHIN).await?;
-        let answer = read(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
-        Ok((ExitCode::try_from(output.status)?, answer))
-    }
-
-    pub(crate) async fn recorded<T: DeserializeOwned>(self) -> Outcome<T> { Ok(self.answer::<Variant<T>>().await?.value) }
-
-    pub(crate) async fn report(self) -> Outcome<Report> { Report::read(&self.ended(WITHIN).await?) }
-
-    pub(crate) async fn refused(self, status: ExitCode) -> Outcome<String> {
-        let name = self.name.clone();
-        let output = self.ended(WITHIN).await?;
-        (ExitCode::try_from(output.status) == Ok(status)).ok_or_else(|| format!("{status:?} is expected of `{name}`: {output:?}"))?;
-        Ok(String::from_utf8(output.stderr)?)
-    }
+#[derive(Deserialize)]
+struct Unplanned {
+    failures: Vec<DeploymentError>,
+    unscheduled: Option<DeploymentError>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) trait Invocation {
-    fn through(&mut self, socket: &Path) -> &mut Self;
-
-    fn start(&mut self) -> Outcome<Running>;
-
-    fn as_json(&mut self) -> &mut Self;
-
-    async fn within(&mut self, limit: Duration) -> Outcome<Output> { self.start()?.ended(limit).await }
-
-    async fn text(&mut self) -> Outcome<String> { self.start()?.text().await }
-
-    async fn answer<T: DeserializeOwned>(&mut self) -> Outcome<T> { self.as_json().start()?.answer().await }
-
-    async fn answered<T: DeserializeOwned>(&mut self) -> Outcome<(ExitCode, T)> { self.as_json().start()?.answered().await }
-
-    async fn recorded<T: DeserializeOwned>(&mut self) -> Outcome<T> { self.as_json().start()?.recorded().await }
-
-    async fn report(&mut self) -> Outcome<Report> { self.as_json().start()?.report().await }
-
-    async fn refused(&mut self, status: ExitCode) -> Outcome<String> { self.start()?.refused(status).await }
-}
 
 impl Invocation for Command {
     fn through(&mut self, socket: &Path) -> &mut Self { self.env("DOCKER_HOST", format!("unix://{}", socket.display())) }

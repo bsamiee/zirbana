@@ -68,8 +68,6 @@ impl Collector<'_> {
         }
     }
 
-    // --- [RECORDS]
-
     fn container_record(&self, labels: &[String; 3], entry: &LogEntry, at: Timestamp) -> (ServiceIdentity, LogRecord) {
         let field = |name: &str| entry.fields.get(name).map(String::as_str);
         let [name, component, release] = labels.each_ref().map(|label| field(label));

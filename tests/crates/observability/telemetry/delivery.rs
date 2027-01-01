@@ -36,6 +36,10 @@ use zirbana_telemetry::{Acceptance, Batch, OtlpExporter, Payload, Protocol, Sign
 
 use crate::fixtures::{ACCEPTED, Failure, PROTOBUF, at, destinations, everything, exporter, gauge, line, logs, replica, server, temporary_store};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const LATER: Duration = Duration::from_mins(1);
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct TlsListener(TcpListener, TlsAcceptor);
@@ -59,8 +63,6 @@ impl Listener for TlsListener {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const LATER: Duration = Duration::from_mins(1);
-
 fn note(text: &str) -> Batch { logs(&[], vec![line(1, text), line(2, text)]) }
 
 fn receipt(rejected_log_records: i64, error_message: &str) -> ExportLogsServiceResponse {
@@ -78,9 +80,7 @@ fn grpc_partial(rejected: i64, reason: &str) -> Response {
 }
 
 fn grpc_throttled() -> Response { Status::with_error_details(Code::ResourceExhausted, "quota", ErrorDetails::with_retry_info(Some(LATER))).into_http() }
-
 fn http(status: StatusCode) -> Response { (status, [(RETRY_AFTER, LATER.as_secs().to_string())]).into_response() }
-
 fn overloaded_until(later: Timestamp) -> Response { (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, DateTimePrinter::new().timestamp_to_rfc9110_string(&later).unwrap_or_default())]).into_response() }
 
 fn broken_off() -> Response {

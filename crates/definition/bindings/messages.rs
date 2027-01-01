@@ -19,28 +19,9 @@ mod schemas;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const FAMILY: &str = "x-result";
-
 pub(crate) const PARAMETER: &str = "x-operation-output";
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [DIRECTIVES]
-
-#[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
-pub(crate) enum BuilderDirective {
-    Apart,
-    Foreign,
-    OneOrMany,
-}
-
-impl BuilderDirective {
-    pub(crate) fn on(self, schema: Subschema) -> Subschema { Subschema { extensions: BTreeMap::from([(<&str>::from(self).to_owned(), Value::Null)]), ..schema } }
-
-    fn stands_on(self, schema: &Subschema) -> bool { schema.extensions.contains_key(<&str>::from(self)) }
-}
-
-// --- [CONTRACTS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Direction {
@@ -79,7 +60,18 @@ impl<'schemas> Contract<'schemas> {
     }
 }
 
-// --- [PLACES]
+#[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
+pub(crate) enum BuilderDirective {
+    Apart,
+    Foreign,
+    OneOrMany,
+}
+
+impl BuilderDirective {
+    pub(crate) fn on(self, schema: Subschema) -> Subschema { Subschema { extensions: BTreeMap::from([(<&str>::from(self).to_owned(), Value::Null)]), ..schema } }
+
+    fn stands_on(self, schema: &Subschema) -> bool { schema.extensions.contains_key(<&str>::from(self)) }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Definition<'schemas> {
@@ -95,11 +87,8 @@ struct Place<'schemas> {
 
 impl Place<'_> {
     fn below(&self, position: usize, word: &str) -> Self { Self { path: [self.path.as_slice(), &[(position, word.to_upper_camel_case())]].concat(), ..*self } }
-
     fn words(&self) -> String { self.path.iter().map(|(_, word)| word.as_str()).collect() }
 }
-
-// --- [LOWERING]
 
 enum Member<'schema, Name> {
     Words { words: Vec<Word>, is_text: bool },
@@ -114,24 +103,6 @@ struct Lowering<'schemas> {
     generics: BTreeMap<&'schemas str, Definition<'schemas>>,
     lowered: BTreeMap<Definition<'schemas>, Type<Place<'schemas>>>,
     declarations: BTreeMap<Place<'schemas>, Declaration<Place<'schemas>>>,
-}
-
-impl Types {
-    pub fn lower<'schemas, const CONTRACTS: usize>(
-        contracts: [Contract<'schemas>; CONTRACTS],
-        prefix: &str,
-        taken: &mut BTreeSet<String>,
-        name: impl Fn(Direction, &Reference) -> String,
-    ) -> ([BTreeMap<Reference, Type>; CONTRACTS], Self) {
-        let mut lowering = Lowering::new(contracts.to_vec());
-        let roots = contracts.map(|contract| contract.roots().map(|reference| (reference, lowering.reference(contract.direction, reference))).collect_vec());
-        let names = lowering.names(prefix, taken, &name);
-        let named = |place: &Place<'schemas>| names.get(place).cloned().unwrap_or_else(|| name(place.definition.direction, place.definition.reference));
-        let annotations = roots.map(|roots| roots.into_iter().map(|(reference, annotation)| (reference.clone(), annotation.named(&named))).collect::<BTreeMap<_, _>>());
-        let declarations = lowering.declarations.into_iter().map(|(place, declaration)| (named(&place), Declaration { body: declaration.body.named(&named), ..declaration }));
-        let types = Self::new(declarations.collect(), annotations.iter().flat_map(BTreeMap::values).cloned().collect());
-        (annotations, types)
-    }
 }
 
 impl<'schemas> Lowering<'schemas> {
@@ -410,7 +381,28 @@ impl<'schemas> Lowering<'schemas> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn family(schema: &Subschema) -> Option<&str> { schema.extensions.get(FAMILY)?.as_str() }
+impl Types {
+    pub fn lower<'schemas, const CONTRACTS: usize>(
+        contracts: [Contract<'schemas>; CONTRACTS],
+        prefix: &str,
+        taken: &mut BTreeSet<String>,
+        name: impl Fn(Direction, &Reference) -> String,
+    ) -> ([BTreeMap<Reference, Type>; CONTRACTS], Self) {
+        let mut lowering = Lowering::new(contracts.to_vec());
+        let roots = contracts.map(|contract| contract.roots().map(|reference| (reference, lowering.reference(contract.direction, reference))).collect_vec());
+        let names = lowering.names(prefix, taken, &name);
+        let named = |place: &Place<'schemas>| names.get(place).cloned().unwrap_or_else(|| name(place.definition.direction, place.definition.reference));
+        let annotations = roots.map(|roots| roots.into_iter().map(|(reference, annotation)| (reference.clone(), annotation.named(&named))).collect::<BTreeMap<_, _>>());
+        let declarations = lowering.declarations.into_iter().map(|(place, declaration)| (named(&place), Declaration { body: declaration.body.named(&named), ..declaration }));
+        let types = Self::new(declarations.collect(), annotations.iter().flat_map(BTreeMap::values).cloned().collect());
+        (annotations, types)
+    }
+}
+
+fn family(schema: &Subschema) -> Option<&str> {
+    const FAMILY: &str = "x-result";
+    schema.extensions.get(FAMILY)?.as_str()
+}
 
 fn documentation(schema: &Subschema) -> Option<String> {
     let description = schema.description.as_deref().map(|text| text.split_whitespace().join(" "));

@@ -25,7 +25,15 @@ pub mod incus;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [OBSERVED]
+pub trait Launch: Any + fmt::Debug + Send + Sync {
+    fn is_same(&self, other: &dyn Launch) -> bool;
+}
+
+impl<Settings: Any + fmt::Debug + PartialEq + Send + Sync> Launch for Settings {
+    fn is_same(&self, other: &dyn Launch) -> bool { (other as &dyn Any).downcast_ref() == Some(self) }
+}
+
+// --- [OBSERVATIONS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Machine {
@@ -227,14 +235,6 @@ impl MachineOrder {
     }
 }
 
-pub trait Launch: Any + fmt::Debug + Send + Sync {
-    fn is_same(&self, other: &dyn Launch) -> bool;
-}
-
-impl<Settings: Any + fmt::Debug + PartialEq + Send + Sync> Launch for Settings {
-    fn is_same(&self, other: &dyn Launch) -> bool { (other as &dyn Any).downcast_ref() == Some(self) }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Size {
@@ -243,16 +243,6 @@ pub enum Size {
 }
 
 impl Size {
-    pub fn fits(&self, machine: &Machine) -> Result<bool, Refusal> {
-        let is_met = match self {
-            Self::Named(name) => machine.size.as_deref().ok_or(Refusal::State("its provider did not report its present size")).map(|size| size.eq_ignore_ascii_case(name))?,
-            Self::Limits { cpus, memory_bytes } =>
-                cpus.is_none_or(|limit| machine.hardware.vcpus == Some(limit.get())) && memory_bytes.is_none_or(|limit| machine.hardware.memory_bytes == Some(limit.get())),
-        };
-        let is_sold_apart = !is_met && machine.lifecycle == Lifecycle::Prepaid;
-        (!is_sold_apart).then_some(is_met).ok_or(Refusal::Unsupported("its provider sells another size as an order of its own"))
-    }
-
     pub fn name(&self, provider: Provider) -> Result<&str, ProviderError> {
         match self {
             Self::Named(name) => Ok(name),
@@ -265,6 +255,16 @@ impl Size {
             Self::Limits { cpus, memory_bytes } => Ok((*cpus, *memory_bytes)),
             Self::Named(name) => Err(provider.refuse(name, Refusal::Unsupported("the provider sizes a machine by its limits"))),
         }
+    }
+
+    pub fn fits(&self, machine: &Machine) -> Result<bool, Refusal> {
+        let is_met = match self {
+            Self::Named(name) => machine.size.as_deref().ok_or(Refusal::State("its provider did not report its present size")).map(|size| size.eq_ignore_ascii_case(name))?,
+            Self::Limits { cpus, memory_bytes } =>
+                cpus.is_none_or(|limit| machine.hardware.vcpus == Some(limit.get())) && memory_bytes.is_none_or(|limit| machine.hardware.memory_bytes == Some(limit.get())),
+        };
+        let is_sold_apart = !is_met && machine.lifecycle == Lifecycle::Prepaid;
+        (!is_sold_apart).then_some(is_met).ok_or(Refusal::Unsupported("its provider sells another size as an order of its own"))
     }
 }
 

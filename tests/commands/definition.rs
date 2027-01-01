@@ -21,9 +21,15 @@ use zirbana_project_tests::packages::nuget_config;
 
 use super::{Invocation, Project, failure, input, module};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const FILE: &[&str] = &["--definition", "compiled.json"];
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn lines(failure: &Failure<Document>) -> Vec<Option<(&Path, u32)>> { failure.diagnostics.iter().map(|item| item.position.as_ref().map(|at| (at.file.as_path(), at.line.get()))).collect() }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn provide_packages(project: &Project, language: Language) -> io::Result<()> {
     match language {
@@ -32,8 +38,6 @@ fn provide_packages(project: &Project, language: Language) -> io::Result<()> {
         Language::Rust => project.write(".zirbana/Cargo.lock", &fs_err::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.lock"))?),
     }
 }
-
-fn lines(failure: &Failure<Document>) -> Vec<Option<(&Path, u32)>> { failure.diagnostics.iter().map(|item| item.position.as_ref().map(|at| (at.file.as_path(), at.line.get()))).collect() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

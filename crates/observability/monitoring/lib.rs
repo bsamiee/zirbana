@@ -14,9 +14,6 @@ cfg_select! {
     feature = "probes" => {
         pub mod objectives;
         pub mod probes;
-
-        pub use objectives::ServiceLevelObjective;
-        pub use probes::Probe;
     }
     _ => {}
 }
@@ -24,8 +21,6 @@ cfg_select! {
 cfg_select! {
     feature = "storage" => {
         pub mod storage;
-
-        pub use storage::MonitoringStore;
     }
     _ => {}
 }
@@ -41,4 +36,21 @@ pub struct InvalidSetting {
 
 impl InvalidSetting {
     pub(crate) fn new(setting: &'static str, reason: impl Into<String>) -> Self { Self { setting, reason: reason.into() } }
+}
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+cfg_select! {
+    feature = "probes" => {
+        pub use objectives::ServiceLevelObjective;
+        pub use probes::Probe;
+    }
+    _ => {}
+}
+
+cfg_select! {
+    feature = "storage" => {
+        pub use storage::MonitoringStore;
+    }
+    _ => {}
 }

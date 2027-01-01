@@ -16,6 +16,10 @@ use zirbana_compute::machines::{Change, Machine, MachineOrder, Size};
 use crate::accounts::{OWNER, found, order, owned, request};
 use crate::suppliers::{Sold, sold};
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn listed<T: Resource>(supplier: &dyn Supplier<T>) -> Vec<Option<String>> { supplier.discover().map(|row| Some(row.ok()?.identity.id)).collect().await }
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(crate) fn silent() -> impl Cloud + 'static {
@@ -25,8 +29,6 @@ pub(crate) fn silent() -> impl Cloud + 'static {
     });
     shelf.answering(usize::MAX, |request| request.uri().path().contains("/instances/web").then(|| reply(StatusCode::INTERNAL_SERVER_ERROR, "{}")))
 }
-
-async fn listed<T: Resource>(supplier: &dyn Supplier<T>) -> Vec<Option<String>> { supplier.discover().map(|row| Some(row.ok()?.identity.id)).collect().await }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

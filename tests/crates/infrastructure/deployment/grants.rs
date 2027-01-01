@@ -42,30 +42,8 @@ struct Side {
     protects: bool = false,
 }
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const TOOLS: Side = Side { name: "tools", server: 7, address: Ipv4Addr::new(203, 0, 113, 207), .. };
-
-const DESK: Side = Side { name: "desk", server: 8, address: Ipv4Addr::new(203, 0, 113, 208), .. };
-
-const PAGE: &str = "app:web/process:web";
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn both(work: impl AsyncFnOnce() -> Outcome) -> Outcome {
-    let shelf = Shelf::digitalocean(|objects| {
-        for Side { server, address, .. } in [TOOLS, DESK] {
-            let networks = json!({ "v4": [{ "ip_address": format!("198.51.100.{server}"), "type": "public" }], "v6": [] });
-            objects.stock(&format!("droplets/{server}"), &json!({ "id": server, "networks": networks }));
-            objects.stock(&format!("reserved_ips/{address}"), &json!({ "ip": address, "droplet": { "id": 9 } }));
-        }
-    });
-    supplied(shelf, work)
-}
-
 impl Side {
     fn object(self, address: &str) -> Outcome<RecordedAddress> { Ok(format!("{}/production/{address}", self.name).parse()?) }
-
     fn server(self) -> Machine { server("web", digitalocean::droplet("s-1vcpu-1gb").region("nyc3")).existing(self.server.to_string()) }
 
     fn caller(self, import: &RecordedAddress) -> Outcome<Document> {
@@ -90,26 +68,14 @@ impl Side {
     fn without_page(self) -> Outcome<Document> { Ok(document(&backend(self.name).environments(self.entrance()))?) }
 }
 
-async fn pinned([one, other]: [Side; 2], object: &str, declare: fn(Side, &RecordedAddress) -> Outcome<Document>) -> Outcome<[(Checkout, RecordedAddress); 2]> {
-    let first = Checkout::of(declare(one, &other.object(object)?)?)?;
-    let second = first.beside(declare(other, &one.object(object)?)?)?;
-    first.apply().await?;
-    second.apply().await?;
-    let [there, here] = [first.revision().await?, second.revision().await?];
-    Ok([(first.beside(declare(one, &there)?)?, there), (first.beside(declare(other, &here)?)?, here)])
-}
+// --- [VALUES] --------------------------------------------------------------------------
 
-async fn using_each_other(first: Side) -> Outcome<[Checkout; 2]> {
-    let pair = pinned([first, DESK], PAGE, Side::page).await?;
-    for (checkout, _) in pair.iter().chain(&pair) {
-        checkout.apply().await?;
-    }
-    for (checkout, import) in &pair {
-        checkout.run(import.clone()).await?;
-        checkout.apply().await?;
-    }
-    Ok(pair.map(|(checkout, _)| checkout))
-}
+const TOOLS: Side = Side { name: "tools", server: 7, address: Ipv4Addr::new(203, 0, 113, 207), .. };
+const DESK: Side = Side { name: "desk", server: 8, address: Ipv4Addr::new(203, 0, 113, 208), .. };
+
+const PAGE: &str = "app:web/process:web";
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Checkout {
     async fn run(&self, import: RecordedAddress) -> Outcome {
@@ -140,6 +106,40 @@ impl Checkout {
         let hosts = consumers.filter_map(|consumer| consumer.pointer("/1/issued/supply/host")).map(Host::deserialize);
         Ok(hosts.map_ok(|host| (self.document.backend.clone(), host)).collect::<Result<_, _>>()?)
     }
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn both(work: impl AsyncFnOnce() -> Outcome) -> Outcome {
+    let shelf = Shelf::digitalocean(|objects| {
+        for Side { server, address, .. } in [TOOLS, DESK] {
+            let networks = json!({ "v4": [{ "ip_address": format!("198.51.100.{server}"), "type": "public" }], "v6": [] });
+            objects.stock(&format!("droplets/{server}"), &json!({ "id": server, "networks": networks }));
+            objects.stock(&format!("reserved_ips/{address}"), &json!({ "ip": address, "droplet": { "id": 9 } }));
+        }
+    });
+    supplied(shelf, work)
+}
+
+async fn pinned([one, other]: [Side; 2], object: &str, declare: fn(Side, &RecordedAddress) -> Outcome<Document>) -> Outcome<[(Checkout, RecordedAddress); 2]> {
+    let first = Checkout::of(declare(one, &other.object(object)?)?)?;
+    let second = first.beside(declare(other, &one.object(object)?)?)?;
+    first.apply().await?;
+    second.apply().await?;
+    let [there, here] = [first.revision().await?, second.revision().await?];
+    Ok([(first.beside(declare(one, &there)?)?, there), (first.beside(declare(other, &here)?)?, here)])
+}
+
+async fn using_each_other(first: Side) -> Outcome<[Checkout; 2]> {
+    let pair = pinned([first, DESK], PAGE, Side::page).await?;
+    for (checkout, _) in pair.iter().chain(&pair) {
+        checkout.apply().await?;
+    }
+    for (checkout, import) in &pair {
+        checkout.run(import.clone()).await?;
+        checkout.apply().await?;
+    }
+    Ok(pair.map(|(checkout, _)| checkout))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

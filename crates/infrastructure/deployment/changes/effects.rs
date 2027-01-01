@@ -22,8 +22,6 @@ use crate::state::work::{Infrastructure, Work};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Work {
-    // --- [COMPARISON]
-
     pub(crate) fn completes(&self, reviewed: &Self) -> bool {
         match (self, reviewed) {
             (Self::Daemon(current), Self::Daemon(prior)) if prior.platform.is_none() => *current == Daemon { platform: current.platform.clone(), ..prior.clone() },
@@ -46,10 +44,7 @@ impl Work {
     }
 
     pub(crate) const fn has_object(&self) -> bool { if let Self::Network(part) = self { part.has_object() } else { self.is_supplied() } }
-
     pub(crate) const fn is_reconciled_endpoint(&self) -> bool { matches!(self, Self::Endpoint(Endpoint { declared: Some(_), .. })) }
-
-    // --- [EFFECTS]
 
     pub(super) fn effects(change: &Change<Infrastructure>, former: Option<&Self>, observation: Option<&ResourceObservation>) -> Option<(Interruption, DataEffect)> {
         let Change { address, action, reason, work, .. } = change;
@@ -95,8 +90,6 @@ impl Work {
             _ => self == former,
         }
     }
-
-    // --- [LIMITS]
 
     fn deletes(&self, former: Option<&Self>) -> bool {
         match (self, former) {

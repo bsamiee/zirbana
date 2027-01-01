@@ -1,8 +1,3 @@
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod archives;
-mod synchronization;
-
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -26,6 +21,11 @@ use crate::image::{Content, DevelopmentStage, Image};
 use crate::source::{File, Snapshot, SourceError, WorkingTree, edit_tree};
 use crate::variables::{Variable, VariableName, secrets};
 
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod archives;
+mod synchronization;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -35,6 +35,37 @@ pub struct Development {
     image: Capture,
     installation: Option<Installation>,
     contents: Contents,
+}
+
+impl Development {
+    pub const fn digest(&self) -> &Digest { &self.digest }
+    pub const fn image(&self) -> &Capture { &self.image }
+    pub fn archives(&self) -> impl Iterator<Item = &Digest> { iter::once(&self.digest).chain(self.installation.as_ref().map(|installation| &installation.digest)) }
+
+    pub async fn revision(&self, archives: &Archives, build: &Build<'_>) -> Result<LockedRevision, BuildError> {
+        let writing = archives.find_or_write(&self.digest, async |archive| {
+            let installed = match &self.installation {
+                Some(Installation { digest, export }) => Some(archives.find_or_write(digest, async |archive| export.write(&self.platform, None, build, archive).await).await?),
+                None => None,
+            };
+            match &self.contents {
+                Contents::Packed { files, places } => Ok(pack(files, places.clone(), installed, archive).await?),
+                Contents::Built(export) => export.write(&self.platform, installed, build, archive).await,
+            }
+        });
+        let revision = writing.await?;
+        let installation = match &self.installation {
+            Some(Installation { digest, .. }) => archives.find(digest).await?,
+            None => None,
+        };
+        Ok(LockedRevision { revision: archives.revision(&self.digest), _locks: [Some(revision), installation] })
+    }
+}
+
+#[derive(Debug)]
+pub struct LockedRevision {
+    pub revision: Revision,
+    _locks: [Option<Lock>; 2],
 }
 
 #[derive(Debug, Clone)]
@@ -64,39 +95,6 @@ impl Export {
         let capture = Capture { context: installing.await?, ..Capture::clone(&self.capture) };
         capture.files(platform, self.files, build, tokio::fs::File::from_std(archive)).await
     }
-}
-
-impl Development {
-    pub const fn digest(&self) -> &Digest { &self.digest }
-
-    pub const fn image(&self) -> &Capture { &self.image }
-
-    pub fn archives(&self) -> impl Iterator<Item = &Digest> { iter::once(&self.digest).chain(self.installation.as_ref().map(|installation| &installation.digest)) }
-
-    pub async fn revision(&self, archives: &Archives, build: &Build<'_>) -> Result<LockedRevision, BuildError> {
-        let writing = archives.find_or_write(&self.digest, async |archive| {
-            let installed = match &self.installation {
-                Some(Installation { digest, export }) => Some(archives.find_or_write(digest, async |archive| export.write(&self.platform, None, build, archive).await).await?),
-                None => None,
-            };
-            match &self.contents {
-                Contents::Packed { files, places } => Ok(pack(files, places.clone(), installed, archive).await?),
-                Contents::Built(export) => export.write(&self.platform, installed, build, archive).await,
-            }
-        });
-        let revision = writing.await?;
-        let installation = match &self.installation {
-            Some(Installation { digest, .. }) => archives.find(digest).await?,
-            None => None,
-        };
-        Ok(LockedRevision { revision: archives.revision(&self.digest), _locks: [Some(revision), installation] })
-    }
-}
-
-#[derive(Debug)]
-pub struct LockedRevision {
-    pub revision: Revision,
-    _locks: [Option<Lock>; 2],
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

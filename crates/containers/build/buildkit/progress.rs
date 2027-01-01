@@ -19,29 +19,6 @@ use crate::secrets::Mask;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-struct Operation {
-    step: Step,
-    unprinted: BTreeMap<OutputStream, Vec<u8>>,
-    printed: VecDeque<u8>,
-    ending: Option<Event>,
-    error: Option<String>,
-    has_inputs: bool,
-}
-
-impl Operation {
-    const fn new(step: Step) -> Self { Self { step, unprinted: BTreeMap::new(), printed: VecDeque::new(), ending: None, error: None, has_inputs: false } }
-
-    fn print(&mut self, reporter: &Reporter, stream: OutputStream, shown: &[u8]) {
-        const LIMIT: usize = 64 * 1024;
-        let (_, end) = shown.split_at(shown.len().saturating_sub(LIMIT));
-        self.printed.retain_back(LIMIT - end.len());
-        self.printed.extend(end);
-        reporter.print(&self.step, stream, shown);
-    }
-
-    fn flush(&mut self, reporter: &Reporter, mask: &Mask) { take(&mut self.unprinted).into_iter().for_each(|(stream, unprinted)| self.print(reporter, stream, &mask.bytes(&unprinted))) }
-}
-
 pub(super) struct Progress {
     build: Step,
     reporter: Reporter,
@@ -154,7 +131,28 @@ impl Progress {
     }
 }
 
-// --- [FAILURES]
+struct Operation {
+    step: Step,
+    unprinted: BTreeMap<OutputStream, Vec<u8>>,
+    printed: VecDeque<u8>,
+    ending: Option<Event>,
+    error: Option<String>,
+    has_inputs: bool,
+}
+
+impl Operation {
+    const fn new(step: Step) -> Self { Self { step, unprinted: BTreeMap::new(), printed: VecDeque::new(), ending: None, error: None, has_inputs: false } }
+
+    fn print(&mut self, reporter: &Reporter, stream: OutputStream, shown: &[u8]) {
+        const LIMIT: usize = 64 * 1024;
+        let (_, end) = shown.split_at(shown.len().saturating_sub(LIMIT));
+        self.printed.retain_back(LIMIT - end.len());
+        self.printed.extend(end);
+        reporter.print(&self.step, stream, shown);
+    }
+
+    fn flush(&mut self, reporter: &Reporter, mask: &Mask) { take(&mut self.unprinted).into_iter().for_each(|(stream, unprinted)| self.print(reporter, stream, &mask.bytes(&unprinted))) }
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]

@@ -47,27 +47,6 @@ pub struct SchemaObjects<'sql> {
     pub lock_timeout: Duration = LOCK_TIMEOUT,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct IdentityColumn<'sql> {
-    pub table: &'sql str,
-    pub name: &'sql str,
-    pub data_type: &'sql str,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Receipt {
-    schema: String,
-    signature: String,
-    objects: BTreeSet<Id>,
-}
-
-struct Observed {
-    receipt: Receipt,
-    live: Catalog,
-    privileges: Option<String>,
-    is_current: bool,
-}
-
 impl SchemaObjects<'_> {
     pub async fn is_current(&self, connection: &mut PgConnection) -> Result<Option<bool>, PostgresError> {
         let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp").await?;
@@ -98,6 +77,8 @@ impl SchemaObjects<'_> {
     }
 
     pub async fn reconcile(&self, connection: &mut PgConnection) -> Result<SchemaChange, PostgresError> { self.settle(connection, |_| Ok(self.rows)).await }
+
+    pub(crate) fn creation(&self) -> String { format!("CREATE SCHEMA {};\n{}", identifier(self.name), self.declaration) }
 
     async fn settle<'rows>(&self, connection: &mut PgConnection, rows: impl FnOnce(SchemaChange) -> Result<&'rows str, PostgresError>) -> Result<SchemaChange, PostgresError> {
         let mut transaction = connection.begin().await?;
@@ -188,8 +169,6 @@ impl SchemaObjects<'_> {
 
     // --- [DECLARATION]
 
-    pub(crate) fn creation(&self) -> String { format!("CREATE SCHEMA {};\n{}", identifier(self.name), self.declaration) }
-
     fn signature(&self, held: &Catalog) -> String { digest(iter::once(self.declaration.to_owned()).chain(held.definitions())) }
 
     async fn evaluate(&self, connection: &mut PgConnection) -> Result<(Catalog, Vec<String>), PostgresError> {
@@ -199,6 +178,27 @@ impl SchemaObjects<'_> {
         let receipt = serde_json::to_string(&receipt).map_err(|source| sqlx::Error::Encode(source.into()))?;
         Ok((catalog, privileges.into_iter().chain([format!("COMMENT ON SCHEMA {} IS {}", identifier(self.name), literal(&receipt))]).collect()))
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IdentityColumn<'sql> {
+    pub table: &'sql str,
+    pub name: &'sql str,
+    pub data_type: &'sql str,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Receipt {
+    schema: String,
+    signature: String,
+    objects: BTreeSet<Id>,
+}
+
+struct Observed {
+    receipt: Receipt,
+    live: Catalog,
+    privileges: Option<String>,
+    is_current: bool,
 }
 
 impl Observed {
@@ -211,6 +211,8 @@ impl Observed {
         Ok(self.privileges.iter().chain(changes.statements()).cloned().collect())
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Catalog {
     fn foreign(&self, known: &BTreeSet<Id>) -> BTreeSet<Id> {
@@ -229,7 +231,5 @@ impl Catalog {
         self.ids().find(|id| is_own(id) && !known.contains(*id) && !declared.objects.contains_key(*id))
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn foreign(object: impl Display) -> PostgresError { PostgresError::refused(object, "exists in this schema and its owner did not install it") }

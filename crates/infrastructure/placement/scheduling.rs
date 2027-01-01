@@ -59,8 +59,6 @@ pub struct Admission {
     pub memory: BTreeMap<Id<{ Kind::Machine }>, BTreeMap<Address, Size>>,
 }
 
-// --- [SCHEDULES]
-
 #[derive(Debug)]
 pub struct Schedule {
     intent: Intent,
@@ -70,15 +68,7 @@ pub struct Schedule {
     joined: BTreeSet<(Address, Address)>,
 }
 
-#[derive(Default)]
-struct Fitting {
-    placed: Option<(Change, Domain)>,
-    refused: BTreeMap<Address, NEVec<PlacementConflict>>,
-}
-
 impl Schedule {
-    // --- [SEARCH]
-
     pub fn solve(&self, mut limits: SearchLimits) -> Result<Placement, PlanError> {
         let units = self.intent.dependencies.units(&self.change);
         match self.assign(&self.change, None, &mut limits) {
@@ -142,8 +132,6 @@ impl Schedule {
         allocations.retain(|held| held.workload.kind() != Kind::Machine);
         Ok(Placement { intent, relays, selection, refused: BTreeMap::new(), unmet, choices, joined, memory, allocations, reserved, interruption, occupancy })
     }
-
-    // --- [PROPOSALS]
 
     fn propose(&self, change: &Change) -> Result<(Intent, Occupancy), PlanError> {
         let (observed, dependencies, fleet) = (&self.evidence, &self.intent.dependencies, &self.fleet);
@@ -238,6 +226,12 @@ impl Schedule {
         let held = instance.hosting.provider().zip(known.stored.first().map(Address::from));
         invalid.chain(held.map(|(offering, at)| PlacementConflict::Stored { workload: instance.address(), at, to: Location::Supplier(Box::new(offering.clone())) })).collect()
     }
+}
+
+#[derive(Default)]
+struct Fitting {
+    placed: Option<(Change, Domain)>,
+    refused: BTreeMap<Address, NEVec<PlacementConflict>>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

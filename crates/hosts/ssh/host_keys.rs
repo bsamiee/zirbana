@@ -24,10 +24,6 @@ pub struct HostKeys {
     pub accept_new: bool = false,
 }
 
-impl From<PublicKey> for HostKeys {
-    fn from(key: PublicKey) -> Self { Self { keys: vec![key], .. } }
-}
-
 impl HostKeys {
     pub async fn read(files: impl IntoIterator<Item = PathBuf>, host: Arc<str>, port: NonZero<u16>) -> Result<Self, SshError> {
         let files = files.into_iter().collect::<Vec<_>>();
@@ -46,8 +42,6 @@ impl HostKeys {
         unread_revocations.into_iter().next().map_or(Ok(()), Err)?;
         Ok(Self { keys, authorities, revoked, unreadable: iter::chain(unread_keys, unread_authorities).next().map(Arc::new), .. })
     }
-
-    const fn accepts_new(&self) -> bool { self.accept_new && self.unreadable.is_none() && self.keys.is_empty() && self.authorities.is_empty() }
 
     pub(crate) fn succeeding(self, former: Self) -> Self {
         let Self { keys, authorities, revoked, .. } = if self.accepts_new() { former } else { Self::default() };
@@ -78,11 +72,17 @@ impl HostKeys {
         })
     }
 
+    const fn accepts_new(&self) -> bool { self.accept_new && self.unreadable.is_none() && self.keys.is_empty() && self.authorities.is_empty() }
+
     fn validate_certificate(&self, host: &str, certificate: &Certificate) -> Result<(), ssh_key::Error> {
         certificate.validate(&self.authorities.iter().map(|authority| authority.fingerprint(HashAlg::Sha256)).collect::<Vec<_>>())?;
         let names_host = certificate.valid_principals().iter().any(|principal| matches_host_pattern(principal.as_bytes(), host.as_bytes()));
         (names_host && certificate.critical_options().is_empty()).ok_or(ssh_key::Error::CertificateValidation)
     }
+}
+
+impl From<PublicKey> for HostKeys {
+    fn from(key: PublicKey) -> Self { Self { keys: vec![key], .. } }
 }
 
 struct KnownHost {

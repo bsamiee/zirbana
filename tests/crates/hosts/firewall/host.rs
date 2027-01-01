@@ -17,34 +17,11 @@ use zirbana_machine::{Machine, MachineError};
 use zirbana_ssh::{Client, ClientConfig};
 use zirbana_ssh_tests::{Container, launch_systems};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const WITHIN: Duration = Duration::from_mins(2);
 
-const SAVED: &str = "/etc/nftables.d/host-firewall.nft";
-
-const fn port<const NUMBER: u16>() -> NonZero<u16> { const { NonZero::new(NUMBER).unwrap() } }
-
-async fn policy(machine: &Machine, public: NonZero<u16>) -> Result<Policy, Box<dyn Error>> {
-    let (source, target) = machine.ssh_connection().await?.ok_or("the host has no SSH connection")?;
-    let source = source.ip().into();
-    let callers = BTreeSet::from([Source { range: source, interface: Some("eth0".to_owned()) }]);
-    let published = [15432, 16379].map(|port| (SocketAddr::new(target.ip(), port), callers.clone()));
-    let ssh = NonZero::try_from(target.port())?;
-    let admitted = [Protocol::Tcp(ssh.into()), Protocol::Tcp(8081.into()), Protocol::Udp("51820-51830".parse::<Ports>()?), Protocol::Icmp];
-    let host = HostPolicy {
-        ssh: [ssh].into(),
-        public: [public].into(),
-        admissions: admitted.map(|protocol| IngressRule { protocol, source }).into(),
-        forwarded: [Forwarding { source, destination: "10.96.0.0/16".parse()? }].into(),
-    };
-    Ok(Policy { published: published.into(), host: Some(host) })
-}
-
-async fn installed(Firewall { machine, owner }: Firewall<'_>) -> Result<Option<(Policy, bool)>, FirewallError> {
-    let installed = Firewall::observe(machine).await?;
-    Ok(installed.and_then(|installed| Some((installed.owners.policy(owner)?.clone(), installed.ruleset.is_current()))))
-}
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Network {
     _system: SystemContainer,
@@ -91,13 +68,37 @@ impl Network {
     }
 }
 
-async fn load(machine: &Machine, rules: &str) -> Result<(), MachineError> { machine.root().open(["nft", "--file", "-"]).await?.success(rules.as_bytes()).await.map(drop) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
+async fn installed(Firewall { machine, owner }: Firewall<'_>) -> Result<Option<(Policy, bool)>, FirewallError> {
+    let installed = Firewall::observe(machine).await?;
+    Ok(installed.and_then(|installed| Some((installed.owners.policy(owner)?.clone(), installed.ruleset.is_current()))))
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+const fn port<const NUMBER: u16>() -> NonZero<u16> { const { NonZero::new(NUMBER).unwrap() } }
+
+async fn policy(machine: &Machine, public: NonZero<u16>) -> Result<Policy, Box<dyn Error>> {
+    let (source, target) = machine.ssh_connection().await?.ok_or("the host has no SSH connection")?;
+    let source = source.ip().into();
+    let callers = BTreeSet::from([Source { range: source, interface: Some("eth0".to_owned()) }]);
+    let published = [15432, 16379].map(|port| (SocketAddr::new(target.ip(), port), callers.clone()));
+    let ssh = NonZero::try_from(target.port())?;
+    let admitted = [Protocol::Tcp(ssh.into()), Protocol::Tcp(8081.into()), Protocol::Udp("51820-51830".parse::<Ports>()?), Protocol::Icmp];
+    let host = HostPolicy {
+        ssh: [ssh].into(),
+        public: [public].into(),
+        admissions: admitted.map(|protocol| IngressRule { protocol, source }).into(),
+        forwarded: [Forwarding { source, destination: "10.96.0.0/16".parse()? }].into(),
+    };
+    Ok(Policy { published: published.into(), host: Some(host) })
+}
+
+async fn load(machine: &Machine, rules: &str) -> Result<(), MachineError> { machine.root().open(["nft", "--file", "-"]).await?.success(rules.as_bytes()).await.map(drop) }
 async fn program(machine: &Machine, path: &str, script: &str) -> Result<(), MachineError> { machine.root().place([(Path::new(path), Content::file(script, 0o755))]).await.map(drop) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
-
-// --- [HOSTS]
 
 #[rstest]
 #[tokio::test]
@@ -128,8 +129,6 @@ async fn rules_return_at_boot_and_no_caller_shuts_itself_out(#[values("ubuntu_22
     Ok(())
 }
 
-// --- [CALLERS]
-
 #[tokio::test]
 async fn a_host_policy_opens_public_ports_and_services_of_pods_and_a_published_port_the_callers_of_all_its_policies() -> Result<(), Box<dyn Error>> {
     let network = Network::start().await?;
@@ -152,8 +151,6 @@ async fn a_host_policy_opens_public_ports_and_services_of_pods_and_a_published_p
     assert_eq!(network.callers(&ports).await?, want, "the first two lead to one port of the server, and a process of the host answers the others");
     Ok(())
 }
-
-// --- [DRIFT]
 
 #[tokio::test]
 async fn a_host_that_another_firewall_manages_is_refused_before_a_rule_changes() -> Result<(), Box<dyn Error>> {
@@ -215,10 +212,9 @@ async fn rules_of_others_are_named_and_refused_and_no_job_of_nftables_leaves_the
     Ok(())
 }
 
-// --- [OWNERS]
-
 #[tokio::test]
 async fn owners_share_one_table_and_neither_a_failed_removal_nor_a_lost_file_takes_the_rules_of_a_neighbor() -> Result<(), Box<dyn Error>> {
+    const SAVED: &str = "/etc/nftables.d/host-firewall.nft";
     const KEEPS_TABLES: &str = r#"#!/bin/sh
         test "$*" = "--file -" && test /proc/self/ns/net -ef /proc/1/ns/net && exit 1
         exec /usr/sbin/nft "$@""#;
@@ -247,8 +243,6 @@ async fn owners_share_one_table_and_neither_a_failed_removal_nor_a_lost_file_tak
     assert_eq!((installed(second).await?, machine.root().read(SAVED).await?), (None, None));
     Ok(())
 }
-
-// --- [RULESETS]
 
 #[tokio::test]
 async fn a_ruleset_drops_the_tables_it_no_longer_names_and_leaves_by_its_name_alone() -> Result<(), Box<dyn Error>> {

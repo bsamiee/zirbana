@@ -33,19 +33,23 @@ mod host;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-static PASSWORD: LazyLock<SecretString> = LazyLock::new(|| "zirbana-trial".into());
-
 const CLOCK: &str = "+OK\r\n*2\r\n$10\r\n1767000000\r\n$3\r\n250\r\n";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+static PASSWORD: LazyLock<SecretString> = LazyLock::new(|| "zirbana-trial".into());
 
-fn bootstrap() -> Login<'static> { Login { user: ADMINISTRATOR, password: &PASSWORD } }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn config(engine: Engine, storage: Storage) -> ServerConfig<'static> { ServerConfig { engine, storage, administrator: bootstrap(), .. } }
+fn plant(folder: &Path, files: &[(&str, &str)]) -> io::Result<()> {
+    files.iter().map(|(file, content)| (folder.join(file), content)).try_for_each(|(file, content)| {
+        fs_err::create_dir_all(file.parent().unwrap_or(folder))?;
+        fs_err::write(file, content)
+    })
+}
 
-fn container(settings: BTreeMap<String, String>) -> Result<ContainerSpec, Box<dyn Error>> {
-    let image = format!("docker.io/library/valkey@sha256:{:064}", 0).parse()?;
-    Ok(ServerConfig { settings, ..config(Engine::Valkey, Storage::Durable { volume: None }) }.container(&Project::new(Namespace::new("trial"), "shop"), "carts", image, None)?)
+fn planted(folder: &Path) -> io::Result<BTreeMap<String, String>> {
+    let found = Command::new("find").args([".", "-type", "f"]).current_dir(folder).output()?;
+    let files = str::from_utf8(&found.stdout).map_err(io::Error::other)?.lines().filter_map(|file| file.strip_prefix("./"));
+    files.map(|file| Ok((file.to_owned(), fs_err::read_to_string(folder.join(file))?))).collect()
 }
 
 async fn copied(replies: &str, timeout: Option<Duration>, transfer: impl AsyncFnOnce(&mut DuplexStream) -> io::Result<()>) -> Result<(Timestamp, Vec<u8>), ValkeyError> {
@@ -70,6 +74,12 @@ async fn copied(replies: &str, timeout: Option<Duration>, transfer: impl AsyncFn
     }
 }
 
+async fn received(client: &mut (impl AsyncRead + Unpin), end: &[u8]) -> io::Result<()> {
+    let mut requests = Vec::new();
+    while !requests.ends_with(end) && client.read_buf(&mut requests).await? > 0 {}
+    Ok(())
+}
+
 fn reason(failure: ValkeyError) -> String {
     match failure {
         ValkeyError::Login { user, .. } => user,
@@ -79,23 +89,14 @@ fn reason(failure: ValkeyError) -> String {
     }
 }
 
-async fn received(client: &mut (impl AsyncRead + Unpin), end: &[u8]) -> io::Result<()> {
-    let mut requests = Vec::new();
-    while !requests.ends_with(end) && client.read_buf(&mut requests).await? > 0 {}
-    Ok(())
-}
+// --- [FIXTURES] ------------------------------------------------------------------------
 
-fn plant(folder: &Path, files: &[(&str, &str)]) -> io::Result<()> {
-    files.iter().map(|(file, content)| (folder.join(file), content)).try_for_each(|(file, content)| {
-        fs_err::create_dir_all(file.parent().unwrap_or(folder))?;
-        fs_err::write(file, content)
-    })
-}
+fn bootstrap() -> Login<'static> { Login { user: ADMINISTRATOR, password: &PASSWORD } }
+fn config(engine: Engine, storage: Storage) -> ServerConfig<'static> { ServerConfig { engine, storage, administrator: bootstrap(), .. } }
 
-fn planted(folder: &Path) -> io::Result<BTreeMap<String, String>> {
-    let found = Command::new("find").args([".", "-type", "f"]).current_dir(folder).output()?;
-    let files = str::from_utf8(&found.stdout).map_err(io::Error::other)?.lines().filter_map(|file| file.strip_prefix("./"));
-    files.map(|file| Ok((file.to_owned(), fs_err::read_to_string(folder.join(file))?))).collect()
+fn container(settings: BTreeMap<String, String>) -> Result<ContainerSpec, Box<dyn Error>> {
+    let image = format!("docker.io/library/valkey@sha256:{:064}", 0).parse()?;
+    Ok(ServerConfig { settings, ..config(Engine::Valkey, Storage::Durable { volume: None }) }.container(&Project::new(Namespace::new("trial"), "shop"), "carts", image, None)?)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

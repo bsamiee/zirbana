@@ -22,16 +22,14 @@ use zirbana_service_manager::units::{UnitName, UnitType};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PORT: u16 = 6443;
-
-pub(crate) const FOLDER: &str = "/etc/rancher/k3s";
 pub(crate) const ENTRY: &str = "/etc/rancher/k3s/config.yaml.d/membership.yaml";
+pub(crate) const FOLDER: &str = "/etc/rancher/k3s";
 pub(crate) const REVISION: &str = "/etc/rancher/k3s/revision";
 pub(crate) const TOKEN: &str = "/etc/rancher/k3s/config.yaml.d/3-token.yaml";
 
-// --- [TYPES] ---------------------------------------------------------------------------
+const PORT: u16 = 6443;
 
-// --- [ROLES]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, strum::Display, VariantArray)]
 #[strum(serialize_all = "lowercase")]
@@ -59,15 +57,15 @@ pub struct Token {
     pub(crate) password: SecretString,
 }
 
+impl Token {
+    pub(crate) fn read(entry: &str) -> Option<Self> { Entry::deserialize(&mut serde_json::Deserializer::from_str(entry)).ok()?.token?.parse().ok() }
+}
+
 impl PartialEq for Token {
     fn eq(&self, other: &Self) -> bool { self.hash == other.hash }
 }
 
 impl Eq for Token {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("a token is a password, or `K10<SHA-256 of the authority>::<user>:<password>`")]
-pub struct InvalidToken;
 
 impl FromStr for Token {
     type Err = InvalidToken;
@@ -87,9 +85,9 @@ impl FromStr for Token {
     }
 }
 
-impl Token {
-    pub(crate) fn read(entry: &str) -> Option<Self> { Entry::deserialize(&mut serde_json::Deserializer::from_str(entry)).ok()?.token?.parse().ok() }
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a token is a password, or `K10<SHA-256 of the authority>::<user>:<password>`")]
+pub struct InvalidToken;
 
 #[derive(Debug, Clone)]
 pub struct Tokens {
@@ -111,12 +109,12 @@ pub struct TokenHash(String);
 #[serde(transparent)]
 pub struct NodeName(String);
 
-impl From<&str> for NodeName {
-    fn from(name: &str) -> Self { Self(name.to_lowercase()) }
-}
-
 impl NodeName {
     pub(crate) fn of_member(member: &str) -> Option<Self> { member.rsplit_once('-').map(|(node, _)| Self::from(node)) }
+}
+
+impl From<&str> for NodeName {
+    fn from(name: &str) -> Self { Self(name.to_lowercase()) }
 }
 
 #[derive(Debug, Clone)]
@@ -263,17 +261,6 @@ impl Cluster {
         Ok(Configuration { traffic: self.traffic, revision, settings, options, registries })
     }
 
-    fn registries(&self) -> Value {
-        let mirrors = self.registries.iter().map(|(host, registry)| (host, json!({ "endpoint": registry.mirrors })));
-        let logins = self.registries.iter().filter_map(|(host, registry)| {
-            let Login { user, password } = registry.login.as_ref()?;
-            Some((host, json!({ "auth": { "username": user, "password": password.expose_secret() } })))
-        });
-        json!({ "mirrors": mirrors.collect::<BTreeMap<_, _>>(), "configs": logins.collect::<BTreeMap<_, _>>() })
-    }
-
-    // --- [TRAFFIC]
-
     pub(crate) fn admissions<'node>(&self, role: Role, members: impl IntoIterator<Item = (Role, &'node Node)>) -> BTreeSet<IngressRule> {
         const KUBELET: u16 = 10_250;
         const ETCD: Ports = Ports::new(2379, 2380).unwrap();
@@ -291,6 +278,15 @@ impl Cluster {
     pub(crate) fn forwarded(&self) -> BTreeSet<Forwarding> {
         let pairs = self.pods.iter().cartesian_product(&self.services).filter(|(pods, services)| pods.addr().is_ipv4() == services.addr().is_ipv4());
         pairs.map(|(&source, &destination)| Forwarding { source, destination }).collect()
+    }
+
+    fn registries(&self) -> Value {
+        let mirrors = self.registries.iter().map(|(host, registry)| (host, json!({ "endpoint": registry.mirrors })));
+        let logins = self.registries.iter().filter_map(|(host, registry)| {
+            let Login { user, password } = registry.login.as_ref()?;
+            Some((host, json!({ "auth": { "username": user, "password": password.expose_secret() } })))
+        });
+        json!({ "mirrors": mirrors.collect::<BTreeMap<_, _>>(), "configs": logins.collect::<BTreeMap<_, _>>() })
     }
 }
 
@@ -313,13 +309,16 @@ pub enum Phase {
     Voting,
 }
 
-#[derive(Deserialize)]
-struct Entry {
-    server: Option<String>,
-    token: Option<String>,
-}
-
 impl Phase {
+    pub(crate) fn read(machine: &Machine, entry: &str) -> Result<Self, MachineError> {
+        let Entry { server, token } = machine.decode(ENTRY, entry.as_bytes())?;
+        let join = |server: String| {
+            let server = server.strip_prefix("https://")?.parse::<SocketAddr>().ok()?.ip();
+            Some(Self::Joining(Join { server, authority: token?.parse::<Token>().ok()?.authority? }))
+        };
+        server.map_or(Ok(Self::Founding), |server| join(server).ok_or_else(|| machine.malformed(ENTRY, None)))
+    }
+
     pub(crate) fn files(&self, token: &Token) -> [(&'static str, Content); 2] {
         let password = token.password.expose_secret();
         let entry = match self {
@@ -328,15 +327,6 @@ impl Phase {
             Self::Voting => Content::Absent,
         };
         [(TOKEN, private(&json!({ "token": password }))), (ENTRY, entry)]
-    }
-
-    pub(crate) fn read(machine: &Machine, entry: &str) -> Result<Self, MachineError> {
-        let Entry { server, token } = machine.decode(ENTRY, entry.as_bytes())?;
-        let join = |server: String| {
-            let server = server.strip_prefix("https://")?.parse::<SocketAddr>().ok()?.ip();
-            Some(Self::Joining(Join { server, authority: token?.parse::<Token>().ok()?.authority? }))
-        };
-        server.map_or(Ok(Self::Founding), |server| join(server).ok_or_else(|| machine.malformed(ENTRY, None)))
     }
 }
 
@@ -364,5 +354,13 @@ impl Configuration {
         ]
     }
 }
+
+#[derive(Deserialize)]
+struct Entry {
+    server: Option<String>,
+    token: Option<String>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn private(content: &Value) -> Content { Content::file(format!("{content:#}\n"), 0o600) }

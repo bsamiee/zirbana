@@ -118,12 +118,6 @@ pub struct Backlog {
     pub workers: Vec<WorkerStatistics>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Throughput {
-    pub arrivals_per_second: f64,
-    pub mean_attempt: Option<Duration>,
-}
-
 impl Backlog {
     #[expect(clippy::cast_precision_loss, reason = "Jobs between two readings are counted in millions at most")]
     pub fn since(&self, former: &Self, elapsed: Duration) -> Throughput {
@@ -139,6 +133,12 @@ impl Backlog {
             mean_attempt: if settled > 0.0 { Duration::try_from_secs_f64(handled / settled).ok() } else { self.mean_attempt.map(SignedDuration::unsigned_abs) },
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Throughput {
+    pub arrivals_per_second: f64,
+    pub mean_attempt: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -175,6 +175,5 @@ impl Schema {
     }
 
     pub async fn start_schedules(&self, executor: impl PgExecutor<'_>) -> Result<bool, JobsError> { Ok(ask!(self, executor, "jobs.run_schedules(true)")) }
-
     pub async fn stop_schedules(&self, executor: impl PgExecutor<'_>) -> Result<bool, JobsError> { Ok(ask!(self, executor, "jobs.run_schedules(false)")) }
 }

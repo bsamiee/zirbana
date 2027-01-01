@@ -34,8 +34,6 @@ use crate::{DeploymentError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [QUERIES]
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum QuerySource {
@@ -48,6 +46,22 @@ pub enum QuerySource {
 impl Default for QuerySource {
     fn default() -> Self { Self::History(None) }
 }
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[display("telemetry at {url}\n")]
+pub struct Dashboard {
+    pub url: Url,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct RetentionReport(pub BTreeMap<RetentionSubject, Duration>);
+
+impl fmt::Display for RetentionReport {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.iter().try_for_each(|(subject, age)| writeln!(out, "{subject} · {}", SpanPrinter::new().unsigned_duration_to_string(age))) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Run {
     pub(crate) async fn search_history(
@@ -86,27 +100,7 @@ impl Run {
             }
         }
     }
-}
 
-// --- [REPORTS]
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[display("telemetry at {url}\n")]
-pub struct Dashboard {
-    pub url: Url,
-}
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(transparent)]
-pub struct RetentionReport(pub BTreeMap<RetentionSubject, Duration>);
-
-impl fmt::Display for RetentionReport {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.iter().try_for_each(|(subject, age)| writeln!(out, "{subject} · {}", SpanPrinter::new().unsigned_duration_to_string(age))) }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Run {
     pub(crate) async fn retain_history(&self, history: PathBuf, ages: BTreeMap<RetentionSubject, Duration>, abandon: Option<String>) -> Result<RetentionReport, DeploymentError> {
         let (telemetry, monitoring, now) = (TelemetryStore::new(&history), MonitoringStore::new(&history), Timestamp::now());
         let retaining = async || {

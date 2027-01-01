@@ -32,8 +32,6 @@ use crate::servers::{
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CAPABILITIES: Capabilities = Capabilities { administrator: AdministratorSource::SecretStore, firewall: Firewall::SecurityGroups, .. };
-
 const LOST: [&str; 8] =
     ["failed", "inaccessible-encryption-credentials", "incompatible-create", "incompatible-network", "incompatible-restore", "insufficient-capacity", "restore-error", "upgrade-failed"];
 
@@ -46,14 +44,14 @@ struct Credentials {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [SUPPLIERS]
+
 #[async_trait]
 impl Supplier<Server> for Account {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name } }
-
-    fn capabilities(&self) -> Capabilities { CAPABILITIES }
+    fn capabilities(&self) -> Capabilities { Capabilities { administrator: AdministratorSource::SecretStore, firewall: Firewall::SecurityGroups, .. } }
 
     fn list(&self) -> Discovery<'_, Server> { instances(self, None) }
-
     async fn find_by_id(&self, id: &str) -> Result<Option<Observation<Server>>, ProviderError> { Lookup::Id(id).select(PROVIDER, instances(self, Some(filter(id)))).await }
 
     fn check(&self, request: &Request<'_>) -> Result<(), ProviderError> {
@@ -150,7 +148,10 @@ impl Supplier<Server> for Account {
 
 #[async_trait]
 impl DatabaseService for Account {
-    // --- [CONNECTIONS]
+    async fn trust(&self, server: &Observation<Server>) -> Result<Trust, ProviderError> {
+        let region = self.at(&server.location).region().map_or_default(ToString::to_string);
+        self.cache.get(&region, async || certificate_authorities(&region).await).await
+    }
 
     async fn administrator_password(&self, server: &Observation<Server>) -> Result<Option<SecretString>, ProviderError> {
         let native = current(self, server).await?;
@@ -172,24 +173,10 @@ impl DatabaseService for Account {
 
     async fn reset_administrator(&self, _: &Observation<Server>, _: &str, _: Option<&SecretString>, _: Uuid) -> Result<Operation, ProviderError> { Ok(Operation::default()) }
 
-    async fn trust(&self, server: &Observation<Server>) -> Result<Trust, ProviderError> {
-        let region = self.at(&server.location).region().map_or_default(ToString::to_string);
-        self.cache.get(&region, async || certificate_authorities(&region).await).await
-    }
-
-    // --- [COPIES]
-
     fn copying(&self, server: &Observation<Server>, point: &Point) -> Result<Copying, ProviderError> {
         server.observed.expires_at.is_none().ok_or_else(|| PROVIDER.refuse(&server.identity.id, Refusal::Unsupported("a copy with an end has no backups. Copy its source")))?;
         let includes_creation = !matches!(point, Point::Backup(_));
         Ok(Copying { method: CopyMethod::Restore, billing: Billing { includes_creation, minimum_seconds: 10 * 60, .. }, .. })
-    }
-
-    async fn window(&self, server: &Observation<Server>) -> Result<RangeInclusive<Timestamp>, ProviderError> {
-        let backups = Client::new(&self.at(&server.location)).describe_db_instance_automated_backups().dbi_resource_id(&server.identity.immutable).send().await.map_err(read_error)?;
-        let earliest = backups.db_instance_automated_backups().iter().filter_map(|backup| backup.restore_window()?.earliest_time()?.to_jiff().ok()).min();
-        let (_, latest) = self.latest(server).await?;
-        Ok(earliest.or(server.observed.created_at).unwrap_or(latest)..=latest)
     }
 
     async fn backups(&self, server: &str) -> Result<Vec<Backup>, ProviderError> {
@@ -214,7 +201,12 @@ impl DatabaseService for Account {
             .ok_or_else(|| PROVIDER.refuse(&server.identity.id, Refusal::State("it keeps no log to restore from, as its automated backups are off or have not run yet")))
     }
 
-    // --- [OFFERS]
+    async fn window(&self, server: &Observation<Server>) -> Result<RangeInclusive<Timestamp>, ProviderError> {
+        let backups = Client::new(&self.at(&server.location)).describe_db_instance_automated_backups().dbi_resource_id(&server.identity.immutable).send().await.map_err(read_error)?;
+        let earliest = backups.db_instance_automated_backups().iter().filter_map(|backup| backup.restore_window()?.earliest_time()?.to_jiff().ok()).min();
+        let (_, latest) = self.latest(server).await?;
+        Ok(earliest.or(server.observed.created_at).unwrap_or(latest)..=latest)
+    }
 
     async fn find_offer(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
         let (client, region) = (Client::new(self.config()), self.region()?);
@@ -292,7 +284,6 @@ async fn certificate_authorities(region: &str) -> Result<Trust, ProviderError> {
 // --- [WRITES]
 
 fn write_client(account: &Account, location: &Location) -> Client { Client::from_conf(Builder::from(&account.at(location)).retry_classifier(SafeMutationRetries).build()) }
-
 fn tags(marks: impl IntoIterator<Item = (&'static str, String)>) -> Vec<Tag> { marks.into_iter().map(|(key, value)| Tag::builder().key(key).value(value).build()).collect() }
 
 async fn add_tags(account: &Account, server: &Observation<Server>, marks: impl IntoIterator<Item = (&'static str, String)>) -> Result<Operation, ProviderError> {

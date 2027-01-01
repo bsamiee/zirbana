@@ -106,11 +106,6 @@ impl Kind<Subscription> for Firewall {
 
     fn guarantees() -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
 
-    fn check(_: &Subscription, wanted: &FirewallRequest<'_>) -> Result<(), ProviderError> {
-        let unfiltered = wanted.ingress.iter().find(|rule| rule.protocol == Protocol::Icmp && rule.source.addr().is_ipv6());
-        unfiltered.map_or(Ok(()), |rule| Err(PROVIDER.refuse(rule, Refusal::Unsupported("a network security group filters no ICMPv6"))))
-    }
-
     fn rows<'scope>(account: &'scope Subscription, lookup: Option<Lookup<'_>>) -> BoxStream<'scope, Result<azure::Resource<VirtualNetwork>, ProviderError>> {
         let Some(Lookup::Owner(_)) = lookup else { return account.rows(NETWORKS, lookup) };
         Natives::<azure::Resource<SecurityGroup>>::rows(account, GROUPS, lookup).map_ok(guarded_network).boxed()
@@ -122,6 +117,11 @@ impl Kind<Subscription> for Firewall {
     }
 
     fn observe(_: &Subscription, native: azure::Resource<VirtualNetwork>, groups: &ResourceIndex<SecurityGroup>) -> Result<Observation<Self>, ProviderError> { firewall(native, groups, None) }
+
+    fn check(_: &Subscription, wanted: &FirewallRequest<'_>) -> Result<(), ProviderError> {
+        let unfiltered = wanted.ingress.iter().find(|rule| rule.protocol == Protocol::Icmp && rule.source.addr().is_ipv6());
+        unfiltered.map_or(Ok(()), |rule| Err(PROVIDER.refuse(rule, Refusal::Unsupported("a network security group filters no ICMPv6"))))
+    }
 
     async fn find_order(account: &Subscription, wanted: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         let Some(native) = Self::fetch(account, wanted.network).await? else { return Ok(None) };
@@ -168,6 +168,8 @@ impl Kind<Subscription> for Firewall {
     }
 }
 
+// --- [OBSERVATIONS]
+
 fn guarded_network(group: azure::Resource<SecurityGroup>) -> azure::Resource<VirtualNetwork> {
     let guarded = NativeSubnet { network_security_group: group.id.as_deref().map(reference), ..NativeSubnet::default() };
     let subnet = azure::Resource { provisioning: group.provisioning.clone(), properties: guarded, ..azure::Resource::<NativeSubnet>::default() };
@@ -196,7 +198,7 @@ fn firewall(native: azure::Resource<VirtualNetwork>, groups: &ResourceIndex<Secu
     Ok(Observation { owner, condition, ..observed(native, network.resource_guid, firewall)? })
 }
 
-// --- [SECURITY_RULES]
+// --- [RULES]
 
 fn inbound(owner: Option<Uuid>, wanted: &BTreeSet<IngressRule>, natives: &[azure::Resource<SecurityRule>]) -> (Firewall, BTreeMap<String, u16>) {
     let rules = natives.iter().filter_map(|native| Some((native.name.as_deref()?, &native.properties))).filter(|(_, rule)| rule.direction == Direction::Inbound);

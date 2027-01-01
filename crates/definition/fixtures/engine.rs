@@ -18,17 +18,11 @@ use crate::{FailureClass, FixtureError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ENGINE]
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Engine {
     pub executable: PathBuf,
     pub directory: PathBuf,
     pub environment: BTreeMap<OsString, OsString>,
-}
-
-impl Default for Engine {
-    fn default() -> Self { Self { executable: "zirbana".into(), directory: ".".into(), environment: BTreeMap::new() } }
 }
 
 impl Engine {
@@ -60,7 +54,9 @@ impl Engine {
     }
 }
 
-// --- [LEASES]
+impl Default for Engine {
+    fn default() -> Self { Self { executable: "zirbana".into(), directory: ".".into(), environment: BTreeMap::new() } }
+}
 
 #[derive(Clone)]
 #[expect(unnameable_types, reason = "closes `Selection`, as restricting a trait needs nightly Rust")]
@@ -71,16 +67,16 @@ pub struct Lease {
     pub(crate) values: Arc<Values>,
 }
 
-impl fmt::Debug for Lease {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_set().entries(self.values.resources.keys().chain(self.values.processes.keys())).finish() }
-}
-
 impl Lease {
     pub(crate) async fn perform(&self, part: Part, operation: Operation) -> Result<(), FixtureError> {
         call(&self.calls, Request::Perform { handle: self.handle, action: Action { part, operation } }).await.map(|IgnoredAny| ())
     }
 
     pub(crate) async fn release(self) -> Result<(), FixtureError> { call(&self.calls, Request::Release { handle: self.handle }).await.map(|IgnoredAny| ()) }
+}
+
+impl fmt::Debug for Lease {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_set().entries(self.values.resources.keys().chain(self.values.processes.keys())).finish() }
 }
 
 struct Call {
@@ -112,8 +108,6 @@ fn exchange(mut requests: PipeWriter, answers: PipeReader, calls: &mpsc::Receive
     })
 }
 
-// --- [ANSWERS]
-
 fn decode(line: &str) -> Option<Result<Box<RawValue>, FixtureError>> {
     Some(match read::<Response<'_, &RawValue>>(line)?.payload {
         ResponsePayload::Success(answer) => Ok((**answer).to_owned()),
@@ -126,7 +120,6 @@ fn decode(line: &str) -> Option<Result<Box<RawValue>, FixtureError>> {
 }
 
 fn read<'json, T: Deserialize<'json>>(json: &'json str) -> Option<T> { serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(json)).ok() }
-
 fn unreadable(line: &str) -> FixtureError { FixtureError::new(FailureClass::Defect, format_args!("the engine wrote a line that this version of the crate cannot read: {line}")) }
 
 fn ended(status: Option<ExitStatus>) -> FixtureError {

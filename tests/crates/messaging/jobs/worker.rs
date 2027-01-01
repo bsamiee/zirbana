@@ -28,7 +28,7 @@ use zirbana_jobs_tests::work;
 use crate::delivery::ended;
 use crate::{GRACE, LEASE, ONE_SLOT, queued_job, seconds, settle, worker_config};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 enum HandlerFailure {
@@ -36,11 +36,6 @@ enum HandlerFailure {
     Panic,
     Timeout,
 }
-
-// --- [ENDINGS]
-
-const UNEVEN_LEASE: PositiveDuration = PositiveDuration::new(Duration::from_millis(10_200)).unwrap();
-const MOMENT: PositiveDuration = PositiveDuration::new(Duration::from_millis(1)).unwrap();
 
 #[derive(Debug, Clone)]
 struct Attempt {
@@ -55,16 +50,9 @@ struct Attempt {
     yields: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct Ending {
-    at: Duration,
-    told: Option<Duration>,
-    refusal: Option<CancellationReason>,
-    job: Option<Result<(), DeadLetterCause>>,
-    next: Option<u32>,
-}
-
 impl Attempt {
+    const UNEVEN_LEASE: PositiveDuration = PositiveDuration::new(Duration::from_millis(10_200)).unwrap();
+
     fn drawn() -> impl Strategy<Value = Self> {
         let second = || (0_u64..9).prop_map(Duration::from_secs);
         let limit = || option::of((1_u64..9).prop_map(Duration::from_secs));
@@ -76,9 +64,10 @@ impl Attempt {
     }
 
     async fn run(&self) -> Result<Ending, TestCaseError> {
+        const MOMENT: PositiveDuration = PositiveDuration::new(Duration::from_millis(1)).unwrap();
         let (queue, opened, told) = (MemoryQueue::new(PositiveDuration::week()), Instant::now(), Cell::new(None));
         let retry = RetryPolicy { initial: MOMENT, ..RetryPolicy::default() };
-        let config = WorkerConfig { lease: UNEVEN_LEASE, timeout: self.timeout.and_then(PositiveDuration::new), retry, ..worker_config() };
+        let config = WorkerConfig { lease: Self::UNEVEN_LEASE, timeout: self.timeout.and_then(PositiveDuration::new), retry, ..worker_config() };
         let id = queue.send(self.deadline.and_then(PositiveDuration::new).into_iter().fold(NewJob::new(&1)?, NewJob::with_deadline));
         let worker = queue.worker(config.clone());
         let reach = async |moment: Duration| {
@@ -137,7 +126,7 @@ impl Attempt {
     }
 
     fn ending(&self, is_handler_first: bool) -> Ending {
-        let renewal = UNEVEN_LEASE.get() / 2;
+        let renewal = Self::UNEVEN_LEASE.get() / 2;
         let deadline = self.deadline.map(|at| (at, CancellationReason::Expired));
         let limit = iter::chain(deadline, self.timeout.map(|at| (at, CancellationReason::Timeout))).min_by_key(|(at, _)| *at);
         let stopped = self.stops.first().map(|&at| (at, CancellationReason::Shutdown));
@@ -166,6 +155,15 @@ impl Attempt {
             next: job.is_none().then_some(if is_free { 1 } else { 2 }),
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Ending {
+    at: Duration,
+    told: Option<Duration>,
+    refusal: Option<CancellationReason>,
+    job: Option<Result<(), DeadLetterCause>>,
+    next: Option<u32>,
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

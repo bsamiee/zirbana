@@ -13,9 +13,7 @@ use super::succeeded;
 
 pub(crate) const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 
-const PACKAGES: [&str; 3] = ["Zirbana", "Zirbana.Definition", "Zirbana.Engine"];
-
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn copy(example: &str, folder: &Path) -> Outcome {
     let source = Path::new(ROOT).join("examples").join(example);
@@ -31,6 +29,7 @@ pub(crate) fn copy(example: &str, folder: &Path) -> Outcome {
 }
 
 pub(crate) async fn pack(folder: &Path, engines: Option<&Path>) -> Outcome {
+    const PACKAGES: [&str; 3] = ["Zirbana", "Zirbana.Definition", "Zirbana.Engine"];
     let built = TempDir::new()?;
     for package in PACKAGES {
         let mut packing = Command::new("dotnet");

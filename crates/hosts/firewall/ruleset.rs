@@ -14,8 +14,6 @@ use crate::listing::{Difference, listed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [TABLES]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 #[display(rename_all = "lowercase")]
 pub enum Family {
@@ -42,8 +40,6 @@ impl Display for Table {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { writeln!(out, "table {} {} {{\n{}\n}}", self.family, self.name, self.body) }
 }
 
-// --- [OBSERVATION]
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
     pub is_saved: bool,
@@ -54,8 +50,6 @@ pub struct Observation {
 impl Observation {
     pub const fn is_current(&self) -> bool { self.is_saved && self.is_enabled && self.difference.is_empty() }
 }
-
-// --- [RULESETS]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ruleset {
@@ -132,11 +126,9 @@ impl Ruleset {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn path(name: &str) -> PathBuf { PathBuf::from(format!("/etc/nftables.d/{name}.nft")) }
-
 pub(crate) fn comment(saved: &[u8]) -> &[u8] { saved.split(|&byte| byte == b'\n').next().and_then(|line| line.strip_prefix(b"# ")).unwrap_or_default() }
 
 fn deletion(ids: &BTreeSet<String>) -> String { ids.iter().format_with("", |id, write| write(&format_args!("add table {id}\ndelete table {id}\n"))).to_string() }
-
 fn saved_tables(saved: &[u8]) -> BTreeSet<String> { String::from_utf8_lossy(saved).lines().filter_map(|line| line.strip_prefix("delete table ")).map(str::to_owned).collect() }
 
 async fn delete_tables(root: &Machine, ids: BTreeSet<String>) -> Result<(), FirewallError> {

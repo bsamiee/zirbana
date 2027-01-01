@@ -16,11 +16,11 @@ use zirbana_postgres_tests::until;
 
 use crate::bindings::{Client, Ending, Line, PATIENCE, Work};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const QUEUE: &str = "uploads";
 
-// --- [QUEUES]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Queue {
     jobs: Jobs,

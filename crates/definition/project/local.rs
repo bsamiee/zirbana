@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::container::Container;
+use crate::daemon::Daemon;
 use crate::environment::Environment;
 use crate::hosting::{Instance, SelfHostedService};
 use crate::literal;
@@ -12,7 +14,7 @@ use crate::reference::LOCAL;
 use crate::schema::{builder, record, words};
 use crate::secrets::{Source, Sources};
 use crate::values::SettingValue;
-use crate::{container::Container, daemon::Daemon, volume::Volume};
+use crate::volume::Volume;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -25,6 +27,24 @@ pub struct Local {
 
 impl Default for Local {
     fn default() -> Self { Configuration { .. }.into() }
+}
+
+#[record(Copy, Default)]
+#[schemars(description = "Configuration for Docker on the development computer.")]
+pub struct Docker {
+    #[schemars(description = "Virtual CPUs for the Linux guest on macOS. Omit to use Lima's default.")]
+    pub cpus: Option<NonZero<u16>> = None,
+    #[schemars(description = "Memory for the Linux guest on macOS. Omit to use Lima's default.")]
+    pub memory: Option<Size> = None,
+    #[schemars(description = "Automatic Docker startup policy. Omit to start Docker on first use.")]
+    pub start: Option<DockerStart> = None,
+}
+
+#[words]
+#[schemars(description = "Automatic Docker startup policy for the development computer.")]
+pub enum DockerStart {
+    #[schemars(description = "Start when the user signs in.")]
+    Login,
 }
 
 #[record(Default)]
@@ -62,22 +82,4 @@ impl From<Local> for Configuration {
         let Environment { secrets, self_hosted, instances, volumes, postgres, overrides, containers, daemons, .. } = environment;
         Self { secrets: secrets.application, self_hosted, instances, volumes, docker, postgres, overrides, containers, daemons }
     }
-}
-
-#[record(Copy, Default)]
-#[schemars(description = "Configuration for Docker on the development computer.")]
-pub struct Docker {
-    #[schemars(description = "Virtual CPUs for the Linux guest on macOS. Omit to use Lima's default.")]
-    pub cpus: Option<NonZero<u16>> = None,
-    #[schemars(description = "Memory for the Linux guest on macOS. Omit to use Lima's default.")]
-    pub memory: Option<Size> = None,
-    #[schemars(description = "Automatic Docker startup policy. Omit to start Docker on first use.")]
-    pub start: Option<DockerStart> = None,
-}
-
-#[words]
-#[schemars(description = "Automatic Docker startup policy for the development computer.")]
-pub enum DockerStart {
-    #[schemars(description = "Start when the user signs in.")]
-    Login,
 }

@@ -28,7 +28,14 @@ pub(crate) mod k3s;
 pub(crate) mod namespaces;
 pub(crate) mod reports;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const DIGITS: usize = 10;
+const LABEL: usize = 63;
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [ACCESS]
 
 impl Operator<'_> {
     pub(crate) async fn namespace(&self, on: &Id<{ Kind::Cluster }>, state: &Snapshot) -> Result<Namespace, DeploymentError> { self.namespace_behind(None, on, state).await }
@@ -84,21 +91,15 @@ impl Claimed<'_> {
 
 // --- [NAMES]
 
-const LABEL: usize = 63;
-const DIGITS: usize = 10;
-
 pub(crate) fn namespace_name(project: &Project, cluster: &Cluster) -> String { cluster.namespace.as_ref().map_or_else(|| label(project.name.replace('.', "--"), LABEL), ToString::to_string) }
-
 pub(crate) fn service_name(ProcessReference { app, process }: &ProcessReference) -> String { label(format!("{}--{process}", app.name()), LABEL - DIGITS - 1) }
-
 pub(crate) fn version(namespace: &Namespace, process: &ProcessReference, release: Uuid) -> Version { namespace.version(service_name(process), version_id(release)) }
+pub(crate) fn named_version(namespace: &Namespace, name: &str) -> Option<Version> { name.rsplit_once('-').map(|(program, id)| namespace.version(program, id)) }
 
 pub(crate) fn version_id(release: Uuid) -> String {
     let mut release = release.simple().to_string();
     release.split_off(release.len() - DIGITS)
 }
-
-pub(crate) fn named_version(namespace: &Namespace, name: &str) -> Option<Version> { name.rsplit_once('-').map(|(program, id)| namespace.version(program, id)) }
 
 pub(crate) fn claim_name(volumes: &Volumes, volume: &Id<{ Kind::Volume }>) -> String {
     let claim = |held: &StoredVolume| matches!(held.place, Place::Claim { .. }).then(|| held.volume.clone());

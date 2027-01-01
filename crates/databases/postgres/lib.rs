@@ -30,7 +30,16 @@ cfg_select! {
         pub mod server;
         pub mod statements;
         pub mod statistics;
+    }
+    _ => {}
+}
 
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use connection::Connection;
+
+cfg_select! {
+    feature = "client" => {
         pub use databases::{DatabaseSpec, ServerPlan, ServerSpec};
         pub use errors::PostgresError;
         pub use roles::connection_limits::Demand;
@@ -38,5 +47,3 @@ cfg_select! {
     }
     _ => {}
 }
-
-pub use connection::Connection;

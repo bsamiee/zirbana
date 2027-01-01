@@ -161,7 +161,7 @@ impl Supervisor for Units {
 
 fn units(name: &str) -> [UnitName; 2] { [UnitType::Service, UnitType::Timer].map(|unit_type| UnitName::new(name, unit_type)) }
 
-// --- [UNITS]
+// --- [ENCODING]
 
 pub(crate) fn render_units(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Content>, ServiceError> {
     const PERCENT_PER_CPU: NonZero<u32> = NonZero::new(100).unwrap();

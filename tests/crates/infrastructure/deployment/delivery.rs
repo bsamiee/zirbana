@@ -26,13 +26,9 @@ use crate::environments::{deploy, identity};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const REPOSITORY: NonZero<u64> = NonZero::new(1_296_269).unwrap();
-
 const NUMBER: NonZero<u64> = NonZero::new(7).unwrap();
-
 const COMMIT: &str = "7638417db6d59f3c431d3e1f261cc637155684cd";
-
 const FORMER: &str = "6dcb09b5b57875f334f61aebed695e2e4193db5e";
-
 const OPENED: Timestamp = Timestamp::constant(1_795_592_607, 0);
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -45,9 +41,7 @@ fn request(state: &str, base: &str, origin: Option<u64>) -> Outcome<PullRequest>
 }
 
 fn app(name: Name) -> Address { Segment::App(name).into() }
-
 fn waiting() -> Unfinished { Unfinished::Failed(DeploymentError::reported(FailureClass::Unavailable, Pending::Awaiting("the answer of a person".to_owned()))) }
-
 fn withheld(needs: impl IntoIterator<Item = Address>) -> Unfinished { Unfinished::Withheld(needs.into_iter().map(|address| (address.into(), Wait::End)).collect()) }
 
 // --- [TESTS] ---------------------------------------------------------------------------

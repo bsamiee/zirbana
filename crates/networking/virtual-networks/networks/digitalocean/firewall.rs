@@ -44,9 +44,7 @@ struct FirewallResponse {
 
 impl FirewallResponse {
     fn owner(&self) -> Option<Uuid> { Owner::named(NAME, &self.name)?.request() }
-
     fn network(&self) -> Option<&str> { self.tags.iter().flatten().find_map(|tag| tag.strip_prefix(&network_tag(""))) }
-
     fn rules(&self) -> impl Iterator<Item = &FirewallRule> { self.inbound_rules.iter().flatten() }
 
     fn condition(&self) -> Condition {
@@ -58,7 +56,6 @@ impl FirewallResponse {
     }
 
     fn is_tagged(&self, tag: &str) -> bool { self.tags.as_ref().is_some_and(|tags| tags.contains(tag)) }
-
     fn guards(&self, droplet: &Droplet) -> bool { self.droplet_ids.as_ref().is_some_and(|ids| ids.contains(&droplet.id)) || droplet.tags.iter().any(|tag| self.is_tagged(tag)) }
 }
 
@@ -74,7 +71,6 @@ struct FirewallRule {
 
 impl FirewallRule {
     fn verdict(&self) -> Verdict { if self.action.as_deref().is_none_or(|action| action == "allow") { Verdict::Allow } else { Verdict::Deny } }
-
     fn admitted(&self) -> Option<BTreeSet<IngressRule>> { self.traffic().filter(|_| self.verdict() == Verdict::Allow) }
 
     fn traffic(&self) -> Option<BTreeSet<IngressRule>> {

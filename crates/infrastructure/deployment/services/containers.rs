@@ -106,12 +106,6 @@ pub(crate) struct ServiceInstance<'record> {
 impl ServiceInstance<'_> {
     pub(super) fn address(&self) -> Address { self.stored.instance.address(self.stored.name) }
 
-    pub(super) async fn pending_restart(&self, docker: &ProjectClient, observed: &Observation) -> Result<Option<String>, DeploymentError> {
-        let Some((configuration, _)) = &self.server.postgres else { return Ok(None) };
-        let server = ServiceTarget { docker, stored: self.stored }.postgres()?;
-        Ok(server.needs_restart(&self.container, configuration, observed).await?)
-    }
-
     pub(super) fn mounted(&self) -> Vec<(VolumeKey, StoredVolume)> {
         let MemberRecord { stored, machine, member } = self.stored;
         let replica = Replica { owner: self.address(), target: machine.cloned().map(ComputeTarget::Machine), number: None };
@@ -119,6 +113,12 @@ impl ServiceInstance<'_> {
         let mounts = self.container.body.host_config.iter().filter(|_| keeps_volumes).flat_map(|host| host.mounts.iter().flatten());
         let mounts = mounts.filter(|mount| mount.typ == Some(MountType::VOLUME)).filter_map(|mount| Some((mount.target.clone()?, mount.source.clone()?)));
         mounts.map(|(path, volume)| (MountPoint { replica: replica.clone(), path }.into(), StoredVolume::in_docker(volume, None))).collect()
+    }
+
+    pub(super) async fn pending_restart(&self, docker: &ProjectClient, observed: &Observation) -> Result<Option<String>, DeploymentError> {
+        let Some((configuration, _)) = &self.server.postgres else { return Ok(None) };
+        let server = ServiceTarget { docker, stored: self.stored }.postgres()?;
+        Ok(server.needs_restart(&self.container, configuration, observed).await?)
     }
 }
 

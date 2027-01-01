@@ -45,10 +45,6 @@ pub struct MonitoringStore {
 impl MonitoringStore {
     pub fn new(path: &Path) -> Self { Self { database: Database::new(path, include_str!("storage.sql")), telemetry: TelemetryStore::new(path) } }
 
-    pub(crate) async fn begin(&self) -> Result<Transaction<'static, Sqlite>, StoreError> { Ok(self.database.writer().await?.begin_with("BEGIN IMMEDIATE").await?) }
-
-    // --- [RETENTION]
-
     pub async fn retention(&self) -> Result<BTreeMap<RetentionSubject, Duration>, StoreError> {
         Ok(self.database.retention().await?.into_iter().filter_map(|(subject, limits)| Some((subject.parse().ok()?, limits.age))).collect())
     }
@@ -62,6 +58,8 @@ impl MonitoringStore {
         transaction.commit().await?;
         if ages.keys().any(|subject| matches!(subject, RetentionSubject::Signal(_))) { self.telemetry.expire(now).await } else { Ok(()) }
     }
+
+    pub(crate) async fn begin(&self) -> Result<Transaction<'static, Sqlite>, StoreError> { Ok(self.database.writer().await?.begin_with("BEGIN IMMEDIATE").await?) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

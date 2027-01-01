@@ -26,16 +26,6 @@ pub struct Policy {
     pub idle: Duration = ABANDONED,
 }
 
-struct Review {
-    journal: Journal,
-    archives: Vec<(Archive, Result<Option<Uuid>, RepositoryError>)>,
-    findings: Vec<RepositoryError>,
-    obsolete: Vec<Entry>,
-    ended: BTreeSet<Uuid>,
-}
-
-// --- [REPORTS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RetainedArchive {
     #[serde(flatten)]
@@ -68,11 +58,17 @@ impl Pruned {
     pub fn restorable_since(&self) -> Option<Timestamp> { self.remaining.iter().map(|remaining| remaining.archive.captured).min() }
 }
 
+struct Review {
+    journal: Journal,
+    archives: Vec<(Archive, Result<Option<Uuid>, RepositoryError>)>,
+    findings: Vec<RepositoryError>,
+    obsolete: Vec<Entry>,
+    ended: BTreeSet<Uuid>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Repository {
-    // --- [RESERVATIONS]
-
     pub async fn reserve(&self, archive: &Archive, request: Uuid, extent: Extent) -> Result<(), RepositoryError> {
         self.record(archive, &Entry { request, event: Event::Reservation { extent, archive: archive.id.clone() } }).await
     }
@@ -145,6 +141,12 @@ impl Repository {
         Ok(Pruned::new(deleted, chain!(findings, unreleased, undiscarded)))
     }
 
+    pub(crate) async fn discard_unfinished(&self, journal: &Journal, idle: Duration) -> Result<Vec<ProviderError>, ProviderError> {
+        let before = Timestamp::now().checked_sub(idle).unwrap_or(Timestamp::MIN);
+        let is_abandoned = |key: &str, received| received < before && matches!(self.keys.parse(key), Some((_, Item::Archive(uuid))) if journal.reservation(&uuid.into()).is_none());
+        self.store.discard(&self.keys.address(&journal.subject, &""), &is_abandoned, self.concurrency).await
+    }
+
     async fn review<Answer: Future<Output = bool>>(&self, subject: &Subject, keep: Duration, has_ended: impl Fn(Uuid) -> Answer) -> Result<Review, RepositoryError> {
         let (now, mut journal) = (Timestamp::now(), self.journal(subject).await?);
         let interrupted = journal.deletions().map(|(_, deleted)| deleted).filter(|deleted| deleted.version.is_some()).cloned().collect::<BTreeSet<_>>();
@@ -175,11 +177,5 @@ impl Repository {
         });
         let archives = reviewed.collect();
         Ok(Review { journal, archives, findings: unread.into_iter().map(RepositoryError::from).collect(), obsolete, ended })
-    }
-
-    pub(crate) async fn discard_unfinished(&self, journal: &Journal, idle: Duration) -> Result<Vec<ProviderError>, ProviderError> {
-        let before = Timestamp::now().checked_sub(idle).unwrap_or(Timestamp::MIN);
-        let is_abandoned = |key: &str, received| received < before && matches!(self.keys.parse(key), Some((_, Item::Archive(uuid))) if journal.reservation(&uuid.into()).is_none());
-        self.store.discard(&self.keys.address(&journal.subject, &""), &is_abandoned, self.concurrency).await
     }
 }

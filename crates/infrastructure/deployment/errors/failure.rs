@@ -37,14 +37,6 @@ pub struct Failure<T = ()> {
     pub diagnostics: Vec<Diagnostic<String>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
-#[display("run {id} in {environment}\n")]
-pub struct RunHandle {
-    pub environment: Name,
-    pub id: Uuid,
-}
-
 impl<T> Failure<T> {
     pub fn new(error: &DeploymentError, partial: Option<T>) -> Self {
         let runs = error.causes().filter_map(Cause::exact::<Failure<Value>>).filter_map(|failure| failure.run.as_ref());
@@ -76,6 +68,14 @@ impl From<DeploymentError> for Failure {
     fn from(error: DeploymentError) -> Self { Self::new(&error, None) }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+#[display("run {id} in {environment}\n")]
+pub struct RunHandle {
+    pub environment: Name,
+    pub id: Uuid,
+}
+
 // --- [SUGGESTIONS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
@@ -101,6 +101,18 @@ pub enum SuggestedCall {
     RunCancel(SuggestedRun),
 }
 
+impl SuggestedCall {
+    pub fn in_directory(mut self, directory: Option<&Path>) -> Self {
+        let place = match &mut self {
+            Self::Plan(on) | Self::StateInspect(on) | Self::StateHistory(on) | Self::StateRepair(on) | Self::BackupList(on) | Self::ReleaseStatus(on) => &mut on.place,
+            Self::Destroy(on) => &mut on.place,
+            Self::RunResume(on) | Self::RunCancel(on) => &mut on.place,
+        };
+        *place = directory.map(|directory| SuggestedPlace { directory: directory.to_owned() }).or(place.take());
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(deny_unknown_fields)]
 #[display("{environment}{}", located(place.as_ref()))]
@@ -121,6 +133,17 @@ pub struct SuggestedRemoval {
     pub selection: RemovalSelection,
     #[serde(rename = "in", skip_serializing_if = "Option::is_none")]
     pub place: Option<SuggestedPlace>,
+}
+
+impl fmt::Display for SuggestedRemoval {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { environment, selection, place } = self;
+        write!(out, "{environment}{}", located(place.as_ref()))?;
+        match selection {
+            RemovalSelection::Obsolete { delete } => delete.iter().try_for_each(|data| write!(out, " --delete {}", shlex::try_quote(&data.to_string()).map_err(|_| fmt::Error)?)),
+            RemovalSelection::Workloads => out.write_str(" --workloads"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -152,29 +175,6 @@ impl From<RunHandle> for SuggestedRun {
 #[serde(deny_unknown_fields)]
 pub struct SuggestedPlace {
     pub directory: PathBuf,
-}
-
-impl fmt::Display for SuggestedRemoval {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { environment, selection, place } = self;
-        write!(out, "{environment}{}", located(place.as_ref()))?;
-        match selection {
-            RemovalSelection::Obsolete { delete } => delete.iter().try_for_each(|data| write!(out, " --delete {}", shlex::try_quote(&data.to_string()).map_err(|_| fmt::Error)?)),
-            RemovalSelection::Workloads => out.write_str(" --workloads"),
-        }
-    }
-}
-
-impl SuggestedCall {
-    pub fn in_directory(mut self, directory: Option<&Path>) -> Self {
-        let place = match &mut self {
-            Self::Plan(on) | Self::StateInspect(on) | Self::StateHistory(on) | Self::StateRepair(on) | Self::BackupList(on) | Self::ReleaseStatus(on) => &mut on.place,
-            Self::Destroy(on) => &mut on.place,
-            Self::RunResume(on) | Self::RunCancel(on) => &mut on.place,
-        };
-        *place = directory.map(|directory| SuggestedPlace { directory: directory.to_owned() }).or(place.take());
-        self
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

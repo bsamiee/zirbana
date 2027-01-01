@@ -70,8 +70,6 @@ use crate::{closed, server, supplied, unprivileged};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const GRANTED: &str = "studio/production/app:api/database:db@0198c0de-6f1a-5c3e-9b2d-5a4f3e2d1c0b";
-
 const TASK: &str = "app:web/process:migrate";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -83,35 +81,6 @@ struct Deployment {
     changes: Apps,
     leaves: Apps,
     breaks: Apps,
-}
-
-#[derive(Debug, Clone)]
-struct Past {
-    backend: Backend,
-    deployments: Vec<Deployment>,
-}
-
-fn pasts() -> impl Strategy<Value = Past> {
-    backends().prop_flat_map(|backend| {
-        let apps = backend.document.apps.iter().map(|app| app.id.clone()).collect::<Vec<_>>();
-        let some = || subsequence(apps.clone(), 0..=apps.len()).prop_map(Apps::from_iter);
-        let releases = vec((some(), some(), vec((some(), some()), 1..=2)), 1..=4).prop_map(|releases| {
-            let runs = releases
-                .into_iter()
-                .zip(1..)
-                .flat_map(|((covers, leaves, runs), number)| runs.into_iter().map(move |(changes, breaks)| Deployment { number, covers: covers.clone(), changes, leaves: leaves.clone(), breaks }));
-            runs.collect()
-        });
-        (Just(backend), releases).prop_map(|(backend, deployments)| Past { backend, deployments })
-    })
-}
-
-impl Past {
-    fn state(&self) -> Result<Snapshot, StateFailure> {
-        let mut state = Snapshot::default();
-        self.deployments.iter().try_for_each(|deployment| deployment.record(&self.backend, &mut state).map(drop))?;
-        Ok(state)
-    }
 }
 
 impl Deployment {
@@ -137,91 +106,34 @@ impl Deployment {
     }
 }
 
-fn release_of(app: &Id<{ Kind::App }>) -> Address { Address::from(app).child(Segment::Release) }
+#[derive(Debug, Clone)]
+struct Past {
+    backend: Backend,
+    deployments: Vec<Deployment>,
+}
+
+impl Past {
+    fn state(&self) -> Result<Snapshot, StateFailure> {
+        let mut state = Snapshot::default();
+        self.deployments.iter().try_for_each(|deployment| deployment.record(&self.backend, &mut state).map(drop))?;
+        Ok(state)
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn running(state: &Snapshot, app: &Id<{ Kind::App }>) -> Option<Uuid> { state.record(&release_of(app))?.basis() }
+
+fn is_refused_at(applied: &Result<releases::Outcome, DeploymentError>, changed: &Address) -> bool {
+    matches!(applied.as_ref().err().and_then(DeploymentError::only), Some(Stale { reason, .. }) if reason.split_whitespace().any(|word| word == changed.to_string()))
+}
 
 fn renamed<T: Serialize + DeserializeOwned>(stored: &T) -> Outcome<T> {
     let text = serde_json::to_string(stored)?.replace("app:api", "app:store").replace("machine:web", "machine:edge");
     Ok(read(text.replace(r#"["app:store"]"#, r#"["app:api"]"#).as_bytes())?)
 }
 
-fn running(state: &Snapshot, app: &Id<{ Kind::App }>) -> Option<Uuid> { state.record(&release_of(app))?.basis() }
-
-fn changed(state: &mut Snapshot, at: Index) -> Address {
-    let new = [Address::from(&literal!(Id<Machine>, "box")), release_of(&literal!(Id<App>, "wiki"))];
-    let address = at.get(&state.records.keys().cloned().chain(new).collect::<Vec<_>>()).clone();
-    match Id::<{ Kind::Machine }>::try_from(&address) {
-        Ok(machine) => drop(state.hosts.insert(machine, HOST_KEY.to_owned())),
-        Err(_) => state.place(&address, Request::completed((), ())),
-    }
-    address
-}
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
 fn checked(law: impl AsyncFnOnce() -> Outcome) -> Result<(), TestCaseError> { runtime()?.block_on(boxed(|| law())).map_err(|error| TestCaseError::fail(error.to_string())) }
-
-// --- [DEFINITIONS]
-
-fn served(work: impl AsyncFnOnce(&Shelf) -> Outcome) -> Outcome {
-    let shelf = Arc::new(Shelf::digitalocean(|objects| {
-        let size = json!({ "slug": "s-4vcpu-8gb", "available": true, "regions": ["nyc3"], "vcpus": 4, "memory": 8192, "disk": 160, "price_hourly": 0.071_43, "price_monthly": 48.0 });
-        objects.stock("droplets/7", &json!({ "id": 7 }));
-        objects.stock("sizes/s-4vcpu-8gb", &size);
-    }));
-    supplied(Arc::clone(&shelf), async || work(&shelf).await)
-}
-
-fn serve() -> Segment { Segment::Process(literal!(Name, "serve")) }
-
-fn site(name: &str, reference: String) -> zirbana_declarations::App { app(name, image(reference)).processes("serve", Process::new()) }
-
-fn compiled(app: zirbana_declarations::App) -> Outcome<App> { Ok(document(&backend("tools").apps(app))?.apps.pop().ok_or("no app is declared")?) }
-
-fn silent_server() -> zirbana_declarations::Machine { server("web", digitalocean::droplet("s-1vcpu-1gb").region("nyc3")).existing("7") }
-
-fn emptied() -> Outcome<Checkout> { Checkout::declaring(&backend("tools").environments(environment("production"))) }
-
-fn guarded() -> Outcome<(Document, App)> {
-    let web = silent_server();
-    let shop = vpc("shop", "10.20.0.0/16").provider(digitalocean::vpc("nyc3")).operators("198.51.100.0/24").subnets(subnet("10.20.1.0/24").machines(&web));
-    let document = document(&backend("tools").apps(site("web", unserved("web"))).environments(environment("production").machines(web).networks(shop)))?;
-    let app = document.apps.first().cloned().ok_or("the document declares no app")?;
-    Ok((document, app))
-}
-
-// --- [VERSIONS]
-
-fn version(app: &App, name: &str) -> Outcome<Contents> { Ok(contents(app, Fingerprint::of(&name)?)) }
-
-fn released(version: Contents) -> (Address, Request<Infrastructure>) { (release_of(&version.app.id), Request::completed(version, Running::default())) }
-
-fn cut_off(version: Contents) -> (Address, Request<Infrastructure>) { (release_of(&version.app.id), Request { receipt: Some(stage().into()), ..request(Action::Update, version) }) }
-
-async fn waiting(reference: String, ran: &[&str], change: fn(WaitingVersion) -> Outcome<WaitingVersion>) -> Outcome<Checkout> {
-    let shop = site("shop", reference.clone()).resources("orders", postgres());
-    let production = environment("production").machines(silent_server()).overrides(override_(&shop).resources("orders", Binding::granted(GRANTED)));
-    let document = document(&backend("tools").apps([site("web", reference), shop]).environments(production))?;
-    let [web, shop] = document.apps.as_array().cloned().ok_or("the document declares two apps")?;
-    let overrides = document.environments.first().map_or_default(|named| named.overrides.clone());
-    let (owner, on) = (Address::from(&shop.id), "machine:web".parse::<ComputeTarget>()?);
-    let running = Running { images: BTreeMap::from([(on.clone(), format!("sha256:{}", "1".repeat(64)).parse()?)]), .. };
-    let next = change(WaitingVersion {
-        request: Request::completed(Contents { overrides, ..version(&shop, "waiting")? }, running),
-        placed: BTreeMap::from([(owner.child(serve()), BTreeMap::from([(on, 1)]))]),
-        imports: BTreeMap::from([(GRANTED.parse()?, BTreeSet::new())]),
-        refused: None,
-    })?;
-    let former = App { resources: BTreeMap::new(), ..shop };
-    let versions = iter::chain([version(&web, "first")], ran.iter().map(|name| version(&former, name))).map(|version| version.map(released)).collect::<Outcome<Vec<_>>>()?;
-    let checkout = Checkout::of(document)?;
-    checkout.deploy(1, versions).await?;
-    checkout.update(|state| drop(state.waiting.insert(owner, next))).await?;
-    Ok(checkout)
-}
-
-fn is_refused_at(applied: &Result<releases::Outcome, DeploymentError>, changed: &Address) -> bool {
-    matches!(applied.as_ref().err().and_then(DeploymentError::only), Some(Stale { reason, .. }) if reason.split_whitespace().any(|word| word == changed.to_string()))
-}
 
 impl Checkout {
     async fn left(backend: &Backend, state: Snapshot) -> Outcome<Self> {
@@ -309,6 +221,90 @@ impl Checkout {
     }
 
     async fn rollback(&self, to: Option<Uuid>) -> Result<Intended<'static>, DeploymentError> { self.operate("rollback", async |operator| operator.rollback(to).await).await }
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+// --- [DEFINITIONS]
+
+fn served(work: impl AsyncFnOnce(&Shelf) -> Outcome) -> Outcome {
+    let shelf = Arc::new(Shelf::digitalocean(|objects| {
+        let size = json!({ "slug": "s-4vcpu-8gb", "available": true, "regions": ["nyc3"], "vcpus": 4, "memory": 8192, "disk": 160, "price_hourly": 0.071_43, "price_monthly": 48.0 });
+        objects.stock("droplets/7", &json!({ "id": 7 }));
+        objects.stock("sizes/s-4vcpu-8gb", &size);
+    }));
+    supplied(Arc::clone(&shelf), async || work(&shelf).await)
+}
+
+fn serve() -> Segment { Segment::Process(literal!(Name, "serve")) }
+fn site(name: &str, reference: String) -> zirbana_declarations::App { app(name, image(reference)).processes("serve", Process::new()) }
+fn compiled(app: zirbana_declarations::App) -> Outcome<App> { Ok(document(&backend("tools").apps(app))?.apps.pop().ok_or("no app is declared")?) }
+fn silent_server() -> zirbana_declarations::Machine { server("web", digitalocean::droplet("s-1vcpu-1gb").region("nyc3")).existing("7") }
+fn emptied() -> Outcome<Checkout> { Checkout::declaring(&backend("tools").environments(environment("production"))) }
+
+fn guarded() -> Outcome<(Document, App)> {
+    let web = silent_server();
+    let shop = vpc("shop", "10.20.0.0/16").provider(digitalocean::vpc("nyc3")).operators("198.51.100.0/24").subnets(subnet("10.20.1.0/24").machines(&web));
+    let document = document(&backend("tools").apps(site("web", unserved("web"))).environments(environment("production").machines(web).networks(shop)))?;
+    let app = document.apps.first().cloned().ok_or("the document declares no app")?;
+    Ok((document, app))
+}
+
+// --- [VERSIONS]
+
+fn release_of(app: &Id<{ Kind::App }>) -> Address { Address::from(app).child(Segment::Release) }
+fn version(app: &App, name: &str) -> Outcome<Contents> { Ok(contents(app, Fingerprint::of(&name)?)) }
+fn released(version: Contents) -> (Address, Request<Infrastructure>) { (release_of(&version.app.id), Request::completed(version, Running::default())) }
+fn cut_off(version: Contents) -> (Address, Request<Infrastructure>) { (release_of(&version.app.id), Request { receipt: Some(stage().into()), ..request(Action::Update, version) }) }
+
+async fn waiting(reference: String, ran: &[&str], change: fn(WaitingVersion) -> Outcome<WaitingVersion>) -> Outcome<Checkout> {
+    const GRANTED: &str = "studio/production/app:api/database:db@0198c0de-6f1a-5c3e-9b2d-5a4f3e2d1c0b";
+    let shop = site("shop", reference.clone()).resources("orders", postgres());
+    let production = environment("production").machines(silent_server()).overrides(override_(&shop).resources("orders", Binding::granted(GRANTED)));
+    let document = document(&backend("tools").apps([site("web", reference), shop]).environments(production))?;
+    let [web, shop] = document.apps.as_array().cloned().ok_or("the document declares two apps")?;
+    let overrides = document.environments.first().map_or_default(|named| named.overrides.clone());
+    let (owner, on) = (Address::from(&shop.id), "machine:web".parse::<ComputeTarget>()?);
+    let running = Running { images: BTreeMap::from([(on.clone(), format!("sha256:{}", "1".repeat(64)).parse()?)]), .. };
+    let next = change(WaitingVersion {
+        request: Request::completed(Contents { overrides, ..version(&shop, "waiting")? }, running),
+        placed: BTreeMap::from([(owner.child(serve()), BTreeMap::from([(on, 1)]))]),
+        imports: BTreeMap::from([(GRANTED.parse()?, BTreeSet::new())]),
+        refused: None,
+    })?;
+    let former = App { resources: BTreeMap::new(), ..shop };
+    let versions = iter::chain([version(&web, "first")], ran.iter().map(|name| version(&former, name))).map(|version| version.map(released)).collect::<Outcome<Vec<_>>>()?;
+    let checkout = Checkout::of(document)?;
+    checkout.deploy(1, versions).await?;
+    checkout.update(|state| drop(state.waiting.insert(owner, next))).await?;
+    Ok(checkout)
+}
+
+// --- [HISTORIES]
+
+fn pasts() -> impl Strategy<Value = Past> {
+    backends().prop_flat_map(|backend| {
+        let apps = backend.document.apps.iter().map(|app| app.id.clone()).collect::<Vec<_>>();
+        let some = || subsequence(apps.clone(), 0..=apps.len()).prop_map(Apps::from_iter);
+        let releases = vec((some(), some(), vec((some(), some()), 1..=2)), 1..=4).prop_map(|releases| {
+            let runs = releases
+                .into_iter()
+                .zip(1..)
+                .flat_map(|((covers, leaves, runs), number)| runs.into_iter().map(move |(changes, breaks)| Deployment { number, covers: covers.clone(), changes, leaves: leaves.clone(), breaks }));
+            runs.collect()
+        });
+        (Just(backend), releases).prop_map(|(backend, deployments)| Past { backend, deployments })
+    })
+}
+
+fn changed(state: &mut Snapshot, at: Index) -> Address {
+    let new = [Address::from(&literal!(Id<Machine>, "box")), release_of(&literal!(Id<App>, "wiki"))];
+    let address = at.get(&state.records.keys().cloned().chain(new).collect::<Vec<_>>()).clone();
+    match Id::<{ Kind::Machine }>::try_from(&address) {
+        Ok(machine) => drop(state.hosts.insert(machine, HOST_KEY.to_owned())),
+        Err(_) => state.place(&address, Request::completed((), ())),
+    }
+    address
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

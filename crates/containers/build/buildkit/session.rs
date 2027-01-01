@@ -29,13 +29,6 @@ use crate::secrets::Secrets;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct Requests(mpsc::UnboundedSender<BoxFuture<'static, ()>>);
-
-impl<F: Future<Output = ()> + Send + 'static> Executor<F> for Requests {
-    fn execute(&self, request: F) { drop(self.0.unbounded_send(Box::pin(request))) }
-}
-
 pub(super) type Archive = Box<dyn AsyncWrite + Send + Unpin>;
 
 pub(super) struct Session {
@@ -44,47 +37,6 @@ pub(super) struct Session {
     pub(super) secrets: Secrets,
     pub(super) shared_key: String,
     pub(super) archive: Mutex<Option<Archive>>,
-}
-
-#[tonic::async_trait]
-impl Auth for Session {
-    async fn credentials(&self, request: Request<CredentialsRequest>) -> Result<Response<CredentialsResponse>, Status> {
-        let host = request.into_inner().host.parse::<Host>().map_err(|error: InvalidHost| Status::invalid_argument(error.to_string()))?;
-        let login = self.credentials.find(&host).await.map_err(|error| Status::internal(Report::new(error).to_string()))?;
-        let (username, secret) = login.map_or_default(|credential| match credential {
-            Credential::Password(user, password) => (user, password),
-            Credential::Identity(token) => (String::new(), token),
-        });
-        Ok(Response::new(CredentialsResponse { username, secret: secret.expose_secret().to_owned() }))
-    }
-
-    async fn fetch_token(&self, _: Request<FetchTokenRequest>) -> Result<Response<FetchTokenResponse>, Status> { Err(unsupported_token_rpc()) }
-
-    async fn get_token_authority(&self, _: Request<GetTokenAuthorityRequest>) -> Result<Response<GetTokenAuthorityResponse>, Status> { Err(unsupported_token_rpc()) }
-
-    async fn verify_token_authority(&self, _: Request<VerifyTokenAuthorityRequest>) -> Result<Response<VerifyTokenAuthorityResponse>, Status> { Err(unsupported_token_rpc()) }
-}
-
-#[tonic::async_trait]
-impl secrets_server::Secrets for Session {
-    async fn get_secret(&self, request: Request<GetSecretRequest>) -> Result<Response<GetSecretResponse>, Status> {
-        let id = request.into_inner().id;
-        let value = self.secrets.get(&id).ok_or_else(|| Status::not_found(format!("secret {id}")))?;
-        Ok(Response::new(GetSecretResponse { data: value.expose_secret().to_vec() }))
-    }
-}
-
-#[tonic::async_trait]
-impl FileSend for Session {
-    type DiffCopyStream = stream::Empty<Result<filesync::v1::BytesMessage, Status>>;
-
-    async fn diff_copy(&self, request: Request<Streaming<filesync::v1::BytesMessage>>) -> Result<Response<Self::DiffCopyStream>, Status> {
-        let mut archive = self.archive.lock().await.take().ok_or_else(|| Status::failed_precondition("this session waits for no archive"))?;
-        let mut content = StreamReader::new(request.into_inner().map_ok(|message| Bytes::from(message.data)).map_err(io::Error::other));
-        copy_buf(&mut content, &mut archive).await?;
-        archive.shutdown().await?;
-        Ok(Response::new(stream::empty()))
-    }
 }
 
 impl Session {
@@ -123,6 +75,52 @@ impl Session {
             }
         })
     }
+}
+
+#[tonic::async_trait]
+impl Auth for Session {
+    async fn credentials(&self, request: Request<CredentialsRequest>) -> Result<Response<CredentialsResponse>, Status> {
+        let host = request.into_inner().host.parse::<Host>().map_err(|error: InvalidHost| Status::invalid_argument(error.to_string()))?;
+        let login = self.credentials.find(&host).await.map_err(|error| Status::internal(Report::new(error).to_string()))?;
+        let (username, secret) = login.map_or_default(|credential| match credential {
+            Credential::Password(user, password) => (user, password),
+            Credential::Identity(token) => (String::new(), token),
+        });
+        Ok(Response::new(CredentialsResponse { username, secret: secret.expose_secret().to_owned() }))
+    }
+
+    async fn fetch_token(&self, _: Request<FetchTokenRequest>) -> Result<Response<FetchTokenResponse>, Status> { Err(unsupported_token_rpc()) }
+    async fn get_token_authority(&self, _: Request<GetTokenAuthorityRequest>) -> Result<Response<GetTokenAuthorityResponse>, Status> { Err(unsupported_token_rpc()) }
+    async fn verify_token_authority(&self, _: Request<VerifyTokenAuthorityRequest>) -> Result<Response<VerifyTokenAuthorityResponse>, Status> { Err(unsupported_token_rpc()) }
+}
+
+#[tonic::async_trait]
+impl secrets_server::Secrets for Session {
+    async fn get_secret(&self, request: Request<GetSecretRequest>) -> Result<Response<GetSecretResponse>, Status> {
+        let id = request.into_inner().id;
+        let value = self.secrets.get(&id).ok_or_else(|| Status::not_found(format!("secret {id}")))?;
+        Ok(Response::new(GetSecretResponse { data: value.expose_secret().to_vec() }))
+    }
+}
+
+#[tonic::async_trait]
+impl FileSend for Session {
+    type DiffCopyStream = stream::Empty<Result<filesync::v1::BytesMessage, Status>>;
+
+    async fn diff_copy(&self, request: Request<Streaming<filesync::v1::BytesMessage>>) -> Result<Response<Self::DiffCopyStream>, Status> {
+        let mut archive = self.archive.lock().await.take().ok_or_else(|| Status::failed_precondition("this session waits for no archive"))?;
+        let mut content = StreamReader::new(request.into_inner().map_ok(|message| Bytes::from(message.data)).map_err(io::Error::other));
+        copy_buf(&mut content, &mut archive).await?;
+        archive.shutdown().await?;
+        Ok(Response::new(stream::empty()))
+    }
+}
+
+#[derive(Clone)]
+struct Requests(mpsc::UnboundedSender<BoxFuture<'static, ()>>);
+
+impl<F: Future<Output = ()> + Send + 'static> Executor<F> for Requests {
+    fn execute(&self, request: F) { drop(self.0.unbounded_send(Box::pin(request))) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

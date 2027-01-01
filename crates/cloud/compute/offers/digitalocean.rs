@@ -26,15 +26,6 @@ use crate::machines::digitalocean::{DropletSize, sizes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-impl DropletSize {
-    fn price(&self) -> Result<Price, Gap> {
-        let [hourly, monthly] = [self.price_hourly, self.price_monthly].map(|amount| Some(amount).filter(|amount| *amount > Decimal::ZERO));
-        let amount = hourly.ok_or_else(|| Gap::Omitted(format!("DigitalOcean states no price for {}", self.slug)))?;
-        let cost = monthly.into_iter().fold(Cost::from(Rate { amount, currency: Currency::USD, per: Period::Hour }), Cost::capped);
-        Ok(Price { product: self.slug.clone(), charge: Charge::Usage { cost } })
-    }
-}
-
 #[serde_as]
 #[derive(Deserialize)]
 struct Limit {
@@ -96,6 +87,17 @@ impl Catalog for Team {
             Order::Address(AddressFamily::Ipv4) => Quote::new(priced(self, "reserved-ips", Quantity::ONE, at), counted(self, "floating_ip_count", "reserved_ips", &[], at)),
             Order::Address(AddressFamily::Ipv6(_)) => Quote::new(free, counted(self, "floating_ip_reserved_ipv6_count", "reserved_ipv6", &[], at)),
         })
+    }
+}
+
+// --- [PRICES]
+
+impl DropletSize {
+    fn price(&self) -> Result<Price, Gap> {
+        let [hourly, monthly] = [self.price_hourly, self.price_monthly].map(|amount| Some(amount).filter(|amount| *amount > Decimal::ZERO));
+        let amount = hourly.ok_or_else(|| Gap::Omitted(format!("DigitalOcean states no price for {}", self.slug)))?;
+        let cost = monthly.into_iter().fold(Cost::from(Rate { amount, currency: Currency::USD, per: Period::Hour }), Cost::capped);
+        Ok(Price { product: self.slug.clone(), charge: Charge::Usage { cost } })
     }
 }
 

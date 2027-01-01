@@ -18,7 +18,7 @@ use zirbana_terminal::process::ExitStatus;
 use super::fixtures::{DEADLINE, NOTHING, pending, settles};
 use crate::fixtures::{first, folders};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Session {
     home: TempDir,
@@ -45,11 +45,8 @@ impl Session {
     }
 
     async fn reconcile(&self, services: &[Service]) -> Result<(), ServiceError> { self.services.group(&self.prefix).reconcile(services).await.map_err(first) }
-
     async fn pending(&self, services: &[Service]) -> Result<[Vec<String>; 2], ServiceError> { pending(self.services.group(&self.prefix), services).await }
-
     async fn status(&self, service: &Service) -> Result<ServiceStatus, ServiceError> { self.services.status(&service.id).await.map(Option::unwrap_or_default) }
-
     async fn ended(&self, service: &Service) -> Result<ServiceStatus, Box<dyn Error>> { Ok(timeout(DEADLINE, self.services.wait_until_ended(&service.id)).await??) }
 
     async fn logs(&self, service: &Service, lines: &[&str]) -> Result<(), Box<dyn Error>> {

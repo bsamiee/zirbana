@@ -8,13 +8,6 @@ use crate::schema::record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-text! {
-    BillingExport(
-        named "a BigQuery table as `project.dataset.table`, such as `shop.billing.gcp_billing_export_resource_v1_0A1B2C_3D4E5F_6A7B8C`",
-        r"(?:[a-z0-9.-]+:)?[a-z][a-z0-9-]*\.[A-Za-z0-9_]+\.[A-Za-z0-9_-]+"
-    );
-}
-
 #[record(PartialOrd, Ord)]
 #[schemars(rename = "google.Compute", description = "A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing.")]
 pub struct Compute {
@@ -116,4 +109,11 @@ pub enum Location {
 #[schemars(rename = "google.Zone")]
 pub struct Zone {
     pub project: ProviderName,
+}
+
+text! {
+    BillingExport(
+        named "a BigQuery table as `project.dataset.table`, such as `shop.billing.gcp_billing_export_resource_v1_0A1B2C_3D4E5F_6A7B8C`",
+        r"(?:[a-z0-9.-]+:)?[a-z][a-z0-9-]*\.[A-Za-z0-9_]+\.[A-Za-z0-9_-]+"
+    );
 }

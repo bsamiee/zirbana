@@ -23,26 +23,19 @@ use tokio::{task::spawn_blocking, time::advance};
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig, rustls::crypto::aws_lc_rs, rustls::pki_types::PrivateKeyDer};
 use zirbana_faults::{Failpoint, Fault, sweep, wire};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const CLOCK_TICK: Duration = Duration::from_millis(1);
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub type Outcome<T = ()> = Result<T, Box<dyn Error>>;
+// --- [CONTRACTS]
 
+pub type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 pub type Reply = Response<Bytes>;
 
 #[async_trait]
 pub trait Cloud: Debug + Send + Sync {
     async fn answer(&self, request: Request<Bytes>) -> Reply;
-
     async fn reset(&self) -> Outcome { Ok(()) }
-
     fn is_near(&self) -> bool { true }
-
     fn refusal(&self, status: StatusCode) -> Reply { reply(status, "{}") }
-
     fn writes(&self, request: &Request<Bytes>) -> bool { !is_read(request) }
 
     fn interposed(self, times: usize, step: impl for<'call> Fn(&'call Self, &'call Request<Bytes>) -> Option<BoxFuture<'call, Reply>> + Send + Sync + 'static) -> Interposed<Self>
@@ -100,8 +93,10 @@ pub struct Internet {
 }
 
 impl Internet {
-    pub async fn losing<T>(&self, point: &Arc<Failpoint>, loss: Loss, work: impl Future<Output = T>) -> T { self.inject(point, loss, |_, _| true, work).await }
+    pub fn connections(&self) -> usize { self.connections.load(Ordering::Relaxed) }
+    pub fn standing(&self) -> usize { self.standing.lock().len() }
 
+    pub async fn losing<T>(&self, point: &Arc<Failpoint>, loss: Loss, work: impl Future<Output = T>) -> T { self.inject(point, loss, |_, _| true, work).await }
     pub async fn losing_writes<T>(&self, point: &Arc<Failpoint>, loss: Loss, work: impl Future<Output = T>) -> T { self.inject(point, loss, |cloud, request| cloud.writes(request), work).await }
 
     pub async fn losing_those<T>(&self, is_selected: impl Fn(&Request<Bytes>) -> bool + Send + Sync + 'static, point: &Arc<Failpoint>, loss: Loss, work: impl Future<Output = T>) -> T {
@@ -120,6 +115,17 @@ impl Internet {
         Ok(())
     }
 
+    pub fn written(&self) -> usize {
+        self.standing.lock().clear();
+        self.written.swap(0, Ordering::Relaxed)
+    }
+
+    pub async fn reset(&self) -> Outcome {
+        self.cloud.reset().await?;
+        self.written();
+        Ok(())
+    }
+
     async fn inject<T>(&self, point: &Arc<Failpoint>, loss: Loss, selects: impl Fn(&dyn Cloud, &Request<Bytes>) -> bool + Send + Sync + 'static, work: impl Future<Output = T>) -> T {
         *self.fault.lock() = Some(Interposition { point: Arc::clone(point), loss, selects: Box::new(selects) });
         let answer = work.await;
@@ -127,27 +133,12 @@ impl Internet {
         answer
     }
 
-    pub fn connections(&self) -> usize { self.connections.load(Ordering::Relaxed) }
-
-    pub fn written(&self) -> usize {
-        self.standing.lock().clear();
-        self.written.swap(0, Ordering::Relaxed)
-    }
-
-    pub fn standing(&self) -> usize { self.standing.lock().len() }
-
     fn note(&self, removed: Option<&str>, answer: &Reply) {
         let mut standing = self.standing.lock();
         let made = removed.filter(|_| answer.status().is_success()).and_then(|id| standing.iter().position(|made| String::from_utf8_lossy(made).contains(id)));
         if made.and_then(|made| standing.try_remove(made)).is_none() {
             standing.push(answer.body().clone());
         }
-    }
-
-    pub async fn reset(&self) -> Outcome {
-        self.cloud.reset().await?;
-        self.written();
-        Ok(())
     }
 
     fn serve(self: Arc<Self>, stream: impl rt::Read + rt::Write + Send + Unpin + 'static) -> BoxFuture<'static, ()> {
@@ -292,9 +283,7 @@ impl<Under: Cloud> Cloud for Interposed<Under> {
     }
 
     fn is_near(&self) -> bool { self.is_near }
-
     fn refusal(&self, status: StatusCode) -> Reply { self.cloud.refusal(status) }
-
     fn writes(&self, request: &Request<Bytes>) -> bool { self.cloud.writes(request) }
 }
 
@@ -306,27 +295,12 @@ pub fn reply(status: StatusCode, body: impl Into<Bytes>) -> Reply {
     answer
 }
 
-pub(crate) fn is_read(request: &Request<Bytes>) -> bool {
-    let is_query = ["Action=Describe", "Action=Get"].iter().any(|action| request.body().starts_with(action.as_bytes()));
-    let path = request.uri().path();
-    let is_action = ["/providers/", "/locations/"].iter().all(|part| path.contains(part)) || path.ends_with("/validate");
-    let operation = request.headers().get("x-amz-target").and_then(|target| Some(target.to_str().ok()?.split_once('.')?.1));
-    request.method() == Method::GET || request.method() == Method::POST && is_action || is_query || operation.is_some_and(|operation| ["Get", "List"].iter().any(|verb| operation.starts_with(verb)))
-}
-
-fn removal(request: &Request<Bytes>) -> Option<String> {
-    let body = String::from_utf8_lossy(request.body());
-    let is_query = ["Action=Delete", "Action=Release"].iter().any(|action| body.starts_with(action));
-    let named = || body.split('&').filter_map(|field| field.split_once('=')).find_map(|(name, id)| name.ends_with("Id").then_some(id));
-    let target = if is_query { named() } else { request.uri().path().rsplit('/').next().filter(|_| *request.method() == Method::DELETE) };
-    target.filter(|id| !id.is_empty()).map(str::to_owned)
-}
-
 pub async fn swept(fault: Fault, run: impl AsyncFn(&Arc<Failpoint>) -> Outcome) -> Outcome { sweep(fault, 1, run).await.map_err(|broken| broken.to_string().into()) }
 
 pub fn online(cloud: impl Cloud + 'static, run: impl AsyncFnOnce(&Internet) -> Outcome) -> Outcome { connected(cloud, |internet, runtime| runtime.block_on(run(internet))) }
 
 pub fn connected(cloud: impl Cloud + 'static, run: impl FnOnce(&Internet, &Runtime) -> Outcome) -> Outcome {
+    const CLOCK_TICK: Duration = Duration::from_millis(1);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let mut issuer = CertificateParams::default();
@@ -361,4 +335,20 @@ pub fn connected(cloud: impl Cloud + 'static, run: impl FnOnce(&Internet, &Runti
         })?;
         run(&internet, &runtime)
     })
+}
+
+pub(crate) fn is_read(request: &Request<Bytes>) -> bool {
+    let is_query = ["Action=Describe", "Action=Get"].iter().any(|action| request.body().starts_with(action.as_bytes()));
+    let path = request.uri().path();
+    let is_action = ["/providers/", "/locations/"].iter().all(|part| path.contains(part)) || path.ends_with("/validate");
+    let operation = request.headers().get("x-amz-target").and_then(|target| Some(target.to_str().ok()?.split_once('.')?.1));
+    request.method() == Method::GET || request.method() == Method::POST && is_action || is_query || operation.is_some_and(|operation| ["Get", "List"].iter().any(|verb| operation.starts_with(verb)))
+}
+
+fn removal(request: &Request<Bytes>) -> Option<String> {
+    let body = String::from_utf8_lossy(request.body());
+    let is_query = ["Action=Delete", "Action=Release"].iter().any(|action| body.starts_with(action));
+    let named = || body.split('&').filter_map(|field| field.split_once('=')).find_map(|(name, id)| name.ends_with("Id").then_some(id));
+    let target = if is_query { named() } else { request.uri().path().rsplit('/').next().filter(|_| *request.method() == Method::DELETE) };
+    target.filter(|id| !id.is_empty()).map(str::to_owned)
 }

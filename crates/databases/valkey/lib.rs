@@ -15,7 +15,16 @@ cfg_select! {
         mod server;
         mod snapshot;
         mod statistics;
+    }
+    _ => {}
+}
 
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use connection::{Endpoint, Engine, Login, PORT, TLS_PORT, Tls, key_prefix};
+
+cfg_select! {
+    feature = "client" => {
         pub use acl::{ADMINISTRATOR, Access, Changes, Grant, LoginState, Scope};
         pub use errors::{Subject, ValkeyError};
         pub use server::Server;
@@ -24,7 +33,3 @@ cfg_select! {
     }
     _ => {}
 }
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-pub use connection::{Endpoint, Engine, Login, PORT, TLS_PORT, Tls, key_prefix};

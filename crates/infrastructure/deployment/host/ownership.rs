@@ -26,24 +26,9 @@ use crate::host::paths::{EngineHome, Location, path_digest};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const NAMESPACE: Namespace = Namespace::new("zirbana");
-
 pub(crate) const TELEMETRY_ALIAS: &str = "telemetry.internal";
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [LABELS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
-#[strum(serialize_all = "kebab-case")]
-pub(crate) enum WorkloadLabel {
-    Backend,
-    Component,
-    ServiceEngine,
-    Release,
-    Claim,
-}
-
-// --- [COMPONENTS]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Component {
@@ -54,18 +39,14 @@ pub enum Component {
     Tunnel(ZoneId),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, strum::VariantArray)]
-pub enum ServiceRole {
-    Server,
-    Pooler,
-}
-
 impl Component {
     pub fn read<S>(labels: Option<&HashMap<String, String, S>>) -> Option<Self>
     where S: BuildHasher {
         labelled(labels, WorkloadLabel::Component)?.parse().ok()
     }
 
+    pub const fn app(&self) -> Option<&Name> { if let Self::Process { process, .. } = self { Some(process.app.name()) } else { None } }
+    pub const fn is_copy(&self) -> bool { matches!(self, Self::Process { replica: Some(_), .. }) }
     pub fn label(&self) -> (String, String) { (NAMESPACE.key(WorkloadLabel::Component), self.to_string()) }
 
     pub(crate) fn program(&self) -> Option<Address> {
@@ -75,10 +56,16 @@ impl Component {
             Self::Service { .. } | Self::Ingress | Self::Tunnel(_) => None,
         }
     }
+}
 
-    pub const fn app(&self) -> Option<&Name> { if let Self::Process { process, .. } = self { Some(process.app.name()) } else { None } }
+impl fmt::Display for Component {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{}", Address::from(self)) }
+}
 
-    pub const fn is_copy(&self) -> bool { matches!(self, Self::Process { replica: Some(_), .. }) }
+impl FromStr for Component {
+    type Err = InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> { Self::try_from(&s.parse::<Address>()?) }
 }
 
 impl From<&Component> for Address {
@@ -111,14 +98,10 @@ impl TryFrom<&Address> for Component {
     }
 }
 
-impl FromStr for Component {
-    type Err = InvalidValue;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> { Self::try_from(&s.parse::<Address>()?) }
-}
-
-impl fmt::Display for Component {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{}", Address::from(self)) }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, strum::VariantArray)]
+pub enum ServiceRole {
+    Server,
+    Pooler,
 }
 
 impl ServiceRole {
@@ -139,13 +122,45 @@ impl ServiceRole {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "kebab-case")]
+pub(crate) enum WorkloadLabel {
+    Backend,
+    Component,
+    ServiceEngine,
+    Release,
+    Claim,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [PROJECTS]
-
 pub fn project(backend: &Name, environment: &Name) -> Project { Project::new(NAMESPACE, format!("{backend}.{environment}")) }
+pub fn checkout(backend: &Name, root: &Path) -> Project { Project { folder: Some(root.display().to_string()), ..project(backend, &checkout_environment(root)) } }
+
+pub fn checkout_name(project: &Project) -> &str {
+    let environment = project.name.split_once('.').map_or(project.name.as_str(), |(_, environment)| environment);
+    environment.strip_prefix(LOCAL).and_then(|name| name.strip_prefix('-')).unwrap_or(environment)
+}
+
+pub fn labelled<S>(labels: Option<&HashMap<String, String, S>>, label: impl Into<&'static str>) -> Option<&str>
+where S: BuildHasher {
+    NAMESPACE.value(labels, label)
+}
+
+pub fn home_identity(home: EngineHome<'_>) -> io::Result<String> {
+    let path = std::path::absolute(home.path(Location::Sessions))?;
+    let resolving = path.ancestors().find_map(|folder| match fs_err::canonicalize(folder) {
+        Err(absent) if absent.kind() == ErrorKind::NotFound => None,
+        resolved => Some(resolved.map(|real| (folder, real))),
+    });
+    let (folder, real) = resolving.ok_or(ErrorKind::NotFound)??;
+    let resolved = real.join(path.strip_prefix(folder).map_err(io::Error::other)?).normalize_lexically().map_err(io::Error::other)?;
+    Ok(hex::encode(Sha256::digest(resolved.as_os_str().as_encoded_bytes())))
+}
 
 pub(crate) fn preview(backend: &Name, name: impl fmt::Display) -> Project { Project::new(NAMESPACE, format!("{backend}.preview.{name}")) }
+pub(crate) fn owner(project: &Project) -> Uuid { Uuid::new_v5(&Uuid::NAMESPACE_OID, project.name.as_bytes()) }
+pub(crate) fn forwarding(project: &Project) -> String { Uuid::new_v5(&owner(project), b"forwarding").simple().to_string() }
 
 pub(crate) fn declared_project(backend: &Name, environment: &Environment) -> Project {
     let name = environment.id.name();
@@ -162,23 +177,25 @@ pub(crate) fn journal_labels(project: &Project) -> [String; 3] {
     [namespace.key(Label::Name), namespace.key(WorkloadLabel::Component), namespace.key(WorkloadLabel::Release)]
 }
 
-pub(crate) fn owner(project: &Project) -> Uuid { Uuid::new_v5(&Uuid::NAMESPACE_OID, project.name.as_bytes()) }
-
-pub(crate) fn forwarding(project: &Project) -> String { Uuid::new_v5(&owner(project), b"forwarding").simple().to_string() }
-
-pub fn checkout(backend: &Name, root: &Path) -> Project { Project { folder: Some(root.display().to_string()), ..project(backend, &checkout_environment(root)) } }
-
-pub fn checkout_name(project: &Project) -> &str {
-    let environment = project.name.split_once('.').map_or(project.name.as_str(), |(_, environment)| environment);
-    environment.strip_prefix(LOCAL).and_then(|name| name.strip_prefix('-')).unwrap_or(environment)
-}
-
 pub(crate) fn network_alias(project: &Project, workload: impl fmt::Display) -> String {
     match project.external_network {
         Some(_) => format!("{workload}.{}", checkout_name(project)),
         None => workload.to_string(),
     }
 }
+
+pub(crate) fn process_name(project: &Project, ProcessReference { app, process }: &ProcessReference, replica: Option<NonZero<usize>>) -> String {
+    let replica = replica.map_or_default(|replica| format!(".{replica}"));
+    project.container_name(format_args!("app.{}.{process}{replica}", app.name()))
+}
+
+pub(crate) fn service_engine<S>(labels: Option<&HashMap<String, String, S>>) -> Option<ServiceEngine>
+where S: BuildHasher {
+    labelled(labels, WorkloadLabel::ServiceEngine)?.parse().ok()
+}
+
+#[expect(clippy::expect_used, reason = "a host and a port form a URL")]
+pub(crate) fn telemetry_endpoint() -> Url { format!("http://{TELEMETRY_ALIAS}:{}", TelemetryServer::PORT).parse().expect("the URL of the receiver of a session") }
 
 #[expect(clippy::expect_used, reason = "`local` and a digest form a name for every folder")]
 fn checkout_environment(root: &Path) -> Name {
@@ -187,37 +204,4 @@ fn checkout_environment(root: &Path) -> Name {
     let spelled = iter::once(LOCAL).chain(words).join("-").to_ascii_lowercase();
     let environment = (0..=spelled.len()).rev().find_map(|end| Name::try_new(format!("{}-{digest}", spelled.get(..end)?.trim_end_matches('-'))).ok());
     environment.expect("a checkout's name")
-}
-
-#[expect(clippy::expect_used, reason = "a host and a port form a URL")]
-pub(crate) fn telemetry_endpoint() -> Url { format!("http://{TELEMETRY_ALIAS}:{}", TelemetryServer::PORT).parse().expect("the URL of the receiver of a session") }
-
-// --- [CONTAINERS]
-
-pub(crate) fn process_name(project: &Project, ProcessReference { app, process }: &ProcessReference, replica: Option<NonZero<usize>>) -> String {
-    let replica = replica.map_or_default(|replica| format!(".{replica}"));
-    project.container_name(format_args!("app.{}.{process}{replica}", app.name()))
-}
-
-// --- [LABELS]
-
-pub fn labelled<S>(labels: Option<&HashMap<String, String, S>>, label: impl Into<&'static str>) -> Option<&str>
-where S: BuildHasher {
-    NAMESPACE.value(labels, label)
-}
-
-pub(crate) fn service_engine<S>(labels: Option<&HashMap<String, String, S>>) -> Option<ServiceEngine>
-where S: BuildHasher {
-    labelled(labels, WorkloadLabel::ServiceEngine)?.parse().ok()
-}
-
-pub fn home_identity(home: EngineHome<'_>) -> io::Result<String> {
-    let path = std::path::absolute(home.path(Location::Sessions))?;
-    let resolving = path.ancestors().find_map(|folder| match fs_err::canonicalize(folder) {
-        Err(absent) if absent.kind() == ErrorKind::NotFound => None,
-        resolved => Some(resolved.map(|real| (folder, real))),
-    });
-    let (folder, real) = resolving.ok_or(ErrorKind::NotFound)??;
-    let resolved = real.join(path.strip_prefix(folder).map_err(io::Error::other)?).normalize_lexically().map_err(io::Error::other)?;
-    Ok(hex::encode(Sha256::digest(resolved.as_os_str().as_encoded_bytes())))
 }

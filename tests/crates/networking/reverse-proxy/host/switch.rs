@@ -21,7 +21,7 @@ const HOST: &str = "orders.example.com";
 const FILE: &str = "orders";
 const SEARCH: &str = "search";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn switch(
     proxies: &Proxies<'_, String, Interruptible>,

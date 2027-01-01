@@ -23,27 +23,11 @@ const client = { typed: value => value, unsafe: text => ({ parsers: () => ({ tra
 console.log(JSON.stringify(Object.values(queries.db).map(query => query(client))));
 ",
 ];
+
 const PYTHON: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../.venv/bin/python");
 const TEXTS: &str = "import json; from app_resources import queries; print(json.dumps([held.statement()[0] for held in vars(queries.db).values() if hasattr(held, 'statement')]))";
-const TYPES: &str = "
-from annotationlib import get_annotations
-from app_resources import queries
 
-def types(database):
-    return {name: get_annotations(getattr(held, 'statement', held)) for name, held in vars(database).items() if name[0] != '_'}
-
-plain = types(queries.plain).values()
-print(*[name for name, held in types(queries.db).items() if held and held in plain])
-";
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn requesting(language: Language) -> Backend { backend("readers").apps(shop(language).resources("db", postgres())) }
-
-fn query(resource: &'static str, name: &str, statement: &str, types: &[Type]) -> Query<'static> {
-    let columns = iter::zip(1.., types).map(|(at, data_type)| Column { name: format!("column{at}"), data_type: data_type.clone(), is_nullable: true });
-    Query { resource, description: Description { name: name.to_owned(), sql: statement.to_owned(), parameters: types.to_vec(), columns: columns.collect() } }
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn printed(language: Language, queries: &[Query<'_>], [program, arguments @ ..]: [&str; 4]) -> Result<String, Failure> {
     let project = Project::new(language, [])?;
@@ -60,7 +44,15 @@ async fn refusals(language: Language, features: &[&str], queries: &[Query<'_>]) 
     }
 }
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn requesting(language: Language) -> Backend { backend("readers").apps(shop(language).resources("db", postgres())) }
 fn file(resource: &str, query: &str) -> SqlFile { SqlFile { resource: resource.to_owned(), query: query.to_owned() } }
+
+fn query(resource: &'static str, name: &str, statement: &str, types: &[Type]) -> Query<'static> {
+    let columns = iter::zip(1.., types).map(|(at, data_type)| Column { name: format!("column{at}"), data_type: data_type.clone(), is_nullable: true });
+    Query { resource, description: Description { name: name.to_owned(), sql: statement.to_owned(), parameters: types.to_vec(), columns: columns.collect() } }
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -82,6 +74,16 @@ async fn a_python_query_keeps_its_types_beside_queries_named_after_them() -> Res
         ["any", "array", "bool", "bytes", "date", "datetime", "dict", "documents", "each", "exact", "float", "int", "list", "object", "queries", "query", "statement", "str", "time", "timedelta"];
     const BUILT_IN: [BuiltIn; 11] =
         [BuiltIn::Bool, BuiltIn::Bytea, BuiltIn::Date, BuiltIn::Timestamptz, BuiltIn::Float8, BuiltIn::Int4, BuiltIn::Time, BuiltIn::Interval, BuiltIn::Uuid, BuiltIn::Numeric(None), BuiltIn::Jsonb];
+    const TYPES: &str = "
+from annotationlib import get_annotations
+from app_resources import queries
+
+def types(database):
+    return {name: get_annotations(getattr(held, 'statement', held)) for name, held in vars(database).items() if name[0] != '_'}
+
+plain = types(queries.plain).values()
+print(*[name for name, held in types(queries.db).items() if held and held in plain])
+";
     let others = [("public", "hstore"), ("pg_catalog", "record")].map(|(schema, name)| Type::Other(QualifiedName { schema: schema.to_owned(), name: name.to_owned() }));
     let types = BUILT_IN.map(Type::BuiltIn).into_iter().chain([Type::Array(Box::new(Type::BuiltIn(BuiltIn::Text)))]).chain(others).collect::<Vec<_>>();
     let queries = NAMES.map(|name| query("db", name, "SELECT", &types)).into_iter().chain([query("plain", "sale", "SELECT", &types)]).collect::<Vec<_>>();

@@ -24,13 +24,7 @@ pub const ROOT_KEY: &str = "ZIRBANA_ROOT_KEY";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CREDENTIAL_SETS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct CredentialSet {
-    required: &'static [&'static str],
-    optional: &'static [&'static str],
-}
+// --- [SETS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CredentialSets(&'static [CredentialSet]);
@@ -56,10 +50,14 @@ impl<'source> Variables<'source> {
     pub(super) const fn new(source: &'source Secrets, prefix: Option<&'source VariableName>) -> Self { Self { source, prefix } }
 
     fn get(self, name: &str) -> Option<&'source str> { self.source.names.get(credential_variable(self.prefix, name).as_ref()).map(SecretString::expose_secret) }
-
     fn first_complete(self, sets: CredentialSets) -> Option<&'static CredentialSet> { sets.first_complete(self.source.is_ambient() && self.prefix.is_none(), |name| self.get(name).is_some()) }
-
     fn values<const COUNT: usize>(self, set: &CredentialSet, names: [&'static str; COUNT]) -> Option<[&'source str; COUNT]> { names.try_map(|name| self.get(name)).filter(|_| *set.required == names) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CredentialSet {
+    required: &'static [&'static str],
+    optional: &'static [&'static str],
 }
 
 // --- [LOGINS]
@@ -171,7 +169,15 @@ pub enum Secret {
 }
 
 impl Secret {
-    pub(super) fn credential(scope: Option<&VariableName>, sets: CredentialSets) -> Self { Self::Credential { scope: scope.cloned(), sets } }
+    pub fn variables(&self) -> impl Iterator<Item = Cow<'_, str>> {
+        match self {
+            Self::Named(name) => Either::Left(iter::once(Cow::Borrowed(name.as_ref()))),
+            Self::Credential { scope, sets } => {
+                let names = sets.0.iter().flat_map(|set| iter::chain(set.required, set.optional)).unique();
+                Either::Right(names.map(move |name| credential_variable(scope.as_ref(), name)))
+            }
+        }
+    }
 
     pub(crate) fn of(scope: ProviderScope<'_>) -> Option<Self> { supplier(scope.account).1.map(|sets| Self::credential(scope.credential, sets)) }
 
@@ -200,16 +206,6 @@ impl Secret {
             Store::Postgres(_) => Postgres::SETS,
         };
         Self::credential(scope, sets)
-    }
-
-    pub fn variables(&self) -> impl Iterator<Item = Cow<'_, str>> {
-        match self {
-            Self::Named(name) => Either::Left(iter::once(Cow::Borrowed(name.as_ref()))),
-            Self::Credential { scope, sets } => {
-                let names = sets.0.iter().flat_map(|set| iter::chain(set.required, set.optional)).unique();
-                Either::Right(names.map(move |name| credential_variable(scope.as_ref(), name)))
-            }
-        }
     }
 
     pub(crate) fn supplied(&self, source: &Secrets) -> Option<BTreeMap<String, String>> {
@@ -241,10 +237,8 @@ impl Secret {
         };
         login(scope.as_ref()).zip(login(Some(other))).is_some_and(|(writer, deletion)| writer == deletion)
     }
-}
 
-impl From<&Store> for Secret {
-    fn from(store: &Store) -> Self { Self::for_store(store, store.credential_scope()) }
+    pub(super) fn credential(scope: Option<&VariableName>, sets: CredentialSets) -> Self { Self::Credential { scope: scope.cloned(), sets } }
 }
 
 impl fmt::Display for Secret {
@@ -261,6 +255,10 @@ impl fmt::Display for Secret {
             }
         }
     }
+}
+
+impl From<&Store> for Secret {
+    fn from(store: &Store) -> Self { Self::for_store(store, store.credential_scope()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -281,15 +279,12 @@ pub(crate) const fn supplier(account: ProviderAccount<'_>) -> (Provider, Option<
     }
 }
 
-fn credential_variable<'variable>(scope: Option<&VariableName>, name: &'variable str) -> Cow<'variable, str> { scope.map_or(Cow::Borrowed(name), |scope| Cow::Owned(format!("{scope}_{name}"))) }
-
 pub(crate) fn is_app_variable(name: &OsStr) -> bool { name.as_encoded_bytes().starts_with(VariableName::APP_PREFIX.as_bytes()) }
-
 pub(crate) fn machine_variable(machine: &Id<{ Kind::Machine }>) -> VariableName { variable(format!("ZIRBANA_MACHINE_{}_KEY", AsShoutySnakeCase(machine.name().as_ref()))) }
-
 pub(crate) fn token_variable(cluster: &Id<{ Kind::Cluster }>) -> VariableName { variable(format!("ZIRBANA_CLUSTER_{}_TOKEN", AsShoutySnakeCase(cluster.name().as_ref()))) }
-
 pub(crate) fn cluster_variable(cluster: &Id<{ Kind::Cluster }>) -> VariableName { variable(format!("ZIRBANA_CLUSTER_{}_KUBECONFIG", AsShoutySnakeCase(cluster.name().as_ref()))) }
+
+fn credential_variable<'variable>(scope: Option<&VariableName>, name: &'variable str) -> Cow<'variable, str> { scope.map_or(Cow::Borrowed(name), |scope| Cow::Owned(format!("{scope}_{name}"))) }
 
 #[expect(clippy::expect_used, reason = "A name or key in upper snake case after `ZIRBANA_` is a variable name")]
 fn variable(text: String) -> VariableName { VariableName::try_new(text).expect("a variable name") }

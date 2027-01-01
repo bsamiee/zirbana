@@ -59,31 +59,16 @@ pub(crate) struct Studio<'cloud> {
     pub checkout: Checkout,
 }
 
-pub(crate) fn studio(run: impl AsyncFnOnce(&Studio<'_>) -> Outcome) -> Outcome { supplied(identity, run) }
-
-fn supplied<Supplier: Cloud + 'static>(supplier: impl FnOnce(Arc<Shelf>) -> Supplier, run: impl AsyncFnOnce(&Studio<'_>) -> Outcome) -> Outcome {
-    let incus = Arc::new(Shelf::incus(|_| ()));
-    connected(supplier(Arc::clone(&incus)), |internet, runtime| {
-        let studio = Studio { incus, internet, checkout: Checkout::of(Document::new(literal!(Name, "tools")))? };
-        temp_env::with_var("SSH_AUTH_SOCK", None::<&str>, || runtime.block_on(Box::pin(run(&studio))))
-    })
-}
-
 impl Studio<'_> {
-    // --- [DEFINITIONS]
-
     pub(crate) fn capacity(&self) -> incus::Machine { incus::machine(Endpoint::unix(self.internet.socket.display().to_string()), "default").pool("default") }
-
     pub(crate) fn server(&self, name: &str) -> Machine { server(name, self.capacity().launch(Launch::new("debian"))) }
+    pub(crate) fn declaring(&self, environment: &Environment) -> Outcome<Checkout> { Ok(self.checkout.beside(document(&backend("tools").environments(environment))?)?) }
 
     fn sized(&self, cpus: i64) -> Environment { environment("production").machines(server("web", self.capacity().cpus(cpus).launch(Launch::new("debian")))) }
-
-    pub(crate) fn declaring(&self, environment: &Environment) -> Outcome<Checkout> { Ok(self.checkout.beside(document(&backend("tools").environments(environment))?)?) }
 
     // --- [RUNS]
 
     pub(crate) async fn apply(&self, environment: &Environment) -> Outcome<Applied> { Ok(self.declaring(environment)?.apply().await?) }
-
     pub(crate) async fn losing(&self, point: &Arc<Failpoint>, loss: Loss, environment: &Environment) -> Outcome<Applied> { self.internet.losing_writes(point, loss, self.apply(environment)).await }
 
     async fn cut(&self, order: usize, environment: &Environment) -> Outcome<Applied> { self.losing(&Fault::Unreachable.at(order), Loss::Closed, environment).await }
@@ -95,17 +80,17 @@ impl Studio<'_> {
 
     // --- [RECORDS]
 
-    async fn order(&self) -> Outcome<Request<Infrastructure>> {
-        let Record { current, latest, .. } = self.checkout.state().await?.record(&"disk:data".parse()?).cloned().ok_or("the disk has no record")?;
-        Ok(latest.or(current).ok_or("the disk has no request")?)
-    }
-
     pub(crate) async fn recorded(&self, environment: &Environment) -> Outcome {
         for declared in self.declaring(environment)?.document.environments.iter().flat_map(|named| &named.machines) {
             let server = bought(object::<machines::Machine>(None, declared.id.name().as_ref()), ());
             self.checkout.place(&declared.id.to_string(), Request::completed(MachineOrder::from(declared), server)).await?;
         }
         Ok(())
+    }
+
+    async fn order(&self) -> Outcome<Request<Infrastructure>> {
+        let Record { current, latest, .. } = self.checkout.state().await?.record(&"disk:data".parse()?).cloned().ok_or("the disk has no record")?;
+        Ok(latest.or(current).ok_or("the disk has no request")?)
     }
 
     async fn left_on(&self, former: &str, environment: &Environment) -> Outcome<Identity> {
@@ -147,21 +132,7 @@ impl Studio<'_> {
     }
 }
 
-impl Checkout {
-    async fn recover(&self, requests: Requests) -> Result<Recovery, DeploymentError> { self.operate("state settle", async |operator| operator.settle(requests).await).await }
-}
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-pub(crate) fn volume_path(name: &str) -> String { format!("storage-pools/default/volumes/custom/{name}") }
-
-fn attached(name: &str) -> Request<Infrastructure> {
-    let machine = literal!(Id<Machine>, name);
-    let place = AttachedServer { machine: machine.clone(), object: object::<machines::Machine>(None, name), interface: None };
-    Request::completed(Attachment { on: machine, interface: None }, place)
-}
-
-fn data(on: &Machine) -> Disk { disk("data", on).size("20GiB") }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn earlier(plan: &Plan) -> Outcome<BTreeMap<Address, BTreeSet<Address>>> {
     let changes = plan.changes.as_ref().ok_or("the plan names no changes")?;
@@ -173,6 +144,31 @@ fn earlier(plan: &Plan) -> Outcome<BTreeMap<Address, BTreeSet<Address>>> {
     });
     Ok(earlier)
 }
+
+impl Checkout {
+    async fn recover(&self, requests: Requests) -> Result<Recovery, DeploymentError> { self.operate("state settle", async |operator| operator.settle(requests).await).await }
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+pub(crate) fn studio(run: impl AsyncFnOnce(&Studio<'_>) -> Outcome) -> Outcome { supplied(identity, run) }
+pub(crate) fn volume_path(name: &str) -> String { format!("storage-pools/default/volumes/custom/{name}") }
+
+fn supplied<Supplier: Cloud + 'static>(supplier: impl FnOnce(Arc<Shelf>) -> Supplier, run: impl AsyncFnOnce(&Studio<'_>) -> Outcome) -> Outcome {
+    let incus = Arc::new(Shelf::incus(|_| ()));
+    connected(supplier(Arc::clone(&incus)), |internet, runtime| {
+        let studio = Studio { incus, internet, checkout: Checkout::of(Document::new(literal!(Name, "tools")))? };
+        temp_env::with_var("SSH_AUTH_SOCK", None::<&str>, || runtime.block_on(Box::pin(run(&studio))))
+    })
+}
+
+fn attached(name: &str) -> Request<Infrastructure> {
+    let machine = literal!(Id<Machine>, name);
+    let place = AttachedServer { machine: machine.clone(), object: object::<machines::Machine>(None, name), interface: None };
+    Request::completed(Attachment { on: machine, interface: None }, place)
+}
+
+fn data(on: &Machine) -> Disk { disk("data", on).size("20GiB") }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

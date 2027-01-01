@@ -16,17 +16,6 @@ use super::{FamilyError, SeriesFault, Target};
 use crate::metrics::{Instrument, metric_data_points, number};
 use crate::signals::text;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const UNITS: [&[(&str, &str)]; 4] = [
-    &[("days", "d"), ("hours", "h"), ("minutes", "min"), ("seconds", "s"), ("milliseconds", "ms"), ("microseconds", "us"), ("nanoseconds", "ns")],
-    &[("bytes", "By"), ("kibibytes", "KiBy"), ("mebibytes", "MiBy"), ("gibibytes", "GiBy"), ("tebibytes", "TiBy")],
-    &[("kilobytes", "kBy"), ("megabytes", "MBy"), ("gigabytes", "GBy"), ("terabytes", "TBy")],
-    &[("meters", "m"), ("volts", "V"), ("amperes", "A"), ("joules", "J"), ("watts", "W"), ("grams", "g"), ("celsius", "Cel"), ("hertz", "Hz"), ("percent", "%"), ("ratio", "1")],
-];
-
-const STALE: u64 = 0x7FF0_0000_0000_0002;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -51,8 +40,6 @@ impl<'scrape> Origin<'scrape> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [NAMES]
-
 pub(super) const fn conventions(kind: MetricType) -> (&'static str, &'static [&'static str]) {
     match kind {
         MetricType::Counter => ("counter", &["", "_total", "_created"]),
@@ -66,11 +53,15 @@ pub(super) const fn conventions(kind: MetricType) -> (&'static str, &'static [&'
     }
 }
 
-// --- [FAMILIES]
-
 pub(super) fn is_target(family: &MetricFamily<'_>) -> bool { family.name == "target_info" || (family.name == "target" && family.r#type == MetricType::Info) }
 
 pub(super) fn metrics<'scrape>(family: &'scrape MetricFamily<'_>, exposition: Exposition, received: u64, target: &Target) -> (Vec<(Origin<'scrape>, Metric)>, Vec<FamilyError>) {
+    const UNITS: [&[(&str, &str)]; 4] = [
+        &[("days", "d"), ("hours", "h"), ("minutes", "min"), ("seconds", "s"), ("milliseconds", "ms"), ("microseconds", "us"), ("nanoseconds", "ns")],
+        &[("bytes", "By"), ("kibibytes", "KiBy"), ("mebibytes", "MiBy"), ("gibibytes", "GiBy"), ("tebibytes", "TiBy")],
+        &[("kilobytes", "kBy"), ("megabytes", "MBy"), ("gigabytes", "GBy"), ("terabytes", "TBy")],
+        &[("meters", "m"), ("volts", "V"), ("amperes", "A"), ("joules", "J"), ("watts", "W"), ("grams", "g"), ("celsius", "Cel"), ("hertz", "Hz"), ("percent", "%"), ("ratio", "1")],
+    ];
     let suffix = match (exposition, family.r#type) {
         (Exposition::OpenMetrics, MetricType::Counter) => "_total",
         (Exposition::OpenMetrics, MetricType::Info) => "_info",
@@ -98,7 +89,11 @@ pub(super) fn metrics<'scrape>(family: &'scrape MetricFamily<'_>, exposition: Ex
     (metrics, lost.map(|(source, series)| FamilyError::Series { metric: described.name.clone(), series, source }).collect())
 }
 
-// --- [LABELS]
+pub(super) fn attributes<'label>(labels: impl IntoIterator<Item = (&'label str, &'label str)>) -> Vec<KeyValue> {
+    labels.into_iter().map(|(name, value)| (name, opentelemetry::Value::from(value.to_owned()))).collect::<Attributes>().0
+}
+
+pub(super) fn timestamp_nanos(time: &Timestamp) -> Option<u64> { u64::try_from(i128::from(time.seconds) * 1_000_000_000 + i128::from(time.nanos)).ok() }
 
 fn labels<'scrape, 'text>(sample: &'scrape borrowed::Metric<'text>) -> &'scrape [LabelPair<'text>] {
     match &sample.value {
@@ -107,13 +102,8 @@ fn labels<'scrape, 'text>(sample: &'scrape borrowed::Metric<'text>) -> &'scrape 
     }
 }
 
-pub(super) fn attributes<'label>(labels: impl IntoIterator<Item = (&'label str, &'label str)>) -> Vec<KeyValue> {
-    labels.into_iter().map(|(name, value)| (name, opentelemetry::Value::from(value.to_owned()))).collect::<Attributes>().0
-}
-
-// --- [POINTS]
-
 fn sample_data(name: &str, sample: &borrowed::Metric<'_>, received: u64, labels: &BTreeMap<&str, &str>) -> Result<Data, SeriesFault> {
+    const STALE: u64 = 0x7FF0_0000_0000_0002;
     let time = sample.timestamp.as_ref().map_or(Some(received), timestamp_nanos).ok_or(SeriesFault::Time)?;
     let aggregation_temporality = AggregationTemporality::Cumulative.into();
     let point = |value| NumberDataPoint { value: Some(value), ..NumberDataPoint::default() };
@@ -158,5 +148,3 @@ fn sample_data(name: &str, sample: &borrowed::Metric<'_>, received: u64, labels:
     }));
     Ok(data)
 }
-
-pub(super) fn timestamp_nanos(time: &Timestamp) -> Option<u64> { u64::try_from(i128::from(time.seconds) * 1_000_000_000 + i128::from(time.nanos)).ok() }

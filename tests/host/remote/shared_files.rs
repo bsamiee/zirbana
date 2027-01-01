@@ -25,17 +25,7 @@ use crate::support::{BUSYBOX, Invocation, WITHIN};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const WORK: &str = "app:train/process:work";
-
 const DATASET: &str = "volume:dataset";
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn dataset(storage: &SharedFilesystem, keep: &str) -> Volume { volume("dataset").storage(storage).access(VolumeAccess::versions(VolumeVersions::new(keep))) }
-
-fn train(starts: &str, dataset: &Volume) -> App {
-    let read = format!("{starts} && while :; do cat /data/first /data/last || echo unread; sleep 0.1; done >/read");
-    app("train", image(BUSYBOX)).processes("work", Process::new().entry(["sh", "-c", &read]).mounts("/data", dataset).keep(kill_on_stop()))
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -102,6 +92,15 @@ fn versions_at(files: &Machine) -> Outcome<[usize; 2]> {
 fn mounts(machine: &Machine) -> Outcome<[usize; 2]> {
     let listed = ["docker volume ls --quiet", "ls /run/zirbana/volumes"].try_map(|list| machine.exec(&["sh", "-c", list]))?;
     Ok(listed.map(|listed| listed.lines().count()))
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn dataset(storage: &SharedFilesystem, keep: &str) -> Volume { volume("dataset").storage(storage).access(VolumeAccess::versions(VolumeVersions::new(keep))) }
+
+fn train(starts: &str, dataset: &Volume) -> App {
+    let read = format!("{starts} && while :; do cat /data/first /data/last || echo unread; sleep 0.1; done >/read");
+    app("train", image(BUSYBOX)).processes("work", Process::new().entry(["sh", "-c", &read]).mounts("/data", dataset).keep(kill_on_stop()))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

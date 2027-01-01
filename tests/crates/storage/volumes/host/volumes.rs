@@ -20,15 +20,11 @@ use zirbana_volumes::{Authentication, Data, Dataset, Export, Host, Look, MountRe
 
 use super::machines::{Computer, Computers, DIRECTORY, MOUNTPOINT, Site, WITHIN, is_in_use, refusal};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const VOLUME: Uuid = Uuid::from_u128(7);
-
 const FIRST: Uuid = Uuid::from_u128(1);
-
 const SECOND: Uuid = Uuid::from_u128(2);
-
-const SILENCE: Duration = Duration::from_secs(15);
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -235,6 +231,7 @@ async fn a_capture_without_clones_pauses_for_a_look_alone_and_nobody_when_that_t
 
 #[tokio::test]
 async fn a_machine_says_that_its_server_is_silent_ends_a_start_leaves_and_can_come_back() -> Result<(), Box<dyn Error>> {
+    const SILENCE: Duration = Duration::from_secs(15);
     let computers = Computers::launch(["server", "client"]).await?;
     let ([server, computer], [client]) = (&computers.all, &computers.share().await?);
     client.create::<Data>(VOLUME, 0).await?.assign().await?;

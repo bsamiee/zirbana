@@ -13,33 +13,7 @@ use zirbana_reachability::networks::{Attachment, Carrier, Host, Interface, Netwo
 use zirbana_reachability::paths::{Admission, Binding, Caller, Encryption, Listener, Namespace, Path, Port, Server, Transport, Trust, Unanswered, Unreachable, select};
 use zirbana_reachability::rules::Source;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const IPV6: [u16; 8] = [0xFD00, 0x30, 0, 0, 0, 0, 0, 4];
-
-const PORT: NonZero<u16> = NonZero::new(32_768).unwrap();
-
-const PODS: IpNet = range([10, 42, 0, 0], 16);
-
-const ELSEWHERE: IpNet = range([192, 0, 2, 0], 24);
-
-const EGRESS: IpNet = range([203, 0, 113, 0], 24);
-
-const SIX: IpNet = IpNet::new_assert(IpAddr::V6(Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 7)), 128);
-
-const OFFICE: Declared = Declared { .. };
-
-const MAIN: Declared = Declared { by: "shop/production", name: "main", .. };
-
-const LAB: Declared = Declared { name: "lab", prefix: ([10, 30, 0, 0], 16), .. };
-
-const MESH: Declared = Declared { identity: Some("mesh:example.com"), prefix: ([100, 64, 0, 0], 24), .. };
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-// --- [NETWORKS]
-
-const fn range([first, second, third, fourth]: [u8; 4], length: u8) -> IpNet { IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(first, second, third, fourth)), length) }
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 struct Declared {
@@ -72,8 +46,29 @@ impl Declared {
     }
 }
 
-fn via(gateway: &'static str, to: IpNet, interface: Interface<&'static str>) -> Interface<&'static str> { Interface { routes: [(to, gateway)].into(), ..interface } }
+// --- [VALUES] --------------------------------------------------------------------------
 
+const IPV6: [u16; 8] = [0xFD00, 0x30, 0, 0, 0, 0, 0, 4];
+
+const PORT: NonZero<u16> = NonZero::new(32_768).unwrap();
+
+const PODS: IpNet = range([10, 42, 0, 0], 16);
+const ELSEWHERE: IpNet = range([192, 0, 2, 0], 24);
+const EGRESS: IpNet = range([203, 0, 113, 0], 24);
+const SIX: IpNet = IpNet::new_assert(IpAddr::V6(Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 7)), 128);
+
+const OFFICE: Declared = Declared { .. };
+const MAIN: Declared = Declared { by: "shop/production", name: "main", .. };
+const LAB: Declared = Declared { name: "lab", prefix: ([10, 30, 0, 0], 16), .. };
+const MESH: Declared = Declared { identity: Some("mesh:example.com"), prefix: ([100, 64, 0, 0], 24), .. };
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+// --- [NETWORKS]
+
+const fn range([first, second, third, fourth]: [u8; 4], length: u8) -> IpNet { IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(first, second, third, fourth)), length) }
+
+fn via(gateway: &'static str, to: IpNet, interface: Interface<&'static str>) -> Interface<&'static str> { Interface { routes: [(to, gateway)].into(), ..interface } }
 fn on(device: &str, interface: Interface<&'static str>) -> Interface<&'static str> { Interface { device: Some(device.to_owned()), ..interface } }
 
 fn host(id: &'static str, interfaces: impl Into<Vec<Interface<&'static str>>>) -> Host<&'static str> {
@@ -86,9 +81,9 @@ fn behind_a_hub(forwards: bool, to: IpNet) -> Vec<Host<&'static str>> {
     vec![host("client", [via("hub", to, OFFICE.member(9))]), host("server", [via("hub", range([10, 20, 0, 0], 24), OFFICE.at([10, 20, 2, 4], 24))]), host("hub", hub)]
 }
 
-fn opening(range: IpNet, interface: Option<&str>, address: [u8; 4]) -> (SocketAddr, Source) { ((address, PORT.get()).into(), Source { range, interface: interface.map(str::to_owned) }) }
-
 fn networked(server: Declared, client: Declared) -> Vec<Host<&'static str>> { vec![host("server", [server.at([10, 20, 1, 4], 24)]), host("client", [client.at([10, 20, 2, 9], 24)])] }
+
+fn opening(range: IpNet, interface: Option<&str>, address: [u8; 4]) -> (SocketAddr, Source) { ((address, PORT.get()).into(), Source { range, interface: interface.map(str::to_owned) }) }
 
 // --- [PROGRAMS]
 
@@ -102,7 +97,6 @@ fn plain(interface: &Interface<&'static str>, admits: Option<BTreeSet<IpNet>>) -
 const fn server(listeners: Vec<Listener<&'static str>>) -> Server<&'static str, &'static str> { Server { host: Some("server"), listeners } }
 
 const fn caller(host: &'static str, namespace: Namespace) -> Caller<&'static str, &'static str> { Caller { host, namespace, project: "shop" } }
-
 const fn container(host: &'static str) -> Caller<&'static str, &'static str> { caller(host, Namespace::Container) }
 
 // --- [TESTS] ---------------------------------------------------------------------------

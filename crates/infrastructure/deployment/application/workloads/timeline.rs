@@ -16,9 +16,9 @@ pub(super) const RETAINED_RUNS: usize = 128;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [INVOCATIONS]
-
 impl Invocation {
+    pub(super) const fn is_overdue(&self) -> bool { matches!(self.run.status, Status::Stopping { reason: Stop::Timeout, .. }) }
+
     pub(super) fn running(&self, since: Option<Timestamp>, limit: Option<Duration>) -> Status {
         let now = Timestamp::now();
         match self.run.status {
@@ -36,24 +36,16 @@ impl Invocation {
         if let Status::Stopping { reason: Stop::Withdrawn(withdrawal), .. } = self.run.status { Some(Status::Skipped { reason: Skip::Withdrawn(withdrawal) }) } else { None }
     }
 
-    pub(super) const fn is_overdue(&self) -> bool { matches!(self.run.status, Status::Stopping { reason: Stop::Timeout, .. }) }
-
     fn is_registered(&self, current: Option<&Registration>) -> bool { current.is_some_and(|current| self.run.due.is_none() || self.registration.registered == current.registered) }
 }
-
-// --- [CALENDARS]
 
 impl Calendar {
     const fn new(registered: Timestamp) -> Self { Self { registered, through: registered, occupied: Vec::new() } }
 }
 
-// --- [TIMELINES]
-
 impl Timeline {
     pub(super) fn pending(&self) -> impl Iterator<Item = &Invocation> { self.runs.values().filter(|invocation| invocation.run.status.is_pending()) }
-
     pub(super) fn queued(&self) -> impl Iterator<Item = &Invocation> { self.pending().filter(|invocation| matches!(invocation.run.status, Status::Queued)) }
-
     pub(super) fn on_hosts(&self) -> impl Iterator<Item = &Invocation> { self.runs.values().filter(|invocation| !matches!(invocation.run.status, Status::Queued)) }
 
     pub(super) fn dispatchable(&self) -> impl Iterator<Item = &Invocation> {
@@ -70,12 +62,6 @@ impl Timeline {
             Status::Stopping { .. } | Status::Exited { .. } | Status::Skipped { .. } | Status::Unknown { .. } => false,
         };
         self.calendar.is_some() && !has_calendar || !self.runs.values().all(is_settled) || self.dispatchable().any(|invocation| !waits(&invocation.registration))
-    }
-
-    // --- [CALENDAR]
-
-    fn through(&self, registration: &Registration) -> Timestamp {
-        self.calendar.as_ref().filter(|calendar| calendar.registered == registration.registered).map_or(registration.registered, |calendar| calendar.through)
     }
 
     pub(super) fn is_due(&self, registration: &Registration, now: Timestamp) -> bool {
@@ -99,8 +85,6 @@ impl Timeline {
         });
     }
 
-    // --- [QUEUE]
-
     pub(super) fn enqueue(&mut self, registration: &Registration, run: WorkloadRun) -> WorkloadRun {
         let is_occupied =
             |at: &Timestamp| self.calendar.iter().filter(|calendar| calendar.registered == registration.registered).flat_map(|calendar| &calendar.occupied).any(|interval| interval.contains(at));
@@ -113,8 +97,6 @@ impl Timeline {
             run
         }
     }
-
-    // --- [TRANSITIONS]
 
     pub(super) fn record(&mut self, id: Uuid, status: Status) {
         let Some(Invocation { run, registration, .. }) = self.runs.get_mut(&id) else { return };
@@ -130,11 +112,6 @@ impl Timeline {
         }
         self.receipts.push(run.clone());
         run.status = run.status.without_output();
-    }
-
-    fn transition(&mut self, next: impl Fn(&Invocation) -> Option<Status>) {
-        let changed = self.pending().filter_map(|invocation| Some((invocation.run.id, next(invocation)?))).collect::<Vec<_>>();
-        changed.into_iter().for_each(|(id, status)| self.record(id, status));
     }
 
     pub(super) fn reconcile(&mut self, current: Option<&Registration>) {
@@ -158,5 +135,14 @@ impl Timeline {
             Status::Stopping { .. } | Status::Exited { .. } | Status::Skipped { .. } | Status::Unknown { .. } => None,
         });
         self.calendar.take_if(|_| withdrawal == Withdrawal::Removed);
+    }
+
+    fn through(&self, registration: &Registration) -> Timestamp {
+        self.calendar.as_ref().filter(|calendar| calendar.registered == registration.registered).map_or(registration.registered, |calendar| calendar.through)
+    }
+
+    fn transition(&mut self, next: impl Fn(&Invocation) -> Option<Status>) {
+        let changed = self.pending().filter_map(|invocation| Some((invocation.run.id, next(invocation)?))).collect::<Vec<_>>();
+        changed.into_iter().for_each(|(id, status)| self.record(id, status));
     }
 }

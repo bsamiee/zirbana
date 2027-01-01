@@ -26,9 +26,9 @@ use crate::host::paths::{EngineHome, Location, RESOURCE_PREFIX, SESSION_NAME, pa
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CLEANUP: &str = "prune.";
-
 pub(crate) const DOCKER: &str = "docker";
+
+const CLEANUP: &str = "prune.";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -80,19 +80,6 @@ impl EngineFiles {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn destination(machine: Machine, target: &Name) -> Result<(ServiceManager, Arch), DeploymentError> {
-    let (home, platform) = tokio::join!(machine.home(), Platform::observe(&machine));
-    let (home, Platform { operating_system, architecture, .. }) = (home?, platform?);
-    (operating_system == Os::Linux).ok_or_else(|| DeploymentError::refused(target, format!("needs Linux, got {operating_system}")))?;
-    Ok((manager(machine, &home), architecture))
-}
-
-pub(crate) fn engine_path(home: EngineHome<'_>) -> PathBuf { home.path(Location::CurrentEngine) }
-
-pub(crate) fn cleanup_name(home: EngineHome<'_>) -> String { service_name(&format!("{CLEANUP}{}", path_digest(&home.path(Location::Data)))) }
-
-pub(crate) fn is_cleanup(service: &str) -> bool { service.starts_with(&service_name(CLEANUP)) }
-
 pub fn timer(home: EngineHome<'_>, manager: Manager) -> Result<Service, ServiceError> {
     const INTERVAL: Period = Period::from_mins(15).unwrap();
     let text = |path: &Path| path.to_str().map(str::to_owned).ok_or_else(|| ServiceError::from(io::Error::new(io::ErrorKind::InvalidFilename, path.display().to_string())));
@@ -111,6 +98,17 @@ pub fn timer(home: EngineHome<'_>, manager: Manager) -> Result<Service, ServiceE
         background: true,
         ..
     })
+}
+
+pub(crate) fn engine_path(home: EngineHome<'_>) -> PathBuf { home.path(Location::CurrentEngine) }
+pub(crate) fn cleanup_name(home: EngineHome<'_>) -> String { service_name(&format!("{CLEANUP}{}", path_digest(&home.path(Location::Data)))) }
+pub(crate) fn is_cleanup(service: &str) -> bool { service.starts_with(&service_name(CLEANUP)) }
+
+pub(crate) async fn destination(machine: Machine, target: &Name) -> Result<(ServiceManager, Arch), DeploymentError> {
+    let (home, platform) = tokio::join!(machine.home(), Platform::observe(&machine));
+    let (home, Platform { operating_system, architecture, .. }) = (home?, platform?);
+    (operating_system == Os::Linux).ok_or_else(|| DeploymentError::refused(target, format!("needs Linux, got {operating_system}")))?;
+    Ok((manager(machine, &home), architecture))
 }
 
 pub(crate) async fn installations(host: &Host, scopes: &BTreeSet<Scope>) -> Result<Vec<Installation>, DeploymentError> {

@@ -55,6 +55,8 @@ pub struct Probes {
 }
 
 impl Probes {
+    pub const fn is_hung(&self, state: State) -> bool { matches!(state.stage, Stage::Serving { failures } if failures >= self.liveness.failures.get()) }
+
     pub fn started(&self, state: State, now: Instant) -> State {
         const LONGEST: Duration = Duration::from_mins(5);
         let within = self.starts_within;
@@ -63,8 +65,6 @@ impl Probes {
     }
 
     pub fn restarted(&self, state: State, now: Instant) -> State { self.started(State { restarts: state.restarts.saturating_add(1), ..state }, now) }
-
-    pub const fn is_hung(&self, state: State) -> bool { matches!(state.stage, Stage::Serving { failures } if failures >= self.liveness.failures.get()) }
 
     async fn ask<P: Programs>(&self, state: State, programs: &P, id: &str, process: &Process) -> Option<Result<(), CheckError<P::Error>>> {
         const PING: &[u8] = b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
@@ -95,19 +95,21 @@ impl Probes {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Starting { until: Instant },
+    Serving { failures: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct State {
     pub stage: Stage,
     pub has_passed: bool,
     pub restarts: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stage {
-    Starting { until: Instant },
-    Serving { failures: u32 },
-}
-
 impl State {
+    pub fn is_returning(self, now: Instant) -> bool { self.restarts == 1 && matches!(self.stage, Stage::Starting { until } if now < until) }
+
     pub fn judged(self, passes: bool, now: Instant) -> Self {
         match (self.stage, passes) {
             (Stage::Starting { until }, false) if now < until => self,
@@ -116,11 +118,22 @@ impl State {
             (Stage::Serving { failures }, false) => Self { stage: Stage::Serving { failures: failures.saturating_add(self.has_passed.into()) }, ..self },
         }
     }
-
-    pub fn is_returning(self, now: Instant) -> bool { self.restarts == 1 && matches!(self.stage, Stage::Starting { until } if now < until) }
 }
 
 // --- [PROGRAMS]
+
+#[expect(async_fn_in_trait, reason = "A watchdog asks all of its programs on the thread that started it")]
+pub trait Programs {
+    const KIND: Kind;
+
+    type Error: Error + From<io::Error> + 'static;
+
+    fn changes(&self) -> impl Stream<Item = Change>;
+    async fn probes(&self, id: &str) -> Result<Option<Probes>, Self::Error>;
+    async fn observe(&self, id: &str) -> Result<Option<Process>, Self::Error>;
+    async fn execute(&self, id: &str, words: &NEVec<String>) -> Result<(), Self::Error>;
+    async fn restart(&self, id: &str) -> Result<(), Self::Error>;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
@@ -152,27 +165,17 @@ pub enum Change {
     Removed(String),
 }
 
-#[expect(async_fn_in_trait, reason = "A watchdog asks all of its programs on the thread that started it")]
-pub trait Programs {
-    const KIND: Kind;
-
-    type Error: Error + From<io::Error> + 'static;
-
-    fn changes(&self) -> impl Stream<Item = Change>;
-
-    async fn probes(&self, id: &str) -> Result<Option<Probes>, Self::Error>;
-
-    async fn observe(&self, id: &str) -> Result<Option<Process>, Self::Error>;
-
-    async fn execute(&self, id: &str, words: &NEVec<String>) -> Result<(), Self::Error>;
-
-    async fn restart(&self, id: &str) -> Result<(), Self::Error>;
-}
-
 // --- [RECORDS]
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Records(BTreeMap<Kind, BTreeMap<String, Record>>);
+
+impl Records {
+    pub fn of(&self, kind: Kind) -> &BTreeMap<String, Record> { self.0.get(&kind).unwrap_or(const { &BTreeMap::new() }) }
+    pub fn iter(&self) -> impl Iterator<Item = &Record> { self.0.values().flat_map(BTreeMap::values) }
+
+    fn change(&mut self, kind: Kind) -> &mut BTreeMap<String, Record> { self.0.entry(kind).or_default() }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Record {
@@ -191,14 +194,6 @@ pub struct Restarted {
     pub reason: String,
 }
 
-impl Records {
-    pub fn of(&self, kind: Kind) -> &BTreeMap<String, Record> { self.0.get(&kind).unwrap_or(const { &BTreeMap::new() }) }
-
-    pub fn iter(&self) -> impl Iterator<Item = &Record> { self.0.values().flat_map(BTreeMap::values) }
-
-    fn change(&mut self, kind: Kind) -> &mut BTreeMap<String, Record> { self.0.entry(kind).or_default() }
-}
-
 // --- [WATCHDOG]
 
 #[derive(Debug, Clone)]
@@ -211,10 +206,6 @@ struct Watched {
 pub struct Watchdog {
     records: watch::Sender<Records>,
     watched: RefCell<BTreeMap<(Kind, String), Watched>>,
-}
-
-impl From<Records> for Watchdog {
-    fn from(records: Records) -> Self { Self { records: watch::Sender::new(records), watched: RefCell::default() } }
 }
 
 impl Watchdog {
@@ -252,8 +243,6 @@ impl Watchdog {
         self.watched.borrow_mut().retain(|(kind, id), _| *kind != P::KIND || is_present(id));
         self.records.send_if_modified(|records| records.change(P::KIND).extract_if(.., |id, _| !is_present(id)).count() > 0);
     }
-
-    // --- [LIVENESS]
 
     async fn watch<P: Programs>(&self, programs: &P, id: &str) -> Option<String> {
         loop {
@@ -318,8 +307,6 @@ impl Watchdog {
         });
     }
 
-    // --- [RESTARTS]
-
     async fn restart<P: Programs>(&self, programs: &P, id: String, reason: String) -> String {
         let restarting = async {
             programs.restart(&id).await?;
@@ -340,6 +327,10 @@ impl Watchdog {
         }
         id
     }
+}
+
+impl From<Records> for Watchdog {
+    fn from(records: Records) -> Self { Self { records: watch::Sender::new(records), watched: RefCell::default() } }
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

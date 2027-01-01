@@ -56,23 +56,6 @@ impl Access {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn recover(
-    docker: &ProjectClient,
-    source: &services::Instance,
-    renames: &Renames,
-    VolumeSource { volume, subpath, .. }: &VolumeSource,
-    observed: &Observation,
-) -> Result<Option<Access>, DeploymentError> {
-    match docker.read_volume_file(volume, subpath.as_deref(), &location(&docker.project)).await? {
-        Some(bytes) => {
-            let stored: Access = zirbana::decoding::read(bytes.expose_secret())?;
-            let (owner, is_same) = (source.address(), stored.instance.engine().is_some_and(|held| ServiceEngine::from(held) == source.hosting));
-            (renames.current(&stored.owner) == owner && is_same).then_some(Some(stored)).ok_or_else(|| refused(&owner, format!("volume {volume} holds the data of another service")))
-        }
-        None => running(docker, source, volume, observed).await,
-    }
-}
-
 pub(crate) async fn keep(docker: &ProjectClient, state: &Snapshot, server: MemberRecord<'_>) -> Result<(), DeploymentError> {
     let (project, location) = (&docker.project, location(&docker.project));
     let (name, stored, ownership) = (server.name, server.instance, server.ownership()?);
@@ -96,6 +79,23 @@ pub(crate) async fn keep(docker: &ProjectClient, state: &Snapshot, server: Membe
         return Ok(());
     }
     Ok(docker.write_volume_file(&source.volume, source.subpath.as_deref(), &location, bytes.into()).await?)
+}
+
+pub(super) async fn recover(
+    docker: &ProjectClient,
+    source: &services::Instance,
+    renames: &Renames,
+    VolumeSource { volume, subpath, .. }: &VolumeSource,
+    observed: &Observation,
+) -> Result<Option<Access>, DeploymentError> {
+    match docker.read_volume_file(volume, subpath.as_deref(), &location(&docker.project)).await? {
+        Some(bytes) => {
+            let stored: Access = zirbana::decoding::read(bytes.expose_secret())?;
+            let (owner, is_same) = (source.address(), stored.instance.engine().is_some_and(|held| ServiceEngine::from(held) == source.hosting));
+            (renames.current(&stored.owner) == owner && is_same).then_some(Some(stored)).ok_or_else(|| refused(&owner, format!("volume {volume} holds the data of another service")))
+        }
+        None => running(docker, source, volume, observed).await,
+    }
 }
 
 impl Operator<'_> {

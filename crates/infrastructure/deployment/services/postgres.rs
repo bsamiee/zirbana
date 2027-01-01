@@ -105,66 +105,6 @@ impl<'request> DatabaseRequest<'request> {
         }
     }
 
-    fn spec<'run>(&'run self, docker: Option<&'run ProjectClient>, record: &Instance) -> DatabaseSpec<'run> {
-        let (replicas, Limits { reserved_connections, temp_files, .. }) = (self.share.replicas, self.limits);
-        let surge = self.recorded.map_or(replicas, |former| former.replicas.max(replicas));
-        DatabaseSpec {
-            name: self.share.object(),
-            roles: &self.roles,
-            acquisition: match &self.share.origin {
-                _ if !self.is_selected => Acquisition::Retain { schema: self.share.structure().is_some() },
-                Origin::Create => Acquisition::Create(self.contents(docker)),
-                Origin::Adopt { .. } => Acquisition::Adopt(self.contents(docker)),
-                Origin::Existing(_) => Acquisition::Read,
-            },
-            demand: Demand { replicas, surge, reserved_connections, poolers: poolers(record) },
-            temp_files,
-        }
-    }
-
-    // --- [REVIEW]
-
-    pub(super) async fn compatibility(&self, server: &Server<'_>, plan: &ServerPlan<'_>) -> Result<BTreeMap<String, Compatibility>, PostgresError> {
-        let name = self.share.object();
-        let versions = self.needed_versions.iter().chain(self.schema.and_then(SchemaInput::returning)).cloned().collect::<BTreeSet<_>>();
-        match plan.databases.get(name).and_then(|planned| planned.schema.as_ref()) {
-            Some(approved) => Ok(approved.compatibility.clone()),
-            None if versions.is_empty() || !plan.observed.databases.contains_key(name) => Ok(BTreeMap::new()),
-            None => server.schema_compatibility(name, &versions).await,
-        }
-    }
-
-    async fn outdated_indexes(&self, server: &Server<'_>, observed: &LiveState) -> Result<Option<(String, OutdatedIndexes)>, PostgresError> {
-        let name = self.share.object();
-        let is_extended = !self.share.is_read() && observed.databases.get(name).is_some_and(|found| !found.extensions.is_empty());
-        let reading = is_extended.then(|| OutdatedIndexes::read(server, name, observed.extension_changes.get(name).map_or(&[][..], Vec::as_slice)));
-        Ok(OptionFuture::from(reading).await.transpose()?.flatten().map(|outdated| (name.to_owned(), outdated)))
-    }
-
-    fn is_served(&self, limits: &ConnectionLimits<'_>) -> bool { limits.roles.contains_key(self.roles.writer.as_str()) }
-
-    fn schema_review(&self, plan: &ServerPlan<'_>, is_created: bool, proposal: Option<&Approved<'_>>) -> Option<observed::Schema> {
-        let name = self.share.object();
-        let (found, preparation) = (plan.observed.databases.get(name), plan.databases.get(name).map_or_default(|planned| planned.preparation.clone()));
-        let captured = self.schema.and_then(SchemaInput::captured);
-        let reviewed = captured.and_then(|captured| captured.reviewed.as_deref());
-        if proposal.is_none() && preparation.is_empty() {
-            let pending = captured.filter(|_| reviewed.is_some_and(|reviewed| *reviewed != execution::Review::Unchanged));
-            let is_settled = pending.zip(found).is_some_and(|(captured, found)| found.schema.has_version(&captured.declared().digest()));
-            return is_settled.then_some(observed::Schema::Settled);
-        }
-        let is_empty = found.is_some_and(|found| matches!(found.schema, SchemaState::Empty | SchemaState::Pending));
-        let is_first = is_created || self.share.origin == Origin::Create && is_empty && reviewed == Some(&execution::Review::Files);
-        let exposes = self.is_served(&plan.limits) && proposal.into_iter().flat_map(|proposal| &proposal.hazards).any(|hazard| hazard.kind == HazardKind::ExposeRows);
-        Some(observed::Schema::Changes {
-            first: self.schema.filter(|_| is_first).and_then(SchemaInput::files),
-            readers: exposes.then(|| self.roles.runtime().map(str::to_owned).into()),
-            preparation,
-            limitations: proposal.into_iter().flat_map(|proposal| &proposal.limitations).map(ToString::to_string).collect(),
-            change: proposal.map(|proposal| Box::new(Proposal::clone(proposal))),
-        })
-    }
-
     pub(super) fn observation(&self, plan: &ServerPlan<'_>, compatibility: BTreeMap<String, Compatibility>) -> ResourceObservation {
         let (name, ServerPlan { observed, limits, .. }) = (self.share.object(), plan);
         let (found, planned) = (observed.databases.get(name), plan.databases.get(name));
@@ -203,7 +143,56 @@ impl<'request> DatabaseRequest<'request> {
         ResourceObservation::of_database(state, database).with_effects(self.share.structure(), is_upgraded).with_fields(drift.into_iter().chain(catalog))
     }
 
-    // --- [DRIFT]
+    pub(super) async fn compatibility(&self, server: &Server<'_>, plan: &ServerPlan<'_>) -> Result<BTreeMap<String, Compatibility>, PostgresError> {
+        let name = self.share.object();
+        let versions = self.needed_versions.iter().chain(self.schema.and_then(SchemaInput::returning)).cloned().collect::<BTreeSet<_>>();
+        match plan.databases.get(name).and_then(|planned| planned.schema.as_ref()) {
+            Some(approved) => Ok(approved.compatibility.clone()),
+            None if versions.is_empty() || !plan.observed.databases.contains_key(name) => Ok(BTreeMap::new()),
+            None => server.schema_compatibility(name, &versions).await,
+        }
+    }
+
+    fn is_served(&self, limits: &ConnectionLimits<'_>) -> bool { limits.roles.contains_key(self.roles.writer.as_str()) }
+
+    fn spec<'run>(&'run self, docker: Option<&'run ProjectClient>, record: &Instance) -> DatabaseSpec<'run> {
+        let (replicas, Limits { reserved_connections, temp_files, .. }) = (self.share.replicas, self.limits);
+        let surge = self.recorded.map_or(replicas, |former| former.replicas.max(replicas));
+        DatabaseSpec {
+            name: self.share.object(),
+            roles: &self.roles,
+            acquisition: match &self.share.origin {
+                _ if !self.is_selected => Acquisition::Retain { schema: self.share.structure().is_some() },
+                Origin::Create => Acquisition::Create(self.contents(docker)),
+                Origin::Adopt { .. } => Acquisition::Adopt(self.contents(docker)),
+                Origin::Existing(_) => Acquisition::Read,
+            },
+            demand: Demand { replicas, surge, reserved_connections, poolers: poolers(record) },
+            temp_files,
+        }
+    }
+
+    fn schema_review(&self, plan: &ServerPlan<'_>, is_created: bool, proposal: Option<&Approved<'_>>) -> Option<observed::Schema> {
+        let name = self.share.object();
+        let (found, preparation) = (plan.observed.databases.get(name), plan.databases.get(name).map_or_default(|planned| planned.preparation.clone()));
+        let captured = self.schema.and_then(SchemaInput::captured);
+        let reviewed = captured.and_then(|captured| captured.reviewed.as_deref());
+        if proposal.is_none() && preparation.is_empty() {
+            let pending = captured.filter(|_| reviewed.is_some_and(|reviewed| *reviewed != execution::Review::Unchanged));
+            let is_settled = pending.zip(found).is_some_and(|(captured, found)| found.schema.has_version(&captured.declared().digest()));
+            return is_settled.then_some(observed::Schema::Settled);
+        }
+        let is_empty = found.is_some_and(|found| matches!(found.schema, SchemaState::Empty | SchemaState::Pending));
+        let is_first = is_created || self.share.origin == Origin::Create && is_empty && reviewed == Some(&execution::Review::Files);
+        let exposes = self.is_served(&plan.limits) && proposal.into_iter().flat_map(|proposal| &proposal.hazards).any(|hazard| hazard.kind == HazardKind::ExposeRows);
+        Some(observed::Schema::Changes {
+            first: self.schema.filter(|_| is_first).and_then(SchemaInput::files),
+            readers: exposes.then(|| self.roles.runtime().map(str::to_owned).into()),
+            preparation,
+            limitations: proposal.into_iter().flat_map(|proposal| &proposal.limitations).map(ToString::to_string).collect(),
+            change: proposal.map(|proposal| Box::new(Proposal::clone(proposal))),
+        })
+    }
 
     fn drift(&self, found: &Database) -> Vec<Field> {
         let former = self.recorded.and_then(|former| {
@@ -249,6 +238,13 @@ impl<'request> DatabaseRequest<'request> {
         });
         compared.flatten()
     }
+
+    async fn outdated_indexes(&self, server: &Server<'_>, observed: &LiveState) -> Result<Option<(String, OutdatedIndexes)>, PostgresError> {
+        let name = self.share.object();
+        let is_extended = !self.share.is_read() && observed.databases.get(name).is_some_and(|found| !found.extensions.is_empty());
+        let reading = is_extended.then(|| OutdatedIndexes::read(server, name, observed.extension_changes.get(name).map_or(&[][..], Vec::as_slice)));
+        Ok(OptionFuture::from(reading).await.transpose()?.flatten().map(|outdated| (name.to_owned(), outdated)))
+    }
 }
 
 // --- [SERVERS]
@@ -263,14 +259,11 @@ pub(crate) struct ServerRequest<'request> {
     retirement: Retirement,
 }
 
-struct Inspection<'request> {
-    spec: ServerSpec<'request>,
-    observed: LiveState,
-    work: BTreeMap<&'request str, QueueWork<'request>>,
-    unreviewed: BTreeMap<&'request str, DeploymentError>,
-}
-
 impl<'request> ServerRequest<'request> {
+    pub(crate) fn retaining(stored: InstanceRecord<'request>, state: &'request Snapshot, exchange: &'request MessageExchange, shares: &'request [Share]) -> Self {
+        Self::new(stored, state, exchange, shares.iter().filter_map(|share| Some(DatabaseRequest { is_selected: false, ..DatabaseRequest::new(share, state)? })))
+    }
+
     pub(super) fn new(stored: InstanceRecord<'request>, state: &'request Snapshot, exchange: &'request MessageExchange, databases: impl IntoIterator<Item = DatabaseRequest<'request>>) -> Self {
         let databases = databases.into_iter().collect::<Vec<_>>();
         let declared = databases.iter().map(|request| request.roles.writer.as_str()).collect::<BTreeSet<_>>();
@@ -278,17 +271,30 @@ impl<'request> ServerRequest<'request> {
         Self { stored, state, databases, exchange, former, departed: BTreeSet::new(), retirement: Retirement::Deferred }
     }
 
-    pub(crate) fn retaining(stored: InstanceRecord<'request>, state: &'request Snapshot, exchange: &'request MessageExchange, shares: &'request [Share]) -> Self {
-        Self::new(stored, state, exchange, shares.iter().filter_map(|share| Some(DatabaseRequest { is_selected: false, ..DatabaseRequest::new(share, state)? })))
+    pub(super) async fn limits<T>(&self, server: &Server<'_>, read: impl FnOnce(&ConnectionLimits<'_>) -> T) -> Result<T, DeploymentError> {
+        let Inspection { spec, observed, .. } = self.inspect(server).await?;
+        Ok(read(&ConnectionLimits::divide(&spec, observed.capacity, server.concurrency)))
+    }
+
+    pub(super) async fn copy(&self, server: &Server<'_>) -> Result<(), DeploymentError> {
+        let address = self.databases.iter().exactly_one().map_or_else(|_| self.address(), |request| request.share.owner.clone());
+        let copied = Box::pin(server.copy(&self.spec(server.container, &BTreeMap::new()))).await;
+        copied.map_err(|failure| attributed(failure, &address))?;
+        let installing = self.databases.iter().map(async |request| match self.exchange.work(&self.database(&request.roles.writer), &request.roles)? {
+            Some(work) => queues::apply(server, request.share.object(), &work, None).await,
+            None => Ok(()),
+        });
+        DeploymentError::settled(installing).await
     }
 
     fn address(&self) -> Address { self.stored.instance.address(self.stored.name) }
-
     fn database(&self, name: &str) -> continuity::Database { continuity::Database { instance: self.stored.name.clone().into(), name: name.to_owned() } }
-
     fn selected(&self) -> impl Iterator<Item = &DatabaseRequest<'request>> { self.databases.iter().filter(|request| request.is_selected) }
 
-    // --- [SPECIFICATION]
+    fn owner(&self, subject: &Subject) -> Address {
+        let owner = self.selected().find(|request| matches!(subject, Subject::Database(database) if request.share.object() == database));
+        owner.map_or_else(|| self.address(), |request| request.share.owner.clone())
+    }
 
     fn spec<'run>(&'run self, container: Option<Container<'run>>, work: &BTreeMap<&str, QueueWork<'run>>) -> ServerSpec<'run> {
         let InstanceRecord { name, instance } = self.stored;
@@ -321,6 +327,14 @@ impl<'request> ServerRequest<'request> {
         }
     }
 
+    fn refused(&self, refused: BTreeMap<Subject, PostgresError>, unreviewed: BTreeMap<&str, DeploymentError>) -> impl Iterator<Item = (Subject, DeploymentError)> {
+        let refused = refused.into_iter().map(|(subject, failure)| {
+            let failure = attributed(failure, &self.owner(&subject));
+            (subject, failure)
+        });
+        refused.chain(unreviewed.into_iter().map(|(database, failure)| (Subject::Database(database.to_owned()), failure)))
+    }
+
     async fn inspect<'run>(&'run self, server: &Server<'run>) -> Result<Inspection<'run>, DeploymentError> {
         let mut spec = self.spec(server.container, &BTreeMap::new());
         let observed = server.observe(&spec).await?;
@@ -331,41 +345,6 @@ impl<'request> ServerRequest<'request> {
         let unfit = unfit.filter_map(ready).collect::<Vec<_>>().await;
         spec.logins = self.queue_logins(&work);
         Ok(Inspection { spec, observed, work, unreviewed: unreviewed.into_iter().chain(unfit).collect() })
-    }
-
-    // --- [CONNECTIONS]
-
-    pub(super) async fn limits<T>(&self, server: &Server<'_>, read: impl FnOnce(&ConnectionLimits<'_>) -> T) -> Result<T, DeploymentError> {
-        let Inspection { spec, observed, .. } = self.inspect(server).await?;
-        Ok(read(&ConnectionLimits::divide(&spec, observed.capacity, server.concurrency)))
-    }
-
-    // --- [COPIES]
-
-    pub(super) async fn copy(&self, server: &Server<'_>) -> Result<(), DeploymentError> {
-        let address = self.databases.iter().exactly_one().map_or_else(|_| self.address(), |request| request.share.owner.clone());
-        let copied = Box::pin(server.copy(&self.spec(server.container, &BTreeMap::new()))).await;
-        copied.map_err(|failure| attributed(failure, &address))?;
-        let installing = self.databases.iter().map(async |request| match self.exchange.work(&self.database(&request.roles.writer), &request.roles)? {
-            Some(work) => queues::apply(server, request.share.object(), &work, None).await,
-            None => Ok(()),
-        });
-        DeploymentError::settled(installing).await
-    }
-
-    // --- [REVIEW]
-
-    fn owner(&self, subject: &Subject) -> Address {
-        let owner = self.selected().find(|request| matches!(subject, Subject::Database(database) if request.share.object() == database));
-        owner.map_or_else(|| self.address(), |request| request.share.owner.clone())
-    }
-
-    fn refused(&self, refused: BTreeMap<Subject, PostgresError>, unreviewed: BTreeMap<&str, DeploymentError>) -> impl Iterator<Item = (Subject, DeploymentError)> {
-        let refused = refused.into_iter().map(|(subject, failure)| {
-            let failure = attributed(failure, &self.owner(&subject));
-            (subject, failure)
-        });
-        refused.chain(unreviewed.into_iter().map(|(database, failure)| (Subject::Database(database.to_owned()), failure)))
     }
 
     async fn review(&self, server: &Server<'_>) -> Result<Review, DeploymentError> {
@@ -458,6 +437,13 @@ impl Review {
     }
 }
 
+struct Inspection<'request> {
+    spec: ServerSpec<'request>,
+    observed: LiveState,
+    work: BTreeMap<&'request str, QueueWork<'request>>,
+    unreviewed: BTreeMap<&'request str, DeploymentError>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [SETTINGS]
@@ -488,8 +474,6 @@ const fn part(change: &DatabaseChange<'_>) -> Option<&'static str> {
 // --- [SERVERS]
 
 impl<'target> ServiceTarget<'target> {
-    pub(super) fn administration(self) -> Result<Administration<'target>, DeploymentError> { Ok(Administration { server: *self.postgres()?, hosted: None }) }
-
     pub(crate) fn postgres(self) -> Result<docker::Instance<'target>, DeploymentError> {
         let Self { docker, stored } = self;
         let PasswordLogin { user, password } = stored.administrator()?;
@@ -498,6 +482,8 @@ impl<'target> ServiceTarget<'target> {
         let container = Container { docker, name: stored.name.as_ref(), .. };
         Ok(stored.member.directory.as_deref().map_or(container, |data_directory| Container { data_directory, ..container }).server(server))
     }
+
+    pub(super) fn administration(self) -> Result<Administration<'target>, DeploymentError> { Ok(Administration { server: *self.postgres()?, hosted: None }) }
 }
 
 pub(crate) const fn server(administrator: Connection<'_>, hosting: Hosting, concurrency: NonZero<usize>) -> Server<'_> {
@@ -544,8 +530,6 @@ pub(crate) fn former_administrator(record: &Instance) -> Option<(String, SecretS
     Some((user.clone(), SecretString::clone(password)))
 }
 
-fn poolers(record: &Instance) -> u32 { u32::try_from(record.poolers.len()).unwrap_or(u32::MAX) }
-
 pub(crate) fn recorded_databases(record: &Instance) -> impl Iterator<Item = &str> {
     let owned = record.ownership.iter().flat_map(|owner| owner.shares.keys());
     let issued = record.logins.keys().filter(move |login| record.logins.contains_key(&engine_role(login, EngineRole::Reader)));
@@ -559,20 +543,22 @@ pub(crate) fn recorded_principals(record: &Instance) -> impl Iterator<Item = &st
 
 pub(crate) fn recorded_names(record: &Instance) -> impl Iterator<Item = &str> { recorded_databases(record).chain(recorded_principals(record)) }
 
+fn poolers(record: &Instance) -> u32 { u32::try_from(record.poolers.len()).unwrap_or(u32::MAX) }
+
 fn issued<'spec>(PasswordLogin { user, password }: &'spec PasswordLogin, principal: Principal<'spec>, database: &'spec str) -> IssuedLogin<'spec> {
     IssuedLogin { user, principal, password, database }
 }
 
 // --- [REMOVAL]
 
-fn departing<'record>(record: &'record Instance, names: &BTreeSet<&str>) -> (Vec<(String, RoleNames)>, Vec<&'record str>) {
-    let is_last = recorded_databases(record).all(|recorded| names.contains(recorded));
-    (names.iter().map(|&name| (name.to_owned(), record.database_roles(name))).collect(), recorded_principals(record).filter(|_| is_last).collect())
-}
-
 pub(crate) async fn discard(server: &Administration<'_>, record: &Instance, names: &BTreeSet<&str>) -> Result<(), DeploymentError> {
     let (databases, recorded_logins) = departing(record, names);
     let users = databases.iter().flat_map(|(_, roles)| roles.iter()).chain(recorded_logins.iter().copied());
     OptionFuture::from(server.hosted.map(|hosted| hosted.close_pools(users))).await.transpose()?;
     Ok(server.drop_databases(&ServerSpec { recorded: &databases, recorded_logins, .. }).await?)
+}
+
+fn departing<'record>(record: &'record Instance, names: &BTreeSet<&str>) -> (Vec<(String, RoleNames)>, Vec<&'record str>) {
+    let is_last = recorded_databases(record).all(|recorded| names.contains(recorded));
+    (names.iter().map(|&name| (name.to_owned(), record.database_roles(name))).collect(), recorded_principals(record).filter(|_| is_last).collect())
 }

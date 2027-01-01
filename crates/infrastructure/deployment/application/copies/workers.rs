@@ -48,11 +48,6 @@ impl Process<'_> {
 }
 
 impl<P: Platform> Reconciler<'_, P> {
-    async fn ask<T>(&self, database: &Database, work: impl AsyncFn(&mut PgConnection, &Schema) -> Result<T, JobsError>) -> Option<T> {
-        let asked = self.claimed.with_queues(self.claimed.claim.into(), database, work);
-        asked.await.inspect_err(|error| tracing::warn!(%database, %error, "could not ask what its workers handle")).ok()
-    }
-
     pub(super) async fn busy(&self, process: &Process<'_>) -> Vec<Finding> {
         let databases = process.databases();
         let is_leaving = |round: Round| round.members.values().any(|member| matches!(member.service, Service::Leaving { .. }));
@@ -96,6 +91,11 @@ impl<P: Platform> Reconciler<'_, P> {
         });
         resuming.await?;
         Ok(answers.into_values().flat_map(|answer| answer.unwrap_or_else(convert::identity)).collect())
+    }
+
+    async fn ask<T>(&self, database: &Database, work: impl AsyncFn(&mut PgConnection, &Schema) -> Result<T, JobsError>) -> Option<T> {
+        let asked = self.claimed.with_queues(self.claimed.claim.into(), database, work);
+        asked.await.inspect_err(|error| tracing::warn!(%database, %error, "could not ask what its workers handle")).ok()
     }
 }
 

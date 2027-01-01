@@ -17,15 +17,13 @@ use zirbana_telemetry::metrics::{Observation, metrics, number};
 
 use super::{Fact, Host, Memory, PressureResource};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const DEVICE_NAME: &str = "system.device.name";
-const DEVICE_NUMBER: &str = "system.device.number";
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Host {
     pub fn metrics(&self, observed: Timestamp) -> impl Iterator<Item = Metric> {
+        const DEVICE_NAME: &str = "system.device.name";
+        const DEVICE_NUMBER: &str = "system.device.number";
+
         fn read<T>(fact: &Fact<T>) -> impl Iterator<Item = &T> { fact.0.iter() }
         fn attribute(key: &'static str, value: impl Display) -> KeyValue { KeyValue::new(key, value.to_string()) }
 

@@ -10,8 +10,6 @@ use super::{Host, Proxy, RouteError, poll_until};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [PROBES]
-
 #[serde_as]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,8 +61,6 @@ impl Probe {
         }
     }
 }
-
-// --- [REQUESTS]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

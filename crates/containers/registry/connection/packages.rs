@@ -15,11 +15,6 @@ use crate::manifest::decode;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-struct Account {
-    r#type: String,
-}
-
-#[derive(Deserialize)]
 pub(crate) struct Version {
     pub(crate) url: String,
     pub(crate) name: String,
@@ -34,6 +29,11 @@ pub(crate) struct Metadata {
 #[derive(Deserialize)]
 pub(crate) struct Container {
     pub(crate) tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Account {
+    r#type: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

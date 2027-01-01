@@ -15,17 +15,7 @@ use zirbana_terminal::process::{CommandError, CommandOutput, Process, line};
 
 use crate::template::{Allocation, Driver};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-macro_rules! release {
-    ($platform:literal, $sha256:literal) => {
-        Some(Download { url: concat!("https://github.com/lima-vm/lima/releases/download/v2.3.2/lima-2.3.2-", $platform, ".tar.gz"), sha256: hex_literal::hex!($sha256) })
-    };
-}
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [FAILURES]
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -74,14 +64,6 @@ impl LimaError {
     }
 }
 
-#[derive(Deserialize)]
-struct LogEntry {
-    msg: String,
-    error: Option<String>,
-}
-
-// --- [CAPABILITIES]
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Capabilities {
     pub version: String,
@@ -95,8 +77,6 @@ pub struct Capabilities {
     pub allocation: Allocation,
 }
 
-// --- [PROGRAM]
-
 #[derive(Debug, Clone)]
 pub struct Lima {
     program: PathBuf,
@@ -107,12 +87,19 @@ pub struct Lima {
 impl Lima {
     pub const PROGRAM: &str = "bin/limactl";
 
-    pub const RELEASE: Option<Download<'static>> = cfg_select! {
-        all(target_os = "linux", target_arch = "aarch64") => release!("Linux-aarch64", "18cd5294b3433342c7063e953c3480f1cfbad1d623da190e4a6efacf8e8acac0"),
-        all(target_os = "linux", target_arch = "x86_64") => release!("Linux-x86_64", "3abeb717581deae347d8ef0ae3e27483ece12b21416000774f6865008dafe399"),
-        all(target_os = "macos", target_arch = "aarch64") => release!("Darwin-arm64", "40fcf4757d218735382c25ac69b82eb6cff87e85f55eb476352372080d92cf51"),
-        all(target_os = "macos", target_arch = "x86_64") => release!("Darwin-x86_64", "ee8fdd7001c04ae27056b212cef451a5453fa9533858a2d74773dc8a179f9f6f"),
-        _ => None,
+    pub const RELEASE: Option<Download<'static>> = {
+        macro_rules! release {
+            ($platform:literal, $sha256:literal) => {
+                Some(Download { url: concat!("https://github.com/lima-vm/lima/releases/download/v2.3.2/lima-2.3.2-", $platform, ".tar.gz"), sha256: hex_literal::hex!($sha256) })
+            };
+        }
+        cfg_select! {
+            all(target_os = "linux", target_arch = "aarch64") => release!("Linux-aarch64", "18cd5294b3433342c7063e953c3480f1cfbad1d623da190e4a6efacf8e8acac0"),
+            all(target_os = "linux", target_arch = "x86_64") => release!("Linux-x86_64", "3abeb717581deae347d8ef0ae3e27483ece12b21416000774f6865008dafe399"),
+            all(target_os = "macos", target_arch = "aarch64") => release!("Darwin-arm64", "40fcf4757d218735382c25ac69b82eb6cff87e85f55eb476352372080d92cf51"),
+            all(target_os = "macos", target_arch = "x86_64") => release!("Darwin-x86_64", "ee8fdd7001c04ae27056b212cef451a5453fa9533858a2d74773dc8a179f9f6f"),
+            _ => None,
+        }
     };
 
     pub fn new(program: &Path) -> io::Result<Self> {
@@ -124,7 +111,6 @@ impl Lima {
     }
 
     pub fn with_home(self, home: &Path) -> io::Result<Self> { Ok(Self { home: Some(path::absolute(home)?), ..self }) }
-
     pub fn with_search_path(self, path: OsString) -> Self { Self { search_path: Some(path), ..self } }
 
     // --- [INSTALLATION]
@@ -138,6 +124,8 @@ impl Lima {
         let release = Self::RELEASE.ok_or(LimaError::UnsupportedPlatform)?;
         Ok(release.install(Artifact::Archive { root: root.into(), executable: Self::PROGRAM.into() }).await?)
     }
+
+    // --- [OBSERVATIONS]
 
     pub async fn capabilities(&self) -> Result<Capabilities, LimaError> { decode(&self.run(&["info"], &[]).await?).map_err(undecodable("limactl info")) }
 
@@ -192,10 +180,15 @@ impl Lima {
     }
 }
 
+#[derive(Deserialize)]
+struct LogEntry {
+    msg: String,
+    error: Option<String>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn decode<T: DeserializeOwned>(json: &[u8]) -> io::Result<T> { serde_path_to_error::deserialize(&mut Deserializer::from_slice(json)).map_err(io::Error::other) }
-
 pub(crate) fn undecodable(subject: &str) -> impl FnOnce(io::Error) -> LimaError { move |source| LimaError::Decode { subject: subject.to_owned(), source } }
 
 fn causes(errors: &[String]) -> impl Display { fmt::from_fn(move |out| errors.iter().try_for_each(|error| write!(out, ": {error}"))) }

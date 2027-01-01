@@ -17,8 +17,6 @@ use crate::{Histogram, Outcomes, Traffic};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [REPORTS]
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReleaseFilter {
     pub baseline: Option<String>,
@@ -26,13 +24,22 @@ pub struct ReleaseFilter {
     pub step: Option<SignedDuration>,
 }
 
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RequestSource {
-    Proxy,
-    App,
-    Spans,
+impl ReleaseFilter {
+    pub(super) async fn page(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<ReleaseStatistics>, StoreError> {
+        let Self { baseline, step, .. } = &query.filter;
+        let nanos = i64::try_from(step.unwrap_or(SignedDuration::from_mins(1)).as_nanos()).unwrap_or(i64::MAX);
+        (nanos > 0).ok_or_else(|| StoreError::Query("a step is longer than zero".to_owned()))?;
+        let (mut snapshot, selection) = store.select(query, now, None).await?;
+        let steps = Steps { since: selection.since.into(), nanos };
+
+        let requested = selection.request_statistics(&mut snapshot, steps).await?;
+        let (counters, _) = selection.series(&mut snapshot, &["container.restarts"], usize::MAX, |point| point.readings().collect()).await?;
+        let restarted = counters.iter().map(|series| ReleaseStatistics { restarts: series.restarts(steps), ..selection.release(series) });
+        let named = iter::once(query.origin.deployment.clone()).chain(baseline.clone().map(Some)).map(|deployment| ReleaseStatistics { deployment, ..ReleaseStatistics::default() });
+        let mut releases = ReleaseStatistics::joined(named.chain(requested).chain(restarted));
+        releases.retain(|release| query.after.is_none_or(|after| release.latest_batch > after));
+        Ok(selection.page(releases, 0))
+    }
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -92,6 +99,15 @@ impl fmt::Display for ReleaseStatistics {
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestSource {
+    Proxy,
+    App,
+    Spans,
+}
+
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RequestPeriod {
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
@@ -107,8 +123,6 @@ impl Add for RequestPeriod {
 
     fn add(self, other: Self) -> Self { Self { through: self.through.max(other.through), counted_after: self.counted_after.min(other.counted_after), traffic: self.traffic + other.traffic } }
 }
-
-// --- [PERIODS]
 
 #[derive(Clone, Copy)]
 struct Steps {
@@ -131,28 +145,6 @@ impl Steps {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn outcomes_by(periods: &BTreeMap<Timestamp, RequestPeriod>, readings: &BTreeMap<Timestamp, RequestPeriod>) -> BTreeMap<Timestamp, Outcomes> {
-    let read = stretches(readings, |next, end| next <= end);
-    let overlapping = stretches(iter::chain(periods, readings), |next, end| next < end).into_iter().filter(|(after, through)| {
-        let is_covered = periods.contains_key(through) && read.iter().any(|(first, end)| first <= after && through <= end);
-        is_covered && periods.range((Bound::Excluded(*after), Bound::Included(*through))).all(|(_, period)| period.traffic.outcomes.known().is_none())
-    });
-    let judged = overlapping.flat_map(|(after, through)| {
-        let unread = periods.range((Bound::Excluded(after), Bound::Included(through))).map(|(since, _)| *since);
-        iter::once(after).chain(unread).tuple_windows::<(_, _)>()
-    });
-    let counted = judged.filter_map(|(earlier, since)| {
-        let counts = readings.range((Bound::Excluded(earlier), Bound::Included(since))).map(|(_, reading)| reading.traffic.outcomes);
-        Some((since, counts.fold(Outcomes::default(), Add::add).known()?))
-    });
-    counted.collect()
-}
-
-fn stretches<'periods>(periods: impl IntoIterator<Item = (&'periods Timestamp, &'periods RequestPeriod)>, is_joined: impl Fn(Timestamp, Timestamp) -> bool) -> Vec<(Timestamp, Timestamp)> {
-    let held = periods.into_iter().map(|(since, period)| (period.counted_after, *since)).sorted_unstable();
-    held.coalesce(|stretch, next| if is_joined(next.0, stretch.1) { Ok((stretch.0, stretch.1.max(next.1))) } else { Err((stretch, next)) }).collect()
-}
 
 impl StoredSeries<BTreeMap<Timestamp, Measurement<Histogram>>> {
     fn source(&self) -> RequestSource { if self.is_forwarded() || self.resource.contains_key("route.target") { RequestSource::Proxy } else { RequestSource::App } }
@@ -199,20 +191,24 @@ impl<F: Filter> Selection<'_, F> {
     }
 }
 
-impl ReleaseFilter {
-    pub(super) async fn page(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<ReleaseStatistics>, StoreError> {
-        let Self { baseline, step, .. } = &query.filter;
-        let nanos = i64::try_from(step.unwrap_or(SignedDuration::from_mins(1)).as_nanos()).unwrap_or(i64::MAX);
-        (nanos > 0).ok_or_else(|| StoreError::Query("a step is longer than zero".to_owned()))?;
-        let (mut snapshot, selection) = store.select(query, now, None).await?;
-        let steps = Steps { since: selection.since.into(), nanos };
+fn outcomes_by(periods: &BTreeMap<Timestamp, RequestPeriod>, readings: &BTreeMap<Timestamp, RequestPeriod>) -> BTreeMap<Timestamp, Outcomes> {
+    let read = stretches(readings, |next, end| next <= end);
+    let overlapping = stretches(iter::chain(periods, readings), |next, end| next < end).into_iter().filter(|(after, through)| {
+        let is_covered = periods.contains_key(through) && read.iter().any(|(first, end)| first <= after && through <= end);
+        is_covered && periods.range((Bound::Excluded(*after), Bound::Included(*through))).all(|(_, period)| period.traffic.outcomes.known().is_none())
+    });
+    let judged = overlapping.flat_map(|(after, through)| {
+        let unread = periods.range((Bound::Excluded(after), Bound::Included(through))).map(|(since, _)| *since);
+        iter::once(after).chain(unread).tuple_windows::<(_, _)>()
+    });
+    let counted = judged.filter_map(|(earlier, since)| {
+        let counts = readings.range((Bound::Excluded(earlier), Bound::Included(since))).map(|(_, reading)| reading.traffic.outcomes);
+        Some((since, counts.fold(Outcomes::default(), Add::add).known()?))
+    });
+    counted.collect()
+}
 
-        let requested = selection.request_statistics(&mut snapshot, steps).await?;
-        let (counters, _) = selection.series(&mut snapshot, &["container.restarts"], usize::MAX, |point| point.readings().collect()).await?;
-        let restarted = counters.iter().map(|series| ReleaseStatistics { restarts: series.restarts(steps), ..selection.release(series) });
-        let named = iter::once(query.origin.deployment.clone()).chain(baseline.clone().map(Some)).map(|deployment| ReleaseStatistics { deployment, ..ReleaseStatistics::default() });
-        let mut releases = ReleaseStatistics::joined(named.chain(requested).chain(restarted));
-        releases.retain(|release| query.after.is_none_or(|after| release.latest_batch > after));
-        Ok(selection.page(releases, 0))
-    }
+fn stretches<'periods>(periods: impl IntoIterator<Item = (&'periods Timestamp, &'periods RequestPeriod)>, is_joined: impl Fn(Timestamp, Timestamp) -> bool) -> Vec<(Timestamp, Timestamp)> {
+    let held = periods.into_iter().map(|(since, period)| (period.counted_after, *since)).sorted_unstable();
+    held.coalesce(|stretch, next| if is_joined(next.0, stretch.1) { Ok((stretch.0, stretch.1.max(next.1))) } else { Err((stretch, next)) }).collect()
 }

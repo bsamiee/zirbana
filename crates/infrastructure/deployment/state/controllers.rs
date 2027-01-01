@@ -25,8 +25,6 @@ use crate::DeploymentError;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const CONTROLLERS: &str = "controllers";
-const HEARTBEATS: &str = "heartbeats";
-const LEADERSHIP: &str = "leadership";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -58,6 +56,17 @@ pub(crate) struct Member {
     pub obstacle: Option<String>,
 }
 
+impl Member {
+    pub(crate) fn server(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> Server {
+        match (state.target(machine.name()).availability, state.hosts.get(machine)) {
+            (Availability::Absent, _) | (Availability::Active, None) => Server::Gone,
+            (Availability::Active, Some(host_key)) if *host_key != self.host_key => Server::Replaced,
+            (Availability::Active, Some(_)) => Server::Current,
+            (Availability::Ordered { .. } | Availability::Cordoned { .. } | Availability::Off { .. } | Availability::Lost { .. }, _) => Server::Unavailable,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -72,17 +81,6 @@ pub(crate) enum Server {
     Replaced,
     Gone,
     Unavailable,
-}
-
-impl Member {
-    pub(crate) fn server(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> Server {
-        match (state.target(machine.name()).availability, state.hosts.get(machine)) {
-            (Availability::Absent, _) | (Availability::Active, None) => Server::Gone,
-            (Availability::Active, Some(host_key)) if *host_key != self.host_key => Server::Replaced,
-            (Availability::Active, Some(_)) => Server::Current,
-            (Availability::Ordered { .. } | Availability::Cordoned { .. } | Availability::Off { .. } | Availability::Lost { .. }, _) => Server::Unavailable,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,8 +229,6 @@ pub struct Failure {
     pub reason: String,
 }
 
-// --- [DEMAND]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(deny_unknown_fields)]
 #[display("since {since}, {copies}")]
@@ -242,7 +238,7 @@ pub struct UnmetDemand {
     pub copies: Unmet,
 }
 
-// --- [FLEET]
+// --- [STORAGE]
 
 #[derive(Debug)]
 pub(crate) struct Fleet {
@@ -252,16 +248,18 @@ pub(crate) struct Fleet {
 }
 
 impl Fleet {
+    const HEARTBEATS: &str = "heartbeats";
+
     pub(crate) async fn open(main: Partition) -> Result<Self, StateFailure> {
         let (location, enrollment) = (main.location().await?, main.child(CONTROLLERS));
         Ok(Self { main, enrollment, location })
     }
 
     pub(crate) fn leadership(&self) -> Partition { leadership(&self.main) }
-
-    // --- [MEMBERS]
-
     pub(crate) async fn read(&self) -> Result<Enrollment, StateFailure> { Ok(enrolled(&self.main).await?.unwrap_or_default()) }
+    pub(crate) fn session(&self, enrollment: &Enrollment) -> Option<Session> { self.members(enrollment).next().map(|_| Session { id: enrollment.session, lease: self.main.lease }) }
+    pub(crate) fn heartbeat(&self, member: Uuid) -> Document<Heartbeat> { self.enrollment.child(Self::HEARTBEATS).document(&member.to_string()) }
+    pub(crate) fn trial_heartbeat(&self, member: Uuid) -> Document<Heartbeat> { self.enrollment.child(Self::HEARTBEATS).document(&format!("{member}.trial")) }
 
     pub(crate) fn members<'fleet>(&self, enrollment: &'fleet Enrollment) -> impl Iterator<Item = (&'fleet Id<{ Kind::Machine }>, &'fleet Member)> + use<'fleet> {
         let location = self.location;
@@ -271,14 +269,6 @@ impl Fleet {
     pub(crate) fn member<'fleet>(&self, enrollment: &'fleet Enrollment, machine: &Id<{ Kind::Machine }>) -> Option<&'fleet Member> {
         enrollment.machines.get(machine).filter(|member| self.location == Some(member.location))
     }
-
-    pub(crate) fn session(&self, enrollment: &Enrollment) -> Option<Session> { self.members(enrollment).next().map(|_| Session { id: enrollment.session, lease: self.main.lease }) }
-
-    // --- [HEARTBEATS]
-
-    pub(crate) fn heartbeat(&self, member: Uuid) -> Document<Heartbeat> { self.enrollment.child(HEARTBEATS).document(&member.to_string()) }
-
-    pub(crate) fn trial_heartbeat(&self, member: Uuid) -> Document<Heartbeat> { self.enrollment.child(HEARTBEATS).document(&format!("{member}.trial")) }
 
     pub(crate) async fn roster(&self, enrollment: &Enrollment) -> Result<Roster, StateFailure> {
         let reading = self.members(enrollment).map(async |(machine, member)| {
@@ -297,13 +287,11 @@ impl Fleet {
         Ok(roster.leader().map_or_default(|(_, leadership)| leadership.unmet.clone()))
     }
 
-    // --- [CLAIMS]
-
     pub(crate) async fn prune(&self, claim: &Claim<String, Enrollment>) -> Result<(), StateFailure> {
         let enrollment = claim.state().get(&String::new()).cloned().unwrap_or_default();
         claim.retain_attached(&String::new(), &enrollment.desired.iter().flat_map(|update| update.blobs.values().cloned()).collect::<BTreeSet<_>>()).await?;
         let members = enrollment.machines.values().map(|member| member.id.to_string()).collect::<BTreeSet<_>>();
-        for (_, obsolete) in self.enrollment.child(HEARTBEATS).documents::<Heartbeat>().await?.iter().filter(|(member, _)| !members.contains(*member)) {
+        for (_, obsolete) in self.enrollment.child(Self::HEARTBEATS).documents::<Heartbeat>().await?.iter().filter(|(member, _)| !members.contains(*member)) {
             obsolete.remove().await?;
         }
         Ok(())
@@ -312,10 +300,34 @@ impl Fleet {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [ENROLLMENT]
+
 pub(crate) async fn installed(main: &Partition) -> Result<bool, StateFailure> {
     let fleet = Fleet::open(main.clone()).await?;
     Ok(fleet.session(&fleet.read().await?).is_some())
 }
+
+pub(crate) fn leadership(main: &Partition) -> Partition {
+    const LEADERSHIP: &str = "leadership";
+    main.child(CONTROLLERS).child(LEADERSHIP)
+}
+
+pub(crate) async fn has_enrollment(main: &Partition) -> Result<bool, StateFailure> { Ok(enrolled(main).await?.is_some()) }
+
+pub(crate) async fn observe_enrollment(
+    main: &Partition,
+    holder: &Holder,
+    write: impl AsyncFnOnce(Option<Session>, &Claim<String, Enrollment>) -> Result<(), DeploymentError>,
+) -> Result<(), DeploymentError> {
+    let fleet = Fleet::open(main.clone()).await?;
+    let writing = fleet.enrollment.claim::<String, Enrollment>(Scope::default().reading([""]), holder).until(sleep(main.lease)).during(async |reader| {
+        let session = reader.found().get(&String::new()).and_then(|enrollment| fleet.session(enrollment));
+        write(session, reader).await
+    });
+    writing.await
+}
+
+async fn enrolled(main: &Partition) -> Result<Option<Enrollment>, StateFailure> { Ok(main.child(CONTROLLERS).inspect::<String, Enrollment>().await?.state.get(&String::new()).cloned()) }
 
 // --- [RENAMES]
 
@@ -335,25 +347,4 @@ pub(super) async fn rename(main: &Partition, renames: &Renames, holder: &Holder)
         claim.set(String::new(), renamed).await
     });
     renaming.await
-}
-
-// --- [QUESTIONS]
-
-pub(crate) fn leadership(main: &Partition) -> Partition { main.child(CONTROLLERS).child(LEADERSHIP) }
-
-async fn enrolled(main: &Partition) -> Result<Option<Enrollment>, StateFailure> { Ok(main.child(CONTROLLERS).inspect::<String, Enrollment>().await?.state.get(&String::new()).cloned()) }
-
-pub(crate) async fn has_enrollment(main: &Partition) -> Result<bool, StateFailure> { Ok(enrolled(main).await?.is_some()) }
-
-pub(crate) async fn observe_enrollment(
-    main: &Partition,
-    holder: &Holder,
-    write: impl AsyncFnOnce(Option<Session>, &Claim<String, Enrollment>) -> Result<(), DeploymentError>,
-) -> Result<(), DeploymentError> {
-    let fleet = Fleet::open(main.clone()).await?;
-    let writing = fleet.enrollment.claim::<String, Enrollment>(Scope::default().reading([""]), holder).until(sleep(main.lease)).during(async |reader| {
-        let session = reader.found().get(&String::new()).and_then(|enrollment| fleet.session(enrollment));
-        write(session, reader).await
-    });
-    writing.await
 }

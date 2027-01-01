@@ -32,7 +32,7 @@ const STORE: &str = "http://store.example";
 const BUCKET: &str = "files";
 const KEY: AccessKey<'static> = AccessKey { id: "current", secret: "secret", session_token: None };
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Peer(Arc<dyn Fn(&Request<Bytes>) -> Option<Reply> + Send + Sync>);
 
@@ -55,6 +55,12 @@ impl HttpConnector for Peer {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn asked<'request>(request: &'request Request<Bytes>, name: &str) -> Option<&'request str> {
+    request.uri().query().unwrap_or_default().split('&').find_map(|pair| pair.strip_prefix(name)).map(|value| value.trim_start_matches('='))
+}
+
 fn client(answer: impl Fn(&Request<Bytes>) -> Option<Reply> + Send + Sync + 'static) -> SharedHttpClient {
     let peer = SharedHttpConnector::new(Peer(Arc::new(answer)));
     http_client_fn(move |_, _| peer.clone())
@@ -62,8 +68,4 @@ fn client(answer: impl Fn(&Request<Bytes>) -> Option<Reply> + Send + Sync + 'sta
 
 fn storage(url: &str, answer: impl Fn(&Request<Bytes>) -> Option<Reply> + Send + Sync + 'static) -> ObjectStorage {
     ObjectStorage::open(Endpoint::new(url, REGION).provider(), &KEY.config(url, REGION).http_client(client(answer)).build())
-}
-
-fn asked<'request>(request: &'request Request<Bytes>, name: &str) -> Option<&'request str> {
-    request.uri().query().unwrap_or_default().split('&').find_map(|pair| pair.strip_prefix(name)).map(|value| value.trim_start_matches('='))
 }

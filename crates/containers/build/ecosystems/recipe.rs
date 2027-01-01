@@ -24,6 +24,8 @@ const BUILD: &str = "build";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [PURPOSES]
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Purpose {
     Release,
@@ -169,8 +171,6 @@ impl Recipe {
         Ok(Self { packaging, toolchain: Toolchain { images, ..self.toolchain }, environment: Vec::new(), files: Some(vec![served]), ..self })
     }
 
-    // --- [DOCKERFILES]
-
     pub(crate) fn release(&self) -> String {
         let steps = [&self.installation.instructions, &self.build.instructions, &self.packaging].into_iter().flatten().cloned();
         let build = Stage { name: BUILD, base: WORKSPACE.to_owned(), instructions: iter::once(context(SOURCES)).chain(steps).collect(), .. };
@@ -204,8 +204,6 @@ impl Recipe {
         }
     }
 
-    // --- [STAGES]
-
     fn workspace(&self) -> Stage {
         let Self { toolchain: Toolchain { images, builder_packages, root, .. }, setup, dependencies: Step { inputs, instructions }, .. } = self;
         let arguments = [("TARGETPLATFORM", None), ("TARGETARCH", None), ("SOURCE_DATE_EPOCH", Some("315532800"))];
@@ -225,17 +223,12 @@ impl Recipe {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn dockerfile(stages: impl IntoIterator<Item = Stage>) -> String { stages.into_iter().format("\n").to_string() }
-
 pub(crate) fn file_server(folder: &str) -> String {
     let served = Instruction::Copy(FileCopy { files: Selection::Whole(format!("/{folder}")), to: PUBLIC.to_owned(), .. });
     dockerfile([Stage { name: "program", base: IMAGES.static_web_server.reference.whole(), instructions: vec![served], .. }])
 }
 
-fn context(folder: &str) -> Instruction { Instruction::Copy(FileCopy { files: Selection::Whole(format!("/{folder}")), to: in_repository(""), .. }) }
-
 pub(super) fn dependencies_at(paths: BTreeSet<String>) -> Instruction { Instruction::Copy(FileCopy { files: Selection::Parts { root: format!("/{DEPENDENCIES}"), paths }, to: in_repository(""), .. }) }
-
 pub(super) fn from_build(folder: &str, to: &str) -> FileCopy { FileCopy { from: Some(BUILD.to_owned()), files: Selection::Whole(folder.to_owned()), to: to.to_owned() } }
 
 pub(super) fn folders_from_build(folders: &BTreeSet<String>) -> FileCopy {
@@ -245,3 +238,6 @@ pub(super) fn folders_from_build(folders: &BTreeSet<String>) -> FileCopy {
     let files = if folders.contains("") { Selection::Whole(root.clone()) } else { Selection::Parts { root: root.clone(), paths } };
     FileCopy { from: Some(BUILD.to_owned()), files, to: root }
 }
+
+fn dockerfile(stages: impl IntoIterator<Item = Stage>) -> String { stages.into_iter().format("\n").to_string() }
+fn context(folder: &str) -> Instruction { Instruction::Copy(FileCopy { files: Selection::Whole(format!("/{folder}")), to: in_repository(""), .. }) }

@@ -78,56 +78,6 @@ struct Workloads<'run> {
     users: Option<Users<'run>>,
 }
 
-struct Container<'view> {
-    inspected: &'view zirbana_docker::containers::Container,
-    component: Option<Component>,
-    verdict: Result<Option<Address>, Reason>,
-}
-
-impl Container<'_> {
-    fn uses(&self, other: &Self) -> bool {
-        match &other.component {
-            Some(Component::Ingress) => matches!(self.component, Some(Component::Tunnel(_))),
-            Some(Component::Service { instance: server, role: ServiceRole::Server }) =>
-                matches!(&self.component, Some(Component::Service { instance, role: ServiceRole::Pooler }) if instance == server),
-            Some(Component::Process { .. } | Component::Container(_) | Component::Service { role: ServiceRole::Pooler, .. } | Component::Tunnel(_)) | None => false,
-        }
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [OBSERVATION]
-
-impl Survey<'_> {
-    pub(super) fn workloads(&self, machines: &BTreeMap<Name, Runtime>, is_unread: bool) -> Vec<(Target, Result<Effect, Reason>)> {
-        let (state, is_whole) = (self.state, self.selection.is_whole());
-        let retained = state.retained(&OpenJobs::Unread);
-        let upstreams = machines.values().flat_map(|runtime| &runtime.upstreams).cloned().collect::<BTreeSet<_>>();
-        let proxies = state.proxies(|address| is_whole || self.declares(address) || self.protection(address).is_some());
-        let instances = self.placed.iter().flat_map(|placed| &placed.resources.instances).map(|instance| instance.name().clone()).chain(proxies).collect::<BTreeSet<_>>();
-        let backends = if !is_whole || is_unread { state.backends() } else { BTreeMap::new() };
-        let known = self.operator.environment.machines.iter().chain(self.emptied_machines());
-        let reached = known.filter_map(|machine| Some((&machine.id, machines.get(machine.id.name())?)));
-        let reviewed = reached.flat_map(|(machine, runtime)| {
-            let users = || Users { recovery: retained.iter().flat_map(|release| release.containers(machine.name())).collect(), upstreams: &upstreams };
-            let workloads = Workloads {
-                survey: *self,
-                machine,
-                runtime,
-                replacing: runtime.view.replacing(),
-                instances: &instances,
-                backends: backends.get(&ComputeTarget::from(machine.clone())),
-                users: (!self.clears(machine.name())).then(users),
-            };
-            workloads.review()
-        });
-        reviewed.collect()
-    }
-}
-
-// --- [REVIEW]
-
 impl<'run> Workloads<'run> {
     fn project(&self) -> &'run Project { &self.survey.inputs.operator.project }
 
@@ -264,6 +214,54 @@ impl<'run> Workloads<'run> {
         });
         let unlisted = (self.survey.is_disposable() && !self.runtime.view.volumes_complete).then(|| Reason::Unnamed("Docker could not list every volume on it".to_owned()));
         kept.chain(unlisted.map(|reason| (Address::from(self.machine).into(), Err(reason)))).collect()
+    }
+}
+
+struct Container<'view> {
+    inspected: &'view zirbana_docker::containers::Container,
+    component: Option<Component>,
+    verdict: Result<Option<Address>, Reason>,
+}
+
+impl Container<'_> {
+    fn uses(&self, other: &Self) -> bool {
+        match &other.component {
+            Some(Component::Ingress) => matches!(self.component, Some(Component::Tunnel(_))),
+            Some(Component::Service { instance: server, role: ServiceRole::Server }) =>
+                matches!(&self.component, Some(Component::Service { instance, role: ServiceRole::Pooler }) if instance == server),
+            Some(Component::Process { .. } | Component::Container(_) | Component::Service { role: ServiceRole::Pooler, .. } | Component::Tunnel(_)) | None => false,
+        }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [OBSERVATION]
+
+impl Survey<'_> {
+    pub(super) fn workloads(&self, machines: &BTreeMap<Name, Runtime>, is_unread: bool) -> Vec<(Target, Result<Effect, Reason>)> {
+        let (state, is_whole) = (self.state, self.selection.is_whole());
+        let retained = state.retained(&OpenJobs::Unread);
+        let upstreams = machines.values().flat_map(|runtime| &runtime.upstreams).cloned().collect::<BTreeSet<_>>();
+        let proxies = state.proxies(|address| is_whole || self.declares(address) || self.protection(address).is_some());
+        let instances = self.placed.iter().flat_map(|placed| &placed.resources.instances).map(|instance| instance.name().clone()).chain(proxies).collect::<BTreeSet<_>>();
+        let backends = if !is_whole || is_unread { state.backends() } else { BTreeMap::new() };
+        let known = self.operator.environment.machines.iter().chain(self.emptied_machines());
+        let reached = known.filter_map(|machine| Some((&machine.id, machines.get(machine.id.name())?)));
+        let reviewed = reached.flat_map(|(machine, runtime)| {
+            let users = || Users { recovery: retained.iter().flat_map(|release| release.containers(machine.name())).collect(), upstreams: &upstreams };
+            let workloads = Workloads {
+                survey: *self,
+                machine,
+                runtime,
+                replacing: runtime.view.replacing(),
+                instances: &instances,
+                backends: backends.get(&ComputeTarget::from(machine.clone())),
+                users: (!self.clears(machine.name())).then(users),
+            };
+            workloads.review()
+        });
+        reviewed.collect()
     }
 }
 

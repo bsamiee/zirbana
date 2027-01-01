@@ -14,8 +14,6 @@ use crate::resources::{Recordable, Resources};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [STAGES]
-
 pub trait Stage<R: Resources>: Into<R::Receipt> + Recordable + TryFrom<R::Receipt> {}
 
 impl<R: Resources, P: Into<R::Receipt> + Recordable + TryFrom<R::Receipt>> Stage<R> for P {}
@@ -37,8 +35,6 @@ pub enum Until {
     Action,
 }
 
-// --- [OBSTACLES]
-
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::From)]
 pub enum Obstacle<E> {
     #[from(ignore)]
@@ -59,8 +55,6 @@ impl<E> Obstacle<E> {
         }
     }
 }
-
-// --- [UNDOING]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -117,6 +111,15 @@ impl<R: Resources, E: StepError<R::Address>> Step<'_, R, E> {
             (Err(failure), Some(failed)) => Err(failed.with_cleanup(failure)),
             (Err(failure), None) => Err(failure),
         }
+    }
+
+    pub async fn enter<P: Stage<R>>(&mut self, stage: &P) -> Result<(), ChangeError<R::Address>> {
+        let receipt: R::Receipt = stage.clone().into();
+        if self.request.receipt.as_ref().is_some_and(|former| *former != receipt) {
+            (!self.request.has_open_order()).ok_or_else(|| self.refused(Fault::Open))?;
+            self.request.orders = Vec::new();
+        }
+        self.submit(receipt).await
     }
 
     async fn follow<P: Stage<R>, Outcome>(
@@ -181,15 +184,6 @@ impl<R: Resources, E: StepError<R::Address>> Step<'_, R, E> {
         #[cfg(feature = "suppliers")]
         self.conclude_orders()?;
         Ok(next)
-    }
-
-    pub async fn enter<P: Stage<R>>(&mut self, stage: &P) -> Result<(), ChangeError<R::Address>> {
-        let receipt: R::Receipt = stage.clone().into();
-        if self.request.receipt.as_ref().is_some_and(|former| *former != receipt) {
-            (!self.request.has_open_order()).ok_or_else(|| self.refused(Fault::Open))?;
-            self.request.orders = Vec::new();
-        }
-        self.submit(receipt).await
     }
 
     async fn wait(&mut self, began: Instant, until: Until, reason: &str) -> Result<(), ChangeError<R::Address>> {

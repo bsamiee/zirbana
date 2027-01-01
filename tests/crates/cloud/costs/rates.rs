@@ -7,17 +7,20 @@ use zirbana_accounts_tests::Outcome;
 use zirbana_costs::rates::Period::{self, Day, Hour, Month, Week, Year};
 use zirbana_costs::rates::{Cost, Currency, Rate};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const PERIODS: [Period; 5] = [Hour, Day, Week, Month, Year];
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn is_near(left: Decimal, right: Decimal) -> bool { (left - right).abs() <= Decimal::new(1, 5) }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) const fn dollars(amount: Decimal, per: Period) -> Rate { Rate { amount, currency: Currency::USD, per } }
 
 fn amounts() -> impl Strategy<Value = Decimal> { (1_i64..100_000, 0_u32..=4).prop_map(|(digits, scale)| Decimal::new(digits, scale)) }
-
 fn costs() -> impl Strategy<Value = Cost> { (amounts(), sample::select(&PERIODS)).prop_map(|(amount, per)| Cost::from(dollars(amount, per))) }
-
-fn is_near(left: Decimal, right: Decimal) -> bool { (left - right).abs() <= Decimal::new(1, 5) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

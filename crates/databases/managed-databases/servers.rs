@@ -15,8 +15,6 @@ mod orders;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SERVERS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Server {
@@ -49,13 +47,9 @@ impl Server {
     pub const EXPIRY: &str = "expires-at";
 
     pub fn major(&self) -> Option<NonZero<u16>> { self.version.as_deref().and_then(major_version) }
-
     pub fn runs(&self, engine: Engine) -> bool { self.engine == Software::Known(engine) }
-
     pub fn admits(&self, network: &IpNet) -> bool { self.sources.iter().flatten().any(|source| source.contains(network)) }
-
     pub fn endpoint(&self, route: Route<'_>) -> Option<&Endpoint> { self.reached(route).find(|endpoint| !endpoint.pooled) }
-
     pub fn pooler(&self, route: Route<'_>) -> Option<&Endpoint> { self.reached(route).find(|endpoint| endpoint.pooled) }
 
     pub(crate) fn reached(&self, route: Route<'_>) -> impl Iterator<Item = &Endpoint> {
@@ -98,8 +92,6 @@ impl Resource for Server {
         Comparison { refusal, is_changing: server.is_pending(), differences: differences.collect() }
     }
 }
-
-// --- [PARTS]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, derive_more::From, schemars::JsonSchema)]
 #[serde(untagged)]
@@ -156,9 +148,9 @@ pub enum Route<'input> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn serialize_text<S: Serializer>(value: &impl fmt::Display, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(value) }
-
 pub(crate) fn major_version(name: &str) -> Option<NonZero<u16>> { name.split(['.', '_', '-']).next()?.parse().ok() }
+
+fn serialize_text<S: Serializer>(value: &impl fmt::Display, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(value) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

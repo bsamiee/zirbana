@@ -23,7 +23,7 @@ use super::{Failure, MULTIPART, Started, swept};
 
 const KEY: &str = "row";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn checksum(contents: &[u8]) -> String { base64::Engine::encode(&BASE64_STANDARD, crc_fast::checksum(CrcAlgorithm::Crc64Nvme, contents).to_be_bytes()) }
 

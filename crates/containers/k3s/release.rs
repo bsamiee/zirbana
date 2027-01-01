@@ -13,8 +13,6 @@ use crate::configuration::Role;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [VERSIONS]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display)]
 #[display("v{major}.{minor}.{patch}+k3s{revision}")]
 pub struct Version {
@@ -26,27 +24,7 @@ pub struct Version {
 
 impl Version {
     pub const OLDEST: Self = Self { major: 1, minor: 33, patch: 1, revision: 1 };
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("`{0}` is no K3s release such as `v1.37.4+k3s1`")]
-pub struct InvalidVersion(pub String);
-
-impl FromStr for Version {
-    type Err = InvalidVersion;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let read = || {
-            let [major, minor, patch, revision] = text.strip_prefix('v')?.replace("+k3s", ".").split('.').map(|number| number.parse().ok()).collect_array()?;
-            Some(Self { major: major?, minor: minor?, patch: patch?, revision: revision? }).filter(|version| version.to_string() == text)
-        };
-        read().ok_or_else(|| InvalidVersion(text.to_owned()))
-    }
-}
-
-// --- [STEPS]
-
-impl Version {
     pub fn supports(self, role: Role, from: Option<Self>, members: impl IntoIterator<Item = (Role, Self)>) -> Result<(), UnsupportedStep> {
         let serves = |server: Self, agent: Self| match server.minor.checked_sub(agent.minor) {
             Some(0..=3) => Ok(()),
@@ -63,6 +41,22 @@ impl Version {
     }
 }
 
+impl FromStr for Version {
+    type Err = InvalidVersion;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let read = || {
+            let [major, minor, patch, revision] = text.strip_prefix('v')?.replace("+k3s", ".").split('.').map(|number| number.parse().ok()).collect_array()?;
+            Some(Self { major: major?, minor: minor?, patch: patch?, revision: revision? }).filter(|version| version.to_string() == text)
+        };
+        read().ok_or_else(|| InvalidVersion(text.to_owned()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` is no K3s release such as `v1.37.4+k3s1`")]
+pub struct InvalidVersion(pub String);
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UnsupportedStep {
     #[error("a server of K3s {from} cannot go back to {to}, as its database may have changed. Restore a snapshot that {to} took instead")]
@@ -74,8 +68,6 @@ pub enum UnsupportedStep {
     #[error("an agent of K3s {agent} is newer than a server of {server}")]
     TooNew { agent: Version, server: Version },
 }
-
-// --- [RELEASES]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {

@@ -10,6 +10,12 @@ use crate::support::machines::Machine;
 use crate::support::programs::{idle, kill_on_stop};
 use crate::support::{Invocation, WITHIN};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const DATABASE: &str = "till_db";
+const ROWS: u32 = 300_000;
+const CENTS: u32 = 100;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Release {
@@ -20,6 +26,8 @@ struct Release {
 }
 
 impl Release {
+    const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
     fn worth(&self) -> String { format!("{} * {}", self.price, CENTS / self.unit) }
 
     fn declarations(&self) -> String {
@@ -31,7 +39,7 @@ impl Release {
     }
 
     fn structure(&self) -> Structure {
-        let structure = Structure::new("sql").lock_timeout(format!("{}s", LOCK_TIMEOUT.as_secs()));
+        let structure = Structure::new("sql").lock_timeout(format!("{}s", Self::LOCK_TIMEOUT.as_secs()));
         self.former
             .iter()
             .fold(structure, |structure, former| structure.renames(format!("public.sale.{former}"), Renamed::converted(self.price, format!("{former} * {CENTS}"), format!("{} / {CENTS}", self.price))))
@@ -58,27 +66,11 @@ impl Release {
             ),
         ];
         let checked = statements.map(|statement| format!("{statement};\n\\if :ERROR\nINSERT INTO complaint VALUES ('{seller}', :'LAST_ERROR_MESSAGE');\n\\endif\n"));
-        let (turn, patience) = (format!("{}\\! touch /tmp/sold", checked.concat()), LOCK_TIMEOUT * 3 / 2);
+        let (turn, patience) = (format!("{}\\! touch /tmp/sold", checked.concat()), Self::LOCK_TIMEOUT * 3 / 2);
         let keep = kill_on_stop().ready(Ready::exec(["test", "-e", "/tmp/sold"]));
         Process::new().entry(["sh", "-c", SELL, &stock, &turn]).env("PGOPTIONS", format!("-c lock_timeout={}", patience.as_millis())).keep(keep)
     }
 }
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const DATABASE: &str = "till_db";
-
-const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
-
-const ROWS: u32 = 300_000;
-
-const CENTS: u32 = 100;
-
-const FIRST: Release = Release { seller: "first", price: "amount", unit: 1, former: None };
-
-const SECOND: Release = Release { seller: "second", price: "cents", unit: CENTS, former: Some("amount") };
-
-const THIRD: Release = Release { seller: "third", ..SECOND };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -110,6 +102,9 @@ async fn sells_on(web: &Machine) -> Outcome {
 
 #[tokio::test]
 async fn two_releases_sell_from_one_large_table_while_its_price_gets_another_name_and_unit() -> Outcome {
+    const FIRST: Release = Release { seller: "first", price: "amount", unit: 1, former: None };
+    const SECOND: Release = Release { seller: "second", price: "cents", unit: CENTS, former: Some("amount") };
+    const THIRD: Release = Release { seller: "third", ..SECOND };
     const WAITS: &str = "EXISTS (SELECT FROM pg_locks WHERE relation = 'sale'::regclass AND mode = 'AccessExclusiveLock' AND NOT granted)";
     const IS_OPEN: &str = "SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'sale'::regclass AND attname = 'cents')";
     const SELL_AT_ONCE: &str = "max(id) FILTER (WHERE seller = 'first') > min(id) FILTER (WHERE seller = 'second') FROM sale";

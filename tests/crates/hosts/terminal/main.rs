@@ -15,7 +15,7 @@ mod raw_mode;
 mod standard_streams;
 mod status_lines;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn open_terminal() -> io::Result<(OwnedFd, OwnedFd)> {
     let access = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;

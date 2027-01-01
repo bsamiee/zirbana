@@ -36,8 +36,6 @@ struct Settlement<'run> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Claimed<'_, Context<'_>> {
-    // --- [OWN_DATABASES]
-
     pub(crate) async fn settle_server<P>(
         &self,
         instance: &Instance<P>,
@@ -75,8 +73,6 @@ impl Claimed<'_, Context<'_>> {
         };
         self.with_poolers(request, settling).await
     }
-
-    // --- [LENT_LOGINS]
 
     pub(crate) async fn lend_databases(&self, request: &ServerRequest<'_>, tasks: Vec<Task<Backends>>) -> Result<Vec<Result<Task<Backends>, DeploymentError>>, DeploymentError> {
         let lending = async |server: &Administration<'_>| {
@@ -123,8 +119,6 @@ impl Claimed<'_, Context<'_>> {
         Ok(())
     }
 
-    // --- [CHANGES]
-
     async fn with_poolers<T>(&self, request: &ServerRequest<'_>, work: impl AsyncFnOnce(&Administration<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let name = request.stored.name;
         let working = async |server: Administration<'_>| {
@@ -154,8 +148,6 @@ impl Claimed<'_, Context<'_>> {
         let (stored, is_due) = (request.stored, request.retirement == Retirement::Due);
         server.hosted.map_or(Ok(()), |hosted| hosted.configuration.require_version(&request.address(), &hosted.server))?;
 
-        // --- [PLAN]
-
         let Inspection { spec, observed, work, unreviewed } = request.inspect(server).await?;
         let plan = server.propose(&spec, observed).await;
         let unreviewed = unreviewed.into_iter().filter(|(database, _)| plan.databases.contains_key(*database)).collect::<BTreeMap<_, _>>();
@@ -163,15 +155,11 @@ impl Claimed<'_, Context<'_>> {
         let sharing = request.selected().into_group_map_by(|request| request.share.object());
         let owners = |database: &str| sharing.get(database).into_iter().flatten().map(|request| &request.share.owner);
 
-        // --- [POOLS]
-
         let leaving = request.departed.iter().filter(|_| is_due).flat_map(|role| stored.instance.users(role)).collect::<BTreeSet<_>>();
         let staying = recorded_databases(stored.instance).filter(|database| !is_due && request.departed.contains(*database));
         let pools = server.hosted.map(|hosted| Pools::new(hosted, request, &plan.limits));
         let unclosed = OptionFuture::from(pools.as_ref().map(|pools| pools.close(self.claim, &leaving))).await.and_then(Result::err);
         let pools = OptionFuture::from(pools.map(|pools| pools.divide(staying))).await.transpose()?;
-
-        // --- [CHANGES]
 
         self.intend_seeds(&plan.created().flat_map(owners).collect()).await?;
         let waiting = Mutex::new(Vec::new());
@@ -210,8 +198,6 @@ impl Claimed<'_, Context<'_>> {
         };
         let led = Box::pin(leading).await.err();
         let unsettled = OptionFuture::from(pools.as_ref().map(Pools::settle)).await.and_then(Result::err);
-
-        // --- [ANSWERS]
 
         let unpooled = chain!(unclosed, led, unsettled).map(|failure| (Subject::Pooler, failure));
         let failures = chain!(request.refused(plan.refused, unreviewed), failures, unpooled).collect::<Vec<_>>();

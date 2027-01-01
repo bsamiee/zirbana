@@ -25,8 +25,6 @@ use crate::{DeploymentError, FailureClass};
 
 const FIRST: Publication = Publication::Pending(Attempt::First);
 
-const LONGEST_APPROVAL: SignedDuration = SignedDuration::from_hours(30 * 24);
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,13 +42,6 @@ pub(super) struct Entry {
     pub phase: Phase,
     deployment: Publication<NonZero<u64>>,
     reported: Publication,
-}
-
-pub(super) enum Progress {
-    Unrecorded,
-    Planned(Entry),
-    Serving(Entry),
-    Waiting(Name, String),
 }
 
 impl Entry {
@@ -152,7 +143,12 @@ impl Entry {
     }
 }
 
-// --- [JOURNAL]
+pub(super) enum Progress {
+    Unrecorded,
+    Planned(Entry),
+    Serving(Entry),
+    Waiting(Name, String),
+}
 
 pub(super) struct Journal<'run> {
     pub operator: &'run Operator<'run>,
@@ -176,8 +172,6 @@ impl<'run> Journal<'run> {
 
     // --- [PLANS]
 
-    fn plan(&self, release: Uuid) -> Document<Executable> { self.records.child("plans").document(&release.to_string()) }
-
     pub(super) async fn keep(&self, saved: &Executable) -> Result<(), DeploymentError> { self.operator.run.bounded(async || Ok(self.plan(saved.revision.id).write(saved).await?)).await }
 
     pub(super) async fn reviewed_plan(&self, release: Uuid) -> Result<Executable, DeploymentError> {
@@ -191,7 +185,10 @@ impl<'run> Journal<'run> {
         }
     }
 
+    fn plan(&self, release: Uuid) -> Document<Executable> { self.records.child("plans").document(&release.to_string()) }
+
     async fn discard_unrecorded(&self, entries: &zirbana_state::Snapshot<Uuid, Entry>) -> Result<(), DeploymentError> {
+        const LONGEST_APPROVAL: SignedDuration = SignedDuration::from_hours(30 * 24);
         let plans = self.records.child("plans").documents::<Value>().await?;
         for (release, plan) in plans.into_iter().filter(|(release, _)| entries.iter().all(|(id, _)| id.to_string() != *release)) {
             if plan.read_dated().await?.is_some_and(|(kept, _)| Timestamp::now().duration_since(kept) > LONGEST_APPROVAL) {
@@ -312,8 +309,6 @@ impl<'run> Journal<'run> {
 
     // --- [RECOVERY]
 
-    async fn observe(&self) -> Result<(Snapshot, Previews<'run>), DeploymentError> { Ok((self.operator.state().await?, Previews::read(self.operator).await?)) }
-
     pub(super) async fn recover(&self, delivery: &Delivery<'_>, entry: &Entry) -> Result<(Phase, ReleaseState), DeploymentError> {
         let (state, previews) = self.observe().await?;
         let release = entry.release(&state, &previews);
@@ -374,6 +369,8 @@ impl<'run> Journal<'run> {
         }
         DeploymentError::all(failures)
     }
+
+    async fn observe(&self) -> Result<(Snapshot, Previews<'run>), DeploymentError> { Ok((self.operator.state().await?, Previews::read(self.operator).await?)) }
 
     async fn announce(&self, github: &GitHub, state: &Snapshot) -> Result<(), DeploymentError> {
         let whole = state.releases.whole();

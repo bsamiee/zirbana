@@ -16,7 +16,26 @@ cfg_select! {
         mod operation;
         mod store;
         mod worker;
+    }
+    _ => {}
+}
 
+cfg_select! {
+    feature = "postgres" => {
+        pub mod bindings;
+        pub mod postgres;
+        pub mod resources;
+    }
+    _ => {}
+}
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use croner::parser::FixedTimeRule;
+pub use schedule::{Cron, DurationError, MissedTimes, PositiveDuration, Schedule, ScheduleError};
+
+cfg_select! {
+    feature = "runtime" => {
         pub use configuration::{RetryPolicy, WorkerConfig, WorkerOrigin};
         pub use errors::{ErrorCode, JobsError, StepError};
         pub use job::{
@@ -35,16 +54,7 @@ cfg_select! {
 
 cfg_select! {
     feature = "postgres" => {
-        pub mod bindings;
-        pub mod postgres;
-        pub mod resources;
-
         pub use postgres::Postgres;
     }
     _ => {}
 }
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-pub use croner::parser::FixedTimeRule;
-pub use schedule::{Cron, DurationError, MissedTimes, PositiveDuration, Schedule, ScheduleError};

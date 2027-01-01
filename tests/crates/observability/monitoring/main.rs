@@ -43,35 +43,6 @@ mod storage;
 
 type Failure = Box<dyn Error + Send + Sync>;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const PROBE: ProbeIdentity<'static> = ProbeIdentity { namespace: "shop", environment: "production", name: "cart", location: "external" };
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
-const SHOP: &str = "shop";
-const WEB: &str = "shop/web";
-
-fn at(second: i64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second) }
-
-fn decided(fires: impl Fn(bool) -> bool) -> AlertState {
-    match [false, true].map(fires) {
-        [true, true] => AlertState::Firing,
-        [false, false] => AlertState::Clear,
-        [true, false] | [false, true] => AlertState::Undetermined,
-    }
-}
-
-// --- [ALERTS]
-
-fn subject(name: &str) -> BTreeMap<String, String> { [("location", "external"), ("name", name)].map(|(key, value)| (key.to_owned(), value.to_owned())).into() }
-
-fn alert(rule: &str, name: &str, state: AlertState) -> Alert<()> { Alert { rule: rule.to_owned(), subject: subject(name), state, severity: Severity::Warning, since: None, evidence: () } }
-
-fn evaluation<Evidence>(rule: &str, alerts: impl IntoIterator<Item = Alert<Evidence>>) -> Evaluation<Evidence> {
-    Evaluation { rules: [rule.to_owned()].into(), alerts: alerts.into_iter().collect(), coverage: Coverage::default() }
-}
-
-fn silence(created: i64, until: i64) -> Silence { Silence { definition: SHOP.to_owned(), rule: None, subject: BTreeMap::new(), until: at(until), created: at(created), reason: None } }
-
 // --- [RECEIVERS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,9 +93,7 @@ struct Inbox(Arc<Mutex<InboxState>>);
 
 impl Inbox {
     fn state(&self) -> MutexGuard<'_, InboxState> { self.0.lock() }
-
     fn requests(&self) -> Vec<Request> { mem::take(&mut self.state().requests) }
-
     fn notifications(&self) -> Vec<Notification> { self.requests().into_iter().filter_map(|request| Notification::deserialize(request.content).ok()).collect() }
 
     async fn serve(&self, transport: Transport) -> io::Result<(String, JoinSet<io::Result<()>>)> {
@@ -196,7 +165,7 @@ impl Inbox {
     }
 }
 
-// --- [SITES]
+// --- [MONITORS]
 
 struct Site {
     folder: TempDir,
@@ -227,8 +196,6 @@ impl Site {
     }
 }
 
-// --- [MONITORS]
-
 #[derive(Debug)]
 enum Event {
     Reading(AlertState),
@@ -236,12 +203,6 @@ enum Event {
     Silence(Silence),
     Delivery(Answer),
 }
-
-const FIRING: Event = Event::Reading(AlertState::Firing);
-const ENDED: Event = Event::Reading(AlertState::Clear);
-const TAKEN: Event = Event::Delivery(Answer::Taken);
-const REFUSED: Event = Event::Delivery(Answer::Status("401 revoked"));
-const UNCONFIRMED: Event = Event::Delivery(Answer::Status("503 overloaded"));
 
 struct Monitor<'site> {
     site: &'site Site,
@@ -272,6 +233,38 @@ impl Monitor<'_> {
     }
 
     async fn deliver(&self, second: i64) -> Result<DeliveryReport, StoreError> { self.store.deliver_to(SHOP, slice::from_ref(&self.site.receiver), at(second)).await }
-
     async fn occurrences(&self, active: bool) -> Result<Vec<Occurrence>, StoreError> { Ok(self.store.history(active, None, NonZero::<u32>::MAX, Timestamp::MIN).await?.alerts) }
+}
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const PROBE: ProbeIdentity<'static> = ProbeIdentity { namespace: "shop", environment: "production", name: "cart", location: "external" };
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const SHOP: &str = "shop";
+const WEB: &str = "shop/web";
+
+const FIRING: Event = Event::Reading(AlertState::Firing);
+const ENDED: Event = Event::Reading(AlertState::Clear);
+const TAKEN: Event = Event::Delivery(Answer::Taken);
+const REFUSED: Event = Event::Delivery(Answer::Status("401 revoked"));
+const UNCONFIRMED: Event = Event::Delivery(Answer::Status("503 overloaded"));
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn decided(fires: impl Fn(bool) -> bool) -> AlertState {
+    match [false, true].map(fires) {
+        [true, true] => AlertState::Firing,
+        [false, false] => AlertState::Clear,
+        [true, false] | [false, true] => AlertState::Undetermined,
+    }
+}
+
+fn at(second: i64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second) }
+
+fn subject(name: &str) -> BTreeMap<String, String> { [("location", "external"), ("name", name)].map(|(key, value)| (key.to_owned(), value.to_owned())).into() }
+fn alert(rule: &str, name: &str, state: AlertState) -> Alert<()> { Alert { rule: rule.to_owned(), subject: subject(name), state, severity: Severity::Warning, since: None, evidence: () } }
+fn silence(created: i64, until: i64) -> Silence { Silence { definition: SHOP.to_owned(), rule: None, subject: BTreeMap::new(), until: at(until), created: at(created), reason: None } }
+
+fn evaluation<Evidence>(rule: &str, alerts: impl IntoIterator<Item = Alert<Evidence>>) -> Evaluation<Evidence> {
+    Evaluation { rules: [rule.to_owned()].into(), alerts: alerts.into_iter().collect(), coverage: Coverage::default() }
 }

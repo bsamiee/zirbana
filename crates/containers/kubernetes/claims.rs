@@ -20,6 +20,11 @@ use crate::pods::{Reading, observed};
 use crate::program::claims;
 use crate::quotas::Amount;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const STORAGE: &str = "storage";
+const UNMEASURED: NonZero<u64> = NonZero::<u64>::MIN;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -93,6 +98,16 @@ impl Namespace {
 
     pub async fn consumers(&self, claim: &str) -> Result<Vec<String>, KubernetesError> { Ok(names(&self.mounting(claim, |pod| !pod.is_ended).await?)) }
 
+    pub async fn delete_claim(&self, name: &str, uid: &str, deadline: Instant) -> Result<(), KubernetesError> {
+        if self.identified(name, uid).await?.is_some() {
+            self.release(name, deadline).await?;
+            self.require_unused(name, |pod| !pod.is_ended || pod.node.is_some()).await?;
+            delete(&self.objects::<PersistentVolumeClaim>(), name, uid).await?;
+            self.vacated(name, deadline, |_: &PersistentVolumeClaim| "the cluster has not let go of it yet".to_owned()).await?;
+        }
+        self.remove::<PersistentVolume>(&self.volume_name(name)).await.or_else(|failure| failure.denied().map(drop))
+    }
+
     pub(crate) async fn mounting(&self, claim: &str, counts: impl Fn(Reading<'_>) -> bool) -> Result<Vec<Pod>, KubernetesError> {
         let mounts = |pod: &Pod| pod.spec.as_ref().is_some_and(|spec| claims(spec).any(|name| name == claim));
         Ok(self.objects::<Pod>().list(&ListParams::default()).await?.into_iter().filter(|pod| mounts(pod) && counts(pod.into())).collect())
@@ -107,16 +122,6 @@ impl Namespace {
         let claim = self.owned::<PersistentVolumeClaim>(name).await?;
         let is_same = claim.as_ref().is_none_or(|claim| claim.metadata.uid.as_deref() == Some(uid));
         is_same.then_some(claim).ok_or_else(|| KubernetesError::Replaced { object: ObjectName::of::<PersistentVolumeClaim>(name) })
-    }
-
-    pub async fn delete_claim(&self, name: &str, uid: &str, deadline: Instant) -> Result<(), KubernetesError> {
-        if self.identified(name, uid).await?.is_some() {
-            self.release(name, deadline).await?;
-            self.require_unused(name, |pod| !pod.is_ended || pod.node.is_some()).await?;
-            delete(&self.objects::<PersistentVolumeClaim>(), name, uid).await?;
-            self.vacated(name, deadline, |_: &PersistentVolumeClaim| "the cluster has not let go of it yet".to_owned()).await?;
-        }
-        self.remove::<PersistentVolume>(&self.volume_name(name)).await.or_else(|failure| failure.denied().map(drop))
     }
 
     pub(crate) fn volume(&self, Claim { name, access, storage }: &Claim) -> Option<PersistentVolume> {
@@ -134,8 +139,6 @@ impl Namespace {
         Some(PersistentVolume { metadata: ObjectMeta { name: Some(self.volume_name(name)), ..ObjectMeta::default() }, spec: Some(spec), status: None })
     }
 
-    fn volume_name(&self, claim: &str) -> String { format!("{}.{claim}", self.name) }
-
     pub(crate) fn request(&self, Claim { name, access, storage }: &Claim) -> PersistentVolumeClaim {
         let (class, bytes, volume_name) = match storage {
             Storage::Provisioned { class, bytes } => (class.clone(), *bytes, None),
@@ -150,6 +153,8 @@ impl Namespace {
         };
         PersistentVolumeClaim { metadata: ObjectMeta { name: Some(name.clone()), ..ObjectMeta::default() }, spec: Some(spec), status: None }
     }
+
+    fn volume_name(&self, claim: &str) -> String { format!("{}.{claim}", self.name) }
 
     async fn status(&self, claim: PersistentVolumeClaim) -> Result<ClaimStatus, KubernetesError> {
         let uid = claim.metadata.uid.unwrap_or_default();
@@ -180,8 +185,5 @@ impl Namespace {
 }
 
 pub(crate) fn names(pods: &[Pod]) -> Vec<String> { pods.iter().map(ResourceExt::name_any).collect() }
-
-const STORAGE: &str = "storage";
-const UNMEASURED: NonZero<u64> = NonZero::<u64>::MIN;
 
 fn size(bytes: NonZero<u64>) -> BTreeMap<String, Quantity> { [(STORAGE.to_owned(), Quantity(bytes.to_string()))].into() }

@@ -18,15 +18,26 @@ use zirbana_service_manager::{File, ProcessState, Readiness, Service, ServiceErr
 use super::fixtures::{DEADLINE, Host, NOTHING, checked, exporting, goes_on, pending, runs, scripted, sleeper, system};
 use crate::fixtures::{PREFIX, first};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const WORD: &str = "/etc/shop/word";
+// --- [VALUES] --------------------------------------------------------------------------
 
 const IN_USE: &str = "test ! -e /run/shop/taken || cmp -s /etc/shop/word /run/shop/taken";
-
 const STARTED: &str = "pgrep --exact --full '/usr/bin/sleep 700'";
 
-fn word(text: &str) -> BTreeMap<PathBuf, File> { [(WORD.into(), File { bytes: text.into(), owner: "trial".parse().ok(), on_change: OnChange::Reload, .. })].into() }
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn cause(failures: &[ServiceError]) -> Option<&ServiceError> {
+    match failures {
+        [cause, ServiceError::FailedDependencies { service, dependencies }] if *service == system("api").name && *dependencies == nev![system("db").name] => Some(cause),
+        _ => None,
+    }
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn word(text: &str) -> BTreeMap<PathBuf, File> {
+    const WORD: &str = "/etc/shop/word";
+    [(WORD.into(), File { bytes: text.into(), owner: "trial".parse().ok(), on_change: OnChange::Reload, .. })].into()
+}
 
 fn reader(prefix: &str, text: &str) -> Service {
     const PROGRAM: &str = r#"
@@ -51,23 +62,11 @@ fn moving(scope: Scope, seconds: &str) -> Service {
 }
 
 fn regional(region: &str) -> Service { Service { environment: [("REGION".to_owned(), region.to_owned())].into(), ..exporting("exec sleep 250") } }
-
 fn version(name: &str, seconds: &str) -> Service { sleeper(name, Scope::System, seconds) }
-
 fn versions(names: &[&str], seconds: &str) -> Vec<Service> { names.iter().map(|name| version(name, seconds)).collect() }
-
 fn unready(service: Service, within: Duration) -> Service { Service { trigger: checked("exit 1", within), ..service } }
-
 fn marked(service: Service) -> Service { Service { trigger: checked("test -e /tmp/ready && sleep 6", Duration::from_mins(5)), ..service } }
-
 fn chained(db: Service) -> Vec<Service> { vec![Service { after: [db.id.name.clone()].into(), ..version("api", "700") }, db, version("web", "700")] }
-
-fn cause(failures: &[ServiceError]) -> Option<&ServiceError> {
-    match failures {
-        [cause, ServiceError::FailedDependencies { service, dependencies }] if *service == system("api").name && *dependencies == nev![system("db").name] => Some(cause),
-        _ => None,
-    }
-}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

@@ -11,7 +11,7 @@ use crate::schedule::{PositiveDuration, duration_with_fixed_days};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [OPERATIONS]
+// --- [WORKFLOW]
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
@@ -62,8 +62,6 @@ pub enum SignalResult {
     Signal(Box<RawValue>),
     Timeout,
 }
-
-// --- [DURATIONS]
 
 pub(crate) struct NonnegativeDuration;
 

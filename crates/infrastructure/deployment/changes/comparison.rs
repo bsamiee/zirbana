@@ -19,8 +19,9 @@ pub enum Reading {
 
 impl Reading {
     pub(crate) fn present(value: Option<impl Serialize>) -> Self { value.map(|value| json!(value)).into() }
-
     pub(crate) fn known(value: Option<impl Serialize>) -> Self { value.map_or(Self::Unknown, |value| json!(value).into()) }
+
+    pub(crate) fn differs(&self, other: &Self) -> bool { *self != Self::Unknown && *other != Self::Unknown && self != other }
 
     fn member(&self, name: &str) -> Self {
         match self {
@@ -28,16 +29,6 @@ impl Reading {
             Self::Value(value) => value.get(name).cloned().map_or(Self::Absent, Self::Value),
         }
     }
-
-    pub(crate) fn differs(&self, other: &Self) -> bool { *self != Self::Unknown && *other != Self::Unknown && self != other }
-}
-
-impl From<Value> for Reading {
-    fn from(value: Value) -> Self { Self::Value(disclosed(value)) }
-}
-
-impl From<Option<Value>> for Reading {
-    fn from(value: Option<Value>) -> Self { value.map_or(Self::Absent, Self::from) }
 }
 
 impl fmt::Display for Reading {
@@ -48,6 +39,14 @@ impl fmt::Display for Reading {
             Self::Value(value) => write!(out, "{value}"),
         }
     }
+}
+
+impl From<Value> for Reading {
+    fn from(value: Value) -> Self { Self::Value(disclosed(value)) }
+}
+
+impl From<Option<Value>> for Reading {
+    fn from(value: Option<Value>) -> Self { value.map_or(Self::Absent, Self::from) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -71,9 +70,9 @@ impl Field {
         (declared.differs(&recorded) || recorded.differs(&observed) || declared.differs(&observed)).then(|| Self { name: field.into(), declared, recorded, observed, .. })
     }
 
-    pub(crate) fn about(self, subject: impl fmt::Display) -> Self { Self { subject: Some(subject.to_string()), ..self } }
-
     pub fn is_drifted(&self) -> bool { self.recorded.differs(&self.observed) }
+
+    pub(crate) fn about(self, subject: impl fmt::Display) -> Self { Self { subject: Some(subject.to_string()), ..self } }
 }
 
 impl fmt::Display for Field {

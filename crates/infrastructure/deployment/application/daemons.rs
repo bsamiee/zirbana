@@ -36,16 +36,6 @@ pub struct DaemonReport {
     pub instances: Vec<DaemonInstance>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-pub struct DaemonInstance {
-    pub machine: Option<Name>,
-    pub scope: Scope,
-    pub supervisor: Manager,
-    pub unit: PathBuf,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status: Option<ServiceStatus>,
-}
-
 impl Display for DaemonReport {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
         writeln!(out, "Daemon {} in {}", self.daemon.name(), self.environment)?;
@@ -68,6 +58,16 @@ impl Display for DaemonReport {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonInstance {
+    pub machine: Option<Name>,
+    pub scope: Scope,
+    pub supervisor: Manager,
+    pub unit: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<ServiceStatus>,
+}
+
 struct Lookup<'run> {
     context: &'run Context<'run>,
     daemon: &'run Id<{ Kind::Daemon }>,
@@ -80,8 +80,6 @@ impl Lookup<'_> {
     fn report(&self, instances: Vec<DaemonInstance>) -> DaemonReport {
         DaemonReport { daemon: self.daemon.clone(), environment: self.context.name().clone(), machine: self.machine.cloned(), instances }
     }
-
-    // --- [UNITS]
 
     async fn installed(&self, state: &Snapshot) -> Result<Vec<Result<(ServiceManager, DaemonInstance), DeploymentError>>, DeploymentError> {
         let Some(operator) = self.context.to_operator() else {
@@ -125,8 +123,6 @@ impl Lookup<'_> {
         });
         join_all(reading).await.into_iter().filter_map(Result::transpose).collect()
     }
-
-    // --- [RESTART]
 
     async fn restart(&self, state: &Snapshot, admit: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<DaemonReport, DeploymentError> {
         (!recorded(state, &self.daemon.into())).ok_or_else(|| self.refused("runs on a calendar. Use `workload runs` to see its occurrences"))?;
@@ -180,8 +176,5 @@ impl Context<'_> {
     }
 }
 
-// --- [TEXT]
-
 fn place(machine: Option<&Name>) -> &str { machine.map_or("this machine", AsRef::as_ref) }
-
 fn on(machine: Option<&Id<{ Kind::Machine }>>) -> impl Display { fmt::from_fn(move |out| machine.map_or(Ok(()), |machine| write!(out, " on {}", machine.name()))) }

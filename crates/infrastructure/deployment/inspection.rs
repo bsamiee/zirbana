@@ -31,8 +31,6 @@ mod settlement;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [STATE]
-
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Inspection {
     pub backend: Name,
@@ -126,8 +124,6 @@ pub struct Certificates {
     pub certificates: String,
 }
 
-// --- [CLAIMS]
-
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ClaimRemoval {
     pub environment: Name,
@@ -147,8 +143,6 @@ impl fmt::Display for ClaimRemoval {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn recipients(readers: &Readers) -> impl fmt::Display { fmt::from_fn(|out| readers.iter().try_for_each(|reader| writeln!(out, "Reader {}…", reader.get(..24).unwrap_or(reader)))) }
 
 impl Context<'_> {
     pub async fn inspect(&self, environment: &Name) -> Result<Inspection, DeploymentError> {
@@ -197,6 +191,8 @@ impl Context<'_> {
         }
     }
 }
+
+fn recipients(readers: &Readers) -> impl fmt::Display { fmt::from_fn(|out| readers.iter().try_for_each(|reader| writeln!(out, "Reader {}…", reader.get(..24).unwrap_or(reader)))) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

@@ -32,7 +32,15 @@ const OUTPUT_BYTES: NonZero<usize> = NonZero::new(32 * 1024).unwrap();
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [HOSTS]
+#[async_trait(?Send)]
+pub(super) trait Execution {
+    async fn retain(&self, _: &Runs<'_>) -> Result<Option<Status>, DeploymentError> { Ok(None) }
+    async fn start(&self, runs: &Runs<'_>) -> Result<Option<Status>, DeploymentError>;
+    async fn observe(&self) -> Result<Option<Status>, DeploymentError>;
+    async fn resume(&self, _: &Runs<'_>) -> Result<(), DeploymentError> { Ok(()) }
+    async fn stop(&self, runs: &Runs<'_>) -> Result<Option<Status>, DeploymentError>;
+    async fn remove(&self) -> Result<(), DeploymentError>;
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Hosts<'run> {
@@ -42,12 +50,11 @@ pub(super) struct Hosts<'run> {
 
 impl<'run> Hosts<'run> {
     pub(super) fn availability(&self, registration: &Registration) -> Availability { registration.target.as_ref().map_or(Availability::Active, |on| self.state.target(on).availability) }
+    pub(super) fn waits(&self, registration: &Registration) -> bool { !self.availability(registration).accepts_work() && !self.is_gone(registration) }
 
     pub(super) fn is_gone(&self, registration: &Registration) -> bool {
         registration.target.as_ref().and_then(ComputeTarget::try_as_machine_ref).is_some_and(|machine| !self.state.hosts.contains_key(machine))
     }
-
-    pub(super) fn waits(&self, registration: &Registration) -> bool { !self.availability(registration).accepts_work() && !self.is_gone(registration) }
 
     pub(super) fn execution<'held>(&'held self, invocation: &'held Invocation) -> Box<dyn Execution + 'held> {
         match &invocation.registration.executable {
@@ -76,23 +83,6 @@ impl<'run> Hosts<'run> {
             None => self.engine()?.connect().await,
         }
     }
-}
-
-// --- [EXECUTIONS]
-
-#[async_trait(?Send)]
-pub(super) trait Execution {
-    async fn retain(&self, _: &Runs<'_>) -> Result<Option<Status>, DeploymentError> { Ok(None) }
-
-    async fn start(&self, runs: &Runs<'_>) -> Result<Option<Status>, DeploymentError>;
-
-    async fn observe(&self) -> Result<Option<Status>, DeploymentError>;
-
-    async fn resume(&self, _: &Runs<'_>) -> Result<(), DeploymentError> { Ok(()) }
-
-    async fn stop(&self, runs: &Runs<'_>) -> Result<Option<Status>, DeploymentError>;
-
-    async fn remove(&self) -> Result<(), DeploymentError>;
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -8,11 +8,8 @@ use zirbana_terminal::process::CommandError;
 
 pub trait ConnectionError: Error + Send + Sync {
     fn kind(&self) -> ErrorKind;
-
     fn is_login_refused(&self) -> bool;
-
     fn is_channel_refused(&self) -> bool;
-
     fn is_retryable(&self) -> bool;
 }
 
@@ -43,14 +40,6 @@ pub enum MachineError {
     Io(io::Error),
 }
 
-impl From<io::Error> for MachineError {
-    fn from(failure: io::Error) -> Self { failure.downcast().unwrap_or_else(Self::Io) }
-}
-
-impl From<MachineError> for io::Error {
-    fn from(failure: MachineError) -> Self { Self::new(failure.kind(), failure) }
-}
-
 impl MachineError {
     pub fn kind(&self) -> ErrorKind {
         match self {
@@ -67,4 +56,12 @@ impl MachineError {
     }
 
     pub fn is_connection_lost(&self) -> bool { matches!(self, Self::Connection(failure) if failure.kind() == ErrorKind::ConnectionAborted) }
+}
+
+impl From<io::Error> for MachineError {
+    fn from(failure: io::Error) -> Self { failure.downcast().unwrap_or_else(Self::Io) }
+}
+
+impl From<MachineError> for io::Error {
+    fn from(failure: MachineError) -> Self { Self::new(failure.kind(), failure) }
 }

@@ -19,6 +19,8 @@ use crate::values::{Derived, Expression, Secret, View};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [BACKEND]
+
 pub(super) fn check_backend(document: &Document) -> Vec<Refusal> {
     let stated = Site::from(Subject::Backend).rows("apps", &document.apps).flat_map(|(at, app)| app.check(&at)).collect_vec();
     stated.into_iter().chain(check_sharing(&document.apps)).chain(check_folders(&document.apps)).chain(check_contexts(document)).collect()
@@ -126,6 +128,14 @@ fn check_contexts(document: &Document) -> Vec<Refusal> {
 
 // --- [ENVIRONMENTS]
 
+pub(super) fn check(view: &View<'_>) -> Vec<Refusal> {
+    let unknown = view.environment.apps.iter().flatten().filter_map(|app| Some(view.site().key("apps").refuse(view.usable::<App>(app).err()?)));
+    let missing = &received(&view.document.apps) - &received(view.apps());
+    let unreceived = view.apps().flat_map(|app| app.queues().map(move |(key, _, queue)| (app.request_site(key), queue))).filter(|(_, queue)| missing.contains(queue));
+    let unreceived = unreceived.map(|(at, queue)| at.refuse(format!("{} runs no app that receives `{queue}`. Add the receiver to its `apps`", view.site().subject)));
+    unknown.chain(unreceived).chain(view.check_calls()).collect()
+}
+
 impl<'document> View<'document> {
     pub fn app(&self, id: &(impl Identifies<App> + ?Sized)) -> Result<&'document App, String> {
         let app = self.usable::<App>(id)?;
@@ -144,14 +154,6 @@ impl<'document> View<'document> {
             iter::chain(denied, apart.unwrap_or_else(Some)).map(move |reason| app.request_site(key).refuse(reason))
         })
     }
-}
-
-pub(super) fn check(view: &View<'_>) -> Vec<Refusal> {
-    let unknown = view.environment.apps.iter().flatten().filter_map(|app| Some(view.site().key("apps").refuse(view.usable::<App>(app).err()?)));
-    let missing = &received(&view.document.apps) - &received(view.apps());
-    let unreceived = view.apps().flat_map(|app| app.queues().map(move |(key, _, queue)| (app.request_site(key), queue))).filter(|(_, queue)| missing.contains(queue));
-    let unreceived = unreceived.map(|(at, queue)| at.refuse(format!("{} runs no app that receives `{queue}`. Add the receiver to its `apps`", view.site().subject)));
-    unknown.chain(unreceived).chain(view.check_calls()).collect()
 }
 
 fn received<'app>(apps: impl IntoIterator<Item = &'app App>) -> BTreeSet<Address> {

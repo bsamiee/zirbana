@@ -11,13 +11,22 @@ use zirbana_service_manager::{Folders, Manager, Schedule, Service, ServiceError,
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const PREFIX: &str = "example.";
-
 pub(super) const HOURLY: Schedule = Schedule { timing: Timing::Interval(Period::from_mins(60).unwrap()), within: Duration::from_mins(5) };
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn first(failures: NEVec<ServiceError>) -> ServiceError { failures.into_nonempty_iter().next().0 }
+
+pub(super) fn unit(files: &BTreeMap<PathBuf, Content>, path: &Path) -> Result<String, Box<dyn Error>> {
+    Ok(str::from_utf8(files.get(path).and_then(Content::bytes).ok_or("the unit was not written")?)?.to_owned())
+}
+
+pub(super) fn property_list(files: &BTreeMap<PathBuf, Content>, path: &str) -> Result<Value, Box<dyn Error>> {
+    assert_eq!(files.keys().map(PathBuf::as_path).collect::<Vec<_>>(), [Path::new(path)], "launchd reads one file for a service");
+    Ok(serde_json::to_value(plist::from_bytes::<plist::Dictionary>(unit(files, Path::new(path))?.as_bytes())?)?)
+}
 
 pub(super) const fn home(manager: Manager) -> &'static str { if matches!(manager, Manager::Launchd) { "/Users/dev" } else { "/home/dev" } }
-
 pub(super) fn folders(root: PathBuf) -> Folders { Folders { state: root.join("services"), programs: root.join("programs"), logs: root.join("logs"), working: root } }
 
 pub(super) fn services(manager: Manager, home: &Path) -> ServiceManager {
@@ -30,14 +39,3 @@ pub(super) fn service(name: &str, scope: Scope, command: &[&str]) -> Service {
 }
 
 pub(super) fn sync() -> Service { service("sync", Scope::User, &["/opt/sync/sync", "--watch"]) }
-
-pub(super) fn first(failures: NEVec<ServiceError>) -> ServiceError { failures.into_nonempty_iter().next().0 }
-
-pub(super) fn unit(files: &BTreeMap<PathBuf, Content>, path: &Path) -> Result<String, Box<dyn Error>> {
-    Ok(str::from_utf8(files.get(path).and_then(Content::bytes).ok_or("the unit was not written")?)?.to_owned())
-}
-
-pub(super) fn property_list(files: &BTreeMap<PathBuf, Content>, path: &str) -> Result<Value, Box<dyn Error>> {
-    assert_eq!(files.keys().map(PathBuf::as_path).collect::<Vec<_>>(), [Path::new(path)], "launchd reads one file for a service");
-    Ok(serde_json::to_value(plist::from_bytes::<plist::Dictionary>(unit(files, Path::new(path))?.as_bytes())?)?)
-}

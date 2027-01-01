@@ -51,40 +51,6 @@ use crate::{DeploymentError, FailureClass};
 
 // --- [EVIDENCE]
 
-fn recorded<'run>(state: &Snapshot, serving: impl IntoIterator<Item = &'run ProcessReference>, stands: impl Fn(&ComputeTarget) -> bool) -> Evidence {
-    let serving = serving.into_iter().filter_map(|process| {
-        let address = Address::from(process);
-        let on = state.work_of::<Process>(&address)?.run.on.clone();
-        (!on.0.is_empty()).then_some((address, Workload { running: Some(on), .. }))
-    });
-    let claimed = state.volumes.iter().filter_map(|volume| {
-        let (cluster, _) = volume.claim()?;
-        Some((volume.owner(), Workload { running: Some(Assignment::from_iter([(cluster.clone(), 1)])), .. }))
-    });
-    let others = state.records.iter().filter(|(address, _)| address.kind() != Kind::Process).map(|(address, record)| {
-        let kind = StepKind::of(address);
-        let is_placed = matches!(kind, Some(StepKind::Container(_) | StepKind::Daemon(_) | StepKind::ServerRuntime(_) | StepKind::Volume(_)));
-        let running = record.current.as_ref().map(|request| request.work.machines().filter(|_| is_placed).map(|on| (on.clone(), 1)).collect());
-        let messages = record.live().filter_map(|request| Some(request.work_of::<Share>()?.kind.messages().map(|binding| binding.native_name.clone()).collect::<BTreeSet<_>>()));
-        let workload = if let Some(StepKind::ServerRuntime(name)) = kind { StepKind::Server(name).into() } else { address.clone() };
-        (workload, Workload { running, messages: messages.reduce(|one, other| &one | &other), .. })
-    });
-    others.chain(claimed).chain(serving).map(|(workload, known)| (workload, known.standing(&stands))).collect()
-}
-
-impl Target<'_> {
-    fn limits(&self, seen: Option<Limits>) -> Limits {
-        let availability = match (&self.availability, seen.as_ref().map_or_default(|seen| seen.availability)) {
-            (Availability::Off { .. } | Availability::Lost { .. }, _) => inventory::Availability::Lost,
-            (Availability::Absent, _) if seen.is_none() => inventory::Availability::Absent,
-            (Availability::Cordoned { cause: Cause::Retirement, .. }, seen) => seen.min(inventory::Availability::Retiring),
-            (Availability::Cordoned { .. }, seen) => seen.min(inventory::Availability::Cordoned),
-            (Availability::Absent | Availability::Ordered { .. } | Availability::Active, seen) => seen,
-        };
-        Limits { availability, ..seen.unwrap_or_default() }
-    }
-}
-
 impl Operator<'_> {
     pub(crate) fn observed<'seen>(&self, state: Option<&Snapshot>, host: impl Fn(&Name) -> Option<(&'seen Facts, Option<&'seen projects::Observation>)>) -> (Evidence, BTreeMap<Name, String>) {
         let hosts = self.environment.machines.iter().filter_map(|declared| Some((&declared.id, host(declared.id.name())?))).collect_vec();
@@ -172,6 +138,20 @@ impl Run {
 }
 
 impl Machine {
+    pub(crate) fn architectures(&self) -> &[Arch] {
+        let host = self.host.as_ref().map(|host| core::slice::from_ref(&host.machine.platform.architecture));
+        let server = self.server.as_ref().map(|server| server.observed.hardware.architectures.as_slice());
+        let offer = self.observed.as_ref().map(|offering| offering.offer.hardware.architectures.as_slice());
+        [host, server, offer].into_iter().flatten().find(|known| !known.is_empty()).unwrap_or_default()
+    }
+
+    pub(crate) fn runs(&self, supported: &[Arch]) -> bool {
+        let known = self.architectures();
+        known.is_empty() || known.iter().any(|architecture| supported.contains(architecture))
+    }
+
+    pub(crate) fn starts(&self) -> bool { self.host.is_none() && self.provision.is_some_and(Provision::is_reconnecting) }
+
     fn limits(&self, declared: &zirbana::machine::Machine, is_whole: bool) -> Limits {
         let (offer, server) = (self.observed.as_ref().map(|offering| &offering.offer), self.server.as_ref());
         let is_resized = self.provision == Some(Provision::Resize);
@@ -212,20 +192,40 @@ impl Machine {
             _ => inventory::Availability::Active,
         }
     }
+}
 
-    pub(crate) fn architectures(&self) -> &[Arch] {
-        let host = self.host.as_ref().map(|host| core::slice::from_ref(&host.machine.platform.architecture));
-        let server = self.server.as_ref().map(|server| server.observed.hardware.architectures.as_slice());
-        let offer = self.observed.as_ref().map(|offering| offering.offer.hardware.architectures.as_slice());
-        [host, server, offer].into_iter().flatten().find(|known| !known.is_empty()).unwrap_or_default()
+impl Target<'_> {
+    fn limits(&self, seen: Option<Limits>) -> Limits {
+        let availability = match (&self.availability, seen.as_ref().map_or_default(|seen| seen.availability)) {
+            (Availability::Off { .. } | Availability::Lost { .. }, _) => inventory::Availability::Lost,
+            (Availability::Absent, _) if seen.is_none() => inventory::Availability::Absent,
+            (Availability::Cordoned { cause: Cause::Retirement, .. }, seen) => seen.min(inventory::Availability::Retiring),
+            (Availability::Cordoned { .. }, seen) => seen.min(inventory::Availability::Cordoned),
+            (Availability::Absent | Availability::Ordered { .. } | Availability::Active, seen) => seen,
+        };
+        Limits { availability, ..seen.unwrap_or_default() }
     }
+}
 
-    pub(crate) fn runs(&self, supported: &[Arch]) -> bool {
-        let known = self.architectures();
-        known.is_empty() || known.iter().any(|architecture| supported.contains(architecture))
-    }
-
-    pub(crate) fn starts(&self) -> bool { self.host.is_none() && self.provision.is_some_and(Provision::is_reconnecting) }
+fn recorded<'run>(state: &Snapshot, serving: impl IntoIterator<Item = &'run ProcessReference>, stands: impl Fn(&ComputeTarget) -> bool) -> Evidence {
+    let serving = serving.into_iter().filter_map(|process| {
+        let address = Address::from(process);
+        let on = state.work_of::<Process>(&address)?.run.on.clone();
+        (!on.0.is_empty()).then_some((address, Workload { running: Some(on), .. }))
+    });
+    let claimed = state.volumes.iter().filter_map(|volume| {
+        let (cluster, _) = volume.claim()?;
+        Some((volume.owner(), Workload { running: Some(Assignment::from_iter([(cluster.clone(), 1)])), .. }))
+    });
+    let others = state.records.iter().filter(|(address, _)| address.kind() != Kind::Process).map(|(address, record)| {
+        let kind = StepKind::of(address);
+        let is_placed = matches!(kind, Some(StepKind::Container(_) | StepKind::Daemon(_) | StepKind::ServerRuntime(_) | StepKind::Volume(_)));
+        let running = record.current.as_ref().map(|request| request.work.machines().filter(|_| is_placed).map(|on| (on.clone(), 1)).collect());
+        let messages = record.live().filter_map(|request| Some(request.work_of::<Share>()?.kind.messages().map(|binding| binding.native_name.clone()).collect::<BTreeSet<_>>()));
+        let workload = if let Some(StepKind::ServerRuntime(name)) = kind { StepKind::Server(name).into() } else { address.clone() };
+        (workload, Workload { running, messages: messages.reduce(|one, other| &one | &other), .. })
+    });
+    others.chain(claimed).chain(serving).map(|(workload, known)| (workload, known.standing(&stands))).collect()
 }
 
 // --- [ASSIGNMENT]
@@ -299,8 +299,6 @@ impl Draft<'_> {
         });
         (placement, findings)
     }
-
-    // --- [REVIEW]
 
     pub(crate) async fn review_placement(&mut self, placement: &Placement) {
         let mut findings = self.placement_findings(placement).await;

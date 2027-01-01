@@ -126,9 +126,7 @@ impl Rollout {
     }
 
     pub const fn since(&self) -> Option<Timestamp> { if let Self::Advancing { progress: Progress::Comparing { since, .. }, .. } = self { Some(*since) } else { None } }
-
     pub const fn pause(&self) -> Option<&Pause> { if let Self::Advancing { progress: Progress::Comparing { pause: Some(pause), .. }, .. } = self { Some(pause) } else { None } }
-
     pub const fn rollback(&self) -> Option<&Rollback> { if let Self::Advancing { rollback, .. } = self { Some(rollback) } else { None } }
 
     pub fn with_rollback(self, rollback: Rollback) -> Self {

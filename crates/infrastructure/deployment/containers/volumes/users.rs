@@ -17,10 +17,6 @@ use crate::state::work::continuity::PausedWriters;
 
 // --- [RECORDS]
 
-fn stored<'state>(state: &'state Snapshot, filesystem: &Id<{ Kind::SharedFilesystem }>) -> impl Iterator<Item = VolumeEntry<'state>> {
-    state.volumes.places().filter(move |volume| volume.shared_filesystem() == Some(filesystem))
-}
-
 pub(crate) fn users(state: &Snapshot, filesystem: &Id<{ Kind::SharedFilesystem }>) -> BTreeSet<Address> {
     let volumes = stored(state, filesystem).map(VolumeEntry::owner).collect::<BTreeSet<_>>();
     let users = state.live().filter(|(_, request)| !request.dependencies.is_disjoint(&volumes));
@@ -33,6 +29,10 @@ pub(crate) fn withheld(state: &Snapshot, process: &ProcessReference) -> BTreeSet
         member.on.try_as_machine_ref().is_some_and(|on| mounted.any(|volume| !state.reaches(&volume, on.name())))
     });
     withheld.map(|member| member.on.clone()).collect()
+}
+
+fn stored<'state>(state: &'state Snapshot, filesystem: &Id<{ Kind::SharedFilesystem }>) -> impl Iterator<Item = VolumeEntry<'state>> {
+    state.volumes.places().filter(move |volume| volume.shared_filesystem() == Some(filesystem))
 }
 
 fn withheld_on(state: &Snapshot, on: &Id<{ Kind::Machine }>) -> BTreeSet<ProcessReference> {

@@ -65,7 +65,6 @@ struct Ingress {
 
 impl Ingress {
     fn is_enabled(&self, router: &str) -> bool { self.loaded.as_ref().is_ok_and(|loaded| loaded.is_enabled(router)) }
-
     fn revisions(&self, router: &str) -> BTreeSet<&str> { self.loaded.as_ref().map_or_default(|loaded| loaded.revisions(router)) }
 
     fn subject(&self, Route { host, path, target, .. }: &Route, entry: Entry, release: Option<String>) -> Subject {
@@ -128,8 +127,6 @@ impl Ingress {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Sampler<'_> {
-    fn ingress_identity(&self) -> ServiceIdentity { ServiceIdentity { name: Some("ingress".to_owned()), ..self.identity.clone() } }
-
     pub(super) async fn ingress(&self, docker: &ProjectClient, routes: &[Route]) -> Vec<Reading> {
         if routes.is_empty() {
             return Vec::new();
@@ -166,6 +163,8 @@ impl Sampler<'_> {
         });
         probed.await
     }
+
+    fn ingress_identity(&self) -> ServiceIdentity { ServiceIdentity { name: Some("ingress".to_owned()), ..self.identity.clone() } }
 }
 
 fn hosts<'route>(routes: impl IntoIterator<Item = &'route Route>, entry: Entry) -> BTreeSet<String> {

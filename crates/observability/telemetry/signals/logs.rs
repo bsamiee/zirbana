@@ -12,18 +12,6 @@ use super::attributes::key_value;
 use super::unix_nanos;
 use crate::protocol::encoding::read_json;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const LEVELS: &[&str] = &["/severity", "/severity_text", "/severity_number", "/level", "/levelname", "/lvl", "/log.level", "/log/level", "/LogLevel", "/@l"];
-const MESSAGES: &[&str] = &["/message", "/msg", "/fields/message", "/event", "/Message", "/@m", "/@mt", "/body"];
-const TRACES: &[&str] = &["/trace_id", "/traceId", "/trace.id", "/trace/id", "/otelTraceID", "/TraceId", "/Scopes/0/TraceId", "/@tr"];
-const SPANS: &[&str] = &["/span_id", "/spanId", "/span.id", "/span/id", "/otelSpanID", "/SpanId", "/Scopes/0/SpanId", "/@sp"];
-const EXCEPTIONS: [(&str, &[&str]); 3] = [
-    (EXCEPTION_TYPE, &["/err/type", "/error/type", "/exception/type", "/error.type"]),
-    (EXCEPTION_MESSAGE, &["/err/message", "/error/message", "/exception/message", "/error.message"]),
-    (EXCEPTION_STACKTRACE, &["/err/stack", "/error/stack", "/error/stack_trace", "/exception/stacktrace", "/error.stack_trace", "/exception", "/stack", "/Exception", "/@x"]),
-];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::EnumString, strum::IntoStaticStr, strum::VariantArray)]
@@ -102,6 +90,15 @@ pub fn log_record(at: Timestamp, severity: SeverityNumber, event: &str, body: St
 }
 
 pub fn output_record(at: Timestamp, stream: OutputStream, line: &str) -> LogRecord {
+    const LEVELS: &[&str] = &["/severity", "/severity_text", "/severity_number", "/level", "/levelname", "/lvl", "/log.level", "/log/level", "/LogLevel", "/@l"];
+    const MESSAGES: &[&str] = &["/message", "/msg", "/fields/message", "/event", "/Message", "/@m", "/@mt", "/body"];
+    const TRACES: &[&str] = &["/trace_id", "/traceId", "/trace.id", "/trace/id", "/otelTraceID", "/TraceId", "/Scopes/0/TraceId", "/@tr"];
+    const SPANS: &[&str] = &["/span_id", "/spanId", "/span.id", "/span/id", "/otelSpanID", "/SpanId", "/Scopes/0/SpanId", "/@sp"];
+    const EXCEPTIONS: [(&str, &[&str]); 3] = [
+        (EXCEPTION_TYPE, &["/err/type", "/error/type", "/exception/type", "/error.type"]),
+        (EXCEPTION_MESSAGE, &["/err/message", "/error/message", "/exception/message", "/error.message"]),
+        (EXCEPTION_STACKTRACE, &["/err/stack", "/error/stack", "/error/stack_trace", "/exception/stacktrace", "/error.stack_trace", "/exception", "/stack", "/Exception", "/@x"]),
+    ];
     let plain = uncolored(line);
     let document = Some(plain.trim()).filter(|line| line.starts_with('{')).and_then(|line| read_json::<Value>(line.as_bytes()).ok()).unwrap_or_default();
     let find = |names: &[&str]| names.iter().find_map(|name| document.pointer(name));

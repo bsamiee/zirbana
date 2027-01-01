@@ -15,6 +15,40 @@ use super::{Measure, PriceList, Product, Query, Tier, UnitPrice, lists::day};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone)]
+pub struct RetailPrices {
+    api: http::Client,
+    cache: Cache,
+}
+
+impl RetailPrices {
+    pub fn connect() -> Result<Self, ProviderError> { Ok(Self { api: http::Client::hosted(Provider::Azure, "https://prices.azure.com/api/retail")?, cache: Cache::default() }) }
+}
+
+#[async_trait]
+impl PriceList for RetailPrices {
+    fn cache(&self) -> &Cache { &self.cache }
+
+    async fn read(&self, query: Query<'_>, on: Date) -> Result<Vec<Product>, ProviderError> {
+        let equal = |field: &str, value: &str| format!("{field} eq '{}'", value.replace('\'', "''"));
+        let region = query.region.map(|region| equal("tolower(armRegionName)", &location_name(region)));
+        let terms = query.terms.iter().map(|(field, value)| equal(&format!("tolower({field})"), &value.to_ascii_lowercase()));
+        let filter = [equal("serviceName", query.service), equal("priceType", "Consumption")].into_iter().chain(region).chain(terms).join(" and ");
+        let mut first = self.api.url(["prices"])?;
+        first.query_pairs_mut().extend_pairs([("api-version", "2023-01-01-preview"), ("meterRegion", "'primary'"), ("$filter", &filter)]);
+        let meters = pages(Provider::Azure, String::from(first), async |link| {
+            let Page { items, next_page_link } = self.api.send(self.api.to(Method::GET, &link)?).await?.decode()?;
+            Ok((items, Ok(next_page_link.filter(|link| !link.is_empty()))))
+        });
+        let meters = meters.try_collect::<Vec<_>>().await?;
+        let effective = meters.into_iter().filter(|meter| meter.effective_start_date.is_none_or(|start| day(start) <= on));
+        let effective = effective.sorted_unstable_by(|left, right| (left.identity(), left.effective_start_date).cmp(&(right.identity(), right.effective_start_date))).collect_vec();
+        let versions = effective.chunk_by(|left, right| left.identity() == right.identity());
+        let current = versions.filter_map(|versions| versions.chunk_by(|left, right| left.effective_start_date == right.effective_start_date).next_back());
+        Ok(current.filter_map(product).collect())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Meter {
@@ -46,41 +80,7 @@ struct Page {
     next_page_link: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct RetailPrices {
-    api: http::Client,
-    cache: Cache,
-}
-
-impl RetailPrices {
-    pub fn connect() -> Result<Self, ProviderError> { Ok(Self { api: http::Client::hosted(Provider::Azure, "https://prices.azure.com/api/retail")?, cache: Cache::default() }) }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-#[async_trait]
-impl PriceList for RetailPrices {
-    fn cache(&self) -> &Cache { &self.cache }
-
-    async fn read(&self, query: Query<'_>, on: Date) -> Result<Vec<Product>, ProviderError> {
-        let equal = |field: &str, value: &str| format!("{field} eq '{}'", value.replace('\'', "''"));
-        let region = query.region.map(|region| equal("tolower(armRegionName)", &location_name(region)));
-        let terms = query.terms.iter().map(|(field, value)| equal(&format!("tolower({field})"), &value.to_ascii_lowercase()));
-        let filter = [equal("serviceName", query.service), equal("priceType", "Consumption")].into_iter().chain(region).chain(terms).join(" and ");
-        let mut first = self.api.url(["prices"])?;
-        first.query_pairs_mut().extend_pairs([("api-version", "2023-01-01-preview"), ("meterRegion", "'primary'"), ("$filter", &filter)]);
-        let meters = pages(Provider::Azure, String::from(first), async |link| {
-            let Page { items, next_page_link } = self.api.send(self.api.to(Method::GET, &link)?).await?.decode()?;
-            Ok((items, Ok(next_page_link.filter(|link| !link.is_empty()))))
-        });
-        let meters = meters.try_collect::<Vec<_>>().await?;
-        let effective = meters.into_iter().filter(|meter| meter.effective_start_date.is_none_or(|start| day(start) <= on));
-        let effective = effective.sorted_unstable_by(|left, right| (left.identity(), left.effective_start_date).cmp(&(right.identity(), right.effective_start_date))).collect_vec();
-        let versions = effective.chunk_by(|left, right| left.identity() == right.identity());
-        let current = versions.filter_map(|versions| versions.chunk_by(|left, right| left.effective_start_date == right.effective_start_date).next_back());
-        Ok(current.filter_map(product).collect())
-    }
-}
 
 #[async_trait]
 impl PriceList for azure::Client {

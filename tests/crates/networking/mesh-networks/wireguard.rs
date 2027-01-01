@@ -13,9 +13,7 @@ use zirbana_mesh_networks::{Mesh, MeshError, Prerequisite};
 use zirbana_reachability::networks::{self, Attachment, Host, Interface, NetworkIdentity};
 use zirbana_reachability::rules::{IngressRule, Protocol};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const PORT: NonZero<u16> = NonZero::new(51820).unwrap();
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 struct Site {
@@ -26,11 +24,17 @@ struct Site {
     relays: bool = false,
 }
 
+// --- [VALUES] --------------------------------------------------------------------------
+
 const BEHIND_NAT: Site = Site { egress: Some(&["198.51.100.7"]), .. };
-
 const HOSTED: Site = Site { public: &["203.0.113.1"], egress: Some(&["203.0.113.1"]), .. };
-
 const HUB: Site = Site { relays: true, ..HOSTED };
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn prerequisites(network: Network) -> Result<BTreeSet<Prerequisite>, MeshError> { Mesh::from(network).prerequisites().await }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn member(name: &str, site: Site) -> Result<Member, Box<dyn Error>> {
     let attached = |network: &str, range: &str, identity: Option<NetworkIdentity>, address: &str| {
@@ -49,12 +53,8 @@ fn member(name: &str, site: Site) -> Result<Member, Box<dyn Error>> {
 }
 
 fn members(sites: &[(&str, Site)]) -> Result<Vec<Member>, Box<dyn Error>> { sites.iter().map(|&(name, site)| member(name, site)).collect() }
-
 const fn range(network: u8, prefix: u8) -> Ipv4Net { Ipv4Net::new_assert(Ipv4Addr::new(10, network, 0, 0), prefix) }
-
 fn network(sites: &[(&str, Site)]) -> Result<Network, Box<dyn Error>> { Ok(Network::new(Settings { id: Uuid::nil(), ranges: nebts![range(77, 24)], .. }, members(sites)?, &BTreeMap::new())?) }
-
-async fn prerequisites(network: Network) -> Result<BTreeSet<Prerequisite>, MeshError> { Mesh::from(network).prerequisites().await }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -90,6 +90,7 @@ async fn machines_without_an_address_for_each_other_meet_at_the_relay_or_are_nam
 
 #[tokio::test]
 async fn a_port_admits_the_addresses_of_its_callers_and_names_a_caller_whose_address_is_unknown() -> Result<(), Box<dyn Error>> {
+    const PORT: NonZero<u16> = NonZero::new(51820).unwrap();
     let sites = [("hub", Site { office: Some("10.0.0.4"), ..HUB }), ("beside", Site { office: Some("10.0.0.5"), .. }), ("home", BEHIND_NAT), ("unknown", Site { egress: None, .. })];
     let admitted = ["10.0.0.5/32", "198.51.100.7/32"].map(|source| source.parse().map(|source| IngressRule { protocol: Protocol::Udp(PORT.into()), source }));
     assert_eq!(admissions(members(&sites)?, PORT).remove("hub"), Some(admitted.into_iter().collect::<Result<BTreeSet<_>, _>>()?));

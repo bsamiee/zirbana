@@ -34,8 +34,6 @@ const IDENTITIES: &str = concat!("/etc/tlshd/", env!("CARGO_PKG_NAME"), "/identi
 const CERTIFICATE: &str = "certificate";
 const TRUSTSTORE: &str = "authorities";
 
-const LOCK: &str = concat!("/run/lock/", env!("CARGO_PKG_NAME"), "-handshake.lock");
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,8 +65,6 @@ impl Role {
         leaf.is_ok_and(|leaf| leaf.verify_for_usage(ALL_VERIFICATION_ALGS, &anchors, &intermediates, UnixTime::since_unix_epoch(end), usage, None, None).is_ok())
     }
 }
-
-// --- [IDENTITIES]
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -157,12 +153,12 @@ pub async fn obstacles(machine: &Machine) -> Result<Vec<Obstacle>, MachineError>
     Ok(unmet?.into_iter().chain(offer?.err()).chain(identity).collect())
 }
 
-fn holds_identity(settings: &[u8]) -> bool { String::from_utf8_lossy(settings).lines().any(|line| ["x509.", "keyrings"].iter().any(|key| line.trim_ascii_start().starts_with(key))) }
-
 pub(crate) async fn public_authorities(machine: &Machine) -> Result<PathBuf, MachineError> {
     const BUNDLES: [&str; 2] = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"];
     machine.observe::<()>(BUNDLES).await?.into_keys().next().ok_or_else(|| machine.malformed("bundle of certificate authorities", None))
 }
+
+fn holds_identity(settings: &[u8]) -> bool { String::from_utf8_lossy(settings).lines().any(|line| ["x509.", "keyrings"].iter().any(|key| line.trim_ascii_start().starts_with(key))) }
 
 // --- [CHANGES]
 
@@ -181,6 +177,7 @@ pub async fn trust(machine: &Machine, owner: Uuid, authorities: Option<&str>, wi
 }
 
 async fn change(machine: &Machine, role: Role, owners: BTreeMap<Uuid, Option<Entry>>, within: Duration) -> Result<(), HandshakeError> {
+    const LOCK: &str = concat!("/run/lock/", env!("CARGO_PKG_NAME"), "-handshake.lock");
     let root = machine.root();
     owners.values().flatten().try_for_each(|entry| entry.anchors().map(drop))?;
     let changing = async {

@@ -20,17 +20,6 @@ pub(crate) struct DigitalOcean {
     servers: Servers,
 }
 
-#[async_trait]
-impl Cloud for DigitalOcean {
-    async fn answer(&self, request: Request<Bytes>) -> Reply {
-        self.respond(request).await.unwrap_or_else(|failure| reply(StatusCode::INTERNAL_SERVER_ERROR, json!({ "id": "server_error", "message": failure.to_string() }).to_string()))
-    }
-
-    async fn reset(&self) -> Outcome { self.account.reset().await }
-
-    fn is_near(&self) -> bool { false }
-}
-
 impl DigitalOcean {
     pub(crate) fn new<const MACHINES: usize>(shop: &Deployment<MACHINES>, limit: usize, prepare: fn(&mut Objects)) -> Self {
         let account = Shelf::digitalocean(move |objects| {
@@ -59,4 +48,15 @@ impl DigitalOcean {
         }
         Ok(answer)
     }
+}
+
+#[async_trait]
+impl Cloud for DigitalOcean {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        self.respond(request).await.unwrap_or_else(|failure| reply(StatusCode::INTERNAL_SERVER_ERROR, json!({ "id": "server_error", "message": failure.to_string() }).to_string()))
+    }
+
+    async fn reset(&self) -> Outcome { self.account.reset().await }
+
+    fn is_near(&self) -> bool { false }
 }

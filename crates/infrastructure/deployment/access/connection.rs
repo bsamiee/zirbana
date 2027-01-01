@@ -49,33 +49,14 @@ impl Destination {
     }
 }
 
-// --- [CLIENTS]
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Service {
-    fn client(&self, record: &Record) -> Result<(Vec<String>, Option<Vec<String>>), DeploymentError> {
-        let Self { instance, engine, account } = self;
-        let login = || {
-            let stored = record.stored(instance)?;
-            match account {
-                Some((logical, _)) => stored.login(logical),
-                None => stored.administrator(),
-            }
-        };
-        let (command, variable, password) = match engine {
-            ServiceEngine::Postgres => {
-                let PasswordLogin { user, password } = login()?;
-                let database = account.as_ref().map_or(ADMINISTRATOR, |(_, database)| database.as_str());
-                let (command, (variable, secret)) = Connection { port: PORT, user, password, database, .. }.psql("").map_err(|source| DeploymentError::reported(FailureClass::Defect, source))?;
-                (command, variable, secret)
-            }
-            ServiceEngine::Valkey | ServiceEngine::Redis => {
-                let PasswordLogin { user, password } = login()?;
-                let command = vec![format!("{engine}-cli"), "--user".to_owned(), user.clone()];
-                (command, zirbana_valkey::Engine::PASSWORD_VARIABLE, &**password)
-            }
-            ServiceEngine::Seaweedfs | ServiceEngine::Rustfs | ServiceEngine::Traefik | ServiceEngine::Zitadel | ServiceEngine::Cloudflared => return Ok((vec!["sh".to_owned()], None)),
-        };
-        Ok((command, Some(vec![format!("{variable}={}", password.expose_secret())])))
+impl Context<'_> {
+    pub async fn connect(&self, address: &Address, command: &[OsString], console: Option<Console<'_>>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
+        let destination = self.run.bounded(async || Lookup::open(self, address).await?.destination(command).await).await?;
+        let _terminal = self.run.foreground();
+        let run = console.as_ref().map_or_else(|| self.run.unlimited(), |_| self.run.clone());
+        DeploymentError::interrupted(destination.attach(&run, command, console.map_or_else(Console::stdio, Ok)?).await)
     }
 }
 
@@ -117,13 +98,30 @@ impl Lookup<'_> {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Context<'_> {
-    pub async fn connect(&self, address: &Address, command: &[OsString], console: Option<Console<'_>>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
-        let destination = self.run.bounded(async || Lookup::open(self, address).await?.destination(command).await).await?;
-        let _terminal = self.run.foreground();
-        let run = console.as_ref().map_or_else(|| self.run.unlimited(), |_| self.run.clone());
-        DeploymentError::interrupted(destination.attach(&run, command, console.map_or_else(Console::stdio, Ok)?).await)
+impl Service {
+    fn client(&self, record: &Record) -> Result<(Vec<String>, Option<Vec<String>>), DeploymentError> {
+        let Self { instance, engine, account } = self;
+        let login = || {
+            let stored = record.stored(instance)?;
+            match account {
+                Some((logical, _)) => stored.login(logical),
+                None => stored.administrator(),
+            }
+        };
+        let (command, variable, password) = match engine {
+            ServiceEngine::Postgres => {
+                let PasswordLogin { user, password } = login()?;
+                let database = account.as_ref().map_or(ADMINISTRATOR, |(_, database)| database.as_str());
+                let (command, (variable, secret)) = Connection { port: PORT, user, password, database, .. }.psql("").map_err(|source| DeploymentError::reported(FailureClass::Defect, source))?;
+                (command, variable, secret)
+            }
+            ServiceEngine::Valkey | ServiceEngine::Redis => {
+                let PasswordLogin { user, password } = login()?;
+                let command = vec![format!("{engine}-cli"), "--user".to_owned(), user.clone()];
+                (command, zirbana_valkey::Engine::PASSWORD_VARIABLE, &**password)
+            }
+            ServiceEngine::Seaweedfs | ServiceEngine::Rustfs | ServiceEngine::Traefik | ServiceEngine::Zitadel | ServiceEngine::Cloudflared => return Ok((vec!["sh".to_owned()], None)),
+        };
+        Ok((command, Some(vec![format!("{variable}={}", password.expose_secret())])))
     }
 }

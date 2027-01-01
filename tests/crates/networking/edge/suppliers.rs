@@ -22,15 +22,41 @@ use zirbana_accounts::{Identity, ObjectReference, Owner, ProviderError, Refusal,
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Objects, Outcome, Shelf, bought, connected, converges, keeps_the_contract, online};
 use zirbana_edge::{Route, Routes, RunParameters, Tunnel, Tunnels, Zone};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const ACCOUNT: &str = "00000000000000000000000000000004";
+
 const OWNER: Uuid = Uuid::from_u128(7);
 const LOCAL: Uuid = Uuid::from_u128(9);
 const STARTED: Uuid = Uuid::from_u128(11);
 const DEAD: Uuid = Uuid::from_u128(12);
+
 const UNROUTED: &str = "http_status:404";
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct Connector {
+    is_silent: bool = false,
+    former: Uuid = STARTED,
+    connections: u8 = 4,
+    versions_behind: i64 = 0,
+    is_counted: bool = true,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn read(rules: &[Value]) -> Vec<Route> {
+    let text = |rule: &Value, field: &str| rule[field].as_str().filter(|text| !text.is_empty()).map(str::to_owned);
+    rules.iter().map(|rule| Route { hostname: text(rule, "hostname").unwrap_or_else(|| "*".to_owned()), path: text(rule, "path"), origin: text(rule, "service").unwrap_or_default() }).collect()
+}
+
+fn covers(name: &str, visitor: &str) -> bool { name == visitor || name.strip_prefix('*').is_some_and(|suffix| visitor.ends_with(suffix)) }
+fn reached<'rules>(rules: impl IntoIterator<Item = &'rules Route>, visitor: &str) -> Option<&'rules Route> { rules.into_iter().find(|rule| rule.path.is_none() && covers(&rule.hostname, visitor)) }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn account() -> Result<Account, ProviderError> { Ok(Account { id: Some(ACCOUNT.to_owned()), ..Account::connect("token")? }) }
 fn zone() -> Result<Zone, ProviderError> { Ok(Zone { account: account()?, id: "shop".to_owned(), apex: "example.com".to_owned() }) }
 
 // --- [TUNNELS]
@@ -41,8 +67,6 @@ fn tunnel_inventory() -> Shelf {
         objects.stock(&format!("accounts/{ACCOUNT}/cfd_tunnel/local"), &json!({ "id": "local", "name": Owner::name("tunnel", LOCAL), "config_src": "local" }));
     })
 }
-
-fn account() -> Result<Account, ProviderError> { Ok(Account { id: Some(ACCOUNT.to_owned()), ..Account::connect("token")? }) }
 
 async fn create_tunnel(tunnels: &Tunnels) -> Outcome<ObjectReference> { Ok(ObjectReference::new::<Tunnel>(bought::<Tunnel>(tunnels, (), OWNER).await?.identity, Some(OWNER))) }
 
@@ -56,7 +80,6 @@ fn with_tunnel(cloud: impl Cloud + 'static, run: impl AsyncFnOnce(&Internet, &Tu
 // --- [ROUTES]
 
 fn origin(port: u16) -> String { format!("http://10.0.0.7:{port}") }
-
 fn route(hostname: &str, port: u16) -> Route { Route { hostname: hostname.to_owned(), path: None, origin: origin(port) } }
 
 fn routes<Host: AsRef<str>>(changes: impl IntoIterator<Item = (Host, Option<u16>)>) -> Outcome<Routes> {
@@ -64,25 +87,7 @@ fn routes<Host: AsRef<str>>(changes: impl IntoIterator<Item = (Host, Option<u16>
     Ok(Routes::new(changes)?)
 }
 
-fn read(rules: &[Value]) -> Vec<Route> {
-    let text = |rule: &Value, field: &str| rule[field].as_str().filter(|text| !text.is_empty()).map(str::to_owned);
-    rules.iter().map(|rule| Route { hostname: text(rule, "hostname").unwrap_or_else(|| "*".to_owned()), path: text(rule, "path"), origin: text(rule, "service").unwrap_or_default() }).collect()
-}
-
-fn covers(name: &str, visitor: &str) -> bool { name == visitor || name.strip_prefix('*').is_some_and(|suffix| visitor.ends_with(suffix)) }
-
-fn reached<'rules>(rules: impl IntoIterator<Item = &'rules Route>, visitor: &str) -> Option<&'rules Route> { rules.into_iter().find(|rule| rule.path.is_none() && covers(&rule.hostname, visitor)) }
-
 // --- [CONNECTORS]
-
-#[derive(Debug, Clone, Copy)]
-struct Connector {
-    is_silent: bool = false,
-    former: Uuid = STARTED,
-    connections: u8 = 4,
-    versions_behind: i64 = 0,
-    is_counted: bool = true,
-}
 
 fn connect(objects: &mut Objects, tunnel: &ObjectReference, connector: Uuid, is_counted: bool) {
     let place = format!("accounts/{ACCOUNT}/cfd_tunnel/{}/connections/{connector}", tunnel.identity.id);

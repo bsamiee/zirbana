@@ -115,57 +115,6 @@ pub enum Provider {
     Google(CloudProject),
 }
 
-pub(crate) struct Limits {
-    pub(crate) name: &'static str,
-    pub(crate) ipv4: RangeInclusive<u8>,
-    pub(crate) ipv6: &'static [u8] = &[],
-    pub(crate) ranges: RangeLimits = RangeLimits { .. },
-    pub(crate) picks_ipv6: bool = false,
-    pub(crate) spans_account: bool = false,
-    pub(crate) routes_within_subnet: bool = false,
-    pub(crate) gateways: GatewayLimits = GatewayLimits { .. },
-}
-
-pub(crate) struct RangeLimits {
-    pub(crate) needs_ipv4: bool = false,
-    pub(crate) is_private: bool = false,
-    pub(crate) reserved: &'static [IpNet] = &[],
-    pub(crate) alternatives: &'static [IpNet] = &[],
-    pub(crate) solitary: &'static [(IpNet, IpNet)] = &[],
-}
-
-pub(crate) struct GatewayLimits {
-    pub(crate) has_sizes: bool = false,
-    pub(crate) has_uplinks: bool = false,
-    pub(crate) addresses: usize = usize::MAX,
-    pub(crate) new_addresses: usize = usize::MAX,
-}
-
-#[record]
-#[schemars(inline)]
-#[expect(clippy::struct_field_names, reason = "Each field is the option a team writes")]
-pub struct Region {
-    pub region: ProviderName,
-    pub credential: Option<VariableName> = None,
-}
-
-#[record]
-#[schemars(inline)]
-#[expect(clippy::struct_field_names, reason = "Each field is the option a team writes")]
-pub struct ResourceGroup {
-    pub subscription: azure::Name,
-    pub resource_group: azure::Name,
-    pub region: azure::Name,
-    pub credential: Option<VariableName> = None,
-}
-
-#[record]
-#[schemars(inline)]
-pub struct CloudProject {
-    pub project: ProviderName,
-    pub credential: Option<VariableName> = None,
-}
-
 impl Provider {
     pub fn hosts(&self, capacity: &Capacity) -> bool { capacity.provider_scope().is_some_and(|held| self.provider_scope().shares_region(held)) }
 
@@ -249,6 +198,57 @@ impl Provider {
     }
 }
 
+pub(crate) struct Limits {
+    pub(crate) name: &'static str,
+    pub(crate) ipv4: RangeInclusive<u8>,
+    pub(crate) ipv6: &'static [u8] = &[],
+    pub(crate) ranges: RangeLimits = RangeLimits { .. },
+    pub(crate) picks_ipv6: bool = false,
+    pub(crate) spans_account: bool = false,
+    pub(crate) routes_within_subnet: bool = false,
+    pub(crate) gateways: GatewayLimits = GatewayLimits { .. },
+}
+
+pub(crate) struct RangeLimits {
+    pub(crate) needs_ipv4: bool = false,
+    pub(crate) is_private: bool = false,
+    pub(crate) reserved: &'static [IpNet] = &[],
+    pub(crate) alternatives: &'static [IpNet] = &[],
+    pub(crate) solitary: &'static [(IpNet, IpNet)] = &[],
+}
+
+pub(crate) struct GatewayLimits {
+    pub(crate) has_sizes: bool = false,
+    pub(crate) has_uplinks: bool = false,
+    pub(crate) addresses: usize = usize::MAX,
+    pub(crate) new_addresses: usize = usize::MAX,
+}
+
+#[record]
+#[schemars(inline)]
+#[expect(clippy::struct_field_names, reason = "Each field is the option a team writes")]
+pub struct Region {
+    pub region: ProviderName,
+    pub credential: Option<VariableName> = None,
+}
+
+#[record]
+#[schemars(inline)]
+#[expect(clippy::struct_field_names, reason = "Each field is the option a team writes")]
+pub struct ResourceGroup {
+    pub subscription: azure::Name,
+    pub resource_group: azure::Name,
+    pub region: azure::Name,
+    pub credential: Option<VariableName> = None,
+}
+
+#[record]
+#[schemars(inline)]
+pub struct CloudProject {
+    pub project: ProviderName,
+    pub credential: Option<VariableName> = None,
+}
+
 // --- [MESH_NETWORKS]
 
 #[record(derive_more::Display, derive_more::From)]
@@ -266,6 +266,23 @@ pub enum Mesh {
     #[schemars(description = "WireGuard network between the machines themselves, without an account. Each machine makes its private key and keeps it.", transform = builder(&[]))]
     #[display("WireGuard")]
     Wireguard(Wireguard),
+}
+
+impl Mesh {
+    pub fn provider_scope(&self) -> Option<ProviderScope<'_>> {
+        match self {
+            Self::Tailscale(Tailnet { tailnet, credential, .. }) => Some(ProviderAccount::Tailscale { tailnet }.scope(credential.as_ref(), None)),
+            Self::Netbird(Netbird { endpoint, credential, .. }) => Some(ProviderAccount::Netbird { endpoint }.scope(credential.as_ref(), None)),
+            Self::Wireguard(_) => None,
+        }
+    }
+
+    pub fn identity(&self, within: &EnvironmentAddress) -> String {
+        match self {
+            Self::Tailscale(_) | Self::Netbird(_) => self.to_string(),
+            Self::Wireguard(_) => format!("{self} of {within}"),
+        }
+    }
 }
 
 #[record]
@@ -305,30 +322,11 @@ pub struct Wireguard {
     pub relay: Option<Id<{ Kind::Machine }>> = None,
 }
 
-impl Mesh {
-    pub fn provider_scope(&self) -> Option<ProviderScope<'_>> {
-        match self {
-            Self::Tailscale(Tailnet { tailnet, credential, .. }) => Some(ProviderAccount::Tailscale { tailnet }.scope(credential.as_ref(), None)),
-            Self::Netbird(Netbird { endpoint, credential, .. }) => Some(ProviderAccount::Netbird { endpoint }.scope(credential.as_ref(), None)),
-            Self::Wireguard(_) => None,
-        }
-    }
-
-    pub fn identity(&self, within: &EnvironmentAddress) -> String {
-        match self {
-            Self::Tailscale(_) | Self::Netbird(_) => self.to_string(),
-            Self::Wireguard(_) => format!("{self} of {within}"),
-        }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const fn range(address: [u8; 4], length: u8) -> IpNet { IpNet::new_assert(IpAddr::V4(Ipv4Addr::from_octets(address)), length) }
+pub fn overlap(left: &IpNet, right: &IpNet) -> bool { left.contains(right) || right.contains(left) }
 
 pub(crate) fn host_bits(range: &IpNet) -> Option<String> { (*range != range.trunc()).then(|| format!("`{range}` has host bits set. Use `{}`", range.trunc())) }
-
-pub fn overlap(left: &IpNet, right: &IpNet) -> bool { left.contains(right) || right.contains(left) }
 
 pub(crate) fn overlapping<'range>(ranges: impl IntoIterator<Item = (Site, &'range IpNet)>) -> Vec<Refusal> {
     let widest_first = ranges.into_iter().sorted_by_key(|(_, range)| range.trunc());
@@ -341,3 +339,5 @@ pub(crate) fn overlapping<'range>(ranges: impl IntoIterator<Item = (Site, &'rang
     });
     nested.flatten().collect()
 }
+
+const fn range(address: [u8; 4], length: u8) -> IpNet { IpNet::new_assert(IpAddr::V4(Ipv4Addr::from_octets(address)), length) }

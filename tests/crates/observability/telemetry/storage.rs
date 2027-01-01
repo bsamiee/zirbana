@@ -22,26 +22,12 @@ use zirbana_telemetry::{
 
 use crate::fixtures::{Failure, RECEIVERS, at, attributes, empty_store, everything, line, logs, temporary_store};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const AGE: u64 = 60;
 const NOW: u64 = 1_000;
 
-fn note(text: &str) -> Batch { logs(&[], vec![line(NOW, text), line(NOW, "beside it")]) }
-
-fn texts(batch: &Batch) -> Vec<String> { batch.log_records().filter_map(|(_, record)| record.body.as_ref()).map(|body| format!("{body:?}")).collect() }
-
-fn entry(position: &str, text: &str) -> JournalEntry { JournalEntry { position: Some(position.to_owned()), record: Some((ServiceIdentity::default(), line(NOW, text))) } }
-
-fn incompressible(seed: u64, words: usize) -> String {
-    let states = iter::successors(Some(seed), |state| Some(state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)));
-    states.skip(1).take(words).format_with("", |state, out| out(&format_args!("{state:016x}"))).to_string()
-}
-
-async fn stored(store: &TelemetryStore) -> Result<Vec<Vec<String>>, Failure> {
-    let query = Query { until: Some(at(10 * NOW)), limit: NonZero::new(1_000), ..everything(BatchFilter::default()) };
-    Ok(store.read(&query, at(10 * NOW)).await?.records.iter().rev().map(|held| texts(&held.batch)).collect())
-}
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 enum Step {
@@ -60,14 +46,33 @@ struct BatchState {
     owed: BTreeMap<&'static str, usize>,
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn texts(batch: &Batch) -> Vec<String> { batch.log_records().filter_map(|(_, record)| record.body.as_ref()).map(|body| format!("{body:?}")).collect() }
+
+async fn stored(store: &TelemetryStore) -> Result<Vec<Vec<String>>, Failure> {
+    let query = Query { until: Some(at(10 * NOW)), limit: NonZero::new(1_000), ..everything(BatchFilter::default()) };
+    Ok(store.read(&query, at(10 * NOW)).await?.records.iter().rev().map(|held| texts(&held.batch)).collect())
+}
+
+fn expire(held: &mut Vec<BatchState>, now: u64) { held.retain(|batch| batch.received + AGE >= now); }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn note(text: &str) -> Batch { logs(&[], vec![line(NOW, text), line(NOW, "beside it")]) }
+fn entry(position: &str, text: &str) -> JournalEntry { JournalEntry { position: Some(position.to_owned()), record: Some((ServiceIdentity::default(), line(NOW, text))) } }
+
+fn incompressible(seed: u64, words: usize) -> String {
+    let states = iter::successors(Some(seed), |state| Some(state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)));
+    states.skip(1).take(words).format_with("", |state, out| out(&format_args!("{state:016x}"))).to_string()
+}
+
 fn steps() -> impl Strategy<Value = Vec<Step>> {
     let record = (option::of(0..2_u128), select(vec!["first", "second"]), subsequence(RECEIVERS.to_vec(), 0..=2)).prop_map(|(identity, text, receivers)| Step::Record { identity, text, receivers });
     let wait = select(vec![1, AGE / 2, AGE, AGE + 1]).prop_map(Step::Wait);
     let [deliver, abandon] = [Step::Deliver, Step::Abandon].map(|step| select(RECEIVERS.to_vec()).prop_map(step));
     vec(prop_oneof![4 => record, 2 => wait, 2 => deliver, 1 => abandon], 1..12)
 }
-
-fn expire(held: &mut Vec<BatchState>, now: u64) { held.retain(|batch| batch.received + AGE >= now); }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

@@ -1,8 +1,3 @@
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod lockfile;
-pub(super) mod package_manager;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -20,6 +15,11 @@ use self::package_manager::{Commands, PackageManager};
 use crate::dockerfile::{Command, FileCopy};
 use crate::ecosystems::recipe::{Inputs, Purpose, Reaction, Recipe, Step, Toolchain, folders_from_build};
 use crate::ecosystems::{Application, Ecosystem, EcosystemError, FileRole, IMAGES, Language, Project, Reading, decode, folder, in_repository, join, join_within, patterns, release, text};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod lockfile;
+pub(super) mod package_manager;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -110,6 +110,18 @@ impl<'read> Workspace<'read> {
         Ok(Self { project, lockfile, reached, manifests })
     }
 
+    fn sources(&self) -> BTreeSet<&str> { self.reached.iter().filter_map(|package| package.folder()).collect() }
+    fn builds(&self, folder: &str) -> bool { self.manifests.get(folder).is_some_and(|manifest| manifest.scripts.contains_key("build")) }
+
+    fn links_after_copy(&self) -> bool {
+        let Project { path, files, .. } = &self.project;
+        let runs = |folder: &str| {
+            let is_native = files.contains_key(&join(folder, "binding.gyp"));
+            self.manifests.get(folder).is_some_and(|manifest| is_native || manifest.runs_on_install() || manifest.bin.is_some() && folder != path)
+        };
+        self.reached.iter().any(|package| matches!(package, Package::Copied(_))) || self.sources().into_iter().chain(self.lockfile.root.as_deref()).any(runs)
+    }
+
     fn images(&self) -> Result<[&'read PinnedImage; 2], EcosystemError> {
         let Project { path, root, .. } = &self.project;
         let stated = [path, root].into_iter().find_map(|folder| Some((join(folder, MANIFEST), self.manifests.get(folder)?.node()?)));
@@ -132,12 +144,6 @@ impl<'read> Workspace<'read> {
         is_installed.then_some(release).ok_or_else(|| EcosystemError::Unmanaged { path: Path::new(&self.project.root).join(MANIFEST), manager: *manager, field })
     }
 
-    // --- [PACKAGES]
-
-    fn sources(&self) -> BTreeSet<&str> { self.reached.iter().filter_map(|package| package.folder()).collect() }
-
-    fn builds(&self, folder: &str) -> bool { self.manifests.get(folder).is_some_and(|manifest| manifest.scripts.contains_key("build")) }
-
     fn build(&self) -> Result<Option<Command>, EcosystemError> {
         let Self { project, lockfile, reached, .. } = self;
         let manager = lockfile.manager;
@@ -152,17 +158,6 @@ impl<'read> Workspace<'read> {
         let steps = libraries.chain(application).collect::<Result<Vec<_>, EcosystemError>>()?;
         Ok((!steps.is_empty()).then(|| Command::Shell(steps.join(" && "))))
     }
-
-    fn links_after_copy(&self) -> bool {
-        let Project { path, files, .. } = &self.project;
-        let runs = |folder: &str| {
-            let is_native = files.contains_key(&join(folder, "binding.gyp"));
-            self.manifests.get(folder).is_some_and(|manifest| is_native || manifest.runs_on_install() || manifest.bin.is_some() && folder != path)
-        };
-        self.reached.iter().any(|package| matches!(package, Package::Copied(_))) || self.sources().into_iter().chain(self.lockfile.root.as_deref()).any(runs)
-    }
-
-    // --- [INPUTS]
 
     fn installed(&self) -> Inputs {
         let Project { root, files, .. } = &self.project;
@@ -190,12 +185,6 @@ impl<'read> Workspace<'read> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn without_scripts(path: &str, files: &BTreeMap<String, Vec<u8>>) -> Option<Vec<u8>> {
-    let mut manifest = decode::<Map<String, Value>>(path, text(path, files).ok()?.as_bytes()).ok()?;
-    manifest.remove("scripts");
-    serde_json::to_vec(&manifest).ok()
-}
 
 // --- [DISCOVERY]
 
@@ -229,4 +218,10 @@ fn read(project: Project<'_>) -> Result<Recipe, EcosystemError> {
         files: (workspace.project.purpose == Purpose::Release).then_some(files),
         ..
     })
+}
+
+fn without_scripts(path: &str, files: &BTreeMap<String, Vec<u8>>) -> Option<Vec<u8>> {
+    let mut manifest = decode::<Map<String, Value>>(path, text(path, files).ok()?.as_bytes()).ok()?;
+    manifest.remove("scripts");
+    serde_json::to_vec(&manifest).ok()
 }

@@ -19,13 +19,26 @@ const LARGE: i64 = 9_007_199_254_740_993;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn headers<const COUNT: usize>(stated: [(&'static str, &'static str); COUNT]) -> HeaderMap {
-    stated.map(|(name, value)| (HeaderName::from_static(name), HeaderValue::from_static(value))).into_iter().collect()
+pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
+    let plain = ORDERS.read()?;
+    let secure = Process { url: std::env::var("ORDERS_SECURE_URL")?, tls: true, authority: std::env::var("AUTHORITY").ok(), ..plain.clone() };
+    let clients = [
+        (Client::from_environment()?, ""),
+        (Client::with_http(reqwest::Client::new(), &plain), ""),
+        (Client::new(&secure)?.with_headers(headers([("authorization", "Bearer amber")])), " Bearer amber"),
+    ];
+    for (orders, token) in &clients {
+        call(orders, token).await?;
+        fail(orders).await?;
+        follow(orders).await?;
+    }
+    let untrusting = Client::new(&Process { authority: None, ..secure.clone() })?;
+    let refused = untrusting.get_order(7, GetOrder::default()).await;
+    assert!(matches!(&refused, Err(CallError::Transport(error)) if error.is_connect()), "{refused:?}");
+    let unread = Client::new(&Process { authority: Some("absent.pem".to_owned()), ..secure });
+    assert!(matches!(&unread, Err(error) if error.kind() == io::ErrorKind::NotFound && error.to_string().contains("`absent.pem`")), "{unread:?}");
+    Ok(())
 }
-
-fn order(id: i64, note: Option<&str>) -> Order { Order { id, note: note.map(str::to_owned), state: OrderState::Open, total: None } }
-
-// --- [TESTS] ---------------------------------------------------------------------------
 
 async fn call(orders: &Client, token: &str) -> Result<(), Box<dyn Error>> {
     let parameters = GetOrder { tag: &["a b".to_owned(), "c&d".to_owned()], x_trace: Some(7), session: Some("a;b") };
@@ -109,20 +122,8 @@ async fn follow(orders: &Client) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
-    let plain = ORDERS.read()?;
-    let secure = Process { url: std::env::var("ORDERS_SECURE_URL")?, tls: true, authority: std::env::var("AUTHORITY").ok(), ..plain.clone() };
-    let clients =
-        [(Client::from_environment()?, ""), (Client::with_http(reqwest::Client::new(), &plain), ""), (Client::new(&secure)?.with_headers(headers([("authorization", "Bearer amber")])), " Bearer amber")];
-    for (orders, token) in &clients {
-        call(orders, token).await?;
-        fail(orders).await?;
-        follow(orders).await?;
-    }
-    let untrusting = Client::new(&Process { authority: None, ..secure.clone() })?;
-    let refused = untrusting.get_order(7, GetOrder::default()).await;
-    assert!(matches!(&refused, Err(CallError::Transport(error)) if error.is_connect()), "{refused:?}");
-    let unread = Client::new(&Process { authority: Some("absent.pem".to_owned()), ..secure });
-    assert!(matches!(&unread, Err(error) if error.kind() == io::ErrorKind::NotFound && error.to_string().contains("`absent.pem`")), "{unread:?}");
-    Ok(())
+fn headers<const COUNT: usize>(stated: [(&'static str, &'static str); COUNT]) -> HeaderMap {
+    stated.map(|(name, value)| (HeaderName::from_static(name), HeaderValue::from_static(value))).into_iter().collect()
 }
+
+fn order(id: i64, note: Option<&str>) -> Order { Order { id, note: note.map(str::to_owned), state: OrderState::Open, total: None } }

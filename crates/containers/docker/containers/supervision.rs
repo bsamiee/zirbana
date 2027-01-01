@@ -55,6 +55,17 @@ impl Docker {
         Ok(Outcome::Exited { exit, at, output })
     }
 
+    pub(super) async fn vanished(&self, id: &str) -> Result<Outcome, DockerError> {
+        let told = self.changes(filters("container", vec![id.to_owned()]), Timestamp::UNIX_EPOCH).try_filter_map(|ContainerEvent { action, at, .. }| {
+            ready(Ok(match action {
+                Action::Exited { exit, restarts: false } => Some(Outcome::Exited { exit, at, output: () }),
+                action => (action == Action::Removed).then_some(Outcome::Retired),
+            }))
+        });
+        let end = timeout(TURN, pin!(told).try_next()).await.unwrap_or(Ok(None));
+        Ok(end?.unwrap_or(Outcome::Unknown))
+    }
+
     async fn followed(&self, current: Container, limit: Option<Duration>, dispatch: Option<Dispatch>) -> Result<Outcome, DockerError> {
         let (id, patience) = (current.id.clone(), Duration::from_secs(1));
         let look = || within(TURN, &id, self.container(&id));
@@ -109,17 +120,6 @@ impl Docker {
             }
             looked = look.retry(repeats(patience).with_total_delay(Some(self.response_limit()))).when(DockerError::is_disconnected).await;
         }
-    }
-
-    pub(super) async fn vanished(&self, id: &str) -> Result<Outcome, DockerError> {
-        let told = self.changes(filters("container", vec![id.to_owned()]), Timestamp::UNIX_EPOCH).try_filter_map(|ContainerEvent { action, at, .. }| {
-            ready(Ok(match action {
-                Action::Exited { exit, restarts: false } => Some(Outcome::Exited { exit, at, output: () }),
-                action => (action == Action::Removed).then_some(Outcome::Retired),
-            }))
-        });
-        let end = timeout(TURN, pin!(told).try_next()).await.unwrap_or(Ok(None));
-        Ok(end?.unwrap_or(Outcome::Unknown))
     }
 }
 

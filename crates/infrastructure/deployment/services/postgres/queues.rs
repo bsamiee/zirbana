@@ -142,8 +142,6 @@ pub(crate) async fn hold_deliveries(server: &Server<'_>, database: &str) -> Resu
     held.map(|()| transaction).map_err(|source| failed(database, source))
 }
 
-pub(super) fn failed(database: &str, source: JobsError) -> DeploymentError { DeploymentError::from(source).during(format!("reconcile the queues of database `{database}`")) }
-
 pub(crate) async fn session<T>(server: &Server<'_>, database: &str, work: impl AsyncFn(&mut PgConnection, &Schema) -> Result<T, JobsError>) -> Result<T, DeploymentError> {
     let schema = Schema::default();
     let attempt = async || {
@@ -153,3 +151,5 @@ pub(crate) async fn session<T>(server: &Server<'_>, database: &str, work: impl A
     let is_blocked = |failure: &DeploymentError| matches!(failure.find(), Some(failure @ JobsError::Schema { .. }) if failure.is_transient());
     attempt.retry(ExponentialBuilder::default().with_jitter()).when(is_blocked).await
 }
+
+pub(super) fn failed(database: &str, source: JobsError) -> DeploymentError { DeploymentError::from(source).during(format!("reconcile the queues of database `{database}`")) }

@@ -63,7 +63,6 @@ impl Kind<Team> for Zone {
     const ENDPOINT: Endpoint = Endpoint { collections: &["domains"], .. };
 
     fn guarantees() -> Guarantees { Guarantees { ownership: Ownership::Unrecorded, .. } }
-
     fn capabilities() -> Capabilities { CAPABILITIES }
 
     fn observe(_: &Team, Domain { name }: Domain, (): &()) -> Result<Observation<Self>, ProviderError> {

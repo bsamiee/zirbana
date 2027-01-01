@@ -40,11 +40,7 @@ use crate::s3::ObjectStorage;
 
 const MULTIPART_THRESHOLD: ByteSize = ByteSize::mib(16);
 
-const SILENCE: Duration = Duration::from_mins(5);
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [PROPERTIES]
 
 macro_rules! properties {
     ($($header:ident),+) => {
@@ -157,6 +153,7 @@ struct Attended(SharedHttpConnector);
 
 impl HttpConnector for Attended {
     fn call(&self, mut request: HttpRequest) -> HttpConnectorFuture {
+        const SILENCE: Duration = Duration::from_mins(5);
         let sent = CancellationToken::new();
         let sending = Arc::new(sent.clone().drop_guard());
         let attended = move |body: SdkBody| {
@@ -188,8 +185,6 @@ pub(crate) struct Transfers {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Object<'_> {
-    // --- [UPLOADS]
-
     pub async fn upload(self, file: &Path, Upload { section, properties, condition, checksum, lock }: Upload) -> Result<Uploaded, ProviderError> {
         let (Self { storage, bucket, key, version }, capabilities) = (self, self.storage.capabilities);
         let requirements = [
@@ -233,6 +228,14 @@ impl Object<'_> {
         }
     }
 
+    pub async fn download(self, file: File) -> Result<Option<DownloadOutput>, ProviderError> {
+        let (Self { storage, bucket, key, .. }, checksums) = (self, self.storage.capabilities.checksums.then_some(ChecksumMode::Enabled));
+        let request = storage.transfer_client().await?.download().bucket(bucket).key(key).set_version_id(self.selected()?).set_checksum_mode(checksums);
+        let transfer = request.write_to_file(file).map_err(|error| self.failed(error))?;
+        let Some(output) = present(transfer.join().await.map_err(|error| self.failed(error)))? else { return Ok(None) };
+        self.confirm(output.object_meta.version_id()).map(|()| Some(output))
+    }
+
     async fn send(self, request: UploadFluentBuilder) -> Result<UploadOutput, Error> {
         let cancellation = CancellationToken::new();
         let _caller = cancellation.clone().drop_guard();
@@ -255,18 +258,6 @@ impl Object<'_> {
             _ => self.failed(error).unconfirmed(),
         }
     }
-
-    // --- [DOWNLOADS]
-
-    pub async fn download(self, file: File) -> Result<Option<DownloadOutput>, ProviderError> {
-        let (Self { storage, bucket, key, .. }, checksums) = (self, self.storage.capabilities.checksums.then_some(ChecksumMode::Enabled));
-        let request = storage.transfer_client().await?.download().bucket(bucket).key(key).set_version_id(self.selected()?).set_checksum_mode(checksums);
-        let transfer = request.write_to_file(file).map_err(|error| self.failed(error))?;
-        let Some(output) = present(transfer.join().await.map_err(|error| self.failed(error)))? else { return Ok(None) };
-        self.confirm(output.object_meta.version_id()).map(|()| Some(output))
-    }
-
-    // --- [ERRORS]
 
     fn failed(self, error: Error) -> ProviderError {
         let code = error.code().map(str::to_owned);

@@ -11,15 +11,13 @@ use zirbana_accounts::{Answer, Limits, Provider, ProviderError, Status};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Github;
-
-const VERSION: [(HeaderName, HeaderValue); 2] =
-    [(ACCEPT, HeaderValue::from_static("application/vnd.github+json")), (HeaderName::from_static("x-github-api-version"), HeaderValue::from_static("2026-03-10"))];
-
 const UNNAMED_PAUSE: Duration = Duration::from_mins(1);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn connect(client: Client) -> Client {
+    const VERSION: [(HeaderName, HeaderValue); 2] =
+        [(ACCEPT, HeaderValue::from_static("application/vnd.github+json")), (HeaderName::from_static("x-github-api-version"), HeaderValue::from_static("2026-03-10"))];
     let limits = Limits { throttling: UNNAMED_PAUSE.saturating_sub(Duration::from_secs(1)), .. };
     client.with_headers(VERSION.into_iter().collect()).with_protocol(Protocol { open, page_size: Some(("per_page", "100")), limits, sends_nulls: true })
 }

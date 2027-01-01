@@ -18,52 +18,16 @@ use crate::embedded::clients::orders::{
 
 const JSON: &str = "content-type: application/json\r\n";
 
-const EVENTS: &str = "content-type: text/event-stream\r\n";
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn is_whole(request: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(request);
-    text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
-        let length = head.lines().find_map(|line| line.strip_prefix("content-length: ")?.parse().ok());
-        body.len() >= length.unwrap_or_default()
-    })
-}
+// --- [CALLS]
 
-async fn exchange<Answer>((status, headers, body): (u16, &str, &str), call: impl AsyncFnOnce(String) -> Answer) -> Result<(String, Answer), Box<dyn Error>> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let address = format!("http://{}", listener.local_addr()?);
-    let answering = async {
-        let (mut stream, _) = listener.accept().await?;
-        let mut request = Vec::new();
-        while !is_whole(&request) && stream.read_buf(&mut request).await? > 0 {}
-        let head = format!("HTTP/1.1 {status} Answer\r\nconnection: close\r\ncontent-length: {}\r\n{headers}\r\n", body.len());
-        stream.write_all(&[head.as_bytes(), body.as_bytes()].concat()).await?;
-        stream.shutdown().await?;
-        Ok::<_, io::Error>(String::from_utf8_lossy(&request).into_owned())
-    };
-    let (request, answer) = tokio::join!(timeout(Duration::from_secs(10), answering), call(address));
-    Ok((request??, answer))
+pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
+    parameters_and_forms().await?;
+    one_answer_for_each_status().await?;
+    a_case_of_a_union_by_itself().await?;
+    events_of_every_name().await
 }
-
-fn orders(url: String) -> Client {
-    let process = Process { host: "127.0.0.1".to_owned(), port: NonZero::<u16>::MIN, url, tls: false, authority: None };
-    Client::with_http(reqwest::Client::new(), &process)
-}
-
-fn read(answer: Result<PlaceOrderAnswer, CallError<PlaceOrderError>>) -> Result<String, CallError<PlaceOrderError>> {
-    match answer {
-        Ok(PlaceOrderAnswer::Created(order)) => Ok(order.id),
-        Ok(PlaceOrderAnswer::Status2xx(status, later)) => Ok(format!("{} {}", status.as_str(), later.receipt)),
-        Err(CallError::Documented(_, PlaceOrderError::Conflict(taken))) => Ok(taken.holder),
-        Err(CallError::Documented(_, PlaceOrderError::ServiceUnavailable)) => Ok("closed".to_owned()),
-        Err(CallError::Documented(status, PlaceOrderError::ServerError(broken))) => Ok(format!("{} {}", status.as_str(), broken.until)),
-        Err(CallError::Documented(_, PlaceOrderError::Default(refused))) => Ok(refused.title),
-        Err(error @ (CallError::Unexpected { .. } | CallError::Request(_) | CallError::Transport(_))) => Err(error),
-    }
-}
-
-// --- [TESTS] ---------------------------------------------------------------------------
 
 async fn parameters_and_forms() -> Result<(), Box<dyn Error>> {
     let filter = ListFilter { states: Some(vec!["é".to_owned()]) };
@@ -132,6 +96,7 @@ async fn a_case_of_a_union_by_itself() -> Result<(), Box<dyn Error>> {
 }
 
 async fn events_of_every_name() -> Result<(), Box<dyn Error>> {
+    const EVENTS: &str = "content-type: text/event-stream\r\n";
     const CHANGES: &str =
         "\u{feff}event: change\ndata: {\"added\":1}\n\nevent: change\rdata:{\"removed\":\rdata: 2}\r\rid: 7\r\nevent: later\r\ndata: 3\r\n\r\ndata: 4\n\nevent: change\ndata: {\n\ndata: 5\n\n";
     let (_, changes) = exchange((200, EVENTS, CHANGES), async |url| orders(url).watch_changes().await).await?;
@@ -156,9 +121,45 @@ async fn events_of_every_name() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
-    parameters_and_forms().await?;
-    one_answer_for_each_status().await?;
-    a_case_of_a_union_by_itself().await?;
-    events_of_every_name().await
+// --- [EXCHANGES]
+
+fn is_whole(request: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(request);
+    text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+        let length = head.lines().find_map(|line| line.strip_prefix("content-length: ")?.parse().ok());
+        body.len() >= length.unwrap_or_default()
+    })
+}
+
+async fn exchange<Answer>((status, headers, body): (u16, &str, &str), call: impl AsyncFnOnce(String) -> Answer) -> Result<(String, Answer), Box<dyn Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = format!("http://{}", listener.local_addr()?);
+    let answering = async {
+        let (mut stream, _) = listener.accept().await?;
+        let mut request = Vec::new();
+        while !is_whole(&request) && stream.read_buf(&mut request).await? > 0 {}
+        let head = format!("HTTP/1.1 {status} Answer\r\nconnection: close\r\ncontent-length: {}\r\n{headers}\r\n", body.len());
+        stream.write_all(&[head.as_bytes(), body.as_bytes()].concat()).await?;
+        stream.shutdown().await?;
+        Ok::<_, io::Error>(String::from_utf8_lossy(&request).into_owned())
+    };
+    let (request, answer) = tokio::join!(timeout(Duration::from_secs(10), answering), call(address));
+    Ok((request??, answer))
+}
+
+fn orders(url: String) -> Client {
+    let process = Process { host: "127.0.0.1".to_owned(), port: NonZero::<u16>::MIN, url, tls: false, authority: None };
+    Client::with_http(reqwest::Client::new(), &process)
+}
+
+fn read(answer: Result<PlaceOrderAnswer, CallError<PlaceOrderError>>) -> Result<String, CallError<PlaceOrderError>> {
+    match answer {
+        Ok(PlaceOrderAnswer::Created(order)) => Ok(order.id),
+        Ok(PlaceOrderAnswer::Status2xx(status, later)) => Ok(format!("{} {}", status.as_str(), later.receipt)),
+        Err(CallError::Documented(_, PlaceOrderError::Conflict(taken))) => Ok(taken.holder),
+        Err(CallError::Documented(_, PlaceOrderError::ServiceUnavailable)) => Ok("closed".to_owned()),
+        Err(CallError::Documented(status, PlaceOrderError::ServerError(broken))) => Ok(format!("{} {}", status.as_str(), broken.until)),
+        Err(CallError::Documented(_, PlaceOrderError::Default(refused))) => Ok(refused.title),
+        Err(error @ (CallError::Unexpected { .. } | CallError::Request(_) | CallError::Transport(_))) => Err(error),
+    }
 }

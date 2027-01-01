@@ -8,10 +8,6 @@ use serde_json::{Value, json};
 use super::{Answered, Call, Objects, array, at, found, json_reply, merged, page, text};
 use crate::proxy::{Reply, reply};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const RECORD_SETS: usize = 100;
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Objects {
@@ -32,6 +28,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Answered {
 }
 
 fn respond(objects: &mut Objects, call: &Call) -> Answered {
+    const RECORD_SETS: usize = 100;
     let (method, path) = call.route();
     let address = path.join("/");
     let place = resource_key(&address);

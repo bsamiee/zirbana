@@ -27,26 +27,8 @@ use crate::support::{Invocation, Running, WITHIN};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const RELEASE: &str = "app:web/release";
-
-const NODE: &str = "public.ecr.aws/docker/library/node:27.0.0-alpha.0.5.0-trixie-slim@sha256:b8fe6a49fab81ac97faa05698809257f8d812d231a87a72bfd88da4f5cb51db5";
-
 const HEALTHY: [StatusCode; 2] = [StatusCode::OK; 2];
-
 const DRAIN: Duration = Duration::from_secs(20);
-
-const SERVER: &str = r"
-const { createServer } = require('node:http');
-const [, version, page, health] = process.argv;
-const server = createServer(({ url }, response) => response.writeHead(Number(url === '/health' ? health : page)).end(version));
-server.on('upgrade', (_, socket) => {
-    socket.on('error', () => socket.destroy()).on('end', () => socket.end()).resume();
-    socket.write(`HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n${version}`);
-    process.once('SIGTERM', () => socket.end('restart'));
-});
-process.once('SIGTERM', () => server.close());
-server.listen(8080);
-";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -58,9 +40,7 @@ struct Status {
 
 impl Status {
     fn settled(&self) -> Option<Uuid> { self.app.release.filter(|current| self.app.rollout.is_none() && self.serving.iter().eq([current])) }
-
     fn is_compared(&self) -> bool { self.app.rollout.iter().flat_map(|open| &open.stage).any(|stage| stage.since().is_some()) }
-
     fn is_paused(&self) -> bool { self.app.rollout.as_ref().is_some_and(OpenRollout::is_paused) }
 }
 
@@ -100,6 +80,19 @@ async fn connected(web: &Machine, version: &str) -> Outcome<Upgraded> {
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn declare(shop: &Deployment, version: &str, answers: [StatusCode; 2], rollout: Option<&Rollout>) -> io::Result<()> {
+    const NODE: &str = "public.ecr.aws/docker/library/node:27.0.0-alpha.0.5.0-trixie-slim@sha256:b8fe6a49fab81ac97faa05698809257f8d812d231a87a72bfd88da4f5cb51db5";
+    const SERVER: &str = r"
+const { createServer } = require('node:http');
+const [, version, page, health] = process.argv;
+const server = createServer(({ url }, response) => response.writeHead(Number(url === '/health' ? health : page)).end(version));
+server.on('upgrade', (_, socket) => {
+    socket.on('error', () => socket.destroy()).on('end', () => socket.end()).resume();
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n${version}`);
+    process.once('SIGTERM', () => socket.end('restart'));
+});
+process.once('SIGTERM', () => server.close());
+server.listen(8080);
+";
     let ([web], [page, health]) = (&shop.machines, answers.each_ref().map(StatusCode::as_str));
     let keep = Lifecycle::new().ready(Ready::http("/health").within("5m")).drain(format!("{}s", DRAIN.as_secs())).stop(Stop::new().within("5s"));
     let app = app("web", image(NODE)).processes("web", Process::new().entry(["node", "-e", SERVER, version, page, health]).port(8080).keep(keep));
@@ -108,7 +101,6 @@ fn declare(shop: &Deployment, version: &str, answers: [StatusCode; 2], rollout: 
 }
 
 fn rollout(bake: Bake) -> Rollout { Rollout::new().steps(0.5).bake(bake) }
-
 fn within_errors() -> ReleaseLimits { ReleaseLimits::new().errors(0.2) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -170,6 +162,7 @@ async fn an_unattended_release_above_its_error_limit_returns_for_good_while_an_o
 
 #[tokio::test]
 async fn a_person_takes_a_watched_release_back_passes_one_that_waits_or_replaces_it_at_once_by_a_hotfix_and_a_script_tells_all_from_the_exit() -> Outcome {
+    const RELEASE: &str = "app:web/release";
     let shop = Deployment::start("decided").await?;
     let ([web], unhurried, undecided) = (&shop.machines, rollout(Bake::new("10m")), rollout(Bake::new("1s").limits(within_errors())));
     let [first, second, third] = ["first", "second", "third"].map(|version| BTreeSet::from([version.to_owned()]));

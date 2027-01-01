@@ -8,19 +8,12 @@ use serde::{Deserialize, Serialize};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const ADMINISTRATOR: &str = "postgres";
-
 pub const MAX_IDENTIFIER_LENGTH: usize = 63;
-
 pub const OLDEST_MAJOR: NonZero<u16> = NonZero::new(18).unwrap();
-
 pub const PORT: NonZero<u16> = NonZero::new(5432).unwrap();
-
 pub const POOLER: &str = "pgbouncer";
-
 pub const POOLER_PORT: NonZero<u16> = NonZero::new(6432).unwrap();
-
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
-
 pub const IDLE_IN_TRANSACTION: (&str, &str) = ("idle_in_transaction_session_timeout", "1min");
 
 pub(crate) const REVISION: &str = "configuration.revision";
@@ -48,10 +41,6 @@ impl Fraction {
     pub(crate) fn of(self, amount: u64) -> u64 { u64::try_from(u128::from(amount) * u128::from(self.0.get()) / 1_000_000).unwrap_or(amount) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
-#[error("a part of a whole is above zero and at most one, and {0} is not")]
-pub struct InvalidFraction(f64);
-
 impl TryFrom<f64> for Fraction {
     type Error = InvalidFraction;
 
@@ -65,6 +54,10 @@ impl TryFrom<f64> for Fraction {
 impl From<Fraction> for f64 {
     fn from(Fraction(millionths): Fraction) -> Self { Self::from(millionths.get()) / 1.0e6 }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[error("a part of a whole is above zero and at most one, and {0} is not")]
+pub struct InvalidFraction(f64);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleNames {
@@ -88,11 +81,8 @@ impl RoleNames {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &str> { self.runtime().into_iter().chain([self.owner.as_str()]).chain(self.groups()).chain(self.additional.iter().map(String::as_str)) }
-
     pub fn runtime(&self) -> [&str; 2] { [&self.writer, &self.reader] }
-
     pub fn groups(&self) -> [&str; 2] { [&self.editor, &self.viewer] }
-
     pub fn database_owner(&self, declared_schema: bool) -> &str { if declared_schema { &self.owner } else { &self.writer } }
 }
 

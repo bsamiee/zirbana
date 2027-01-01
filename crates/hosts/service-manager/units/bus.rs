@@ -33,25 +33,23 @@ use crate::status::{ActiveState, ExecutedCommand, Execution, LoadState, ProcessS
 use crate::supervision::{Manager, Scope};
 use crate::supervisor::Supervisor;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
-
-const SENDER: &[u8] = b"\x07\x01s\0\x18\0\0\0org.freedesktop.systemd1\0";
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [TRANSPORT]
 
 #[derive(Debug)]
 struct Reader(tokio::io::ReadHalf<Process<MachineError>>);
 
-#[derive(Debug)]
-struct Writer(tokio::io::WriteHalf<Process<MachineError>>);
+impl Reader {
+    async fn fill(&mut self, received: &mut Vec<u8>, length: usize) -> io::Result<()> {
+        let start = received.len();
+        received.resize(length.max(start), 0);
+        self.0.read_exact(received.split_at_mut(start).1).await.map(drop)
+    }
+}
 
 #[async_trait]
 impl ReadHalf for Reader {
     async fn receive_message(&mut self, _: u64, received: &mut Vec<u8>, descriptors: &mut Vec<OwnedFd>) -> zbus::Result<Message> {
+        const SENDER: &[u8] = b"\x07\x01s\0\x18\0\0\0org.freedesktop.systemd1\0";
         self.fill(received, 16).await?;
         let (primary, length) = PrimaryHeader::parse_with_len(received)?;
         self.fill(received, length).await?;
@@ -64,28 +62,18 @@ impl ReadHalf for Reader {
     }
 
     async fn recvmsg(&mut self, buffer: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> { Ok((self.0.read(buffer).await?, Vec::new())) }
-
     fn auth_mechanism(&self) -> AuthMechanism { AuthMechanism::Anonymous }
 }
 
-impl Reader {
-    async fn fill(&mut self, received: &mut Vec<u8>, length: usize) -> io::Result<()> {
-        let start = received.len();
-        received.resize(length.max(start), 0);
-        self.0.read_exact(received.split_at_mut(start).1).await.map(drop)
-    }
-}
+#[derive(Debug)]
+struct Writer(tokio::io::WriteHalf<Process<MachineError>>);
 
 #[async_trait]
 impl WriteHalf for Writer {
     async fn sendmsg(&mut self, buffer: &[u8], _: &[BorrowedFd<'_>]) -> io::Result<usize> { ignore_closed(self.0.write(buffer).await, buffer.len()) }
-
     async fn flush(&mut self) -> io::Result<()> { ignore_closed(self.0.flush().await, ()) }
-
     async fn close(&mut self) -> io::Result<()> { self.0.shutdown().await }
 }
-
-// --- [UNITS]
 
 #[derive(Debug, Deserialize, Type)]
 #[expect(dead_code, reason = "Their order is the signature `(sasbttttuii)` of a command")]
@@ -133,6 +121,9 @@ pub(crate) struct UnitProperties {
 }
 
 impl UnitProperties {
+    pub(crate) const fn is_down(&self) -> bool { self.job.0 == 0 && matches!(self.active_state, ActiveState::Failed | ActiveState::Inactive) }
+    pub(crate) fn is_exited(&self) -> bool { self.job.0 == 0 && self.active_state == ActiveState::Active && self.process().pid().is_none() }
+
     fn drop_ins(&self) -> impl Iterator<Item = &PathBuf> {
         let is_for_every_unit = |file: &Path| file.parent().and_then(Path::file_stem).is_some_and(|unit| Path::new(unit).extension().is_none());
         self.drop_in_paths.iter().filter(move |file| !is_for_every_unit(file))
@@ -153,10 +144,6 @@ impl UnitProperties {
         let ended = self.exec_main_exit_timestamp_monotonic.is_some_and(|ended| ended > 0 && !is_stopped(ended));
         ended && self.active_state == ActiveState::Inactive && self.result.as_deref() == Some("success")
     }
-
-    pub(crate) const fn is_down(&self) -> bool { self.job.0 == 0 && matches!(self.active_state, ActiveState::Failed | ActiveState::Inactive) }
-
-    pub(crate) fn is_exited(&self) -> bool { self.job.0 == 0 && self.active_state == ActiveState::Active && self.process().pid().is_none() }
 }
 
 impl From<UnitProperties> for Execution {
@@ -196,8 +183,6 @@ impl From<UnitProperties> for ServiceStatus {
     }
 }
 
-// --- [JOBS]
-
 #[derive(Debug, Clone, Copy, derive_more::Display)]
 #[display(rename_all = "kebab-case")]
 pub(crate) enum Job {
@@ -224,8 +209,6 @@ pub enum Shutdown {
     Reboot,
 }
 
-// --- [HOST]
-
 #[derive(Debug)]
 pub struct Units {
     machine: Machine,
@@ -237,6 +220,8 @@ pub struct Units {
 }
 
 impl Units {
+    const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+
     pub async fn connect(machine: &Machine, scope: Scope) -> Result<Self, ServiceError> {
         let folder = match scope {
             Scope::User => machine.home().await?.join(USER_UNITS),
@@ -244,6 +229,15 @@ impl Units {
         };
         Self::open(machine, scope, scope.into(), &folder, None).await?.ok_or(ServiceError::Offline { manager: Manager::Systemd, scope, folder })
     }
+
+    pub fn runtime(self) -> Result<Self, ServiceError> {
+        let own = format!("systemd/{}", self.scope);
+        let folder = self.searched.iter().find(|folder| folder.starts_with("/run") && folder.ends_with(&own)).cloned();
+        let unread = || ServiceError::Offline { manager: Manager::Systemd, scope: self.scope, folder: Path::new("/run").join(&own) };
+        Ok(Self { folder: folder.ok_or_else(unread)?, ..self })
+    }
+
+    pub fn path(&self, unit: &UnitName) -> PathBuf { self.folder.join(unit.to_string()) }
 
     pub(crate) async fn open(machine: &Machine, scope: Scope, privilege: Privilege, folder: &Path, login: Option<&str>) -> Result<Option<Self>, ServiceError> {
         const BRIDGE: &str = r#"
@@ -277,15 +271,6 @@ impl Units {
         let subscribed = OnceCell::new_with((!manager.inner().connection().is_bus()).then_some(()));
         Ok(searched.iter().any(|read| read == folder).then(|| Self { machine: machine.with_privilege(privilege), scope, folder: folder.to_owned(), searched, manager, subscribed }))
     }
-
-    pub fn runtime(self) -> Result<Self, ServiceError> {
-        let own = format!("systemd/{}", self.scope);
-        let folder = self.searched.iter().find(|folder| folder.starts_with("/run") && folder.ends_with(&own)).cloned();
-        let unread = || ServiceError::Offline { manager: Manager::Systemd, scope: self.scope, folder: Path::new("/run").join(&own) };
-        Ok(Self { folder: folder.ok_or_else(unread)?, ..self })
-    }
-
-    pub fn path(&self, unit: &UnitName) -> PathBuf { self.folder.join(unit.to_string()) }
 
     // --- [FILES]
 
@@ -355,8 +340,11 @@ impl Units {
 
     pub async fn status(&self, unit: &UnitName) -> Result<ServiceStatus, ServiceError> { Ok(self.unit_status(unit).await?.unwrap_or_default()) }
 
-    pub async fn start(&self, units: impl IntoIterator<Item: Into<UnitName>>) -> Result<(), ServiceError> { self.each(units, async |unit| self.activate(Job::Start, &unit).await).await }
+    pub async fn execution(&self, unit: &UnitName) -> Result<Option<Execution>, ServiceError> {
+        Ok(self.unit_properties(unit).await?.filter(|unit| unit.job.0 != 0 || unit.active_state != ActiveState::Inactive).map(Execution::from))
+    }
 
+    pub async fn start(&self, units: impl IntoIterator<Item: Into<UnitName>>) -> Result<(), ServiceError> { self.each(units, async |unit| self.activate(Job::Start, &unit).await).await }
     pub async fn restart(&self, units: impl IntoIterator<Item: Into<UnitName>>) -> Result<(), ServiceError> { self.each(units, async |unit| self.activate(Job::Restart, &unit).await).await }
 
     pub async fn begin_restart(&self, unit: &UnitName) -> Result<(), ServiceError> {
@@ -365,17 +353,10 @@ impl Units {
     }
 
     pub async fn restart_alone(&self, unit: &UnitName) -> Result<(), ServiceError> { self.run_job(Job::Restart, unit, JobMode::IgnoreDependencies).await }
-
     pub async fn stop(&self, units: impl IntoIterator<Item: Into<UnitName>>) -> Result<(), ServiceError> { self.each(units, async |unit| self.stop_unit(&unit).await).await }
 
     async fn each<Work: Future<Output = Result<(), ServiceError>>>(&self, units: impl IntoIterator<Item: Into<UnitName>>, work: impl Fn(UnitName) -> Work) -> Result<(), ServiceError> {
         join_all(units.into_iter().map(|unit| work(unit.into()))).await.into_iter().collect()
-    }
-
-    // --- [EXECUTIONS]
-
-    pub async fn execution(&self, unit: &UnitName) -> Result<Option<Execution>, ServiceError> {
-        Ok(self.unit_properties(unit).await?.filter(|unit| unit.job.0 != 0 || unit.active_state != ActiveState::Inactive).map(Execution::from))
     }
 
     // --- [SYSTEM]
@@ -392,11 +373,21 @@ impl Units {
 
     // --- [PROPERTIES]
 
+    pub(crate) async fn unit_status(&self, unit: &UnitName) -> Result<Option<ServiceStatus>, ServiceError> { Ok(self.unit_properties(unit).await?.map(ServiceStatus::from)) }
+
+    pub(crate) async fn wait(&self, unit: &UnitName, is_over: impl Fn(&UnitProperties) -> bool + Send + Sync) -> Result<(), ServiceError> {
+        let mut changes = self.changes(unit).await?;
+        while self.unit_properties(unit).await?.is_some_and(|properties| !is_over(&properties)) {
+            changes.next().await.unwrap_or_else(|| Err(disconnected())).map_err(bus_error(format!("watch {unit}")))?;
+        }
+        Ok(())
+    }
+
     fn unit_path(&self, unit: &UnitName) -> String { format!("{}/unit/{}", self.manager.inner().path(), bus_label_escape(&unit.to_string())) }
 
     async fn properties(&self, unit: &UnitName) -> Result<Option<Message>, ServiceError> {
         let manager = self.manager.inner();
-        match manager.connection().call_method(Some(manager.destination()), self.unit_path(unit), Some(PROPERTIES), "GetAll", &("",)).await {
+        match manager.connection().call_method(Some(manager.destination()), self.unit_path(unit), Some(Self::PROPERTIES), "GetAll", &("",)).await {
             Err(zbus::Error::FDO(error)) if matches!(error.as_ref(), fdo::Error::InvalidArgs(_)) => Ok(None),
             answer => answer.map(Some).map_err(bus_error(format!("read {unit}"))),
         }
@@ -407,31 +398,16 @@ impl Units {
         Ok(properties.filter(|properties| properties.load_state != LoadState::NotFound || properties.active_state != ActiveState::Inactive))
     }
 
-    pub(crate) async fn unit_status(&self, unit: &UnitName) -> Result<Option<ServiceStatus>, ServiceError> { Ok(self.unit_properties(unit).await?.map(ServiceStatus::from)) }
-
     async fn changes(&self, unit: &UnitName) -> Result<MessageStream, ServiceError> {
         let watching = async {
             self.subscribed.get_or_try_init(|| self.manager.subscribe()).await?;
-            let rule = MatchRule::builder().msg_type(message::Type::Signal).path(self.unit_path(unit)).interface(PROPERTIES).member("PropertiesChanged").build()?;
+            let rule = MatchRule::builder().msg_type(message::Type::Signal).path(self.unit_path(unit)).interface(Self::PROPERTIES).member("PropertiesChanged").build()?;
             MessageStream::for_match_rule(rule, self.manager.inner().connection(), None).await
         };
         watching.await.map_err(bus_error(format!("watch {unit}")))
     }
 
-    pub(crate) async fn wait(&self, unit: &UnitName, is_over: impl Fn(&UnitProperties) -> bool + Send + Sync) -> Result<(), ServiceError> {
-        let mut changes = self.changes(unit).await?;
-        while self.unit_properties(unit).await?.is_some_and(|properties| !is_over(&properties)) {
-            changes.next().await.unwrap_or_else(|| Err(disconnected())).map_err(bus_error(format!("watch {unit}")))?;
-        }
-        Ok(())
-    }
-
-    // --- [UNIT_JOBS]
-
-    async fn queue(&self, job: Job, unit: &UnitName, mode: JobMode) -> zbus::Result<u32> {
-        let (id, ..) = self.manager.enqueue_unit_job(unit.to_string(), job.to_string(), mode.to_string()).await?;
-        Ok(id)
-    }
+    // --- [JOBS]
 
     pub(crate) async fn run_job(&self, job: Job, unit: &UnitName, mode: JobMode) -> Result<(), ServiceError> {
         let run = async {
@@ -490,17 +466,14 @@ impl Units {
     pub(crate) async fn reset_failed(&self, unit: &UnitName) -> Result<(), ServiceError> {
         ignore_absence(self.manager.reset_failed_unit(unit.to_string()).await.map_err(bus_error(format!("reset {unit}"))))
     }
+
+    async fn queue(&self, job: Job, unit: &UnitName, mode: JobMode) -> zbus::Result<u32> {
+        let (id, ..) = self.manager.enqueue_unit_job(unit.to_string(), job.to_string(), mode.to_string()).await?;
+        Ok(id)
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn disconnected() -> zbus::Error { io::Error::from(ErrorKind::UnexpectedEof).into() }
-
-async fn heard_during<T>(signals: &mut MessageStream, work: impl Future<Output = T> + Send) -> zbus::Result<(Vec<zbus::Result<Message>>, T)> {
-    let mut hearing = signals.take_until(work.boxed());
-    let heard = hearing.by_ref().collect().await;
-    Ok((heard, hearing.take_result().ok_or_else(disconnected)?))
-}
 
 pub(crate) fn bus_error(operation: impl Into<String>) -> impl FnOnce(zbus::Error) -> ServiceError { move |error| ServiceError::Bus { operation: operation.into(), error: Box::new(error) } }
 
@@ -512,6 +485,12 @@ pub(crate) fn ignore_absence<T: Default>(outcome: Result<T, ServiceError>) -> Re
     }
 }
 
+async fn heard_during<T>(signals: &mut MessageStream, work: impl Future<Output = T> + Send) -> zbus::Result<(Vec<zbus::Result<Message>>, T)> {
+    let mut hearing = signals.take_until(work.boxed());
+    let heard = hearing.by_ref().collect().await;
+    Ok((heard, hearing.take_result().ok_or_else(disconnected)?))
+}
+
 const fn exit_status(code: i32, status: i32) -> Option<ExitStatus> {
     match code {
         libc::CLD_EXITED => Some(ExitStatus::Exited(status.cast_unsigned())),
@@ -520,6 +499,6 @@ const fn exit_status(code: i32, status: i32) -> Option<ExitStatus> {
     }
 }
 
+fn disconnected() -> zbus::Error { io::Error::from(ErrorKind::UnexpectedEof).into() }
 fn ignore_closed<Written>(outcome: io::Result<Written>, written: Written) -> io::Result<Written> { outcome.or_else(|closed| is_closed(&closed).then_some(written).ok_or(closed)) }
-
 fn timestamp(microseconds: u64) -> Option<Timestamp> { i64::try_from(microseconds).ok().and_then(|time| Timestamp::from_microsecond(time).ok()).filter(|time| *time > Timestamp::UNIX_EPOCH) }

@@ -106,11 +106,19 @@ async fn a_standby_finishes_the_release_of_a_frozen_leader_that_changes_nothing_
     shop.started(standby, SERVE, finished).await?;
     let follow = async || shop.run(Action::Follow, run.id).answer::<RunReport>().await;
     let report = follow().await?;
-    assert_matches!(&report.status, RunState::Failed { failure } if failure.class == FailureClass::Unavailable && failure.message.contains("machine:edge"), "only the frozen machine is left: {report:?}");
+    assert_matches!(
+        &report.status,
+        RunState::Failed { failure } if failure.class == FailureClass::Unavailable && failure.message.contains("machine:edge"),
+        "only the frozen machine is left: {report:?}"
+    );
     let task = MIGRATE.parse::<Address>()?;
     let starts = report.events.iter().filter(|event| event.address == task).filter_map(|event| if let Phase::Started { request, resumed } = event.phase { Some((request, resumed)) } else { None });
     let starts = starts.collect::<Vec<_>>();
-    assert_matches!(starts.as_slice(), [(begun, false), .., (_, true)] if starts.iter().all(|(request, _)| request == begun), "the standby goes on with the migration that the leader began: {report:?}");
+    assert_matches!(
+        starts.as_slice(),
+        [(begun, false), .., (_, true)] if starts.iter().all(|(request, _)| request == begun),
+        "the standby goes on with the migration that the leader began: {report:?}"
+    );
     assert_eq!(standby.inside(SERVE, "cat /www/index.html").await?, "submitted", "what was handed off runs, whatever the checkout says by now");
 
     let waking = async {

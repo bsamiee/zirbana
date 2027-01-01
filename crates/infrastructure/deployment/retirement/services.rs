@@ -34,109 +34,7 @@ pub(super) struct Server<'held> {
     survey: Survey<'held>,
 }
 
-#[derive(Clone, Copy)]
-enum Site<'held> {
-    Hosted,
-    Abandoned(&'held Name),
-    Machine(&'held Name),
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [OWNERSHIP]
-
-pub(crate) fn holds_data(state: &Snapshot, address: &Address) -> bool {
-    let holds =
-        |(name, held): (&RecordedName, &Instance)| !held.is_shared() && held.address(name).child(Segment::Runtime) == *address && state.service_volumes(name).any(|volume| volume.machine().is_some());
-    match address.segments() {
-        [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Image(_)] => true,
-        [Segment::SharedFilesystem(_)] => state.work_of::<HostedFilesystem>(address).is_some(),
-        [Segment::Instance(_), Segment::Runtime] if state.hosted_server(address).is_some() => true,
-        _ => state.services.stored_in(address).is_some() || state.services.instances.iter().any(holds) || state.volumes.selected(address).next().is_some(),
-    }
-}
-
-fn server_of<'state>(state: &'state Snapshot, owner: &Address) -> Option<(&'state Name, Option<&'state Name>)> {
-    let copy = state.service_copies().find(|(copy, ..)| copy == owner).map(|(_, name, on)| (name, Some(on)));
-    let whole = || state.services.stored_in(owner).or_else(|| state.stored().map(|(name, _)| name).find(|name| state.services.address(name).contains(owner)));
-    copy.or_else(|| Some((whole()?, None)))
-}
-
-pub(super) fn data_on<'state>(state: &'state Snapshot, volumes: impl IntoIterator<Item = VolumeEntry<'state>>) -> BTreeSet<Address> {
-    let owners = volumes.into_iter().map(VolumeEntry::owner);
-    owners.flat_map(|owner| state.services.server(&owner).map_or_else(|| BTreeSet::from([owner.clone()]), |(server, instance)| instance.data(server))).collect()
-}
-
-impl<'run> Survey<'run> {
-    pub(super) fn is_abandoned(&self, owner: &Address) -> bool {
-        let (state, has_left) = (self.state, |on: Option<&Name>| on.is_some_and(|on| self.has_left(on)));
-        match (state.volumes.at(owner), server_of(state, owner)) {
-            (Some(volume), _) => has_left(volume.local_machine()),
-            (None, Some((_, copy @ Some(_)))) => has_left(copy),
-            (None, Some((name, None))) => state.loses_data(name, |volume| has_left(volume.local_machine())),
-            (None, None) => false,
-        }
-    }
-
-    pub(super) fn server(&self, owner: &Address) -> Option<Server<'run>> {
-        let state = self.state;
-        let (name, copy) = server_of(state, owner)?;
-        let address = state.services.address(name);
-        let writer = state.writing_machine(name).map(Id::name);
-        let volume = state
-            .service_volumes(name)
-            .filter(|volume| copy.is_none() || volume.machine() == copy)
-            .min_by_key(|volume| (volume.machine().is_some_and(|on| self.has_left(on)), volume.machine() != writer));
-        let site = match (volume.and_then(VolumeEntry::local_machine), volume.and_then(VolumeEntry::machine)) {
-            (Some(on), _) if self.has_left(on) => Site::Abandoned(on),
-            (_, Some(on)) => Site::Machine(on),
-            (_, None) => Site::Hosted,
-        };
-        let is_leaving = matches!(site, Site::Machine(_)) && (copy.is_some() || !self.declares(&address) && self.protection(&address).is_none());
-        Some(Server { address, name, site, copy, stored: state.services.instances.get(name)?, is_leaving, survey: *self })
-    }
-}
-
-// --- [REVIEW]
-
 impl Server<'_> {
-    fn whole(&self) -> Address { self.address.child(self.copy.map_or(Segment::Runtime, |on| Segment::Machine(on.clone()))) }
-
-    const fn machine(&self) -> Option<&Name> {
-        match self.site {
-            Site::Machine(on) | Site::Abandoned(on) => Some(on),
-            Site::Hosted => None,
-        }
-    }
-
-    fn volume(&self) -> Option<&str> { Some(self.survey.state.services.member(self.name, self.machine()).ok()?.member.volume.as_ref()?.volume.as_str()) }
-
-    fn left_behind(&self, owner: &Address) -> Option<Reason> {
-        let survey = &self.survey;
-        let is_whole = self.is_leaving && self.copy.is_none() && (*owner == self.whole() || self.shares().all(|(share, _)| survey.is_chosen(share)));
-        let others = survey.state.service_copies().filter(|(copy, name, on)| is_whole && *name == self.name && Some(*on) != self.machine() && !survey.has_left(on) && !survey.is_chosen(copy));
-        let others = others.map(|(copy, ..)| format!("`{copy}`")).collect::<Vec<_>>();
-        (!others.is_empty()).then(|| Reason::Unnamed(format!("a copy of its data would stay on another machine. Name {} with `--delete` too", others.iter().format(" and "))))
-    }
-
-    fn is_needed(&self) -> bool {
-        let follows = |on: &Name| self.survey.state.services.has_data(self.name, on);
-        let mut shares = self.stored.ownership.iter().flat_map(|held| held.shares.values()).peekable();
-        let is_ending = self.survey.is_chosen(&self.address.child(Segment::Runtime)) || shares.peek().is_some() && shares.all(|share| self.survey.is_chosen(share));
-        !is_ending && self.copy.is_some_and(follows)
-    }
-
-    fn gone(&self) -> Outputs<Infrastructure> { self.copy.map_or_else(|| Outputs::of::<Disposal>(self.name.clone().into()), |_| Outputs::default()) }
-
-    fn shares(&self) -> impl Iterator<Item = (&Address, &str)> {
-        self.stored.ownership.iter().filter(|_| self.copy.is_none()).flat_map(|held| &held.shares).map(|(name, owner)| (owner, name.as_str()))
-    }
-
-    fn storage(&self, name: &str, machine: &Name) -> Result<VolumeEntry<'_>, DeploymentError> {
-        let is_held = |volume: &VolumeEntry<'_>| volume.name() == name && volume.machine().is_none_or(|on| on == machine);
-        self.survey.state.service_volumes(self.name).find(is_held).ok_or_else(|| refusal(format!("no retained storage matches {name}")))
-    }
-
     pub(super) async fn describe(&self, owner: &Address, machines: &BTreeMap<Name, Runtime>) -> Result<Effect, DeploymentError> {
         let (survey, named) = (&self.survey, self.volume());
         let volume = named.map_or_else(|| survey.operator.project.container_name(self.name), str::to_owned);
@@ -175,6 +73,104 @@ impl Server<'_> {
             (None, None, None) => format!("volume {volume} with everything on it"),
         })))
     }
+
+    fn whole(&self) -> Address { self.address.child(self.copy.map_or(Segment::Runtime, |on| Segment::Machine(on.clone()))) }
+    fn volume(&self) -> Option<&str> { Some(self.survey.state.services.member(self.name, self.machine()).ok()?.member.volume.as_ref()?.volume.as_str()) }
+    fn gone(&self) -> Outputs<Infrastructure> { self.copy.map_or_else(|| Outputs::of::<Disposal>(self.name.clone().into()), |_| Outputs::default()) }
+
+    const fn machine(&self) -> Option<&Name> {
+        match self.site {
+            Site::Machine(on) | Site::Abandoned(on) => Some(on),
+            Site::Hosted => None,
+        }
+    }
+
+    fn shares(&self) -> impl Iterator<Item = (&Address, &str)> {
+        self.stored.ownership.iter().filter(|_| self.copy.is_none()).flat_map(|held| &held.shares).map(|(name, owner)| (owner, name.as_str()))
+    }
+
+    fn storage(&self, name: &str, machine: &Name) -> Result<VolumeEntry<'_>, DeploymentError> {
+        let is_held = |volume: &VolumeEntry<'_>| volume.name() == name && volume.machine().is_none_or(|on| on == machine);
+        self.survey.state.service_volumes(self.name).find(is_held).ok_or_else(|| refusal(format!("no retained storage matches {name}")))
+    }
+
+    fn left_behind(&self, owner: &Address) -> Option<Reason> {
+        let survey = &self.survey;
+        let is_whole = self.is_leaving && self.copy.is_none() && (*owner == self.whole() || self.shares().all(|(share, _)| survey.is_chosen(share)));
+        let others = survey.state.service_copies().filter(|(copy, name, on)| is_whole && *name == self.name && Some(*on) != self.machine() && !survey.has_left(on) && !survey.is_chosen(copy));
+        let others = others.map(|(copy, ..)| format!("`{copy}`")).collect::<Vec<_>>();
+        (!others.is_empty()).then(|| Reason::Unnamed(format!("a copy of its data would stay on another machine. Name {} with `--delete` too", others.iter().format(" and "))))
+    }
+
+    fn is_needed(&self) -> bool {
+        let follows = |on: &Name| self.survey.state.services.has_data(self.name, on);
+        let mut shares = self.stored.ownership.iter().flat_map(|held| held.shares.values()).peekable();
+        let is_ending = self.survey.is_chosen(&self.address.child(Segment::Runtime)) || shares.peek().is_some() && shares.all(|share| self.survey.is_chosen(share));
+        !is_ending && self.copy.is_some_and(follows)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Site<'held> {
+    Hosted,
+    Abandoned(&'held Name),
+    Machine(&'held Name),
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [OWNERSHIP]
+
+pub(crate) fn holds_data(state: &Snapshot, address: &Address) -> bool {
+    let holds =
+        |(name, held): (&RecordedName, &Instance)| !held.is_shared() && held.address(name).child(Segment::Runtime) == *address && state.service_volumes(name).any(|volume| volume.machine().is_some());
+    match address.segments() {
+        [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Image(_)] => true,
+        [Segment::SharedFilesystem(_)] => state.work_of::<HostedFilesystem>(address).is_some(),
+        [Segment::Instance(_), Segment::Runtime] if state.hosted_server(address).is_some() => true,
+        _ => state.services.stored_in(address).is_some() || state.services.instances.iter().any(holds) || state.volumes.selected(address).next().is_some(),
+    }
+}
+
+pub(super) fn data_on<'state>(state: &'state Snapshot, volumes: impl IntoIterator<Item = VolumeEntry<'state>>) -> BTreeSet<Address> {
+    let owners = volumes.into_iter().map(VolumeEntry::owner);
+    owners.flat_map(|owner| state.services.server(&owner).map_or_else(|| BTreeSet::from([owner.clone()]), |(server, instance)| instance.data(server))).collect()
+}
+
+impl<'run> Survey<'run> {
+    pub(super) fn is_abandoned(&self, owner: &Address) -> bool {
+        let (state, has_left) = (self.state, |on: Option<&Name>| on.is_some_and(|on| self.has_left(on)));
+        match (state.volumes.at(owner), server_of(state, owner)) {
+            (Some(volume), _) => has_left(volume.local_machine()),
+            (None, Some((_, copy @ Some(_)))) => has_left(copy),
+            (None, Some((name, None))) => state.loses_data(name, |volume| has_left(volume.local_machine())),
+            (None, None) => false,
+        }
+    }
+
+    pub(super) fn server(&self, owner: &Address) -> Option<Server<'run>> {
+        let state = self.state;
+        let (name, copy) = server_of(state, owner)?;
+        let address = state.services.address(name);
+        let writer = state.writing_machine(name).map(Id::name);
+        let volume = state
+            .service_volumes(name)
+            .filter(|volume| copy.is_none() || volume.machine() == copy)
+            .min_by_key(|volume| (volume.machine().is_some_and(|on| self.has_left(on)), volume.machine() != writer));
+        let site = match (volume.and_then(VolumeEntry::local_machine), volume.and_then(VolumeEntry::machine)) {
+            (Some(on), _) if self.has_left(on) => Site::Abandoned(on),
+            (_, Some(on)) => Site::Machine(on),
+            (_, None) => Site::Hosted,
+        };
+        let is_leaving = matches!(site, Site::Machine(_)) && (copy.is_some() || !self.declares(&address) && self.protection(&address).is_none());
+        Some(Server { address, name, site, copy, stored: state.services.instances.get(name)?, is_leaving, survey: *self })
+    }
+}
+
+fn server_of<'state>(state: &'state Snapshot, owner: &Address) -> Option<(&'state Name, Option<&'state Name>)> {
+    let copy = state.service_copies().find(|(copy, ..)| copy == owner).map(|(_, name, on)| (name, Some(on)));
+    let whole = || state.services.stored_in(owner).or_else(|| state.stored().map(|(name, _)| name).find(|name| state.services.address(name).contains(owner)));
+    copy.or_else(|| Some((whole()?, None)))
 }
 
 // --- [REMOVAL]

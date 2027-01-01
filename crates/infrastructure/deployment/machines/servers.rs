@@ -46,8 +46,6 @@ impl Access {
     }
 }
 
-// --- [ORDERS]
-
 struct ServerOrder {
     name: String,
     order: machines::MachineOrder,
@@ -72,7 +70,6 @@ impl ServerOrder {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn is_ordered(machine: &Machine) -> bool { matches!(machine.reach(), Reach::Created(_)) }
-
 pub(crate) fn unsupported(machine: &Machine, reason: impl core::fmt::Display) -> DeploymentError { DeploymentError::refused(machine.id.name(), reason) }
 
 // --- [OBSERVATION]
@@ -125,6 +122,28 @@ pub(crate) async fn current(machines: &dyn Supplier<machines::Machine>, held: &O
     Ok(machines.recorded(held).await?.filter(|found| found.observed.power != PowerState::Deleted))
 }
 
+pub(crate) fn observation(machine: &Machine, server: &Observation<machines::Machine>, provision: Result<Option<Provision>, String>, state: &Snapshot) -> ResourceObservation {
+    let Observation { identity, observed, .. } = server;
+    let address = Address::from(&machine.id);
+    let recorded = state.work_of::<MachineOrder>(&address);
+    let present = observed.size.as_deref().filter(|name| !name.is_empty());
+    let sizes = |capacity: &Capacity| match size(capacity) {
+        Some(machines::Size::Named(name)) => (Some(present.filter(|present| present.eq_ignore_ascii_case(&name)).map_or(name.clone(), str::to_owned)), None, None),
+        Some(machines::Size::Limits { cpus, memory_bytes }) => (None, cpus, memory_bytes),
+        None => (None, None, None),
+    };
+    let ((size, cpus, memory), (ordered_size, ordered_cpus, ordered_memory)) = (sizes(&machine.capacity), recorded.map_or_default(|order| sizes(&order.capacity)));
+    let is_running = (observed.power != PowerState::Unknown).then_some(observed.power == PowerState::Running);
+    let fields = [
+        Field::of("size", size, ordered_size, present),
+        Field::of("cpus", cpus, ordered_cpus, observed.hardware.vcpus),
+        Field::of("memoryBytes", memory, ordered_memory, observed.hardware.memory_bytes),
+        Field::of("running", true, recorded.map(|_| true), is_running),
+        Field::of("identity", (), state.object(&address).map(|object| &object.identity), identity),
+    ];
+    ResourceObservation::from(provision.map_or_else(ObservedState::Unread, Provision::state)).with_fields(fields.into_iter().flatten())
+}
+
 fn allocation(machine: &Machine, state: &Snapshot) -> Result<Option<ObjectReference>, DeploymentError> {
     let allocation = Identities::from(state).server(machine)?;
     let is_managed = allocation.as_ref().is_some_and(|allocation| allocation.owner.is_some());
@@ -154,53 +173,7 @@ fn provision(machine: &Machine, allocation: Option<&ObjectReference>, server: &O
     }
 }
 
-pub(crate) fn observation(machine: &Machine, server: &Observation<machines::Machine>, provision: Result<Option<Provision>, String>, state: &Snapshot) -> ResourceObservation {
-    let Observation { identity, observed, .. } = server;
-    let address = Address::from(&machine.id);
-    let recorded = state.work_of::<MachineOrder>(&address);
-    let present = observed.size.as_deref().filter(|name| !name.is_empty());
-    let sizes = |capacity: &Capacity| match size(capacity) {
-        Some(machines::Size::Named(name)) => (Some(present.filter(|present| present.eq_ignore_ascii_case(&name)).map_or(name.clone(), str::to_owned)), None, None),
-        Some(machines::Size::Limits { cpus, memory_bytes }) => (None, cpus, memory_bytes),
-        None => (None, None, None),
-    };
-    let ((size, cpus, memory), (ordered_size, ordered_cpus, ordered_memory)) = (sizes(&machine.capacity), recorded.map_or_default(|order| sizes(&order.capacity)));
-    let is_running = (observed.power != PowerState::Unknown).then_some(observed.power == PowerState::Running);
-    let fields = [
-        Field::of("size", size, ordered_size, present),
-        Field::of("cpus", cpus, ordered_cpus, observed.hardware.vcpus),
-        Field::of("memoryBytes", memory, ordered_memory, observed.hardware.memory_bytes),
-        Field::of("running", true, recorded.map(|_| true), is_running),
-        Field::of("identity", (), state.object(&address).map(|object| &object.identity), identity),
-    ];
-    ResourceObservation::from(provision.map_or_else(ObservedState::Unread, Provision::state)).with_fields(fields.into_iter().flatten())
-}
-
 // --- [ORDERS]
-
-impl MachineOrder {
-    fn machine(&self, declared: &Machine) -> Machine {
-        let connection = match self.login.clone() {
-            Some(ServerConnection { user, port, private }) => Connection { user: Some(user), port: Some(port), private, ..declared.connection.clone() },
-            None => declared.connection.clone(),
-        };
-        Machine { capacity: self.capacity.clone(), connection, boot: self.boot.clone(), ..declared.clone() }
-    }
-
-    fn require(&self, declared: &Machine) -> Result<(), DeploymentError> {
-        self.capacity
-            .shares_location(&declared.capacity)
-            .ok_or_else(|| unsupported(declared, format!("its server is recorded as {}, in another account or location than declared. Retire that server first", self.capacity)))?;
-        let launches = match declared.reach() {
-            Reach::Created(login) => launch(&self.capacity, &login, SubnetAttachment { .. }).zip(launch(&declared.capacity, &login, SubnetAttachment { .. })),
-            Reach::Direct(..) | Reach::Found(_) | Reach::Priced => None,
-        };
-        launches
-            .is_none_or(|(launch, next)| launch.is_same(next.as_ref()))
-            .ok_or_else(|| unsupported(declared, "its launch settings took effect when the server was ordered. Restore the recorded ones or declare another machine"))?;
-        (self.boot == declared.boot).ok_or_else(|| unsupported(declared, "its boot disk was set when the server was ordered. Restore the recorded `boot` or declare another machine"))
-    }
-}
 
 impl Operator<'_> {
     pub(crate) async fn converge_server(&self, declared: &Machine, step: &mut Step<'_, Infrastructure, DeploymentError>, state: &Snapshot) -> Result<Outputs<Infrastructure>, DeploymentError> {
@@ -228,6 +201,30 @@ impl Operator<'_> {
             Some(Provision::Allocate | Provision::Initialize | Provision::Adopt) | None => (),
         }
         Ok(held)
+    }
+
+    pub(crate) async fn first_login(&self, machine: &Machine, identities: Identities<'_>) -> Result<Client, DeploymentError> {
+        let is_booting = awaits_first_login(machine, identities.state);
+        let limit = operation_timeout(&Address::from(StepKind::Runtime(machine.id.name())));
+        let deadline = Instant::now() + limit;
+        let is_early = |error: &DeploymentError| match error.only::<SshError>() {
+            Some(failure) if failure.is_login_refused() => is_booting,
+            Some(_) | None => error.causes().all(|cause| cause.exact().is_some_and(SshError::is_retryable)),
+        };
+        let unopened = |error: DeploymentError| match &error {
+            early if is_booting && is_early(early) => error.during(format!("sign in to the new server of `{}`. Its console at the supplier shows what cloud-init could not set up", machine.id.name())),
+            _ => error,
+        };
+        let client = Box::pin(wait_for_login(limit, || self.open(machine, identities), is_early)).await.map_err(unopened)?;
+        if !is_booting {
+            return Ok(client);
+        }
+        match wait(&client.clone().into(), deadline.saturating_duration_since(Instant::now())).await? {
+            CloudInit::Absent | CloudInit::Complete => (),
+            CloudInit::Disabled { detail } => tracing::warn!(machine = %machine.id, %detail, "cloud-init is off, so the machine applied no user data"),
+            CloudInit::Degraded { detail } => tracing::warn!(machine = %machine.id, %detail, "cloud-init completed with warnings"),
+        }
+        Ok(client.current().await?)
     }
 
     async fn order(
@@ -293,30 +290,26 @@ pub(crate) async fn dismiss(accounts: &Accounts, capacity: &Capacity, successor:
     Ok(())
 }
 
-// --- [FIRST_LOGIN]
+impl MachineOrder {
+    fn machine(&self, declared: &Machine) -> Machine {
+        let connection = match self.login.clone() {
+            Some(ServerConnection { user, port, private }) => Connection { user: Some(user), port: Some(port), private, ..declared.connection.clone() },
+            None => declared.connection.clone(),
+        };
+        Machine { capacity: self.capacity.clone(), connection, boot: self.boot.clone(), ..declared.clone() }
+    }
 
-impl Operator<'_> {
-    pub(crate) async fn first_login(&self, machine: &Machine, identities: Identities<'_>) -> Result<Client, DeploymentError> {
-        let is_booting = awaits_first_login(machine, identities.state);
-        let limit = operation_timeout(&Address::from(StepKind::Runtime(machine.id.name())));
-        let deadline = Instant::now() + limit;
-        let is_early = |error: &DeploymentError| match error.only::<SshError>() {
-            Some(failure) if failure.is_login_refused() => is_booting,
-            Some(_) | None => error.causes().all(|cause| cause.exact().is_some_and(SshError::is_retryable)),
+    fn require(&self, declared: &Machine) -> Result<(), DeploymentError> {
+        self.capacity
+            .shares_location(&declared.capacity)
+            .ok_or_else(|| unsupported(declared, format!("its server is recorded as {}, in another account or location than declared. Retire that server first", self.capacity)))?;
+        let launches = match declared.reach() {
+            Reach::Created(login) => launch(&self.capacity, &login, SubnetAttachment { .. }).zip(launch(&declared.capacity, &login, SubnetAttachment { .. })),
+            Reach::Direct(..) | Reach::Found(_) | Reach::Priced => None,
         };
-        let unopened = |error: DeploymentError| match &error {
-            early if is_booting && is_early(early) => error.during(format!("sign in to the new server of `{}`. Its console at the supplier shows what cloud-init could not set up", machine.id.name())),
-            _ => error,
-        };
-        let client = Box::pin(wait_for_login(limit, || self.open(machine, identities), is_early)).await.map_err(unopened)?;
-        if !is_booting {
-            return Ok(client);
-        }
-        match wait(&client.clone().into(), deadline.saturating_duration_since(Instant::now())).await? {
-            CloudInit::Absent | CloudInit::Complete => (),
-            CloudInit::Disabled { detail } => tracing::warn!(machine = %machine.id, %detail, "cloud-init is off, so the machine applied no user data"),
-            CloudInit::Degraded { detail } => tracing::warn!(machine = %machine.id, %detail, "cloud-init completed with warnings"),
-        }
-        Ok(client.current().await?)
+        launches
+            .is_none_or(|(launch, next)| launch.is_same(next.as_ref()))
+            .ok_or_else(|| unsupported(declared, "its launch settings took effect when the server was ordered. Restore the recorded ones or declare another machine"))?;
+        (self.boot == declared.boot).ok_or_else(|| unsupported(declared, "its boot disk was set when the server was ordered. Restore the recorded `boot` or declare another machine"))
     }
 }

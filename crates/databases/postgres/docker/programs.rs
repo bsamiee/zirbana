@@ -24,8 +24,6 @@ use crate::server::{LOGIN_SETTINGS, SESSION_SETTINGS, unbracketed};
 
 pub(super) const WORKING_DIRECTORY: &str = "/tmp";
 
-const AS_SERVER: &str = r#"install --directory --owner=postgres --group=postgres --mode=0700 "$PGDATA" /run/postgresql; exec gosu postgres "$@""#;
-
 pub(super) const ISOLATION: [(&str, &str); 11] = [
     ("listen_addresses", "127.0.0.1"),
     ("synchronous_standby_names", ""),
@@ -40,7 +38,7 @@ pub(super) const ISOLATION: [(&str, &str); 11] = [
     ("huge_pages", "off"),
 ];
 
-const AUTHORITY: &str = "/tmp/authority.pem";
+const AS_SERVER: &str = r#"install --directory --owner=postgres --group=postgres --mode=0700 "$PGDATA" /run/postgresql; exec gosu postgres "$@""#;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -69,17 +67,6 @@ pub(super) struct Session<'run> {
     pub(super) settings: &'run [&'run [(&'run str, &'run str)]] = Rights::Superuser.settings(),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct OfflineServer<'run> {
-    pub(super) session: Session<'run>,
-}
-
-impl OfflineServer<'_> {
-    pub async fn read<T: DeserializeOwned>(&self, database: &str, sql: &str) -> Result<Vec<T>, PostgresError> { Session { database, ..self.session }.read_lines(sql.as_bytes(), &[]).await }
-
-    pub async fn databases(&self) -> Result<Vec<String>, PostgresError> { self.read(ADMINISTRATOR, "SELECT to_jsonb(datname::text) FROM pg_database WHERE datallowconn ORDER BY datname").await }
-}
-
 impl<'run> Session<'run> {
     pub(super) fn commands(self) -> Commands<'run> {
         let Self { commands, server, database, user, settings, .. } = self;
@@ -102,10 +89,18 @@ impl<'run> Session<'run> {
     }
 
     pub(super) async fn read<T: DeserializeOwned>(self, sql: &[u8]) -> Result<T, PostgresError> { PostgresError::decode("psql", Deserializer::from_slice(&self.psql(sql, &[]).await?)) }
-
     pub(super) async fn read_lines<T: DeserializeOwned>(self, sql: &[u8], arguments: &[&str]) -> Result<Vec<T>, PostgresError> { decoded("psql", &self.psql(sql, arguments).await?) }
-
     pub(super) async fn write_data(self, command: &[&str]) -> Result<Vec<u8>, PostgresError> { self.run("sh", &[&["-ec", AS_SERVER, "sh"], command].concat(), None).await }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OfflineServer<'run> {
+    pub(super) session: Session<'run>,
+}
+
+impl OfflineServer<'_> {
+    pub async fn read<T: DeserializeOwned>(&self, database: &str, sql: &str) -> Result<Vec<T>, PostgresError> { Session { database, ..self.session }.read_lines(sql.as_bytes(), &[]).await }
+    pub async fn databases(&self) -> Result<Vec<String>, PostgresError> { self.read(ADMINISTRATOR, "SELECT to_jsonb(datname::text) FROM pg_database WHERE datallowconn ORDER BY datname").await }
 }
 
 pub(super) struct Postmaster<'run> {
@@ -176,9 +171,11 @@ impl Instance<'_> {
 }
 
 impl Connection<'_> {
+    const AUTHORITY: &str = "/tmp/authority.pem";
+
     pub(super) async fn with_client<T>(&self, docker: &ProjectClient, image: String, run: impl AsyncFnOnce(Session<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         let server = Connection { address: self.address.filter(|address| !address.ip().is_loopback()), ..*self };
-        let authority = Vec::from_iter(server.tls.authority().map(|authority| upload(AUTHORITY, authority)));
+        let authority = Vec::from_iter(server.tls.authority().map(|authority| upload(Self::AUTHORITY, authority)));
         let running = async |session: Session<'_>| {
             docker.upload(session.commands.container, &authority).await?;
             let rights = Rights::Administrator;
@@ -190,7 +187,7 @@ impl Connection<'_> {
     fn environment(&self) -> Vec<String> {
         let required =
             [("PGHOST", unbracketed(self.host)), ("PGPORT", self.reached_port().to_string()), ("PGPASSWORD", self.password.expose_secret().to_owned()), ("PGSSLMODE", self.tls.ssl_mode().to_owned())];
-        let optional = [("PGHOSTADDR", self.address.map(|address| address.ip().to_string())), ("PGSSLROOTCERT", self.tls.roots(AUTHORITY).map(str::to_owned))];
+        let optional = [("PGHOSTADDR", self.address.map(|address| address.ip().to_string())), ("PGSSLROOTCERT", self.tls.roots(Self::AUTHORITY).map(str::to_owned))];
         let variables = required.into_iter().chain(optional.into_iter().filter_map(|(name, value)| Some((name, value?))));
         variables.map(|(name, value)| format!("{name}={value}")).collect()
     }

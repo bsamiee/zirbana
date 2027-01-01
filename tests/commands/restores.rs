@@ -21,16 +21,13 @@ use zirbana_provisioning::record::{Record, Request};
 
 use super::{Invocation, Project, Variant, WITHIN};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const OWNER: Uuid = Uuid::from_u128(1);
-const SERVER: Uuid = Uuid::max();
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
 #[cfg_attr(target_os = "macos", ignore = "macOS trusts the authorities of its keychain alone")]
 fn a_hosted_restore_reuses_its_order_and_is_given_up_with_the_original_in_service() -> Outcome {
+    const OWNER: Uuid = Uuid::from_u128(1);
+    const SERVER: Uuid = Uuid::max();
     let web = app("web", node("./web")).resources("db", postgres()).processes("web", Process::new().entry(["node", "server.ts"]));
     let rows = instance(ResourceKind::Postgres, "rows").serves(&web).hosted(digitalocean::postgres("nyc3", "db-s-2vcpu-4gb"));
     let declared = backend("tools").apps(web).environments(environment("production").machines(machine("web", ssh("127.0.0.1").port(1))).instances(rows));

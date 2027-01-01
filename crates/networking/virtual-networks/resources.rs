@@ -39,6 +39,19 @@ pub enum Integrity {
     Ended,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+pub enum Occupant {
+    #[display("machine {}", _0.id)]
+    Machine(Identity),
+    #[display("subnet {_0}")]
+    Subnet(String),
+    #[display("NAT gateway {_0}")]
+    NatGateway(String),
+    #[display("peering {_0}")]
+    Peering(String),
+    Other(String),
+}
+
 // --- [NETWORKS]
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -134,8 +147,8 @@ impl Network {
 }
 
 impl zirbana_accounts::Resource for Network {
-    type Change<'input> = &'input NetworkSpec;
     type Request<'input> = &'input NetworkSpec;
+    type Change<'input> = &'input NetworkSpec;
     type Capabilities = NetworkCapabilities;
 
     const KIND: &'static str = "network";
@@ -169,18 +182,9 @@ pub struct Subnet {
     pub default: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
-pub struct SubnetRequest<'input> {
-    pub network: &'input str,
-    pub prefix: IpNet,
-    pub ipv6: Option<Ipv6Access> = None,
-    pub keeps_ipv6: bool = false,
-    pub location: Option<&'input str> = None,
-}
-
 impl zirbana_accounts::Resource for Subnet {
-    type Change<'input> = SubnetRequest<'input>;
     type Request<'input> = SubnetRequest<'input>;
+    type Change<'input> = SubnetRequest<'input>;
     type Capabilities = SubnetCapabilities;
 
     const KIND: &'static str = "subnet";
@@ -204,6 +208,15 @@ impl zirbana_accounts::Resource for Subnet {
     fn removal(found: &Observation<Self>) -> SyncStatus { removal(&found.condition, found.observed.default) }
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct SubnetRequest<'input> {
+    pub network: &'input str,
+    pub prefix: IpNet,
+    pub ipv6: Option<Ipv6Access> = None,
+    pub keeps_ipv6: bool = false,
+    pub location: Option<&'input str> = None,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Peering {
     pub network: String,
@@ -212,17 +225,9 @@ pub struct Peering {
     pub integrity: Integrity,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
-pub struct PeeringRequest<'input> {
-    pub network: &'input str,
-    pub remote: &'input str,
-    pub peer: &'input Network,
-    pub accepts: bool,
-}
-
 impl zirbana_accounts::Resource for Peering {
-    type Change<'input> = PeeringRequest<'input>;
     type Request<'input> = PeeringRequest<'input>;
+    type Change<'input> = PeeringRequest<'input>;
 
     const KIND: &'static str = "peering";
 
@@ -235,19 +240,12 @@ impl zirbana_accounts::Resource for Peering {
     fn removal(found: &Observation<Self>) -> SyncStatus { removal(&found.condition, found.observed.integrity == Integrity::Ended) }
 }
 
-// --- [OCCUPANTS]
-
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-pub enum Occupant {
-    #[display("machine {}", _0.id)]
-    Machine(Identity),
-    #[display("subnet {_0}")]
-    Subnet(String),
-    #[display("NAT gateway {_0}")]
-    NatGateway(String),
-    #[display("peering {_0}")]
-    Peering(String),
-    Other(String),
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct PeeringRequest<'input> {
+    pub network: &'input str,
+    pub remote: &'input str,
+    pub peer: &'input Network,
+    pub accepts: bool,
 }
 
 // --- [NAT_GATEWAYS]
@@ -270,20 +268,9 @@ pub struct NatGateway {
     pub timeouts: TimeoutSeconds,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
-pub struct NatGatewayRequest<'input> {
-    pub network: &'input str,
-    pub subnet: &'input str,
-    pub zone: Option<&'input str> = None,
-    pub uplink: Option<&'input str> = None,
-    pub size: Option<NonZero<u64>> = None,
-    pub addresses: &'input BTreeSet<Ipv4Addr> = const { &BTreeSet::new() },
-    pub timeouts: TimeoutSeconds = TimeoutSeconds { .. },
-}
-
 impl zirbana_accounts::Resource for NatGateway {
-    type Change<'input> = NatGatewayRequest<'input>;
     type Request<'input> = NatGatewayRequest<'input>;
+    type Change<'input> = NatGatewayRequest<'input>;
     type Capabilities = NatGatewayCapabilities;
 
     const KIND: &'static str = "NAT gateway";
@@ -311,6 +298,17 @@ impl zirbana_accounts::Resource for NatGateway {
     }
 
     fn removal(found: &Observation<Self>) -> SyncStatus { removal(&found.condition, found.observed.integrity == Integrity::Ended) }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct NatGatewayRequest<'input> {
+    pub network: &'input str,
+    pub subnet: &'input str,
+    pub zone: Option<&'input str> = None,
+    pub uplink: Option<&'input str> = None,
+    pub size: Option<NonZero<u64>> = None,
+    pub addresses: &'input BTreeSet<Ipv4Addr> = const { &BTreeSet::new() },
+    pub timeouts: TimeoutSeconds = TimeoutSeconds { .. },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
@@ -345,44 +343,6 @@ pub struct RouteTable {
     pub inherited: BTreeSet<Route>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct RouteTableRequest<'input> {
-    pub network: &'input str,
-    pub subnet: &'input str,
-    pub routes: BTreeMap<IpNet, Option<NextHop>>,
-    pub unresolved: BTreeSet<IpNet> = BTreeSet::new(),
-    pub members: Vec<&'input Machine> = Vec::new(),
-}
-
-impl RouteTableRequest<'_> {
-    pub(crate) fn names(&self, destination: &IpNet) -> bool { self.routes.contains_key(destination) || self.unresolved.contains(destination) }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Machine {
-    pub identity: Identity,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner: Option<uuid::Uuid>,
-    pub zone: Option<String>,
-}
-
-impl zirbana_accounts::Resource for RouteTable {
-    type Change<'input> = RouteTableRequest<'input>;
-    type Request<'input> = RouteTableRequest<'input>;
-
-    const KIND: &'static str = "route table";
-
-    fn compare(found: &Observation<Self>, request: &RouteTableRequest<'_>, (): ()) -> Comparison {
-        let table = &found.observed;
-        let desired = || request.routes.iter().filter_map(|(destination, next_hop)| Some((destination, next_hop.as_ref()?))).collect::<Vec<_>>();
-        let rows = [
-            (!table.subnets.contains(request.subnet)).then(|| (Difference::new("subnets", [request.subnet], &table.subnets), None)),
-            table.changes(request).next().map(|_| (Difference::new("routes", desired(), &table.routes), None)),
-        ];
-        compared(!found.is_ready(), rows)
-    }
-}
-
 impl RouteTable {
     pub fn at(&self, destination: IpNet) -> Option<&Route> { self.routes.iter().chain(&self.inherited).find(|route| route.destination == destination) }
 
@@ -402,6 +362,44 @@ impl RouteTable {
         let undeclared = self.routes.iter().filter(|route| route.owned && !request.names(&route.destination)).map(RouteChange::Delete);
         declared.chain(undeclared)
     }
+}
+
+impl zirbana_accounts::Resource for RouteTable {
+    type Request<'input> = RouteTableRequest<'input>;
+    type Change<'input> = RouteTableRequest<'input>;
+
+    const KIND: &'static str = "route table";
+
+    fn compare(found: &Observation<Self>, request: &RouteTableRequest<'_>, (): ()) -> Comparison {
+        let table = &found.observed;
+        let desired = || request.routes.iter().filter_map(|(destination, next_hop)| Some((destination, next_hop.as_ref()?))).collect::<Vec<_>>();
+        let rows = [
+            (!table.subnets.contains(request.subnet)).then(|| (Difference::new("subnets", [request.subnet], &table.subnets), None)),
+            table.changes(request).next().map(|_| (Difference::new("routes", desired(), &table.routes), None)),
+        ];
+        compared(!found.is_ready(), rows)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RouteTableRequest<'input> {
+    pub network: &'input str,
+    pub subnet: &'input str,
+    pub routes: BTreeMap<IpNet, Option<NextHop>>,
+    pub unresolved: BTreeSet<IpNet> = BTreeSet::new(),
+    pub members: Vec<&'input Machine> = Vec::new(),
+}
+
+impl RouteTableRequest<'_> {
+    pub(crate) fn names(&self, destination: &IpNet) -> bool { self.routes.contains_key(destination) || self.unresolved.contains(destination) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Machine {
+    pub identity: Identity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<uuid::Uuid>,
+    pub zone: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,21 +438,14 @@ pub struct IpForwarding {
     pub next_hops: BTreeSet<NextHop>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
-pub struct IpForwardingRequest<'input> {
-    pub network: &'input str,
-    pub subnet: &'input str,
-    pub machine: &'input Machine,
-}
-
 #[cfg(any(feature = "aws", feature = "azure"))]
 impl IpForwarding {
     pub(crate) const MARK: &'static str = "ip-forwarding";
 }
 
 impl zirbana_accounts::Resource for IpForwarding {
-    type Change<'input> = IpForwardingRequest<'input>;
     type Request<'input> = IpForwardingRequest<'input>;
+    type Change<'input> = IpForwardingRequest<'input>;
 
     const KIND: &'static str = "IP forwarding";
 
@@ -464,6 +455,13 @@ impl zirbana_accounts::Resource for IpForwarding {
     }
 
     fn removal(found: &Observation<Self>) -> SyncStatus { removal(&found.condition, !found.observed.enabled && !found.observed.marked) }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct IpForwardingRequest<'input> {
+    pub network: &'input str,
+    pub subnet: &'input str,
+    pub machine: &'input Machine,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

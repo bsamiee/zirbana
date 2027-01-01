@@ -63,6 +63,16 @@ impl Controller {
         }
     }
 
+    pub(super) fn engine(&self, member: &Member) -> Result<RunningEngine, StateFailure> {
+        let version = self.configuration.bundle.version(&member.asset);
+        let version = version.ok_or_else(|| StateFailure::conflict(&self.revision.display(), "has no controller engine for this machine"))?.to_owned();
+        Ok(RunningEngine { version, bundle: self.bundle, trial: self.trial.borrow().clone() })
+    }
+
+    pub(super) fn member<'fleet>(&self, enrollment: &'fleet Enrollment) -> Option<(&'fleet Id<{ Kind::Machine }>, &'fleet Member)> {
+        self.fleet.members(enrollment).find(|(_, member)| member.id == self.configuration.member)
+    }
+
     async fn record_heartbeat(&self, record: &Document<Heartbeat>) -> Result<ControlFlow<Exit, Enrollment>, DeploymentError> {
         let fleet = &self.fleet;
         let (location, enrollment) = tokio::join!(fleet.main.location(), fleet.read());
@@ -81,15 +91,5 @@ impl Controller {
         let leadership = self.leading.borrow().as_ref().map(|schedule| schedule.leadership.clone());
         record.write(&Heartbeat { sequence, engine, leadership, observations }).await?;
         Ok(ControlFlow::Continue(enrollment))
-    }
-
-    pub(super) fn engine(&self, member: &Member) -> Result<RunningEngine, StateFailure> {
-        let version = self.configuration.bundle.version(&member.asset);
-        let version = version.ok_or_else(|| StateFailure::conflict(&self.revision.display(), "has no controller engine for this machine"))?.to_owned();
-        Ok(RunningEngine { version, bundle: self.bundle, trial: self.trial.borrow().clone() })
-    }
-
-    pub(super) fn member<'fleet>(&self, enrollment: &'fleet Enrollment) -> Option<(&'fleet Id<{ Kind::Machine }>, &'fleet Member)> {
-        self.fleet.members(enrollment).find(|(_, member)| member.id == self.configuration.member)
     }
 }

@@ -24,16 +24,6 @@ pub(super) enum Admitted {
     Unnamed,
 }
 
-impl Type {
-    pub(super) fn item(&self) -> Option<&Self> { if let Shape::List { item, .. } | Shape::OneOrMany(item) = &self.0 { Some(item) } else { None } }
-
-    pub(super) fn row(&self) -> Option<&Self> { if let Shape::Map { values, .. } = &self.0 { Some(values) } else { None } }
-
-    pub(super) const fn word(&self) -> Option<&Word> { if let Shape::Word { word, .. } = &self.0 { Some(word) } else { None } }
-}
-
-// --- [CATALOG]
-
 #[derive(Debug)]
 pub(super) struct Catalog {
     pub(super) types: Types,
@@ -46,13 +36,9 @@ impl Catalog {
     pub(super) fn accepted(&self, parameter: &Parameter) -> &Type { &self.places[&parameter.place] }
 
     pub(super) fn target(&self, value: &Type) -> Option<&Target> { self.targets.get(value.declared()?) }
-
     pub(super) fn handle<'value>(&self, value: &'value Type) -> Option<&'value str> { value.declared().filter(|name| self.targets.get(*name) == Some(&Target::Handle)).map(String::as_str) }
-
     pub(super) fn handles(&self, name: &str) -> impl Iterator<Item = &str> { self.cases(name).iter().filter_map(|case| self.handle(&case.annotation)) }
-
     pub(super) fn body(&self, name: &str) -> Option<&Body> { self.types.declarations.get(name).filter(|_| !self.targets.contains_key(name)).map(|own| &own.body) }
-
     pub(super) fn cases(&self, name: &str) -> &[Case] { self.body(name).map_or(&[], Body::cases) }
 
     pub(super) fn choice<'value>(&'value self, value: &'value Type) -> Option<(&'value str, &'value [Case])> {
@@ -92,5 +78,11 @@ impl Catalog {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Type {
+    pub(super) fn item(&self) -> Option<&Self> { if let Shape::List { item, .. } | Shape::OneOrMany(item) = &self.0 { Some(item) } else { None } }
+    pub(super) fn row(&self) -> Option<&Self> { if let Shape::Map { values, .. } = &self.0 { Some(values) } else { None } }
+    pub(super) const fn word(&self) -> Option<&Word> { if let Shape::Word { word, .. } = &self.0 { Some(word) } else { None } }
+}
 
 pub(super) fn split_qualified(name: &str) -> (Option<&str>, &str) { name.split_once('.').map_or((None, name), |(module, name)| (Some(module), name)) }

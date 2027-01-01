@@ -109,8 +109,6 @@ pub struct Route {
 }
 
 impl Route {
-    const EXTERNAL_PORT: NonZero<u16> = NonZero::new(80).unwrap();
-
     pub(crate) fn object(&self, name: &str) -> HttpRoute {
         let Listener { namespace, gateway, name: section } = self.listener.clone();
         let backends = self.shares(name).map(|(service, port, Share { weight, .. })| HttpRouteRulesBackendRefs {
@@ -137,10 +135,11 @@ impl Route {
     }
 
     fn shares(&self, route: &str) -> impl Iterator<Item = (String, NonZero<u16>, Share)> {
+        const EXTERNAL_PORT: NonZero<u16> = NonZero::new(80).unwrap();
         let vacancy = self.split.is_empty().then(|| ("unavailable".to_owned(), Share { weight: NonZero::<u32>::MIN, backend: Backend::NOBODY }));
         self.split.clone().into_iter().chain(vacancy).map(move |(version, share)| match &share.backend {
             Backend::Service { name, port } => (name.clone(), *port, share),
-            Backend::External { .. } => (format!("{route}-{version}"), Self::EXTERNAL_PORT, share),
+            Backend::External { .. } => (format!("{route}-{version}"), EXTERNAL_PORT, share),
         })
     }
 

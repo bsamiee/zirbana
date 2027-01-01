@@ -28,8 +28,6 @@ use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [REQUESTS]
-
 pub(super) struct Pause<'claim> {
     claimed: Claimed<'claim, Context<'claim>>,
     lease: &'claim Lease,
@@ -47,8 +45,6 @@ impl Pause<'_> {
         claimed.record_pause(Writers::default()).await.map(|()| waited)
     }
 }
-
-// --- [SESSIONS]
 
 pub(super) struct Halted {
     containers: Paused,
@@ -84,6 +80,14 @@ impl<'claim> Claimed<'claim, Context<'claim>> {
 }
 
 impl Claimed<'_, Context<'_>> {
+    pub(super) async fn wake(&self, docker: &Docker) -> Result<(), DeploymentError> {
+        let state = self.state();
+        let Some(paused) = state.checkout.as_ref().map(|checkout| &checkout.paused).filter(|paused| !paused.is_empty()) else { return Ok(()) };
+        let (woken, thawed) = join(docker.resume(&paused.containers), thaw(&self.host.home, &paused.daemons)).await;
+        DeploymentError::cleaned(woken.map_err(DeploymentError::from), thawed)?;
+        self.record_pause(Writers::default()).await
+    }
+
     async fn writers(&self, docker: &Docker) -> Result<Writers, DeploymentError> {
         let containers = async {
             let (label, running) = (format!("{}={}", NAMESPACE.key(Label::Project), self.project), "running".to_owned());
@@ -108,14 +112,6 @@ impl Claimed<'_, Context<'_>> {
 
     async fn record_pause(&self, paused: Writers) -> Result<(), DeploymentError> {
         Ok(self.claim.update(|state| state.checkout = state.checkout.take().map(|checkout| Checkout { paused, ..checkout })).await?)
-    }
-
-    pub(super) async fn wake(&self, docker: &Docker) -> Result<(), DeploymentError> {
-        let state = self.state();
-        let Some(paused) = state.checkout.as_ref().map(|checkout| &checkout.paused).filter(|paused| !paused.is_empty()) else { return Ok(()) };
-        let (woken, thawed) = join(docker.resume(&paused.containers), thaw(&self.host.home, &paused.daemons)).await;
-        DeploymentError::cleaned(woken.map_err(DeploymentError::from), thawed)?;
-        self.record_pause(Writers::default()).await
     }
 }
 

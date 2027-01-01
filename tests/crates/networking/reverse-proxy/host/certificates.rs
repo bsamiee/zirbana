@@ -22,6 +22,14 @@ const NEXT: &str = "blog.example.test";
 const SECURE: EntryPoint<'static> = EntryPoint { name: "tls", port: 443, tls: Tls::Terminated, .. };
 const WEB: EntryPoint<'static> = EntryPoint { name: "web", port: 80, tls: Tls::Redirect { port: SECURE.port }, .. };
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn served(proxy: &Proxy<impl Host>, hosts: &[&str]) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+    let certificates = proxy.certificates().await?;
+    let hosts = hosts.iter().map(|host| Ok(((*host).to_owned(), certificates.served(&host.parse()?).map(|certificate| certificate.fingerprint.clone()))));
+    Ok(hosts.collect::<Result<Vec<_>, Box<dyn Error>>>()?.into_iter().filter_map(|(host, fingerprint)| Some((host, fingerprint?))).collect())
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn issue(name: &str) -> Result<Certificate, Box<dyn Error>> { issue_until(name, None) }
@@ -32,12 +40,6 @@ fn issue_until(name: &str, end: Option<Date>) -> Result<Certificate, Box<dyn Err
     params.not_after = end.map_or(params.not_after, |end| date_time_ymd(end.year().into(), end.month().cast_unsigned(), end.day().cast_unsigned()));
     let key = KeyPair::generate()?;
     Ok([params.self_signed(&key)?.pem(), key.serialize_pem()].concat().parse()?)
-}
-
-async fn served(proxy: &Proxy<impl Host>, hosts: &[&str]) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
-    let certificates = proxy.certificates().await?;
-    let hosts = hosts.iter().map(|host| Ok(((*host).to_owned(), certificates.served(&host.parse()?).map(|certificate| certificate.fingerprint.clone()))));
-    Ok(hosts.collect::<Result<Vec<_>, Box<dyn Error>>>()?.into_iter().filter_map(|(host, fingerprint)| Some((host, fingerprint?))).collect())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

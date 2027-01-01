@@ -37,19 +37,19 @@ impl<E: Exchange> Contract<E> {
     pub(super) fn is_offered_to(&self, consumer: &E::Environment) -> bool { self.consumers.get(consumer).is_some_and(|admission| admission.permit == Permit::Offered) }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(bound = "", deny_unknown_fields)]
-pub(super) struct Admission<E: Exchange> {
-    pub permit: Permit,
-    pub issued: Option<Issued<E>>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Permit {
     Offered,
     Withdrawn,
     Revoked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(bound = "", deny_unknown_fields)]
+pub(super) struct Admission<E: Exchange> {
+    pub permit: Permit,
+    pub issued: Option<Issued<E>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,7 +101,6 @@ impl Holding {
     }
 
     pub(super) fn includes(&self, generation: Uuid) -> bool { self.generations().any(|taken| taken == generation) }
-
     pub(super) fn joined(&self, other: &Self) -> Self { if self.is_taken() || other.is_taken() { Self::Taken(self.generations().chain(other.generations()).collect()) } else { Self::Awaited } }
 }
 
@@ -119,20 +118,13 @@ pub(super) struct Publication<E: Exchange> {
     pub uses: BTreeMap<(E::Address, ContractId<E::Environment>), Use<E>>,
 }
 
-impl<E: Exchange> Default for Publication<E> {
-    fn default() -> Self { Self { readers: None, hosts: BTreeMap::new(), contracts: BTreeMap::new(), uses: BTreeMap::new() } }
-}
-
 impl<E: Exchange> Publication<E> {
     pub(super) const fn is_empty(&self) -> bool { self.contracts.is_empty() && self.uses.is_empty() }
-
     pub(super) fn issued(&self) -> impl Iterator<Item = &Issued<E>> { self.contracts.values().flat_map(|contract| contract.consumers.values()).filter_map(|admission| admission.issued.as_ref()) }
 
     pub(super) fn uses_of(&self, contract: &ContractId<E::Environment>) -> impl Iterator<Item = (&E::Address, &Use<E>)> {
         self.uses.iter().filter(move |((_, of), _)| of == contract).map(|((program, _), used)| (program, used))
     }
-
-    // --- [CHANGES]
 
     pub(super) fn using(self, borrowing: &Borrowing<E>) -> Self {
         let others = self.uses.into_iter().filter(|((program, _), _)| !borrowing.scope.writes(program));
@@ -159,4 +151,8 @@ impl<E: Exchange> Publication<E> {
         let uses = former.into_iter().map(|((program, contract), used)| ((current(&program), contract), used)).collect();
         Self { contracts, uses, ..self }.announcing(unchanged)
     }
+}
+
+impl<E: Exchange> Default for Publication<E> {
+    fn default() -> Self { Self { readers: None, hosts: BTreeMap::new(), contracts: BTreeMap::new(), uses: BTreeMap::new() } }
 }

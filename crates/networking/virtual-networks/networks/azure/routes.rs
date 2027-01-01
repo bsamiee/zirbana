@@ -153,7 +153,6 @@ impl Kind<Subscription> for IpForwarding {
     }
 
     async fn check_removal(account: &Subscription, found: &Observation<Self>) -> Result<(), ProviderError> { check_unused(account, found).await }
-
     async fn delete(account: &Subscription, found: &Observation<Self>, attempt: Uuid) -> Result<Operation, ProviderError> { forward(account, found, None, attempt).await }
 }
 

@@ -14,16 +14,6 @@ use tokio::task::yield_now;
 #[derive(Debug, Clone)]
 pub struct Schedule(Vec<Index>);
 
-impl Arbitrary for Schedule {
-    type Parameters = ();
-    type Strategy = BoxedStrategy<Self>;
-
-    fn arbitrary_with((): ()) -> Self::Strategy {
-        let burst = (any::<Index>(), prop_oneof![1_usize..4, 1_usize..200]);
-        vec(burst, 0..16).prop_map(|bursts| Self(bursts.into_iter().flat_map(|(program, polls)| repeat_n(program, polls)).collect())).boxed()
-    }
-}
-
 impl Schedule {
     pub async fn run<T>(&self, programs: impl IntoIterator<Item = LocalBoxFuture<'_, T>>) -> Vec<T> {
         let mut programs = programs.into_iter().map(maybe_done).collect::<Vec<_>>();
@@ -35,6 +25,16 @@ impl Schedule {
         }
         join_all(&mut programs).await;
         programs.iter_mut().filter_map(|program| Pin::new(program).take_output()).collect()
+    }
+}
+
+impl Arbitrary for Schedule {
+    type Parameters = ();
+    type Strategy = BoxedStrategy<Self>;
+
+    fn arbitrary_with((): ()) -> Self::Strategy {
+        let burst = (any::<Index>(), prop_oneof![1_usize..4, 1_usize..200]);
+        vec(burst, 0..16).prop_map(|bursts| Self(bursts.into_iter().flat_map(|(program, polls)| repeat_n(program, polls)).collect())).boxed()
     }
 }
 

@@ -17,7 +17,6 @@ impl Driver for PostgresJs {
     type Codec = Codec;
 
     fn name(&self, file: &str) -> String { file.to_owned() }
-
     fn codec(&self, _: &Place, scalar: &Scalar<'_>) -> Result<Codec, Vec<&'static str>> { Ok(scalar.into()) }
 }
 
@@ -34,7 +33,6 @@ struct Encoding {
 
 impl Encoding {
     fn annotation(&self, form: Form) -> String { form.annotation(self.annotation.clone(), |value| format!("{value} | null"), |item| format!("List<{item}>")) }
-
     const fn oid(&self, form: Form) -> u32 { if form.items.is_some() { self.oids.array } else { self.oids.scalar } }
 }
 
@@ -44,6 +42,8 @@ struct Codec {
 }
 
 impl Codec {
+    const TEXT: Oids = Oids { scalar: 25, array: 1009 };
+
     fn new([accepted, returned]: [&str; 2], [written, read]: [Oids; 2]) -> Self {
         Self { accepted: Encoding { annotation: accepted.to_owned(), oids: written }, returned: Encoding { annotation: returned.to_owned(), oids: read } }
     }
@@ -53,7 +53,7 @@ impl From<&Scalar<'_>> for Codec {
     fn from(scalar: &Scalar<'_>) -> Self {
         match scalar {
             Scalar::BuiltIn(built_in) => (*built_in).into(),
-            Scalar::Enumeration(enumeration) => Self::new([&enumeration.labels.iter().map(|label| text(label)).join(" | "); 2], [TEXT; 2]),
+            Scalar::Enumeration(enumeration) => Self::new([&enumeration.labels.iter().map(|label| text(label)).join(" | "); 2], [Self::TEXT; 2]),
             Scalar::Range { .. } | Scalar::Extension(_) | Scalar::Unmapped => BuiltIn::Text.into(),
         }
     }
@@ -65,14 +65,14 @@ impl From<BuiltIn> for Codec {
         const DOCUMENT: Oids = Oids { scalar: 114, array: 199 };
         const BOX: Oids = Oids { scalar: 25, array: 1020 };
         match built_in {
-            BuiltIn::Bool => Self::new(["boolean"; 2], [TEXT, Oids { scalar: 16, array: 1000 }]),
-            BuiltIn::Int2 | BuiltIn::Int4 | BuiltIn::Oid | BuiltIn::Float4 | BuiltIn::Float8 => Self::new(["number"; 2], [TEXT, Oids { scalar: 701, array: 1022 }]),
-            BuiltIn::Int8 => Self::new(["bigint | number | `${bigint}`", "`${bigint}`"], [TEXT; 2]),
-            BuiltIn::Numeric(_) | BuiltIn::Money => Self::new(["string | number | bigint", "string"], [TEXT; 2]),
+            BuiltIn::Bool => Self::new(["boolean"; 2], [Self::TEXT, Oids { scalar: 16, array: 1000 }]),
+            BuiltIn::Int2 | BuiltIn::Int4 | BuiltIn::Oid | BuiltIn::Float4 | BuiltIn::Float8 => Self::new(["number"; 2], [Self::TEXT, Oids { scalar: 701, array: 1022 }]),
+            BuiltIn::Int8 => Self::new(["bigint | number | `${bigint}`", "`${bigint}`"], [Self::TEXT; 2]),
+            BuiltIn::Numeric(_) | BuiltIn::Money => Self::new(["string | number | bigint", "string"], [Self::TEXT; 2]),
             BuiltIn::Bytea => Self::new(["Uint8Array"; 2], [BYTES; 2]),
-            BuiltIn::Date => Self::new(["Date | string", "Date"], [TEXT, Oids { scalar: 1082, array: 1182 }]),
-            BuiltIn::Timestamp => Self::new(["Date | string", "Date"], [TEXT, Oids { scalar: 1114, array: 1115 }]),
-            BuiltIn::Timestamptz => Self::new(["Date | string", "Date"], [TEXT, Oids { scalar: 1184, array: 1185 }]),
+            BuiltIn::Date => Self::new(["Date | string", "Date"], [Self::TEXT, Oids { scalar: 1082, array: 1182 }]),
+            BuiltIn::Timestamp => Self::new(["Date | string", "Date"], [Self::TEXT, Oids { scalar: 1114, array: 1115 }]),
+            BuiltIn::Timestamptz => Self::new(["Date | string", "Date"], [Self::TEXT, Oids { scalar: 1184, array: 1185 }]),
             BuiltIn::Json | BuiltIn::Jsonb => Self::new(["postgres.JSONValue", "unknown"], [DOCUMENT; 2]),
             BuiltIn::Box => Self::new(["string"; 2], [BOX; 2]),
             BuiltIn::Text
@@ -99,14 +99,10 @@ impl From<BuiltIn> for Codec {
             | BuiltIn::Lseg
             | BuiltIn::Path
             | BuiltIn::Polygon
-            | BuiltIn::Circle => Self::new(["string"; 2], [TEXT; 2]),
+            | BuiltIn::Circle => Self::new(["string"; 2], [Self::TEXT; 2]),
         }
     }
 }
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const TEXT: Oids = Oids { scalar: 25, array: 1009 };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

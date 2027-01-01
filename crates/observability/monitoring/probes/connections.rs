@@ -18,8 +18,6 @@ use crate::InvalidSetting;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [HTTP]
-
 pub(crate) fn http_client(
     setting: &'static str,
     endpoint: &Url,
@@ -45,8 +43,6 @@ pub(crate) fn http_client(
     configure(client).build().map_err(|source| InvalidSetting::new(setting, Report::new(source).to_string()))
 }
 
-// --- [TLS]
-
 pub(super) fn tls_config(certificates: &[CertificateDer<'static>], protocols: &[&[u8]]) -> Result<ClientConfig, InvalidSetting> {
     let invalid_certificate = |source: rustls::Error| InvalidSetting::new("certificates", source.to_string());
     let provider = Arc::new(aws_lc_rs::default_provider());
@@ -64,8 +60,6 @@ pub(super) fn validity(certificate: impl AsRef<[u8]>) -> Option<Validity> {
     let period = certificate.tbs_certificate().validity();
     Some(Validity { from: instant(period.not_before)?, until: instant(period.not_after)? })
 }
-
-// --- [TCP]
 
 pub(super) async fn connect(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
     const ATTEMPT_DELAY: Duration = Duration::from_millis(250);

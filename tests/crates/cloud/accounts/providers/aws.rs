@@ -36,8 +36,6 @@ impl AwsProtocol {
     }
 }
 
-// --- [MOTO]
-
 #[derive(Debug)]
 pub struct Moto {
     address: String,
@@ -47,7 +45,6 @@ pub struct Moto {
 
 impl Moto {
     pub fn ec2(address: String) -> Self { Self { address, protocol: AwsProtocol::Ec2, tokens: Mutex::default() } }
-
     pub fn enveloped(address: String) -> Self { Self { protocol: AwsProtocol::Query, ..Self::ec2(address) } }
 }
 

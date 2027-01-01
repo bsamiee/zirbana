@@ -34,6 +34,10 @@ impl<T> Versions<T> {
     pub const fn both(&self) -> [&T; 2] { [&self.candidate, &self.stable] }
 }
 
+impl Versions<usize> {
+    pub const fn total(self) -> usize { self.candidate + self.stable }
+}
+
 impl<T> Index<Version> for Versions<T> {
     type Output = T;
 
@@ -43,10 +47,6 @@ impl<T> Index<Version> for Versions<T> {
             Version::Stable => &self.stable,
         }
     }
-}
-
-impl Versions<usize> {
-    pub const fn total(self) -> usize { self.candidate + self.stable }
 }
 
 // --- [WEIGHTS]
@@ -162,16 +162,6 @@ impl<Id> Place<Id> {
     pub fn capacity(&self) -> Option<usize> { self.room.map(|room| self.desired.saturating_add(room)) }
 }
 
-// --- [ACTIONS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Action<'workload, Key, Id> {
-    Resume(&'workload Id),
-    Start { place: &'workload Key, version: Version },
-    Drain(&'workload Id),
-    Stop(&'workload Id),
-}
-
 // --- [SLOTS]
 
 #[derive(Clone, Copy)]
@@ -185,7 +175,6 @@ struct PlacedCopy<Id> {
 
 impl<Id> PlacedCopy<Id> {
     fn is_of(&self, version: Version) -> bool { self.is_current && self.version == version }
-
     const fn serves(&self) -> bool { matches!(self.state, State::Serving | State::Ready) }
 }
 
@@ -208,7 +197,6 @@ struct Slot<'workload, Key, Id> {
 
 impl<'workload, Key, Id> Slot<'workload, Key, Id> {
     const fn is_held(&self) -> bool { matches!(self.turn.0, Occupancy::Held { .. } | Occupancy::Misplaced) }
-
     const fn is_occupied(&self) -> bool { matches!(self.turn.0, Occupancy::Occupied { .. }) }
 
     fn actions(self) -> Vec<Action<'workload, Key, Id>> {
@@ -245,7 +233,6 @@ impl<'workload, Key: Ord, Id> Site<'workload, Key, Id> {
     }
 
     fn capacity(&self) -> usize { self.place.capacity().unwrap_or(usize::MAX) }
-
     fn room(&self, taken: usize) -> usize { if self.place.is_exclusive && taken > 0 { 0 } else { self.capacity().saturating_sub(taken) } }
 
     fn slots(&self, version: Version, most: usize) -> impl Iterator<Item = Slot<'workload, Key, Id>> + use<'workload, Key, Id> {
@@ -290,18 +277,12 @@ impl<'workload, Key: Ord, Id> Site<'workload, Key, Id> {
 
 // --- [WORKLOADS]
 
-struct Goal {
-    lead: Version,
-    wanted: usize,
-    count: usize,
-    beside: usize,
-    is_shared: bool,
-}
-
-struct Plan<'workload, Key, Id> {
-    wanted: usize,
-    arrivals: Vec<Slot<'workload, Key, Id>>,
-    departures: Vec<PlacedCopy<&'workload Id>>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Action<'workload, Key, Id> {
+    Resume(&'workload Id),
+    Start { place: &'workload Key, version: Version },
+    Drain(&'workload Id),
+    Stop(&'workload Id),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,15 +301,7 @@ pub struct Workload<Key, Id> {
 
 impl<Key: Ord, Id: Ord> Workload<Key, Id> {
     pub fn capacity(&self) -> Option<usize> { self.places.values().map(Place::capacity).sum() }
-
-    fn has_room(&self) -> bool { self.capacity().is_none_or(|capacity| capacity >= self.desired) }
-
-    pub(crate) fn is_short(&self) -> bool { self.only != Some(Version::Stable) && !self.has_room() }
-
     pub fn serving(&self) -> Versions<usize> { self.count(State::Ready) }
-
-    fn count(&self, last: State) -> Versions<usize> { Versions::from_fn(|version| self.places.values().flat_map(|place| &place.members[version]).filter(|member| member.state <= last).count()) }
-
     pub fn weights(&self, split: Split) -> Versions<Option<Weight>> { split.weights(self.desired, self.count(State::Serving)) }
 
     pub fn is_reached(&self, split: Split) -> bool {
@@ -357,7 +330,10 @@ impl<Key: Ord, Id: Ord> Workload<Key, Id> {
         entering.into_iter().chain(others.into_iter().chain(visited.into_iter().take(replaceable)).map(|copy| Action::Drain(copy.id))).collect()
     }
 
-    // --- [PLANS]
+    pub(crate) fn is_short(&self) -> bool { self.only != Some(Version::Stable) && !self.has_room() }
+
+    fn has_room(&self) -> bool { self.capacity().is_none_or(|capacity| capacity >= self.desired) }
+    fn count(&self, last: State) -> Versions<usize> { Versions::from_fn(|version| self.places.values().flat_map(|place| &place.members[version]).filter(|member| member.state <= last).count()) }
 
     fn goal(&self, split: Split) -> Goal {
         let most = self.desired.saturating_add(self.surge);
@@ -416,4 +392,18 @@ impl<Key: Ord, Id: Ord> Workload<Key, Id> {
         let leaving = others.len().saturating_sub(unfilled);
         Plan { wanted, arrivals, departures: evicted.into_iter().chain(others.into_iter().take(leaving)).collect() }
     }
+}
+
+struct Goal {
+    lead: Version,
+    wanted: usize,
+    count: usize,
+    beside: usize,
+    is_shared: bool,
+}
+
+struct Plan<'workload, Key, Id> {
+    wanted: usize,
+    arrivals: Vec<Slot<'workload, Key, Id>>,
+    departures: Vec<PlacedCopy<&'workload Id>>,
 }

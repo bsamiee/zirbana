@@ -33,6 +33,36 @@ pub(super) enum Principal {
     Configured(Option<String>),
 }
 
+#[derive(Debug)]
+struct ApplicationDefault(AccessTokenCredentials);
+
+impl ApplicationDefault {
+    fn scoped(scope: &str) -> Result<AccessTokenCredentials, build_errors::Error> {
+        Builder::default().with_scopes([scope]).build_access_token_credentials().map(|credentials| Self(credentials).into())
+    }
+
+    fn signed_out(failure: CredentialsError) -> CredentialsError {
+        let is_metadata = |sent: &reqwest::Error| sent.is_connect() && sent.url().and_then(Url::host_str) == Some("metadata.google.internal");
+        if !failure.is_transient() || causes(&failure).filter_map(<dyn error::Error>::downcast_ref).any(is_metadata) {
+            let remedy = "Run `gcloud auth application-default login`";
+            CredentialsError::from_source(false, ProviderError::SignedOut { provider: PROVIDER, remedy, source: Arc::new(failure) })
+        } else {
+            failure
+        }
+    }
+}
+
+impl CredentialsProvider for ApplicationDefault {
+    async fn headers(&self, extensions: Extensions) -> Result<CacheableResource<HeaderMap>, CredentialsError> { self.0.headers(extensions).await.map_err(Self::signed_out) }
+    async fn try_universe_domain(&self) -> Result<Option<String>, CredentialsError> { self.0.try_universe_domain().await.map_err(Self::signed_out) }
+}
+
+impl AccessTokenCredentialsProvider for ApplicationDefault {
+    async fn access_token(&self) -> Result<AccessToken, CredentialsError> { self.0.access_token().await.map_err(Self::signed_out) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 impl Client {
     pub fn connect(credential: Credential<'_>) -> Result<Self, ProviderError> {
         let decode = |json: &str| parse::<Value>(json.as_bytes()).map_err(ProviderError::sdk(PROVIDER, "decode credential"));
@@ -56,37 +86,6 @@ impl Client {
         Ok(Self { credentials, principal, credential_key: Uuid::new_v4().to_string().into(), login, cache: Cache::default() })
     }
 }
-
-#[derive(Debug)]
-struct ApplicationDefault(AccessTokenCredentials);
-
-impl ApplicationDefault {
-    fn scoped(scope: &str) -> Result<AccessTokenCredentials, build_errors::Error> {
-        Builder::default().with_scopes([scope]).build_access_token_credentials().map(|credentials| Self(credentials).into())
-    }
-
-    fn signed_out(failure: CredentialsError) -> CredentialsError {
-        let is_metadata = |sent: &reqwest::Error| sent.is_connect() && sent.url().and_then(Url::host_str) == Some("metadata.google.internal");
-        if !failure.is_transient() || causes(&failure).filter_map(<dyn error::Error>::downcast_ref).any(is_metadata) {
-            let remedy = "Run `gcloud auth application-default login`";
-            CredentialsError::from_source(false, ProviderError::SignedOut { provider: PROVIDER, remedy, source: Arc::new(failure) })
-        } else {
-            failure
-        }
-    }
-}
-
-impl CredentialsProvider for ApplicationDefault {
-    async fn headers(&self, extensions: Extensions) -> Result<CacheableResource<HeaderMap>, CredentialsError> { self.0.headers(extensions).await.map_err(Self::signed_out) }
-
-    async fn try_universe_domain(&self) -> Result<Option<String>, CredentialsError> { self.0.try_universe_domain().await.map_err(Self::signed_out) }
-}
-
-impl AccessTokenCredentialsProvider for ApplicationDefault {
-    async fn access_token(&self) -> Result<AccessToken, CredentialsError> { self.0.access_token().await.map_err(Self::signed_out) }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn bearer(credentials: &AccessTokenCredentials) -> Result<String, ProviderError> {
     credentials.access_token().await.map(|issued| issued.token).map_err(ProviderError::sdk(PROVIDER, "issue an access token"))

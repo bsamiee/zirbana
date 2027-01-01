@@ -42,22 +42,7 @@ use crate::support::services::{credential, database_server, recorded_port};
 use crate::support::stores::login;
 use crate::support::{BUSYBOX, Invocation, WITHIN};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const REPORTING: &str = r#"trap 'echo closing; exit' TERM
-echo opening
-attributes=$(echo "service.name=$OTEL_SERVICE_NAME,$OTEL_RESOURCE_ATTRIBUTES" | sed 's/\([^,=]*\)=\([^,]*\)/{"key":"\1","value":{"stringValue":"\2"}}/g')
-now=$(date +%s)000000000
-exception='{"name":"exception","timeUnixNano":"'$now'","attributes":[{"key":"exception.type","value":{"stringValue":"OutOfPaper"}}]}'
-span='{"traceId":"5b8aa5a2d2c872e8321cf37308d69df2","spanId":"051581bf3cb55c13","name":"print","startTimeUnixNano":"'$now'","endTimeUnixNano":"'$now'","status":{"code":2},"events":['$exception']}'
-batch='{"resourceSpans":[{"resource":{"attributes":['$attributes']},"scopeSpans":[{"spans":['$span']}]}]}'
-wget -q -O /dev/null --header 'Content-Type: application/json' --post-data "$batch" "$OTEL_EXPORTER_OTLP_ENDPOINT/v1/traces"
-httpd -f -p 8080 -h /srv & wait
-"#;
-
-const SEED: &str = r#"psql "$DATABASE_URL" -X --set=ON_ERROR_STOP=1 -c "insert into greeting values ('indigo')""#;
-
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn external<'session>(session: &'session Session, request: &str) -> Outcome<&'session External> {
     match component(session, request) {
@@ -156,6 +141,7 @@ async fn a_process_gets_the_address_a_command_named_before_and_moves_when_anothe
 #[tokio::test]
 async fn commands_beside_a_session_work_in_its_seeded_database_and_change_nothing_that_runs_and_it_finishes_a_run_whose_caller_is_gone() -> Outcome {
     const PRINT: &str = r#"pwd -P && printf '%s\n' "$ZIRBANA_DB_URL" "$ZIRBANA_DB_POOL_URL""#;
+    const SEED: &str = r#"psql "$DATABASE_URL" -X --set=ON_ERROR_STOP=1 -c "insert into greeting values ('indigo')""#;
     let (trial, db) = (Checkout::new("database").await?, postgres().structure("./schema"));
     let run = |script: &str| Process::new().entry(["sh", "-c", script]);
     let notes = app("notes", image(ServiceEngine::Postgres.image().to_string()))
@@ -208,6 +194,16 @@ async fn commands_beside_a_session_work_in_its_seeded_database_and_change_nothin
 async fn what_an_app_raises_and_prints_is_found_during_its_session_and_once_after_it_unless_it_reports_elsewhere() -> Outcome {
     const COLLECTOR: &str = "http://collector.example:4318";
     const ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
+    const REPORTING: &str = r#"trap 'echo closing; exit' TERM
+echo opening
+attributes=$(echo "service.name=$OTEL_SERVICE_NAME,$OTEL_RESOURCE_ATTRIBUTES" | sed 's/\([^,=]*\)=\([^,]*\)/{"key":"\1","value":{"stringValue":"\2"}}/g')
+now=$(date +%s)000000000
+exception='{"name":"exception","timeUnixNano":"'$now'","attributes":[{"key":"exception.type","value":{"stringValue":"OutOfPaper"}}]}'
+span='{"traceId":"5b8aa5a2d2c872e8321cf37308d69df2","spanId":"051581bf3cb55c13","name":"print","startTimeUnixNano":"'$now'","endTimeUnixNano":"'$now'","status":{"code":2},"events":['$exception']}'
+batch='{"resourceSpans":[{"resource":{"attributes":['$attributes']},"scopeSpans":[{"spans":['$span']}]}]}'
+wget -q -O /dev/null --header 'Content-Type: application/json' --post-data "$batch" "$OTEL_EXPORTER_OTLP_ENDPOINT/v1/traces"
+httpd -f -p 8080 -h /srv & wait
+"#;
     let (trial, long) = (Checkout::new("telemetry").await?, "a".repeat(40_000));
     let till = format!("head -c {} /dev/zero | tr '\\0' a; echo; exec tail -f /dev/null", long.len());
     let shop = app("shop", image(BUSYBOX))

@@ -7,16 +7,12 @@ use crate::reading::{Fault, Resource, Value, record};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [RESOURCES]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Request {
     pub key: &'static str,
     pub declaration: &'static str,
     pub local: Option<&'static str>,
 }
-
-// --- [APPS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct App {
@@ -30,14 +26,6 @@ pub struct AppProcess<T> {
     value: PhantomData<fn() -> T>,
 }
 
-impl<T> Clone for AppProcess<T> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T> Copy for AppProcess<T> {}
-
 impl<T> AppProcess<T> {
     pub const fn new(app: &'static str, name: &'static str) -> Self {
         Self {
@@ -48,7 +36,13 @@ impl<T> AppProcess<T> {
     }
 }
 
-// --- [ORIGIN]
+impl<T> Clone for AppProcess<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for AppProcess<T> {}
 
 record! {
     pub struct Origin {
@@ -57,6 +51,8 @@ record! {
         replica: Option<String> = "REPLICA",
     }
 }
+
+// --- [VALUES] --------------------------------------------------------------------------
 
 pub const ORIGIN: Resource<Origin> = Resource::new("zirbana", "ZIRBANA");
 

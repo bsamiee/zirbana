@@ -19,8 +19,6 @@ use super::{Administration, Host, Proxy, RouteError, poll_until};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [NAMES]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::From)]
 pub enum CertificateName<'name> {
     Default,
@@ -94,18 +92,12 @@ impl Certificates {
         chosen.into_iter().exactly_one().ok().filter(|certificate| certificate.covers(host))
     }
 
-    fn valid(&self, host: &Domain) -> Option<ServedCertificate> { self.served(host).filter(|certificate| certificate.is_valid(Timestamp::now())).cloned() }
-
     pub fn installed(&self) -> impl Iterator<Item = (CertificateName<'_>, Option<&ServedCertificate>)> {
         self.loaded.markers().filter_map(|marker| {
             let Marker::Certificate { name, fingerprint } = marker else { return None };
             let served = self.served.iter().find(|certificate| certificate.fingerprint == *fingerprint);
             Some((name.as_deref().map_or(CertificateName::Default, CertificateName::Named), served))
         })
-    }
-
-    fn names(&self, certificate: &ServedCertificate) -> impl Iterator<Item = CertificateName<'_>> {
-        self.installed().filter(move |(_, installed)| installed.is_some_and(|installed| installed.fingerprint == certificate.fingerprint)).map(|(name, _)| name)
     }
 
     pub fn ordered(&self) -> impl Iterator<Item = SubjectName> {
@@ -131,6 +123,12 @@ impl Certificates {
         });
         changes.collect()
     }
+
+    fn valid(&self, host: &Domain) -> Option<ServedCertificate> { self.served(host).filter(|certificate| certificate.is_valid(Timestamp::now())).cloned() }
+
+    fn names(&self, certificate: &ServedCertificate) -> impl Iterator<Item = CertificateName<'_>> {
+        self.installed().filter(move |(_, installed)| installed.is_some_and(|installed| installed.fingerprint == certificate.fingerprint)).map(|(name, _)| name)
+    }
 }
 
 // --- [ACCOUNT]
@@ -139,13 +137,6 @@ impl Certificates {
 struct Account {
     #[serde(rename = "Certificates")]
     certificates: Option<Vec<OrderedCertificate>>,
-    #[serde(flatten)]
-    contents: Map<String, Value>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct OrderedCertificate {
-    domain: OrderedDomain,
     #[serde(flatten)]
     contents: Map<String, Value>,
 }
@@ -161,6 +152,13 @@ impl OrderedDomain {
     fn names(&self) -> BTreeSet<SubjectName> { iter::once(&self.main).chain(&self.sans).filter_map(|name| name.parse().ok()).collect() }
 }
 
+#[derive(Serialize, Deserialize)]
+struct OrderedCertificate {
+    domain: OrderedDomain,
+    #[serde(flatten)]
+    contents: Map<String, Value>,
+}
+
 impl From<&Certificate> for OrderedCertificate {
     fn from(certificate: &Certificate) -> Self {
         let mut names = certificate.names.iter().map(ToString::to_string);
@@ -173,8 +171,6 @@ impl From<&Certificate> for OrderedCertificate {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<H: Host> Proxy<H> {
-    // --- [OBSERVATION]
-
     pub async fn certificates(&self) -> Result<Certificates, RouteError> {
         let (loaded, served) = future::join(self.loaded(), self.served()).await;
         Ok(Certificates { loaded: loaded?, served: served? })
@@ -249,8 +245,6 @@ impl<H: Host> Proxy<H> {
 
     pub async fn import_account(&self, account: &SecretSlice<u8>) -> Result<(), RouteError> { self.host.restart_with(&BTreeMap::from([(self.account_path(), account.clone())])).await }
 
-    fn account_path(&self) -> String { format!("{}/{}", self.directory, Resolver::STORAGE) }
-
     pub async fn certify(&self, host: &Domain, within: Duration) -> Result<ServedCertificate, RouteError> {
         let certificates = self.certificates().await?;
         let is_installed = certificates.installed().any(|(_, installed)| installed.is_some_and(|installed| installed.covers(host)));
@@ -264,6 +258,8 @@ impl<H: Host> Proxy<H> {
     }
 
     pub async fn cancel_order(&self, host: &Domain) -> Result<(), RouteError> { self.cancel_orders([host]).await }
+
+    fn account_path(&self) -> String { format!("{}/{}", self.directory, Resolver::STORAGE) }
 
     async fn cancel_orders<'hosts>(&self, hosts: impl IntoIterator<Item = &'hosts Domain>) -> Result<(), RouteError> {
         let files = hosts.into_iter().map(|host| (self.path(&order_file(host)), None)).collect::<BTreeMap<_, _>>();

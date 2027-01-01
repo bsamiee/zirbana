@@ -104,11 +104,8 @@ pub struct Step {
 
 impl Step {
     pub const fn is_removal(&self) -> bool { matches!(self.change, Change::RemoveContainer(_) | Change::RemoveNetwork { .. } | Change::RemoveVolume(_)) }
-
     pub const fn is_unchanged(&self) -> bool { self.settles.is_empty() && matches!(&self.change, Change::Keep { adjustments, .. } if adjustments.is_empty()) }
-
     pub fn members(&self) -> &[Member] { if let Change::Install(members) = &self.change { members.as_ref() } else { &[] } }
-
     pub fn adjustments(&self) -> &[Adjustment] { if let Change::Keep { adjustments, .. } = &self.change { adjustments } else { &[] } }
 
     fn provides(&self, needs: &BTreeSet<Resource>) -> bool { self.resources.iter().any(|resource| needs.contains(resource)) }
@@ -139,48 +136,18 @@ pub struct Plan {
     pub provisions: Vec<Step> = Vec::new(),
 }
 
-#[derive(Debug)]
-pub struct Applied<E = DockerError> {
-    pub completed: BTreeMap<Resource, String>,
-    pub failed: Vec<(Resource, E)>,
-    pub withheld: BTreeMap<Resource, BTreeSet<Resource>>,
-}
-
-impl Applied {
-    pub fn into_result(self) -> Result<BTreeMap<Resource, String>, DockerError> {
-        let Self { completed, failed, .. } = self;
-        DockerError::all(failed.into_iter().map(|(_, failure)| failure)).map(|()| completed)
-    }
-}
-
-impl<E> Applied<E> {
-    pub fn causes(&self, container: &str) -> impl Iterator<Item = &(Resource, E)> {
-        let (mut awaited, mut open) = (BTreeSet::new(), vec![Resource::Container(container.to_owned())]);
-        while let Some(resource) = open.pop() {
-            open.extend(self.withheld.get(&resource).into_iter().flatten().filter(|need| !awaited.contains(*need)).cloned());
-            awaited.insert(resource);
-        }
-        self.failed.iter().filter(move |(resource, _)| awaited.contains(resource))
-    }
-}
-
 impl Plan {
     pub fn new(project: &Project, desired: &Desired, observed: &Observation) -> Result<Self, DockerError> { Planner::new(project, desired, observed).plan() }
 
     pub fn containers(&self) -> impl Iterator<Item = &str> { self.steps.iter().flat_map(|step| &step.resources).filter_map(Resource::container) }
-
     pub fn installed(&self) -> impl Iterator<Item = &Member> { self.steps.iter().flat_map(Step::members) }
-
     pub fn replacement(&self, name: &str) -> Option<&Member> { self.installed().find(|member| member.predecessor.is_some() && member.spec.name == name) }
+    pub fn step(&self, resource: &Resource) -> Option<&Step> { self.with_provisions().find(|step| step.resources.contains(resource)) }
 
     pub fn with_provisions(&self) -> impl Iterator<Item = &Step> {
         let needed = self.steps.iter().flat_map(|step| step.needs.iter().cloned()).collect::<BTreeSet<_>>();
         self.provisions.iter().filter(move |provision| provision.provides(&needed)).chain(&self.steps)
     }
-
-    pub fn step(&self, resource: &Resource) -> Option<&Step> { self.with_provisions().find(|step| step.resources.contains(resource)) }
-
-    // --- [PARTS]
 
     pub fn select(self, chosen: impl Fn(&str) -> bool) -> Result<Self, DockerError> {
         let Self { mut steps, provisions } = self;
@@ -194,12 +161,6 @@ impl Plan {
         });
         reject_conflicts(refused.collect())?;
         Ok(Self { steps, provisions })
-    }
-
-    fn split_removals(self) -> (Self, Vec<Step>) {
-        let needed = self.steps.iter().filter(|step| !step.is_removal()).flat_map(|step| step.needs.iter().cloned()).collect::<BTreeSet<_>>();
-        let (steps, removals) = self.steps.into_iter().partition(|step| !step.is_removal() || step.provides(&needed));
-        (Self { steps, ..self }, removals)
     }
 
     pub fn without_removals(self) -> Self { self.split_removals().0 }
@@ -222,8 +183,6 @@ impl Plan {
         let grouped = steps.into_iter().zip(labels).map(|(step, part)| (part, step)).into_group_map().into_iter().collect::<BTreeMap<_, _>>();
         grouped.into_values().map(|steps| Self { steps, provisions: provisions.clone() }).collect()
     }
-
-    // --- [EXECUTION]
 
     pub async fn execute<E>(self, bound: NonZero<usize>, apply: impl AsyncFn(Step) -> Result<Vec<String>, NEVec<E>>) -> Applied<E> {
         let (mut waiting, mut running) = (self.with_provisions().cloned().collect::<Vec<_>>(), FuturesUnordered::new());
@@ -253,11 +212,40 @@ impl Plan {
         withheld.iter().for_each(|(resource, needs)| tracing::warn!(%resource, needs = needs.iter().join(", "), "left as it was, as a change it needs failed"));
         Applied { completed, failed, withheld }
     }
+
+    fn split_removals(self) -> (Self, Vec<Step>) {
+        let needed = self.steps.iter().filter(|step| !step.is_removal()).flat_map(|step| step.needs.iter().cloned()).collect::<BTreeSet<_>>();
+        let (steps, removals) = self.steps.into_iter().partition(|step| !step.is_removal() || step.provides(&needed));
+        (Self { steps, ..self }, removals)
+    }
+}
+
+#[derive(Debug)]
+pub struct Applied<E = DockerError> {
+    pub completed: BTreeMap<Resource, String>,
+    pub failed: Vec<(Resource, E)>,
+    pub withheld: BTreeMap<Resource, BTreeSet<Resource>>,
+}
+
+impl Applied {
+    pub fn into_result(self) -> Result<BTreeMap<Resource, String>, DockerError> {
+        let Self { completed, failed, .. } = self;
+        DockerError::all(failed.into_iter().map(|(_, failure)| failure)).map(|()| completed)
+    }
+}
+
+impl<E> Applied<E> {
+    pub fn causes(&self, container: &str) -> impl Iterator<Item = &(Resource, E)> {
+        let (mut awaited, mut open) = (BTreeSet::new(), vec![Resource::Container(container.to_owned())]);
+        while let Some(resource) = open.pop() {
+            open.extend(self.withheld.get(&resource).into_iter().flatten().filter(|need| !awaited.contains(*need)).cloned());
+            awaited.insert(resource);
+        }
+        self.failed.iter().filter(move |(resource, _)| awaited.contains(resource))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [CONVERGENCE]
 
 impl ProjectClient {
     pub async fn converge(&self, desired: &Desired) -> Result<BTreeMap<Resource, String>, DockerError> {

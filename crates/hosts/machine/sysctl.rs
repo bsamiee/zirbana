@@ -23,46 +23,17 @@ pub struct Observation<'keys> {
 }
 
 impl Observation<'_> {
+    pub fn is_kept(&self, key: &str, desired: &str) -> bool { self.stated(key).any(|(_, value)| *value == normalized(desired)) }
+
+    pub(crate) fn is_set_by_owner(&self, key: &str) -> bool { self.profile.as_deref().is_some_and(|profile| assigned(profile).contains_key(&kernel_path(key))) }
+
     fn stated(&self, key: &str) -> impl Iterator<Item = (&Path, &String)> {
         let path = kernel_path(key);
         self.others.iter().filter_map(move |(file, settings)| Some((file.as_path(), settings.get(&path)?)))
     }
-
-    pub(crate) fn is_set_by_owner(&self, key: &str) -> bool { self.profile.as_deref().is_some_and(|profile| assigned(profile).contains_key(&kernel_path(key))) }
-
-    pub fn is_kept(&self, key: &str, desired: &str) -> bool { self.stated(key).any(|(_, value)| *value == normalized(desired)) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn kernel_path(key: &str) -> String {
-    let swapped = |character| match character {
-        '.' => '/',
-        '/' => '.',
-        other => other,
-    };
-    let path = match key.chars().find(|character| matches!(character, '.' | '/')) {
-        Some('/') => key.to_owned(),
-        _ => key.chars().map(swapped).collect(),
-    };
-    format!("/proc/sys/{path}")
-}
-
-fn profile_path(owner: &str) -> PathBuf { Path::new(PROFILES).join(format!("{owner}.conf")) }
-
-fn is_profile(path: &Path) -> bool { path.extension() == Some(OsStr::new("conf")) }
-
-fn normalized(value: &str) -> String { value.split_ascii_whitespace().join(" ") }
-
-pub fn profile(settings: &BTreeMap<&str, String>) -> Option<Vec<u8>> {
-    (!settings.is_empty()).then(|| settings.iter().format_with("", |(key, value), line| line(&format_args!("{key} = {value}\n"))).to_string().into_bytes())
-}
-
-fn assigned(profile: &[u8]) -> BTreeMap<String, String> {
-    let text = String::from_utf8_lossy(profile);
-    let lines = text.lines().map(str::trim_ascii).filter(|line| !line.starts_with(['#', ';'])).filter_map(|line| line.trim_start_matches('-').split_once('='));
-    lines.map(|(key, value)| (kernel_path(key.trim_ascii()), normalized(value))).collect()
-}
 
 pub async fn observe<'keys>(machine: &Machine, owner: &str, keys: impl IntoIterator<Item = &'keys str>) -> Result<Observation<'keys>, MachineError> {
     let (root, paths) = (machine.root(), keys.into_iter().map(|key| (key, kernel_path(key))).collect::<Vec<_>>());
@@ -117,3 +88,30 @@ pub async fn owners(machine: &Machine, prefix: &str) -> Result<BTreeSet<String>,
     let profiles = machine.root().read_folders([Path::new(PROFILES)], prefix).await?;
     Ok(profiles.keys().filter(|path| is_profile(path)).filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned())).collect())
 }
+
+pub fn profile(settings: &BTreeMap<&str, String>) -> Option<Vec<u8>> {
+    (!settings.is_empty()).then(|| settings.iter().format_with("", |(key, value), line| line(&format_args!("{key} = {value}\n"))).to_string().into_bytes())
+}
+
+fn assigned(profile: &[u8]) -> BTreeMap<String, String> {
+    let text = String::from_utf8_lossy(profile);
+    let lines = text.lines().map(str::trim_ascii).filter(|line| !line.starts_with(['#', ';'])).filter_map(|line| line.trim_start_matches('-').split_once('='));
+    lines.map(|(key, value)| (kernel_path(key.trim_ascii()), normalized(value))).collect()
+}
+
+fn kernel_path(key: &str) -> String {
+    let swapped = |character| match character {
+        '.' => '/',
+        '/' => '.',
+        other => other,
+    };
+    let path = match key.chars().find(|character| matches!(character, '.' | '/')) {
+        Some('/') => key.to_owned(),
+        _ => key.chars().map(swapped).collect(),
+    };
+    format!("/proc/sys/{path}")
+}
+
+fn profile_path(owner: &str) -> PathBuf { Path::new(PROFILES).join(format!("{owner}.conf")) }
+fn is_profile(path: &Path) -> bool { path.extension() == Some(OsStr::new("conf")) }
+fn normalized(value: &str) -> String { value.split_ascii_whitespace().join(" ") }

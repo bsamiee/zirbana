@@ -16,17 +16,12 @@ use crate::{configuration, errors::PostgresError, roles::Login};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const CONFIG: &str = "/etc/postgresql.conf";
-
 pub(super) const VOLUME: &str = "/var/lib/postgresql";
-
 pub(super) const DATA_DIRECTORY: &str = "/var/lib/postgresql/19/docker";
-
 pub(super) const PASSWORD_FILE: &str = "/etc/postgres-password";
-
 pub(super) const ADMINISTRATOR_FILE: &str = "/etc/postgres-administrator";
 
 pub(super) const READY: Duration = Duration::from_mins(1);
-
 pub(super) const STOPPING: Duration = Duration::from_mins(10);
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -48,19 +43,19 @@ impl Storage {
         }
     }
 
-    const fn initialization(self) -> Option<&'static str> {
-        match self {
-            Self::Durable => None,
-            Self::Unsynced | Self::Memory => Some("POSTGRES_INITDB_ARGS=--no-sync"),
-        }
-    }
-
     pub(super) fn mount(self, volume: Option<String>) -> Option<Vec<Mount>> {
         let mount = |typ, source| vec![Mount { target: Some(VOLUME.to_owned()), typ: Some(typ), source, ..Mount::default() }];
         match self {
             Self::Durable => volume.map(|volume| mount(MountType::VOLUME, Some(volume))),
             Self::Unsynced => None,
             Self::Memory => Some(mount(MountType::TMPFS, None)),
+        }
+    }
+
+    const fn initialization(self) -> Option<&'static str> {
+        match self {
+            Self::Durable => None,
+            Self::Unsynced | Self::Memory => Some("POSTGRES_INITDB_ARGS=--no-sync"),
         }
     }
 
@@ -75,14 +70,14 @@ impl Storage {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub fn readiness(port: NonZero<u16>, user: &str) -> NEVec<String> {
+    nev!["pg_isready".to_owned(), "--host=127.0.0.1".to_owned(), format!("--port={port}"), format!("--username={user}"), "--quiet".to_owned()]
+}
+
 pub(super) fn upload(path: &str, contents: impl Into<Vec<u8>>) -> Upload { Upload { path: path.to_owned(), owner: FileOwner::Ids(999, 999), bytes: contents.into().into(), .. } }
 
 pub(super) fn settings(data_directory: &str, parameters: &BTreeMap<String, String>) -> Vec<u8> {
     configuration::render(&[&format!("{data_directory}/postgresql.conf"), standbys::SETTINGS, tls::SETTINGS], parameters, &[standbys::LIMITS])
-}
-
-pub fn readiness(port: NonZero<u16>, user: &str) -> NEVec<String> {
-    nev!["pg_isready".to_owned(), "--host=127.0.0.1".to_owned(), format!("--port={port}"), format!("--username={user}"), "--quiet".to_owned()]
 }
 
 pub(super) fn server(data_directory: &str, parameters: &BTreeMap<String, String>, tls: Option<&ServerTls>, overrides: &[(&str, &str)]) -> (Vec<String>, [Upload; 4]) {

@@ -11,7 +11,7 @@ use zirbana_compute::offers::{Availability, Catalog};
 use super::TODAY;
 use crate::accounts::{ZONE, google, order};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const METERS: [(&str, &str, u64); 31] = [
     ("E2 Instance Core", "h", 21_811_590),
@@ -47,33 +47,7 @@ const METERS: [(&str, &str, u64); 31] = [
     ("Static Ip Charge", "h", 10_000_000),
 ];
 
-fn machines() -> [(&'static str, Value, &'static [&'static str], Option<&'static str>); 17] {
-    let sized = |vcpus: u32, mebibytes: u32| json!({ "guestCpus": vcpus, "memoryMb": mebibytes });
-    let shared = |mebibytes: u32| json!({ "guestCpus": 2, "memoryMb": mebibytes, "isSharedCpu": true });
-    let with_cards = |vcpus: u32, mebibytes: u32, kind: &str, count: u32, disks: u32| {
-        let cards = json!([{ "guestAcceleratorType": kind, "guestAcceleratorCount": count }]);
-        json!({ "guestCpus": vcpus, "memoryMb": mebibytes, "accelerators": cards, "bundledLocalSsds": { "partitionCount": disks } })
-    };
-    [
-        ("e2-micro", shared(1_024), &["E2 Instance"], Some("0.008376428")),
-        ("e2-small", shared(2_048), &["E2 Instance"], Some("0.016752855")),
-        ("e2-medium", shared(4_096), &["E2 Instance"], Some("0.03350571")),
-        ("e2-standard-2", sized(2, 8_192), &["E2 Instance"], Some("0.06701142")),
-        ("e2-unheard-of", shared(512), &[], None),
-        ("custom-2-16384-ext", sized(2, 16_384), &["Custom"], Some("0.15286815")),
-        ("f1-micro", shared(614), &["Micro Instance"], Some("0.0076")),
-        ("c4d-standard-2", sized(2, 7_168), &["C4D Instance"], Some("0.091680438")),
-        ("m1-ultramem-160", sized(160, 3_936_256), &["Memory-optimized"], Some("25.1724")),
-        ("m2-ultramem-208", sized(208, 6_029_312), &["Memory-optimized", "Memory Optimized Upgrade"], Some("42.111936")),
-        ("m4-ultramem-224", sized(224, 6_094_848), &["M4Ultramem224"], Some("41.088")),
-        ("a2-highgpu-2g", with_cards(24, 174_080, "nvidia-tesla-a100", 2, 0), &["A2 Instance", "Nvidia Tesla A100 GPU"], Some("7.34677")),
-        ("a2-ultragpu-1g", with_cards(12, 174_080, "nvidia-a100-80gb", 1, 1), &[], None),
-        ("g2-standard-24", with_cards(24, 98_304, "nvidia-l4", 2, 0), &[], None),
-        ("g2-custom-24-98304", with_cards(24, 98_304, "nvidia-l4", 2, 0), &[], None),
-        ("g4-standard-12", with_cards(12, 46_080, "nvidia-rtx-pro-6000", 1, 1), &["1/8 vGPU", "vGPU G4"], Some("1.33876")),
-        ("ct5p-hightpu-4t", sized(208, 458_752), &[], None),
-    ]
-}
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) fn list(sold: impl Fn(&str, u64) -> Vec<Option<u64>> + Send + Sync + 'static) -> Shelf {
     let money = |nanos: u64| json!({ "currencyCode": "USD", "units": (nanos / 1_000_000_000).to_string(), "nanos": nanos % 1_000_000_000 });
@@ -134,6 +108,34 @@ pub(super) fn list(sold: impl Fn(&str, u64) -> Vec<Option<u64>> + Send + Sync + 
 }
 
 pub(super) fn server(size: &str) -> MachineOrder { order(size, machines::google::Launch { image: "projects/debian-cloud/global/images/family/debian-13".to_owned(), external_ip: true, .. }) }
+
+fn machines() -> [(&'static str, Value, &'static [&'static str], Option<&'static str>); 17] {
+    let sized = |vcpus: u32, mebibytes: u32| json!({ "guestCpus": vcpus, "memoryMb": mebibytes });
+    let shared = |mebibytes: u32| json!({ "guestCpus": 2, "memoryMb": mebibytes, "isSharedCpu": true });
+    let with_cards = |vcpus: u32, mebibytes: u32, kind: &str, count: u32, disks: u32| {
+        let cards = json!([{ "guestAcceleratorType": kind, "guestAcceleratorCount": count }]);
+        json!({ "guestCpus": vcpus, "memoryMb": mebibytes, "accelerators": cards, "bundledLocalSsds": { "partitionCount": disks } })
+    };
+    [
+        ("e2-micro", shared(1_024), &["E2 Instance"], Some("0.008376428")),
+        ("e2-small", shared(2_048), &["E2 Instance"], Some("0.016752855")),
+        ("e2-medium", shared(4_096), &["E2 Instance"], Some("0.03350571")),
+        ("e2-standard-2", sized(2, 8_192), &["E2 Instance"], Some("0.06701142")),
+        ("e2-unheard-of", shared(512), &[], None),
+        ("custom-2-16384-ext", sized(2, 16_384), &["Custom"], Some("0.15286815")),
+        ("f1-micro", shared(614), &["Micro Instance"], Some("0.0076")),
+        ("c4d-standard-2", sized(2, 7_168), &["C4D Instance"], Some("0.091680438")),
+        ("m1-ultramem-160", sized(160, 3_936_256), &["Memory-optimized"], Some("25.1724")),
+        ("m2-ultramem-208", sized(208, 6_029_312), &["Memory-optimized", "Memory Optimized Upgrade"], Some("42.111936")),
+        ("m4-ultramem-224", sized(224, 6_094_848), &["M4Ultramem224"], Some("41.088")),
+        ("a2-highgpu-2g", with_cards(24, 174_080, "nvidia-tesla-a100", 2, 0), &["A2 Instance", "Nvidia Tesla A100 GPU"], Some("7.34677")),
+        ("a2-ultragpu-1g", with_cards(12, 174_080, "nvidia-a100-80gb", 1, 1), &[], None),
+        ("g2-standard-24", with_cards(24, 98_304, "nvidia-l4", 2, 0), &[], None),
+        ("g2-custom-24-98304", with_cards(24, 98_304, "nvidia-l4", 2, 0), &[], None),
+        ("g4-standard-12", with_cards(12, 46_080, "nvidia-rtx-pro-6000", 1, 1), &["1/8 vGPU", "vGPU G4"], Some("1.33876")),
+        ("ct5p-hightpu-4t", sized(208, 458_752), &[], None),
+    ]
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

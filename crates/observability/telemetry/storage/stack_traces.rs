@@ -7,10 +7,7 @@ use crate::signals::Severity;
 const TRACEBACK: &str = "Traceback (most recent call last):";
 const PYTHON_FRAME: &str = "File \"";
 const PANICKED: &str = " panicked at ";
-const CHAINED: [&str; 2] = ["During handling of the above exception, another exception occurred:", "The above exception was the direct cause of the following exception:"];
 const ADDED: [&str; 4] = ["Caused by:", "note: ", "stack backtrace:", "Node.js v"];
-const LIBRARIES: [&str; 11] =
-    ["node_modules/", "node:internal/", "(node:", "(<anonymous>)", "site-packages/", "dist-packages/", "/lib/python3", "/rustc/", "/registry/src/", "at System.", "at Microsoft."];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -58,6 +55,7 @@ impl<'text> StackTrace<'text> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn goes_on(severity: i32, text: &str, next: &str) -> bool {
+    const CHAINED: [&str; 2] = ["During handling of the above exception, another exception occurred:", "The above exception was the direct cause of the following exception:"];
     let start = next.trim_start();
     let is_awaited = || {
         let outer = text.lines().rfind(|line| !line.is_empty() && !is_indented(line));
@@ -74,12 +72,14 @@ pub(super) fn goes_on(severity: i32, text: &str, next: &str) -> bool {
 }
 
 fn is_indented(line: &str) -> bool { line.starts_with(char::is_whitespace) }
-
 fn is_frame(line: &str) -> bool { is_indented(line) && line.trim_start().starts_with("at ") }
-
 fn is_marker(line: &str) -> bool { line.contains('^') && line.chars().all(|character| character == '^' || character.is_whitespace()) }
 
-fn is_own(frame: &str) -> bool { !LIBRARIES.iter().any(|library| frame.contains(library)) }
+fn is_own(frame: &str) -> bool {
+    const LIBRARIES: [&str; 11] =
+        ["node_modules/", "node:internal/", "(node:", "(<anonymous>)", "site-packages/", "dist-packages/", "/lib/python3", "/rustc/", "/registry/src/", "at System.", "at Microsoft."];
+    !LIBRARIES.iter().any(|library| frame.contains(library))
+}
 
 fn suffixed(line: &str) -> Option<(&str, &str)> {
     let ends = ["Error", "Exception"].into_iter().flat_map(|name| line.match_indices(name).map(|(at, name)| at + name.len()));

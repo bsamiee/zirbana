@@ -26,8 +26,6 @@ use super::{Committed, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [JOBS]
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenJobs {
     Unread,
@@ -37,8 +35,6 @@ pub enum OpenJobs {
 impl<E> FromIterator<Result<Vec<OpenWork>, E>> for OpenJobs {
     fn from_iter<T: IntoIterator<Item = Result<Vec<OpenWork>, E>>>(databases: T) -> Self { databases.into_iter().flatten_ok().collect::<Result<_, _>>().map_or(Self::Unread, Self::Read) }
 }
-
-// --- [CONSUMERS]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -85,8 +81,6 @@ impl Consumer {
     }
 }
 
-// --- [RELEASES]
-
 #[derive(Debug)]
 pub struct Retained<'state> {
     pub owner: Address,
@@ -97,11 +91,8 @@ pub struct Retained<'state> {
 
 impl<'state> Retained<'state> {
     pub fn runs(&self) -> bool { self.consumers.iter().any(Consumer::runs) }
-
     pub fn contents(&self) -> Option<&'state Contents> { self.request.work_of::<Contents>() }
-
     pub fn schema(&self, database: &Address) -> Option<&'state str> { self.contents()?.schema(database) }
-
     pub fn images(&self) -> impl Iterator<Item = (&'state ComputeTarget, &'state Digest)> + use<'state> { images(self.request) }
 
     pub fn references(&self) -> impl Iterator<Item = Reference> + use<'state> {
@@ -168,6 +159,8 @@ impl Snapshot {
         self.programs().flat_map(move |(owner, request)| images(request).filter(move |(on, _)| is_here(on)).map(move |(_, digest)| (owner, digest)))
     }
 
+    pub(crate) fn previous(&self) -> Option<Committed> { if self.releases.pending().is_some() { self.releases.history().next() } else { self.earlier() } }
+
     fn programs(&self) -> impl Iterator<Item = (&Segment, &Request<Infrastructure>)> {
         let recorded = self.records.iter().flat_map(|(address, record)| record.latest.iter().chain(&record.current).map(move |request| (address.root(), request)));
         let programs = recorded.filter(|(_, request)| matches!(request.work, Work::Release(_) | Work::Container(_) | Work::Daemon(_)));
@@ -180,10 +173,6 @@ impl Snapshot {
         let awaiting = self.conditions.values().flat_map(|condition| condition.awaiting.values()).flat_map(|archive| &archive.owners);
         restored.chain(awaiting).map(Address::root).unique()
     }
-
-    // --- [ROLLBACK]
-
-    pub(crate) fn previous(&self) -> Option<Committed> { if self.releases.pending().is_some() { self.releases.history().next() } else { self.earlier() } }
 
     fn returnable(&self) -> impl Iterator<Item = Uuid> {
         let resumed = self.releases.returning().map(|(target, _)| target);

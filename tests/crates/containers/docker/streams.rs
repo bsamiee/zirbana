@@ -1,8 +1,9 @@
 use core::sync::atomic::{AtomicI64, Ordering};
 use core::{assert_matches, error::Error, ops::Range, time::Duration};
+use std::collections::HashMap;
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, nonpoison::Mutex};
-use std::{collections::HashMap, io};
 
 use axum::body::Body;
 use axum::extract::Query;
@@ -26,14 +27,6 @@ use crate::client::daemon;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const ENDING: Duration = Duration::from_secs(20);
-
-const RECORDS: [(Timestamp, OutputStream, &[u8]); 5] = [
-    (moment(0, 100), OutputStream::Stdout, b"ready\n"),
-    (moment(0, 600), OutputStream::Stderr, b"a warning \xff\n"),
-    (moment(0, 700), OutputStream::Stdout, b"later\n"),
-    (moment(1, 0), OutputStream::Stderr, b"\n"),
-    (moment(1, 0), OutputStream::Stdout, b"without an end"),
-];
 
 const KILLED: Exit = Exit { status: 137, cause: Some(ExitCause::OutOfMemory) };
 
@@ -124,6 +117,13 @@ fn feed(web: &ContainerSummary, before_cut: usize) -> Router {
 #[case::last_lines(Selection { tail: Some(3), .. }, 2..5)]
 #[tokio::test]
 async fn logs_cut_after_any_record_go_on_behind_it(#[case] selection: Selection, #[case] expected: Range<usize>) -> Result<(), Box<dyn Error>> {
+    const RECORDS: [(Timestamp, OutputStream, &[u8]); 5] = [
+        (moment(0, 100), OutputStream::Stdout, b"ready\n"),
+        (moment(0, 600), OutputStream::Stderr, b"a warning \xff\n"),
+        (moment(0, 700), OutputStream::Stdout, b"later\n"),
+        (moment(1, 0), OutputStream::Stderr, b"\n"),
+        (moment(1, 0), OutputStream::Stdout, b"without an end"),
+    ];
     let sent = RECORDS.map(|(at, stream, bytes)| {
         let record = [format!("{at:.9} ").as_bytes(), bytes].concat();
         let number = match stream {

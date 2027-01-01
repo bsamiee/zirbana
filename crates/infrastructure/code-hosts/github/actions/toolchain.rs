@@ -2,20 +2,6 @@ use super::workflow::{Expression, Step};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, derive_more::Display)]
-#[display("{name} {version}")]
-pub(super) struct Action {
-    pub name: &'static str,
-    pub version: &'static str,
-    pub commit: &'static str,
-}
-
-impl Action {
-    pub(super) fn step<'input>(self, purpose: &str, inputs: impl IntoIterator<Item = (&'input str, String)>) -> Step {
-        Step { name: Some(format!("{purpose} with {self}")), ..Step::uses(&format!("{}@{}", self.name, self.commit), inputs) }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum Toolchain {
     Node { version: Expression },
@@ -50,5 +36,19 @@ printf '%s\n' "$HOME/.cargo/bin" >>"$GITHUB_PATH""#
                 vec![named("Install Rust", script)]
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, derive_more::Display)]
+#[display("{name} {version}")]
+pub(super) struct Action {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub commit: &'static str,
+}
+
+impl Action {
+    pub(super) fn step<'input>(self, purpose: &str, inputs: impl IntoIterator<Item = (&'input str, String)>) -> Step {
+        Step { name: Some(format!("{purpose} with {self}")), ..Step::uses(&format!("{}@{}", self.name, self.commit), inputs) }
     }
 }

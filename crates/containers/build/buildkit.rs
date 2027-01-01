@@ -1,15 +1,3 @@
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod cache;
-mod file_sync;
-mod frontend;
-mod gateway;
-mod llb;
-mod progress;
-mod session;
-mod solve;
-mod sources;
-
 use core::num::NonZero;
 use core::{fmt, iter, slice};
 use std::collections::BTreeMap;
@@ -46,10 +34,21 @@ use crate::errors::BuildError;
 use crate::secrets::Secrets;
 use crate::variables::{VariableError, VariableName, secrets};
 
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod cache;
+mod file_sync;
+mod frontend;
+mod gateway;
+mod llb;
+mod progress;
+mod session;
+mod solve;
+mod sources;
+
 // --- [VALUES] --------------------------------------------------------------------------
 
 const COMPRESSION: &str = "zstd";
-const EPOCH: &str = "0";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -59,13 +58,6 @@ const EPOCH: &str = "0";
 pub struct Offer {
     pub native: Platform,
     pub emulated: Vec<Platform> = Vec::new(),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Execution {
-    Native,
-    CrossCompiled,
-    Emulated,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -89,6 +81,8 @@ pub struct Builder {
 }
 
 impl Builder {
+    const EPOCH: &str = "0";
+
     pub async fn docker(docker: &Docker) -> Result<Self, BuildError> {
         let Daemon { id, info, .. } = docker.daemon().await?;
         let engine = docker.clone();
@@ -133,6 +127,8 @@ impl Builder {
         Self::over(limited(Endpoint::from_static("http://localhost")).connect_with_connector_lazy(service_fn(move |_: Uri| open().map_ok(TokioIo::new).boxed()))).await
     }
 
+    pub fn with_slots(self, slots: NonZero<usize>) -> Self { Self { slots: Arc::new(Semaphore::new(slots.get().min(Semaphore::MAX_PERMITS))), ..self } }
+
     async fn over(channel: Channel) -> Result<Self, BuildError> {
         let workers = ControlClient::new(channel.clone()).list_workers(ListWorkersRequest::default()).await.map_err(|status| BuildError::Connection { reason: reason(&status).into() })?;
         let offers = workers.into_inner().record.into_iter().filter_map(|worker| {
@@ -142,11 +138,61 @@ impl Builder {
         Ok(Self { offers: offers.collect(), engine: None, channel, slots: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)) })
     }
 
-    pub fn with_slots(self, slots: NonZero<usize>) -> Self { Self { slots: Arc::new(Semaphore::new(slots.get().min(Semaphore::MAX_PERMITS))), ..self } }
-
     pub fn offers(&self) -> &[Offer] { &self.offers }
 
     pub(crate) fn belongs_to(&self, engine: &str) -> bool { self.engine.as_deref() == Some(engine) }
+
+    pub(crate) async fn image(&self, request: &Request<'_>, platform: &Platform, output: Output<'_>) -> Result<Digest, BuildError> {
+        let digest = Box::pin(self.build(request, platform, output)).await?;
+        digest.ok_or_else(|| BuildError::Solve { name: request.capture.digest().to_string(), step: None, reason: "BuildKit reported no digest of the image".into(), output: "".into() })
+    }
+
+    pub(crate) async fn build(&self, request: &Request<'_>, platform: &Platform, output: Output<'_>) -> Result<Option<Digest>, BuildError> {
+        let Request { capture, build, .. } = request;
+        let Build { registry, cache, sources, .. } = build;
+        let annotations = build.annotations(capture);
+        let exporter = |kind: &str, name: &str, pushed: &[(&str, &str)]| {
+            let annotated = annotations.iter().flat_map(|(key, value)| ["index", "manifest"].map(|place| option(&format!("annotation-{place}.{key}"), value)));
+            let layers = [("compression", COMPRESSION), ("name", name), ("rewrite-timestamp", "true"), ("source-date-epoch", Self::EPOCH)];
+            Exporter { r#type: kind.to_owned(), attrs: annotated.chain(pushed.iter().chain(&layers).map(|(key, value)| option(key, value))).collect() }
+        };
+        let (image, files, archive, exporter) = match output {
+            Output::Engine(image) => (Some(image), Files::Stage, None, exporter("moby", &image.whole(), &[])),
+            Output::Files(files, archive) => (None, files, Some(archive), Exporter { r#type: "tar".to_owned(), ..Exporter::default() }),
+            Output::Layout(image, archive) => (Some(image), Files::Stage, Some(archive), exporter("oci", &image.whole(), &[])),
+            Output::Registry(image) => {
+                let pushed = [("push", "true"), ("push-by-digest", "true"), ("store", "false")].into_iter().chain(insecure(registry, image)).collect::<Vec<_>>();
+                (Some(image), Files::Stage, None, exporter("image", &repository(image), &pushed))
+            }
+        };
+        let control = SolveRequest {
+            exporters: vec![exporter],
+            cache: Some(cache.exports(platform, registry)),
+            frontend_attrs: image.map(|_| option("attest:provenance", "mode=min")).into_iter().collect(),
+            source_policy: sources.map(Sources::policy),
+            ..SolveRequest::default()
+        };
+        let solving = self.solve(request, control, image, archive, async |gateway| {
+            let gateway = Gateway { cache: cache.imports(platform, registry), epoch: image.map(|_| Self::EPOCH), ..gateway };
+            let request = gateway.frontend(&capture.definition, BUILD_CONTEXT, slice::from_ref(platform)).await?;
+            Ok((gateway.files(request, files).await?, ()))
+        });
+        let (answer, ()) = solving.await?;
+        Ok(answer.exporter_response.get("containerimage.digest").and_then(|digest| digest.parse().ok()))
+    }
+
+    async fn ask<T>(&self, request: &Request<'_>, question: impl AsyncFnOnce(Gateway) -> Result<T, Status>) -> Result<T, BuildError> {
+        let control = SolveRequest { internal: true, ..SolveRequest::default() };
+        let asking = self.solve(request, control, None, None, async |gateway| Ok((v1::frontend::Result::default(), question(Gateway { epoch: Some(Self::EPOCH), ..gateway }).await?)));
+        asking.await.map(|(_, answer)| answer)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Execution {
+    Native,
+    CrossCompiled,
+    Emulated,
 }
 
 // --- [BUILDS]
@@ -158,6 +204,19 @@ pub struct Build<'build> {
     pub cache: Cache = Cache { .. },
     pub sources: Option<&'build Sources> = None,
     pub observer: Option<Observer> = None,
+}
+
+impl Build<'_> {
+    pub(crate) fn select_secrets(&self, definition: &Definition) -> Result<Secrets, VariableError> {
+        let apps = definition.apps();
+        let selected = Secrets::select(apps.iter().flat_map(|app| secrets(&app.variables)), self.secrets)?;
+        selected.variables(apps.iter().filter(|app| app.is_generated()).flat_map(|app| secrets(&app.variables)))?;
+        Ok(selected)
+    }
+
+    pub(crate) fn annotations(&self, capture: &Capture) -> BTreeMap<String, String> {
+        capture.definition.labels.clone().into_iter().chain([capture.record()]).chain(self.sources.and_then(Sources::record)).collect()
+    }
 }
 
 impl fmt::Debug for Build<'_> {
@@ -198,66 +257,6 @@ impl Capture {
         };
         let able = builders.into_iter().filter_map(|(builder, offers)| Some((offers.iter().filter_map(execution).min()?, builder)));
         able.min_by_key(|(execution, _)| *execution).map(|(_, builder)| builder)
-    }
-}
-
-impl Build<'_> {
-    pub(crate) fn select_secrets(&self, definition: &Definition) -> Result<Secrets, VariableError> {
-        let apps = definition.apps();
-        let selected = Secrets::select(apps.iter().flat_map(|app| secrets(&app.variables)), self.secrets)?;
-        selected.variables(apps.iter().filter(|app| app.is_generated()).flat_map(|app| secrets(&app.variables)))?;
-        Ok(selected)
-    }
-
-    pub(crate) fn annotations(&self, capture: &Capture) -> BTreeMap<String, String> {
-        capture.definition.labels.clone().into_iter().chain([capture.record()]).chain(self.sources.and_then(Sources::record)).collect()
-    }
-}
-
-impl Builder {
-    pub(crate) async fn image(&self, request: &Request<'_>, platform: &Platform, output: Output<'_>) -> Result<Digest, BuildError> {
-        let digest = Box::pin(self.build(request, platform, output)).await?;
-        digest.ok_or_else(|| BuildError::Solve { name: request.capture.digest().to_string(), step: None, reason: "BuildKit reported no digest of the image".into(), output: "".into() })
-    }
-
-    pub(crate) async fn build(&self, request: &Request<'_>, platform: &Platform, output: Output<'_>) -> Result<Option<Digest>, BuildError> {
-        let Request { capture, build, .. } = request;
-        let Build { registry, cache, sources, .. } = build;
-        let annotations = build.annotations(capture);
-        let exporter = |kind: &str, name: &str, pushed: &[(&str, &str)]| {
-            let annotated = annotations.iter().flat_map(|(key, value)| ["index", "manifest"].map(|place| option(&format!("annotation-{place}.{key}"), value)));
-            let layers = [("compression", COMPRESSION), ("name", name), ("rewrite-timestamp", "true"), ("source-date-epoch", EPOCH)];
-            Exporter { r#type: kind.to_owned(), attrs: annotated.chain(pushed.iter().chain(&layers).map(|(key, value)| option(key, value))).collect() }
-        };
-        let (image, files, archive, exporter) = match output {
-            Output::Engine(image) => (Some(image), Files::Stage, None, exporter("moby", &image.whole(), &[])),
-            Output::Files(files, archive) => (None, files, Some(archive), Exporter { r#type: "tar".to_owned(), ..Exporter::default() }),
-            Output::Layout(image, archive) => (Some(image), Files::Stage, Some(archive), exporter("oci", &image.whole(), &[])),
-            Output::Registry(image) => {
-                let pushed = [("push", "true"), ("push-by-digest", "true"), ("store", "false")].into_iter().chain(insecure(registry, image)).collect::<Vec<_>>();
-                (Some(image), Files::Stage, None, exporter("image", &repository(image), &pushed))
-            }
-        };
-        let control = SolveRequest {
-            exporters: vec![exporter],
-            cache: Some(cache.exports(platform, registry)),
-            frontend_attrs: image.map(|_| option("attest:provenance", "mode=min")).into_iter().collect(),
-            source_policy: sources.map(Sources::policy),
-            ..SolveRequest::default()
-        };
-        let solving = self.solve(request, control, image, archive, async |gateway| {
-            let gateway = Gateway { cache: cache.imports(platform, registry), epoch: image.map(|_| EPOCH), ..gateway };
-            let request = gateway.frontend(&capture.definition, BUILD_CONTEXT, slice::from_ref(platform)).await?;
-            Ok((gateway.files(request, files).await?, ()))
-        });
-        let (answer, ()) = solving.await?;
-        Ok(answer.exporter_response.get("containerimage.digest").and_then(|digest| digest.parse().ok()))
-    }
-
-    async fn ask<T>(&self, request: &Request<'_>, question: impl AsyncFnOnce(Gateway) -> Result<T, Status>) -> Result<T, BuildError> {
-        let control = SolveRequest { internal: true, ..SolveRequest::default() };
-        let asking = self.solve(request, control, None, None, async |gateway| Ok((v1::frontend::Result::default(), question(Gateway { epoch: Some(EPOCH), ..gateway }).await?)));
-        asking.await.map(|(_, answer)| answer)
     }
 }
 

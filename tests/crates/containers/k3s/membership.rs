@@ -22,31 +22,26 @@ use crate::world::{Cut, Declaration, Event, HOSTS, NEWER, OLDER, TOKENS, World};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const THREE: [&str; 3] = ["a", "b", "c"];
-
 const STEP: Event = Event::Step(Cut::Never);
-
 const ENDED: Expiration = Expiration::Passed(Timestamp::UNIX_EPOCH);
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+// --- [INPUTS]
 
 fn servers<const COUNT: usize>(servers: [&'static str; COUNT]) -> Declaration { Declaration { servers: servers.into(), .. } }
-
 fn with_agent<const COUNT: usize>(agent: &'static str, others: [&'static str; COUNT]) -> Declaration { Declaration { agents: vec![agent], ..servers(others) } }
-
 fn upgraded() -> Declaration { Declaration { release: NEWER, ..servers(THREE) } }
-
 fn rotated() -> Declaration { Declaration { token: "second", ..servers(THREE) } }
+const fn release(minor: u16, patch: u16) -> Version { Version { major: 1, minor, patch, revision: 1 } }
+fn outdated(host: Host) -> Host { Host { started: host.started.map(|started| Started { revision: "former".to_owned(), ..started }), failure: Some("unknown option".to_owned()), ..host } }
 
 fn grown(first: Declaration, events: impl IntoIterator<Item = Event>) -> Vec<Event> {
     let steps = iter::repeat_n(STEP, first.servers.len() + first.agents.len());
     iter::once(Declare(first)).chain(steps).chain(events).collect()
 }
 
-const fn release(minor: u16, patch: u16) -> Version { Version { major: 1, minor, patch, revision: 1 } }
-
-fn outdated(host: Host) -> Host { Host { started: host.started.map(|started| Started { revision: "former".to_owned(), ..started }), failure: Some("unknown option".to_owned()), ..host } }
-
-// --- [HISTORIES]
+// --- [STRATEGIES]
 
 fn declarations() -> impl Strategy<Value = Declaration> {
     (Just(HOSTS.to_vec()).prop_shuffle(), 1..=4_usize, 0..=2_usize, select(vec![OLDER, NEWER]), select(TOKENS.to_vec())).prop_map(|(hosts, servers, agents, release, token)| {

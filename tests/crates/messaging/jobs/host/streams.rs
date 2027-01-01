@@ -13,14 +13,13 @@ use zirbana_postgres_tests::{sqlstate, until};
 
 use super::{EVENTS, MAIL, ORDERS, events};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const STORED: &str = "jobs.append_records('events') = 0 AND NOT EXISTS (SELECT FROM jobs.stream_buffer)";
 
-const fn partitioned(records: NonZero<u32>) -> StreamStorage { StreamStorage { partition_size: records, max_bytes: None } }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn send_keyed(jobs: &Jobs, number: u32) -> Result<Uuid, Box<dyn Error>> { Ok(jobs.stream(EVENTS).typed().send(jobs.pool(), &NewRecord::new(&number)?.with_key("order-7".to_owned())).await?) }
-
 async fn age(jobs: &Jobs, records: &str) -> Result<(), sqlx::Error> { jobs.execute(format!("UPDATE jobs.stream_record SET sent_at = sent_at - interval '1 year' WHERE {records}")).await }
 
 async fn read(jobs: &Jobs, after: &Cursor) -> Result<Result<Vec<u64>, (Option<u64>, Cursor)>, JobsError> {
@@ -31,6 +30,10 @@ async fn read(jobs: &Jobs, after: &Cursor) -> Result<Result<Vec<u64>, (Option<u6
 }
 
 async fn dropped(jobs: &Jobs) -> Result<u64, JobsError> { Ok(jobs.schema().statistics(jobs.pool()).await?.consumer_groups.iter().map(|group| group.dropped).sum()) }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+const fn partitioned(records: NonZero<u32>) -> StreamStorage { StreamStorage { partition_size: records, max_bytes: None } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

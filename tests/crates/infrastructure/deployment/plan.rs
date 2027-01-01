@@ -92,30 +92,65 @@ use crate::{closed, server, supplied, unprivileged};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const OFFICE: &str = "203.0.113.0/24";
-
 const FORMER_MESH: &str = "`mesh:00000000-0000-0000-0000-000000000007`";
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn reviewed(declared: &Backend, recorded: impl FnOnce(&mut Snapshot) -> Outcome) -> Outcome<Plan> {
+    let mut plan = None;
+    Checkout::with_suppliers(declared, async |checkout| {
+        checkout.update(recorded).await??;
+        plan = Some(checkout.inspect().await?);
+        Ok(())
+    })?;
+    Ok(plan.ok_or("nothing was planned")?)
+}
+
+fn planned(declared: &Backend) -> Outcome<Plan> { reviewed(declared, |_| Ok(())) }
+
+impl Checkout {
+    pub(crate) async fn step(&self, address: &str) -> Outcome<Change<Infrastructure>> {
+        let (plan, address) = (self.inspect().await?, address.parse::<Address>()?);
+        let step = plan.graph.as_ref().and_then(|Kept(changes)| changes.find(&address)).cloned();
+        Ok(step.ok_or_else(|| plan.to_string())?)
+    }
+
+    async fn complete(&self, address: &str) -> Outcome {
+        let Change { action, work, .. } = self.step(address).await?;
+        self.place(address, Request { action, work, ..Request::completed((), ()) }).await
+    }
+
+    async fn settle(&self, plan: &Plan) -> Outcome {
+        let Kept(changes) = plan.graph.as_ref().ok_or_else(|| plan.to_string())?;
+        let recorded = changes.changes().filter(|change| change.recorded);
+        let requests = recorded.map(|change| (change.address.clone(), Request { action: change.action, work: change.work.clone(), ..Request::completed((), ()) })).collect_vec();
+        Ok(self.update(|state| requests.into_iter().for_each(|(address, request)| state.place(&address, request))).await?)
+    }
+
+    async fn scheduled(&self, apps: &Apps) -> Outcome<Option<Plan>> {
+        let plan = self.planned(apps).await?;
+        let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { .. } | PlacementConflict::Count { .. });
+        match plan.inventory.unscheduled.as_ref().and_then(DeploymentError::find) {
+            Some(PlanError::Conflicts(conflicts)) if conflicts.iter().all(is_apart) => Ok(None),
+            _ => Ok(Some(plan)),
+        }
+    }
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 // --- [DEFINITIONS]
 
-fn studio(production: Environment) -> Backend { backend("studio").environments(production) }
-
-fn serving(app: App) -> Backend { studio(environment("production").machines(server("vps", vps()))).apps(app) }
-
-fn served(name: &str) -> App { app(name, image(served_image(name))) }
-
-fn shop() -> App { served("shop") }
-
-fn rds() -> aws::Rds { aws::rds("us-east-1", "db.t4g.micro") }
-
-fn hosted(name: &str, server: impl Into<HostedService>) -> Instance { instance(ResourceKind::Postgres, name).major(18).hosted(server) }
-
-fn hosting(server: impl Into<HostedService>) -> Environment { environment("production").instances(hosted("main", server)) }
-
-fn regional(size: &str) -> google::Filestore { google::filestore("shop", google::Location::region("europe-west3")).size(size) }
-
 pub(crate) fn media(size: &str) -> Environment { environment("production").shared_filesystems(shared_filesystem("media", regional(size).network("projects/shop/global/networks/default"))) }
+
+fn studio(production: Environment) -> Backend { backend("studio").environments(production) }
+fn serving(app: App) -> Backend { studio(environment("production").machines(server("vps", vps()))).apps(app) }
+fn served(name: &str) -> App { app(name, image(served_image(name))) }
+fn shop() -> App { served("shop") }
+fn rds() -> aws::Rds { aws::rds("us-east-1", "db.t4g.micro") }
+fn hosted(name: &str, server: impl Into<HostedService>) -> Instance { instance(ResourceKind::Postgres, name).major(18).hosted(server) }
+fn hosting(server: impl Into<HostedService>) -> Environment { environment("production").instances(hosted("main", server)) }
+fn regional(size: &str) -> google::Filestore { google::filestore("shop", google::Location::region("europe-west3")).size(size) }
 
 fn trusting() -> Backend {
     let search = container("search", served_image("search")).files("/etc/ssl/authorities/main.pem", "x").files("/etc/ssl/main.pem", "x");
@@ -181,9 +216,7 @@ fn clustered(egress: &[&str]) -> Backend {
 }
 
 fn networked() -> Environment { environment("production").networks([("office", "10.30.0.0/16"), ("lab", "10.31.0.0/16")].map(|(name, range)| vpc(name, range).provider(digitalocean::vpc("fra1")))) }
-
 fn relocated() -> Environment { environment("production").shared_filesystems(["media", "archive"].map(|name| shared_filesystem(name, nfs_export("nas.example.com:/media")))) }
-
 fn archiving(production: Environment) -> Backend { studio(production.backup(backups(aws::s3("archives")).schedule(BackupSchedule::new("1d", "30d")))) }
 
 fn versioned() -> Environment {
@@ -201,7 +234,6 @@ fn building() -> Backend {
 }
 
 fn resized(server: &str) -> Environment { environment("production").machines(machine("web", google::compute("shop", "us-east1-b", "n2-standard-4")).adopt(server)) }
-
 fn resized_at_azure() -> Backend { studio(environment("production").machines(machine("web", azure::virtual_machine("prod", "westus", "Standard_D4s_v3")).adopt(VIRTUAL_MACHINE))) }
 
 fn released(version: &str, copies: u16, rollout: Option<Rollout>) -> Backend {
@@ -243,48 +275,7 @@ fn publishing(challenge: Challenge, subdomains: &[&str]) -> Backend {
     studio(environment("production").zone(cloudflare::zone("example.com")).machines(edge).ingress(entrance).containers(page).routes(routes))
 }
 
-// --- [REVIEWS]
-
-fn reviewed(declared: &Backend, recorded: impl FnOnce(&mut Snapshot) -> Outcome) -> Outcome<Plan> {
-    let mut plan = None;
-    Checkout::with_suppliers(declared, async |checkout| {
-        checkout.update(recorded).await??;
-        plan = Some(checkout.inspect().await?);
-        Ok(())
-    })?;
-    Ok(plan.ok_or("nothing was planned")?)
-}
-
-fn planned(declared: &Backend) -> Outcome<Plan> { reviewed(declared, |_| Ok(())) }
-
-impl Checkout {
-    pub(crate) async fn step(&self, address: &str) -> Outcome<Change<Infrastructure>> {
-        let (plan, address) = (self.inspect().await?, address.parse::<Address>()?);
-        let step = plan.graph.as_ref().and_then(|Kept(changes)| changes.find(&address)).cloned();
-        Ok(step.ok_or_else(|| plan.to_string())?)
-    }
-
-    async fn complete(&self, address: &str) -> Outcome {
-        let Change { action, work, .. } = self.step(address).await?;
-        self.place(address, Request { action, work, ..Request::completed((), ()) }).await
-    }
-
-    async fn settle(&self, plan: &Plan) -> Outcome {
-        let Kept(changes) = plan.graph.as_ref().ok_or_else(|| plan.to_string())?;
-        let recorded = changes.changes().filter(|change| change.recorded);
-        let requests = recorded.map(|change| (change.address.clone(), Request { action: change.action, work: change.work.clone(), ..Request::completed((), ()) })).collect_vec();
-        Ok(self.update(|state| requests.into_iter().for_each(|(address, request)| state.place(&address, request))).await?)
-    }
-
-    async fn scheduled(&self, apps: &Apps) -> Outcome<Option<Plan>> {
-        let plan = self.planned(apps).await?;
-        let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { .. } | PlacementConflict::Count { .. });
-        match plan.inventory.unscheduled.as_ref().and_then(DeploymentError::find) {
-            Some(PlanError::Conflicts(conflicts)) if conflicts.iter().all(is_apart) => Ok(None),
-            _ => Ok(Some(plan)),
-        }
-    }
-}
+// --- [RECORDS]
 
 fn tailnet(state: &mut Snapshot) -> Outcome {
     let former = document(&studio(environment("production")).mesh(tailscale::tailnet("example.org").credential("OFFICE")))?.mesh.ok_or("the former mesh")?;
@@ -322,9 +313,7 @@ fn replaced(steps: &[(f64, usize, usize)], contentions: &[Contention]) -> Outcom
 }
 
 fn at(machine: &str) -> Address { Address::from(&literal!(Id<Machine>, machine)) }
-
 fn admitting(admission: notes::Admission) -> Note { Note::Admission { server: Address::from(&literal!(Id<Instance>, "main")), admission } }
-
 fn listed(source: Source) -> notes::Admission { notes::Admission::Listed { sources: [source].into(), awaited: BTreeSet::new(), removed: BTreeSet::new(), adopts: false } }
 
 // --- [CERTIFICATES]

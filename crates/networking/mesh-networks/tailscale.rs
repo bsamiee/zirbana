@@ -25,11 +25,7 @@ mod policy;
 
 const PROVIDER: Provider = Provider::Tailscale;
 
-const EVERY_FIELD: &[(&str, &str)] = &[("fields", "all")];
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [AUTHENTICATION]
 
 #[derive(Debug, Clone, Copy)]
 pub enum Credential<'credential> {
@@ -55,19 +51,6 @@ impl Client {
     pub fn tailnet(&self, name: &str, tags: BTreeSet<String>) -> Tailnet { Tailnet { api: self.0.clone(), name: name.to_owned(), tags } }
 }
 
-async fn sign_in(api: http::Client, id: String, secret: SecretString) -> Result<Grant, ProviderError> {
-    #[derive(Deserialize)]
-    struct TokenResponse {
-        access_token: SecretString,
-        expires_in: u64,
-    }
-    let fields = [("grant_type", "client_credentials"), ("client_id", id.as_str()), ("client_secret", secret.expose_secret())];
-    let TokenResponse { access_token, expires_in } = api.query(api.request(Method::POST, ["oauth", "token"])?.form(&fields)).await?.decode()?;
-    Grant::new(PROVIDER, "Bearer", access_token.expose_secret(), Some(Duration::from_secs(expires_in)))
-}
-
-// --- [TAILNETS]
-
 #[derive(Debug, Clone)]
 pub struct Tailnet {
     api: http::Client,
@@ -76,13 +59,14 @@ pub struct Tailnet {
 }
 
 impl Tailnet {
+    const EVERY_FIELD: &[(&str, &str)] = &[("fields", "all")];
+
     async fn devices(&self) -> Result<Vec<Device>, ProviderError> { self.rows((), None).try_collect().await }
 }
 
 #[async_trait]
 impl Scope for Tailnet {
     fn provider(&self) -> Provider { PROVIDER }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.name.clone())) }
 }
 
@@ -92,15 +76,12 @@ impl Natives<Device> for Tailnet {
         struct Devices {
             devices: Vec<Device>,
         }
-        self.api.pages(["tailnet", &self.name, "devices"], EVERY_FIELD.iter().copied(), |Devices { devices }| devices)
+        self.api.pages(["tailnet", &self.name, "devices"], Self::EVERY_FIELD.iter().copied(), |Devices { devices }| devices)
     }
 
-    async fn fetch(&self, (): (), id: &str) -> Result<Option<Device>, ProviderError> { present(self.api.get(["device", id], EVERY_FIELD).await) }
-
+    async fn fetch(&self, (): (), id: &str) -> Result<Option<Device>, ProviderError> { present(self.api.get(["device", id], Self::EVERY_FIELD).await) }
     async fn erase<T: Sync>(&self, (): (), found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { self.api.delete(["device", &found.identity.id]).await }
 }
-
-// --- [DEVICES]
 
 #[serde_as]
 #[derive(Debug, Clone, Deserialize)]
@@ -134,6 +115,8 @@ pub struct Device {
 impl Device {
     fn label(&self) -> &str { self.name.split_once('.').map_or(self.name.as_str(), |(label, _)| label) }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Kind<Tailnet> for Peer {
     type Native = Device;
@@ -169,4 +152,15 @@ impl Kind<Tailnet> for Peer {
         };
         tailnet.api.submit(Method::POST, ["device", id, action], Some(&body)).await
     }
+}
+
+async fn sign_in(api: http::Client, id: String, secret: SecretString) -> Result<Grant, ProviderError> {
+    #[derive(Deserialize)]
+    struct TokenResponse {
+        access_token: SecretString,
+        expires_in: u64,
+    }
+    let fields = [("grant_type", "client_credentials"), ("client_id", id.as_str()), ("client_secret", secret.expose_secret())];
+    let TokenResponse { access_token, expires_in } = api.query(api.request(Method::POST, ["oauth", "token"])?.form(&fields)).await?.decode()?;
+    Grant::new(PROVIDER, "Bearer", access_token.expose_secret(), Some(Duration::from_secs(expires_in)))
 }

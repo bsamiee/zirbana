@@ -8,14 +8,12 @@ use tokio::time::{Instant, sleep};
 use zirbana_jobs::JobsError;
 use zirbana_jobs::postgres::Reconnection;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const HOUR: Duration = Duration::from_hours(1);
 const REQUEST: Duration = Duration::from_secs(30);
 
-fn unreachable() -> JobsError { sqlx::Error::from(io::Error::from(io::ErrorKind::ConnectionRefused)).into() }
-
-fn refused() -> JobsError { sqlx::Error::Configuration("no such role".into()).into() }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn waits(reconnection: Reconnection, lasting: Duration, failure: fn() -> JobsError) -> Vec<Duration> {
     let attempts = RefCell::new(Vec::new());
@@ -27,6 +25,11 @@ async fn waits(reconnection: Reconnection, lasting: Duration, failure: fn() -> J
     reconnection.run(connect, drop).await;
     attempts.into_inner().array_windows().map(|[earlier, later]| later.duration_since(*earlier + lasting)).collect()
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn unreachable() -> JobsError { sqlx::Error::from(io::Error::from(io::ErrorKind::ConnectionRefused)).into() }
+fn refused() -> JobsError { sqlx::Error::Configuration("no such role".into()).into() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

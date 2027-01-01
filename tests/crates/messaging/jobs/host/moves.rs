@@ -53,24 +53,6 @@ enum Command {
     SetBack { at: &'static str },
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Program {
-    gives_up: bool,
-    tells_sender: bool,
-    next_home: usize,
-    answers: Option<usize>,
-}
-
-impl Program {
-    fn drawn() -> impl Strategy<Value = Self> {
-        let [before_the_copy, after_the_copy] = [6_usize..16, 56..64];
-        let answers = prop_oneof![1 => Just(None), 1 => before_the_copy.prop_map(Some), 1 => after_the_copy.prop_map(Some)];
-        (any::<bool>(), any::<bool>(), 0_usize..2, answers).prop_map(|(gives_up, tells_sender, next_home, answers)| Self { gives_up, tells_sender, next_home, answers })
-    }
-
-    fn cut(self, from: usize) -> Arc<Failpoint> { self.answers.map_or_else(Failpoint::off, |answers| Fault::CrashAfter.at(from + answers)) }
-}
-
 impl Command {
     fn simple() -> impl Strategy<Value = Self> {
         let homes = select(Vec::from(HOMES));
@@ -92,6 +74,24 @@ impl Command {
             1 => select(Vec::from(HOMES)).prop_map(|at| Self::SetBack { at }),
         ]
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Program {
+    gives_up: bool,
+    tells_sender: bool,
+    next_home: usize,
+    answers: Option<usize>,
+}
+
+impl Program {
+    fn drawn() -> impl Strategy<Value = Self> {
+        let [before_the_copy, after_the_copy] = [6_usize..16, 56..64];
+        let answers = prop_oneof![1 => Just(None), 1 => before_the_copy.prop_map(Some), 1 => after_the_copy.prop_map(Some)];
+        (any::<bool>(), any::<bool>(), 0_usize..2, answers).prop_map(|(gives_up, tells_sender, next_home, answers)| Self { gives_up, tells_sender, next_home, answers })
+    }
+
+    fn cut(self, from: usize) -> Arc<Failpoint> { self.answers.map_or_else(Failpoint::off, |answers| Fault::CrashAfter.at(from + answers)) }
 }
 
 // --- [DATABASES]
@@ -141,8 +141,6 @@ impl World {
         self.finish().await
     }
 
-    // --- [OBSERVATIONS]
-
     fn jobs(&self, name: &str) -> Result<&Jobs, Box<dyn Error>> { Ok(self.parties.get(name).map(|party| &party.jobs).ok_or("a database of the case")?) }
 
     async fn find(&self, name: &str) -> Result<Option<StoredQueue>, Box<dyn Error>> {
@@ -182,8 +180,6 @@ impl World {
     async fn is_copying(&self, from: &str) -> Result<bool, Box<dyn Error>> {
         Ok(self.jobs(from)?.value("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE state = 'idle in transaction' AND datname = current_database())").await?)
     }
-
-    // --- [PROGRAMS]
 
     fn upstream(&self) -> Result<String, Box<dyn Error>> { Ok(format!("127.0.0.1:{}", self.jobs(self.home)?.login().get_port())) }
 
@@ -246,8 +242,6 @@ impl World {
         Ok(())
     }
 
-    // --- [MESSAGES]
-
     async fn destination(&self, from: &str) -> Result<Option<&'static str>, Box<dyn Error>> {
         let sending = self.find(from).await?.filter(|queue| matches!(queue.stage, Stage::Sending(_)));
         Ok(sending.and_then(|queue| self.parties.keys().copied().find(|name| queue.definition.destination() == Some(*name))))
@@ -265,8 +259,6 @@ impl World {
         }
         Err(format!("the relay of {from} never rests").into())
     }
-
-    // --- [HISTORY]
 
     async fn apply(&mut self, command: Command) -> Result<(), Box<dyn Error>> {
         match command {
@@ -361,8 +353,6 @@ impl World {
         Ok(())
     }
 }
-
-// --- [MOVES]
 
 struct Trial {
     ends: [(&'static str, PgConnectOptions); 2],

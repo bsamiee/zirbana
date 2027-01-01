@@ -26,14 +26,16 @@ mod targets;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const CONFIGURATION: &str = "/etc/pgbackrest/pgbackrest.conf";
-
 const AUTHORITY: &str = "/etc/pgbackrest/authority.pem";
-
 const SERVICE_ACCOUNT: &str = "/etc/pgbackrest/service-account.json";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [ARCHIVING]
+
+pub trait StanzaLock {
+    fn stanza(&self) -> &Stanza;
+}
 
 #[derive(Debug, Clone)]
 pub struct Archiving {
@@ -111,10 +113,6 @@ impl TryFrom<String> for Stanza {
     }
 }
 
-pub trait StanzaLock {
-    fn stanza(&self) -> &Stanza;
-}
-
 #[derive(Debug)]
 pub struct LocalLock {
     stanza: Stanza,
@@ -146,10 +144,6 @@ pub struct Policy {
 impl Policy {
     const DAY: Duration = Duration::from_hours(24);
 
-    fn segment_timeout(&self) -> Duration { (self.objective / 2).clamp(Duration::from_secs(1), Duration::from_secs(1_073_741_823)) }
-
-    fn retention(&self) -> Duration { Self::DAY.saturating_mul(u32::try_from(self.keep.as_secs().div_ceil(Self::DAY.as_secs())).unwrap_or(u32::MAX).clamp(1, 9_999_999)) }
-
     pub fn next_backup(&self, backups: &[BaseBackup], now: Timestamp) -> Option<BackupKind> {
         let elapsed = |backup: &BaseBackup| Duration::try_from(now.duration_since(backup.started)).unwrap_or_default();
         let mut usable = backups.iter().filter(|backup| !backup.is_damaged);
@@ -157,6 +151,9 @@ impl Policy {
         let is_due = usable.next_back().is_none_or(|newest| elapsed(newest) + self.every / 8 >= self.every);
         is_due.then_some(if full.is_some_and(|elapsed| elapsed + self.every / 2 < self.full) { BackupKind::Incremental } else { BackupKind::Full })
     }
+
+    fn segment_timeout(&self) -> Duration { (self.objective / 2).clamp(Duration::from_secs(1), Duration::from_secs(1_073_741_823)) }
+    fn retention(&self) -> Duration { Self::DAY.saturating_mul(u32::try_from(self.keep.as_secs().div_ceil(Self::DAY.as_secs())).unwrap_or(u32::MAX).clamp(1, 9_999_999)) }
 }
 
 // --- [REPOSITORY]
@@ -170,6 +167,25 @@ pub struct Repository<Secret = SecretString> {
     pub path: String,
     pub authority: Option<String>,
     pub passphrase: Option<Secret>,
+}
+
+#[cfg(feature = "accounts")]
+impl Repository {
+    pub fn in_bucket(bucket: &Bucket, path: String) -> Result<Self, ProviderError> {
+        let Bucket { name, provider, .. } = bucket;
+        let endpoint = Url::parse(&bucket.endpoint).map_err(ProviderError::sdk(*provider, "address the bucket"))?;
+        let uri_style = if *provider == Provider::Aws && !name.contains('.') { UriStyle::Host } else { UriStyle::Path };
+        let service = match (&bucket.service, bucket.login.clone().map_err(|refusal| provider.refuse(name, refusal))?) {
+            (object_store::Service::S3 { region, .. }, Login::AccessKey { id, secret }) =>
+                Service::S3 { region: region.clone(), uri_style, key: Some(AccessKey { id: id.into(), secret, token: None }) },
+            (object_store::Service::S3 { region, .. }, Login::Machine) => Service::S3 { region: region.clone(), uri_style, key: None },
+            (object_store::Service::Azure { account, .. }, Login::Machine) => Service::Azure { account: account.clone(), key: None },
+            (object_store::Service::Google(_), Login::ServiceAccount(key)) => Service::Google { service_account: Some(key) },
+            (object_store::Service::Google(_), Login::Machine) => Service::Google { service_account: None },
+            _ => return Err(provider.refuse(name, Refusal::Unsupported("pgBackRest signs in there in another way"))),
+        };
+        Ok(Self { endpoint, bucket: name.clone(), service, path, authority: None, passphrase: None })
+    }
 }
 
 impl<Secret> Repository<Secret> {
@@ -256,25 +272,6 @@ pub enum AzureKeyKind {
     Shared,
     #[display("sas")]
     SharedAccessSignature,
-}
-
-#[cfg(feature = "accounts")]
-impl Repository {
-    pub fn in_bucket(bucket: &Bucket, path: String) -> Result<Self, ProviderError> {
-        let Bucket { name, provider, .. } = bucket;
-        let endpoint = Url::parse(&bucket.endpoint).map_err(ProviderError::sdk(*provider, "address the bucket"))?;
-        let uri_style = if *provider == Provider::Aws && !name.contains('.') { UriStyle::Host } else { UriStyle::Path };
-        let service = match (&bucket.service, bucket.login.clone().map_err(|refusal| provider.refuse(name, refusal))?) {
-            (object_store::Service::S3 { region, .. }, Login::AccessKey { id, secret }) =>
-                Service::S3 { region: region.clone(), uri_style, key: Some(AccessKey { id: id.into(), secret, token: None }) },
-            (object_store::Service::S3 { region, .. }, Login::Machine) => Service::S3 { region: region.clone(), uri_style, key: None },
-            (object_store::Service::Azure { account, .. }, Login::Machine) => Service::Azure { account: account.clone(), key: None },
-            (object_store::Service::Google(_), Login::ServiceAccount(key)) => Service::Google { service_account: Some(key) },
-            (object_store::Service::Google(_), Login::Machine) => Service::Google { service_account: None },
-            _ => return Err(provider.refuse(name, Refusal::Unsupported("pgBackRest signs in there in another way"))),
-        };
-        Ok(Self { endpoint, bucket: name.clone(), service, path, authority: None, passphrase: None })
-    }
 }
 
 // --- [FAILURES]

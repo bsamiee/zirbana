@@ -11,15 +11,17 @@ use zirbana_postgres::replication::{Activity, Address, Routing};
 
 use super::replication::{instant, names, readings, timeline};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn member(port: u16) -> Result<MemberAddress, Box<dyn Error>> { Ok(MemberAddress { address: Address { host: Host::Ipv4(Ipv4Addr::LOCALHOST), port: NonZero::try_from(port)?, .. }, .. }) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn led(routes: &Routes, database: &str) -> Option<[(u16, Traffic); 2]> {
     let [session, transaction, reading] = Access::ALL.map(|access| routes.names.get(&access.name(database)));
     let route = |route: &Route| (route.port.get(), route.traffic);
     Some([route(session.filter(|_| session == transaction)?), route(reading?)])
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn member(port: u16) -> Result<MemberAddress, Box<dyn Error>> { Ok(MemberAddress { address: Address { host: Host::Ipv4(Ipv4Addr::LOCALHOST), port: NonZero::try_from(port)?, .. }, .. }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

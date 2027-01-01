@@ -106,6 +106,20 @@ impl Tunnels {
         Deadline::after(within).poll(observe, |last| last.unwrap_or_else(|| waiting(SILENT).into())).await
     }
 
+    pub async fn replicas(&self, tunnel: &ObjectReference) -> Result<Vec<Replica>, ProviderError> { Ok(self.api.find([tunnel.identity.id.as_str(), "connections"]).await?.unwrap_or_default()) }
+
+    pub async fn disconnect(&self, tunnel: &ObjectReference, connector: Uuid) -> Result<(), ProviderError> {
+        let Some(found) = (self as &dyn Supplier<Tunnel>).recorded(tunnel).await? else { return Ok(()) };
+        let request = self.api.request(Method::DELETE, [found.identity.id.as_str(), "connections"])?.query(&[("client_id", connector)]);
+        present(self.api.send(request).await).map(drop)
+    }
+
+    pub async fn rotate_token(&self, tunnel: &ObjectReference) -> Result<(), ProviderError> {
+        let found = (self as &dyn Supplier<Tunnel>).require(tunnel).await?;
+        let secret = BASE64_STANDARD.encode(UnwrapErr(SysRng).random::<[u8; 32]>());
+        self.api.submit(Method::PATCH, [found.identity.id.as_str()], Some(&json!({ "tunnel_secret": secret }))).await.map(drop)
+    }
+
     async fn joined(&self, tunnel: &ObjectReference, routes: &Routes, applied: &[u8], [before, after]: [&[u8]; 2]) -> Result<ControlFlow<Uuid, &'static str>, ProviderError> {
         let (supplier, id): (&dyn Supplier<Tunnel>, _) = (self, tunnel.identity.id.as_str());
         let (Applied { version }, Readiness { connector_id, ready_connections }) = (read(applied)?, read(after)?);
@@ -124,20 +138,6 @@ impl Tunnels {
                 Some(_) | None => waiting("Cloudflare does not count it as connected. If that lasts, start it again with the present token"),
             },
         }
-    }
-
-    pub async fn replicas(&self, tunnel: &ObjectReference) -> Result<Vec<Replica>, ProviderError> { Ok(self.api.find([tunnel.identity.id.as_str(), "connections"]).await?.unwrap_or_default()) }
-
-    pub async fn disconnect(&self, tunnel: &ObjectReference, connector: Uuid) -> Result<(), ProviderError> {
-        let Some(found) = (self as &dyn Supplier<Tunnel>).recorded(tunnel).await? else { return Ok(()) };
-        let request = self.api.request(Method::DELETE, [found.identity.id.as_str(), "connections"])?.query(&[("client_id", connector)]);
-        present(self.api.send(request).await).map(drop)
-    }
-
-    pub async fn rotate_token(&self, tunnel: &ObjectReference) -> Result<(), ProviderError> {
-        let found = (self as &dyn Supplier<Tunnel>).require(tunnel).await?;
-        let secret = BASE64_STANDARD.encode(UnwrapErr(SysRng).random::<[u8; 32]>());
-        self.api.submit(Method::PATCH, [found.identity.id.as_str()], Some(&json!({ "tunnel_secret": secret }))).await.map(drop)
     }
 }
 

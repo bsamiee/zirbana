@@ -20,44 +20,40 @@ use zirbana_postgres_tests::{OwnServer, PASSWORD, SharedServer, both, login, sql
 
 use super::{Administrator, App, Folder, left, planned};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
-impl App {
-    fn named(&self, text: &str) -> String { text.replace("SHOP", &self.name) }
+const ACTIONS: [&str; 3] = [
+    "SELECT FROM note; SELECT FROM digest; SELECT FROM archive.note; SELECT last_value FROM ticket; SELECT doubled(2); SELECT '[1]'::vector <-> '[2]'::vector",
+    "INSERT INTO note (body) VALUES ('new'); UPDATE note SET body = 'changed'; DELETE FROM note; REFRESH MATERIALIZED VIEW digest; \
+     SELECT nextval('ticket'); SELECT emptied(); SELECT elevated(); CREATE TEMPORARY TABLE scratch ()",
+    "TRUNCATE note; SELECT setval('ticket', 7); CREATE TABLE mine (); CREATE SCHEMA mine; CREATE ROLE newcomer; SELECT FROM observed.job; \
+     SELECT set_config('role', pg_get_userbyid(datdba), true) FROM pg_database WHERE datname = current_database(); \
+     SELECT set_config('role', current_database() || '_write', true); SELECT set_config('role', current_database() || '_view', true)",
+];
 
-    fn issued<'login>(&'login self, user: &'login str) -> IssuedLogin<'login> {
-        IssuedLogin { user, principal: Principal::Role(&self.roles.writer), password: self.server.password, database: &self.name }
-    }
+const EVERY_KIND: &str = r#"
+CREATE SCHEMA shop; CREATE TYPE shop.mood AS ENUM ('good'); CREATE DOMAIN shop.amount AS int CHECK (VALUE > 0); CREATE TYPE shop.parcel AS (weight int); CREATE SEQUENCE shop.ticket;
+CREATE TABLE shop.sale (id bigint GENERATED ALWAYS AS IDENTITY, day int NOT NULL, total shop.amount) PARTITION BY RANGE (day); CREATE TABLE shop.sale_1 PARTITION OF shop.sale DEFAULT;
+CREATE VIEW shop.recent AS SELECT * FROM shop.sale; CREATE MATERIALIZED VIEW shop.daily AS SELECT * FROM shop.sale;
+CREATE FUNCTION shop.one() RETURNS int LANGUAGE sql RETURN 1; CREATE PROCEDURE shop.clear() LANGUAGE sql AS 'DELETE FROM shop.sale'; CREATE AGGREGATE shop.summed(int) (SFUNC = int4pl, STYPE = int);
+SELECT lo_from_bytea(0, 'a photo'); CREATE TABLE sale (day int, total int); CREATE STATISTICS spread ON day, total FROM sale; CREATE COLLATION house FROM "C";
+CREATE TEXT SEARCH DICTIONARY plain (TEMPLATE = simple); CREATE TEXT SEARCH CONFIGURATION plain (COPY = simple); CREATE CONVERSION latin FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8;
+CREATE FUNCTION near(int, int) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN abs($1 - $2) < 2; CREATE OPERATOR ~~~ (LEFTARG = int, RIGHTARG = int, FUNCTION = near);
+CREATE POLICY mine ON sale TO CURRENT_USER USING (true); CREATE PUBLICATION sales FOR TABLE sale;
+CREATE TYPE mood AS ENUM ('good'); REVOKE ALL ON TYPE mood FROM PUBLIC; GRANT USAGE ON TYPE mood TO CURRENT_USER; REVOKE USAGE ON LANGUAGE sql FROM PUBLIC;
+RESET ROLE; CREATE EXTENSION postgres_fdw; CREATE SERVER other FOREIGN DATA WRAPPER postgres_fdw; CREATE SERVER "it's $do$" FOREIGN DATA WRAPPER postgres_fdw;
+GRANT USAGE ON FOREIGN SERVER other TO FORMER; GRANT USAGE ON FOREIGN DATA WRAPPER postgres_fdw TO FORMER; GRANT EXECUTE ON FUNCTION postgres_fdw_handler(), pg_ls_waldir() TO FORMER;
+CREATE TYPE season AS ENUM ('winter'); GRANT USAGE ON TYPE season TO FORMER; SELECT lo_from_bytea(7, 'a photo'); GRANT SELECT ON LARGE OBJECT 7 TO FORMER;
+CREATE USER MAPPING FOR FORMER SERVER other OPTIONS (user 'a b', password E'x=\'y\\z'); CREATE USER MAPPING FOR FORMER SERVER "it's $do$""#;
 
-    fn client<'login>(&'login self, editing: &'login str, viewing: &'login str) -> Client<'login> {
-        let login = |user, principal| IssuedLogin { principal, ..self.issued(user) };
-        Client { login: login(editing, Principal::Editor(&self.roles)), reader: Some(login(viewing, Principal::Viewer(&self.roles))), demand: Demand::default() }
-    }
+const GIVEN_BY_ANOTHER: &str = "SET ROLE administrator_of_SHOP; CREATE ROLE other_of_SHOP; RESET ROLE; CREATE TYPE mood AS ENUM ('good'); ALTER TYPE mood OWNER TO other_of_SHOP;
+SET ROLE other_of_SHOP; GRANT USAGE ON TYPE mood TO FORMER";
 
-    async fn made_by_hand(&self, owner: &str, objects: &str) -> Result<(), sqlx::Error> {
-        self.server.administer(format!("CREATE DATABASE {} OWNER {owner}", self.name)).await?;
-        self.execute(format!("SET ROLE {owner}; {objects}; RESET ROLE")).await
-    }
+const SHARED: &str = r#"CREATE SCHEMA "Sales"; CREATE TABLE "Sales".sale (day int); GRANT USAGE ON SCHEMA "Sales" TO PUBLIC;
+RESET ROLE; CREATE ROLE SHOP_write LOGIN; COMMENT ON ROLE SHOP_write IS '{"owner":"them"}'; CREATE ROLE analyst_of_SHOP LOGIN; CREATE ROLE visitor_of_SHOP LOGIN;
+SET ROLE FORMER; GRANT SELECT ON "Sales".sale, note TO analyst_of_SHOP"#;
 
-    async fn admitted<'role>(&self, roles: impl IntoIterator<Item = &'role String>) -> Result<Vec<&'role String>, sqlx::Error> {
-        let mut admitted = Vec::new();
-        for role in roles {
-            admitted.extend(self.admits(role).await?.then_some(role));
-        }
-        Ok(admitted)
-    }
-
-    async fn cut(&self, point: &Arc<Failpoint>, program: impl AsyncFnOnce(Server<'_>) -> Result<(), PostgresError>) -> Result<(), Box<dyn Error>> {
-        let (port, _proxy) = wire::postgres(format!("127.0.0.1:{}", self.database.server.port), point).await?;
-        let server = self.server();
-        let administrator = zirbana_postgres::Connection { port: NonZero::new(port).ok_or("the proxy has no port")?, ..server.administrator };
-        Box::pin(point.run(program(Server { administrator, ..server }))).await.transpose()?;
-        let unfinished = format!("SELECT FROM pg_stat_activity WHERE state = 'active' AND pid <> pg_backend_pid() AND (datname = '{0}' OR strpos(query, '{0}') > 0)", self.name);
-        until(&self.database.server.connect(ADMINISTRATOR), format!("NOT EXISTS ({unfinished})")).await
-    }
-}
-
-// --- [TAKEOVERS]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 enum FirstRun {
     CutAtEachAnswer,
@@ -115,8 +111,6 @@ impl Takeover {
     }
 
     async fn enter(&self) -> Result<PgConnection, sqlx::Error> { login(self.app.database.server.port, &self.former, &"by hand".into(), &self.app.name).await }
-
-    // --- [FIRST_RUNS]
 
     async fn cut(&self, point: &Arc<Failpoint>) -> Result<(), Box<dyn Error>> {
         let spec = self.app.server_spec(self.app.adopting());
@@ -178,29 +172,42 @@ impl Takeover {
     }
 }
 
-// --- [RIGHTS]
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-const OBJECTS: &str = "
-CREATE TABLE note (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body text);
-CREATE SEQUENCE ticket;
-CREATE MATERIALIZED VIEW digest AS SELECT count(*) AS notes FROM note;
-CREATE FUNCTION doubled(n int) RETURNS int IMMUTABLE LANGUAGE sql RETURN n * 2;
-CREATE FUNCTION emptied() RETURNS void LANGUAGE sql AS 'DELETE FROM note';
-CREATE FUNCTION elevated() RETURNS bigint STABLE SECURITY DEFINER LANGUAGE sql AS 'SELECT count(*) FROM note';
-CREATE SCHEMA archive;
-CREATE TABLE archive.note (body text);
-";
+impl App {
+    fn named(&self, text: &str) -> String { text.replace("SHOP", &self.name) }
 
-const ACTIONS: [&str; 3] = [
-    "SELECT FROM note; SELECT FROM digest; SELECT FROM archive.note; SELECT last_value FROM ticket; SELECT doubled(2); SELECT '[1]'::vector <-> '[2]'::vector",
-    "INSERT INTO note (body) VALUES ('new'); UPDATE note SET body = 'changed'; DELETE FROM note; REFRESH MATERIALIZED VIEW digest; \
-     SELECT nextval('ticket'); SELECT emptied(); SELECT elevated(); CREATE TEMPORARY TABLE scratch ()",
-    "TRUNCATE note; SELECT setval('ticket', 7); CREATE TABLE mine (); CREATE SCHEMA mine; CREATE ROLE newcomer; SELECT FROM observed.job; \
-     SELECT set_config('role', pg_get_userbyid(datdba), true) FROM pg_database WHERE datname = current_database(); \
-     SELECT set_config('role', current_database() || '_write', true); SELECT set_config('role', current_database() || '_view', true)",
-];
+    fn issued<'login>(&'login self, user: &'login str) -> IssuedLogin<'login> {
+        IssuedLogin { user, principal: Principal::Role(&self.roles.writer), password: self.server.password, database: &self.name }
+    }
 
-fn up_to(level: usize) -> BTreeSet<&'static str> { ACTIONS.into_iter().take(level).flat_map(|actions| actions.split("; ")).collect() }
+    fn client<'login>(&'login self, editing: &'login str, viewing: &'login str) -> Client<'login> {
+        let login = |user, principal| IssuedLogin { principal, ..self.issued(user) };
+        Client { login: login(editing, Principal::Editor(&self.roles)), reader: Some(login(viewing, Principal::Viewer(&self.roles))), demand: Demand::default() }
+    }
+
+    async fn made_by_hand(&self, owner: &str, objects: &str) -> Result<(), sqlx::Error> {
+        self.server.administer(format!("CREATE DATABASE {} OWNER {owner}", self.name)).await?;
+        self.execute(format!("SET ROLE {owner}; {objects}; RESET ROLE")).await
+    }
+
+    async fn admitted<'role>(&self, roles: impl IntoIterator<Item = &'role String>) -> Result<Vec<&'role String>, sqlx::Error> {
+        let mut admitted = Vec::new();
+        for role in roles {
+            admitted.extend(self.admits(role).await?.then_some(role));
+        }
+        Ok(admitted)
+    }
+
+    async fn cut(&self, point: &Arc<Failpoint>, program: impl AsyncFnOnce(Server<'_>) -> Result<(), PostgresError>) -> Result<(), Box<dyn Error>> {
+        let (port, _proxy) = wire::postgres(format!("127.0.0.1:{}", self.database.server.port), point).await?;
+        let server = self.server();
+        let administrator = zirbana_postgres::Connection { port: NonZero::new(port).ok_or("the proxy has no port")?, ..server.administrator };
+        Box::pin(point.run(program(Server { administrator, ..server }))).await.transpose()?;
+        let unfinished = format!("SELECT FROM pg_stat_activity WHERE state = 'active' AND pid <> pg_backend_pid() AND (datname = '{0}' OR strpos(query, '{0}') > 0)", self.name);
+        until(&self.database.server.connect(ADMINISTRATOR), format!("NOT EXISTS ({unfinished})")).await
+    }
+}
 
 async fn allows(session: &mut PgConnection, action: &'static str) -> Result<bool, sqlx::Error> {
     let mut transaction = session.begin_with("BEGIN READ WRITE").await?;
@@ -222,16 +229,14 @@ async fn allowed(app: &App, role: &str) -> Result<BTreeSet<&'static str>, sqlx::
     session.close().await.map(|()| permissions)
 }
 
-// --- [REQUESTS]
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn up_to(level: usize) -> BTreeSet<&'static str> { ACTIONS.into_iter().take(level).flat_map(|actions| actions.split("; ")).collect() }
 
 async fn create(app: &App) -> Result<(), PostgresError> { app.reconcile(app.spec()).await }
-
 async fn adopt(app: &App) -> Result<(), PostgresError> { app.reconcile(app.adopting()).await }
-
 async fn read(app: &App) -> Result<(), PostgresError> { app.reconcile(app.reading(app)).await }
-
 async fn retire(app: &App) -> Result<(), PostgresError> { app.server().reconcile(&ServerSpec { recorded: &app.recorded(), .. }).await }
-
 async fn remove(app: &App) -> Result<(), PostgresError> { app.drop_databases().await.map(drop) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -240,6 +245,16 @@ async fn remove(app: &App) -> Result<(), PostgresError> { app.drop_databases().a
 
 #[tokio::test]
 async fn each_login_does_what_its_role_states_and_no_more_whatever_was_done_by_hand() -> Result<(), Box<dyn Error>> {
+    const OBJECTS: &str = "
+CREATE TABLE note (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body text);
+CREATE SEQUENCE ticket;
+CREATE MATERIALIZED VIEW digest AS SELECT count(*) AS notes FROM note;
+CREATE FUNCTION doubled(n int) RETURNS int IMMUTABLE LANGUAGE sql RETURN n * 2;
+CREATE FUNCTION emptied() RETURNS void LANGUAGE sql AS 'DELETE FROM note';
+CREATE FUNCTION elevated() RETURNS bigint STABLE SECURITY DEFINER LANGUAGE sql AS 'SELECT count(*) FROM note';
+CREATE SCHEMA archive;
+CREATE TABLE archive.note (body text);
+";
     const ELEVATED: &str = "SELECT bool_or(rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls) FROM pg_roles WHERE starts_with(rolname, current_database())";
     const SESSION: &str = "SELECT concat_ws(' ', current_user, current_setting('default_transaction_read_only'), current_setting('work_mem'), current_setting('temp_file_limit') <> '-1')";
     let app = App { extensions: BTreeMap::from([("vector".to_owned(), None)]), ..App::new("tests")? };
@@ -560,28 +575,6 @@ async fn a_request_that_meets_what_is_not_ours_names_it_changes_nothing_and_goes
 }
 
 // --- [TAKEOVER]
-
-const EVERY_KIND: &str = r#"
-CREATE SCHEMA shop; CREATE TYPE shop.mood AS ENUM ('good'); CREATE DOMAIN shop.amount AS int CHECK (VALUE > 0); CREATE TYPE shop.parcel AS (weight int); CREATE SEQUENCE shop.ticket;
-CREATE TABLE shop.sale (id bigint GENERATED ALWAYS AS IDENTITY, day int NOT NULL, total shop.amount) PARTITION BY RANGE (day); CREATE TABLE shop.sale_1 PARTITION OF shop.sale DEFAULT;
-CREATE VIEW shop.recent AS SELECT * FROM shop.sale; CREATE MATERIALIZED VIEW shop.daily AS SELECT * FROM shop.sale;
-CREATE FUNCTION shop.one() RETURNS int LANGUAGE sql RETURN 1; CREATE PROCEDURE shop.clear() LANGUAGE sql AS 'DELETE FROM shop.sale'; CREATE AGGREGATE shop.summed(int) (SFUNC = int4pl, STYPE = int);
-SELECT lo_from_bytea(0, 'a photo'); CREATE TABLE sale (day int, total int); CREATE STATISTICS spread ON day, total FROM sale; CREATE COLLATION house FROM "C";
-CREATE TEXT SEARCH DICTIONARY plain (TEMPLATE = simple); CREATE TEXT SEARCH CONFIGURATION plain (COPY = simple); CREATE CONVERSION latin FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8;
-CREATE FUNCTION near(int, int) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN abs($1 - $2) < 2; CREATE OPERATOR ~~~ (LEFTARG = int, RIGHTARG = int, FUNCTION = near);
-CREATE POLICY mine ON sale TO CURRENT_USER USING (true); CREATE PUBLICATION sales FOR TABLE sale;
-CREATE TYPE mood AS ENUM ('good'); REVOKE ALL ON TYPE mood FROM PUBLIC; GRANT USAGE ON TYPE mood TO CURRENT_USER; REVOKE USAGE ON LANGUAGE sql FROM PUBLIC;
-RESET ROLE; CREATE EXTENSION postgres_fdw; CREATE SERVER other FOREIGN DATA WRAPPER postgres_fdw; CREATE SERVER "it's $do$" FOREIGN DATA WRAPPER postgres_fdw;
-GRANT USAGE ON FOREIGN SERVER other TO FORMER; GRANT USAGE ON FOREIGN DATA WRAPPER postgres_fdw TO FORMER; GRANT EXECUTE ON FUNCTION postgres_fdw_handler(), pg_ls_waldir() TO FORMER;
-CREATE TYPE season AS ENUM ('winter'); GRANT USAGE ON TYPE season TO FORMER; SELECT lo_from_bytea(7, 'a photo'); GRANT SELECT ON LARGE OBJECT 7 TO FORMER;
-CREATE USER MAPPING FOR FORMER SERVER other OPTIONS (user 'a b', password E'x=\'y\\z'); CREATE USER MAPPING FOR FORMER SERVER "it's $do$""#;
-
-const GIVEN_BY_ANOTHER: &str = "SET ROLE administrator_of_SHOP; CREATE ROLE other_of_SHOP; RESET ROLE; CREATE TYPE mood AS ENUM ('good'); ALTER TYPE mood OWNER TO other_of_SHOP;
-SET ROLE other_of_SHOP; GRANT USAGE ON TYPE mood TO FORMER";
-
-const SHARED: &str = r#"CREATE SCHEMA "Sales"; CREATE TABLE "Sales".sale (day int); GRANT USAGE ON SCHEMA "Sales" TO PUBLIC;
-RESET ROLE; CREATE ROLE SHOP_write LOGIN; COMMENT ON ROLE SHOP_write IS '{"owner":"them"}'; CREATE ROLE analyst_of_SHOP LOGIN; CREATE ROLE visitor_of_SHOP LOGIN;
-SET ROLE FORMER; GRANT SELECT ON "Sales".sale, note TO analyst_of_SHOP"#;
 
 #[rstest]
 #[case::of_a_program_named_as_our_writer(Former { role: "SHOP", .. }, FirstRun::CutAtEachAnswer)]

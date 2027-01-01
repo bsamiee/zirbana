@@ -98,14 +98,14 @@ pub struct OrderProgress {
 }
 
 impl OrderProgress {
-    pub(crate) fn ended(self, outcome: OrderOutcome) -> Self {
-        let proofs = self.proofs.into_iter().map(|proof| Proof { publication: proof.publication.revised([]), ..proof });
-        Self { proofs: proofs.collect(), outcome: Some(outcome), .. }
-    }
-
     pub(crate) fn is_published(&self) -> bool {
         let mut stages = self.proofs.iter().map(|proof| &proof.publication.stage);
         stages.all(|stage| *stage == Stage::Served || self.outcome.is_some() && matches!(stage, Stage::Accepted { .. }))
+    }
+
+    pub(crate) fn ended(self, outcome: OrderOutcome) -> Self {
+        let proofs = self.proofs.into_iter().map(|proof| Proof { publication: proof.publication.revised([]), ..proof });
+        Self { proofs: proofs.collect(), outcome: Some(outcome), .. }
     }
 
     pub(super) fn stage(&self) -> &'static str {
@@ -118,8 +118,8 @@ impl OrderProgress {
     }
 }
 
-zirbana::Rewrite! { Infrastructure: Certificate, NEBTreeSet<SubjectName>, Order, PrivateKey, Publication }
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+zirbana::Rewrite! { Infrastructure: Certificate, NEBTreeSet<SubjectName>, Order, PrivateKey, Publication }
 
 fn directory(authority: Option<&Authority>) -> String { authority.map_or_else(|| LetsEncrypt::Production.url().to_owned(), |authority| authority.directory.as_ref().to_string()) }

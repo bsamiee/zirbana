@@ -44,8 +44,6 @@ use crate::{DeploymentError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SOURCES]
-
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ArchiveSource {
     pub(super) subject: Subject,
@@ -61,9 +59,7 @@ pub(crate) struct ArchiveSource {
 
 impl ArchiveSource {
     pub(super) const fn reads_server(&self) -> bool { self.omission.is_none() || matches!(self.data, Data::Bucket { .. }) }
-
     pub(super) fn is_in_turn(&self, next: &Self) -> bool { self.omission.is_some() || self.data.owner().is_none() && self.data.instance() == next.data.instance() }
-
     pub(super) fn is_made_with(&self, next: &Self) -> bool { self.omission.is_none() || self.image.is_some() && self.data.instance() == next.data.instance() }
 
     pub(super) fn scheduled(self, state: &Snapshot) -> Result<Self, DeploymentError> {
@@ -119,30 +115,12 @@ impl Sources {
     pub(super) fn whole(self) -> Result<Vec<ArchiveSource>, DeploymentError> { DeploymentError::all(self.unread).map(|()| self.found) }
 }
 
-// --- [ARCHIVER]
-
 pub(super) struct Archiver {
     id: Uuid,
     pub(super) originals: Repository,
     pub(super) repository: Repository,
     expiry: Expiry,
     lock: Option<quantities::Duration>,
-}
-
-impl ArchiveAccess<Accounts> {
-    pub(super) async fn with_archiver<T>(
-        &self,
-        run: &Run,
-        folder: ArchiveFolder,
-        expiry: Expiry,
-        lock: Option<quantities::Duration>,
-        work: impl AsyncFnOnce(&Archiver) -> Result<T, DeploymentError>,
-    ) -> Result<T, DeploymentError> {
-        let opening = async || Ok::<_, DeploymentError>((self.folder(ArchiveFolder::Backups).await?, self.folder(folder).await?));
-        let (originals, repository) = run.bounded(opening).await?;
-        let archiver = Archiver { id: Uuid::now_v7(), originals, repository, expiry, lock };
-        run.settling(boxed(|| work(&archiver)), archiver.repository.finished()).await
-    }
 }
 
 impl Archiver {
@@ -185,6 +163,22 @@ impl Archiver {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl ArchiveAccess<Accounts> {
+    pub(super) async fn with_archiver<T>(
+        &self,
+        run: &Run,
+        folder: ArchiveFolder,
+        expiry: Expiry,
+        lock: Option<quantities::Duration>,
+        work: impl AsyncFnOnce(&Archiver) -> Result<T, DeploymentError>,
+    ) -> Result<T, DeploymentError> {
+        let opening = async || Ok::<_, DeploymentError>((self.folder(ArchiveFolder::Backups).await?, self.folder(folder).await?));
+        let (originals, repository) = run.bounded(opening).await?;
+        let archiver = Archiver { id: Uuid::now_v7(), originals, repository, expiry, lock };
+        run.settling(boxed(|| work(&archiver)), archiver.repository.finished()).await
+    }
+}
+
 impl Operator<'_> {
     pub(super) async fn sources<'placed, P: ServicePlacement + 'placed>(
         &self,
@@ -212,6 +206,14 @@ impl Operator<'_> {
         let (found, excluded): (Vec<_>, _) = selected.map(|declared| declared.exclusion(state, &lost, self.name()).map_or(Ok(declared), Err)).partition_result();
         let found = sources(found).into_iter().map(|(data, owners)| ArchiveSource { subject: data.subject(state), data, owners, .. }).collect();
         Sources { found, unread: Vec::new(), excluded }
+    }
+
+    pub(super) async fn capture(&self, archiver: &Archiver, source: &ArchiveSource, state: &Snapshot) -> Result<(Captured, Vec<Cleared>), DeploymentError> {
+        if let Some(id) = source.data.shared(state) {
+            return Ok((Box::pin(self.capture_shared(state, id)).await?, Vec::new()));
+        }
+        let docker = source.data.docker(self, state).await?;
+        Box::pin(source.capture(&docker, state, &archiver.originals)).await
     }
 
     async fn sanitized_sources<'placed, P: ServicePlacement + 'placed>(&self, instances: impl IntoIterator<Item = &'placed Instance<P>>, state: &Snapshot, selector: Option<&Selector>) -> Sources {
@@ -248,14 +250,6 @@ impl Operator<'_> {
         let files = Arc::unwrap_or_clone(self.host.read_sql(&folder).await?);
         let site = Site::from(owner.clone()).keys(&["copies", "sanitize"]);
         Ok((!files.is_empty()).then_some(files).ok_or_else(|| site.refuse("names a folder without an `.sql` file, so its rows would be copied as they are"))?)
-    }
-
-    pub(super) async fn capture(&self, archiver: &Archiver, source: &ArchiveSource, state: &Snapshot) -> Result<(Captured, Vec<Cleared>), DeploymentError> {
-        if let Some(id) = source.data.shared(state) {
-            return Ok((Box::pin(self.capture_shared(state, id)).await?, Vec::new()));
-        }
-        let docker = source.data.docker(self, state).await?;
-        Box::pin(source.capture(&docker, state, &archiver.originals)).await
     }
 }
 

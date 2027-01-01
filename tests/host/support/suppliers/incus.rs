@@ -26,27 +26,6 @@ use super::{Servers, record, text};
 use crate::support::deployment::Deployment;
 use crate::support::machines::{Machine, load_module, unblocked};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const CARD: &str = "eth0";
-
-const HARDWARE_ADDRESS: &str = "10:66:6a:00:00:01";
-
-const PLUG: &str = r#"
-    command -v udevadm || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -yqq --no-install-recommends --option DPkg::Lock::Timeout=60 udev; }
-    mkdir -p /etc/udev/rules.d /dev/disk/by-id
-    printf 'SUBSYSTEM=="block", KERNEL=="zram%s", IMPORT{builtin}="blkid", ENV{ID_FS_UUID_ENC}=="?*", SYMLINK+="disk/by-uuid/$env{ID_FS_UUID_ENC}"\n' "$1" >"/etc/udev/rules.d/61-zram$1.rules"
-    systemctl start systemd-udevd.service
-    udevadm control --reload
-    IFS=: read -r major minor <"/sys/block/zram$1/dev"
-    test -b "/dev/zram$1" || mknod "/dev/zram$1" b "$major" "$minor"
-    udevadm trigger --settle --action=add "/sys/block/zram$1"
-    label=$(printf %s "$2" | sed 's/-/--/g; s#/#-#g')
-    test "${#label}" -le 14 || label=$(printf %s "$label" | sha256sum | cut -c 1-64 | tr a-f A-F | basenc --base16 --decode | basenc --base64url | cut -c 1-14)
-    ln -sfn "../../zram$1" "/dev/disk/by-id/virtio-incus_$label""#;
-
-const UNPLUG: &str = r#"rm -f "/dev/zram$1" "/etc/udev/rules.d/61-zram$1.rules" && udevadm control --reload && find /dev/disk -lname "*/zram$1" -delete"#;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) struct Incus {
@@ -58,9 +37,7 @@ pub(crate) struct Incus {
 
 impl Incus {
     pub(crate) const IMAGE: &str = "debian";
-
     pub(crate) const LARGEST: u32 = 4;
-
     pub(crate) const POOL: &str = "default";
 
     pub(crate) async fn serve<const MACHINES: usize>(shop: &Deployment<MACHINES>) -> Result<Self, Box<dyn Error>> {
@@ -92,7 +69,6 @@ impl Incus {
     // --- [DEFINITIONS]
 
     pub(crate) fn capacity(&self) -> incus::Machine { incus::machine(incus::Endpoint::unix(self.socket.display().to_string()), "default") }
-
     pub(crate) fn adopted(&self, machine: &Machine) -> zirbana_declarations::Machine { machine.supplied(self.capacity()).adopt(machine.name()) }
 
     pub(crate) fn ordered(&self, name: &str, image: &str) -> zirbana_declarations::Machine {
@@ -122,14 +98,13 @@ impl Incus {
         Ok(self.project.servers.remove(&name).await?)
     }
 
+    pub(crate) async fn hold(&self) -> OwnedRwLockWriteGuard<()> { Arc::clone(&self.project.power).write_owned().await }
+    pub(crate) fn intercept(&self, point: &Arc<Failpoint>, is_effect: impl Fn(&Call) -> bool + Clone + Send + Sync + 'static) -> io::Result<Interception> { self.proxy.intercept(point, is_effect) }
+
     fn instance(&self, machine: &str) -> Result<(String, SystemContainer), Box<dyn Error>> {
         let servers = self.project.servers.all().into_iter().filter(|(_, system)| system.hostname == machine);
         Ok(servers.exactly_one().map_err(|found| format!("{} servers of {machine}", found.count()))?)
     }
-
-    pub(crate) async fn hold(&self) -> OwnedRwLockWriteGuard<()> { Arc::clone(&self.project.power).write_owned().await }
-
-    pub(crate) fn intercept(&self, point: &Arc<Failpoint>, is_effect: impl Fn(&Call) -> bool + Clone + Send + Sync + 'static) -> io::Result<Interception> { self.proxy.intercept(point, is_effect) }
 }
 
 #[derive(Debug, Clone)]
@@ -140,8 +115,6 @@ struct Project {
 }
 
 impl Project {
-    // --- [DRIVES]
-
     async fn add_drive(&self, size: String) -> io::Result<String> {
         const ADD: &str = r#"read -r index </sys/class/zram-control/hot_add && echo "${1%B}" >"/sys/block/zram$index/disksize" && echo "$index""#;
         let system = self.servers.all().into_values().next().ok_or_else(|| io::Error::other("no machine can add a drive"))?;
@@ -164,6 +137,19 @@ impl Project {
     }
 
     async fn rewire(&self, instance: &str, former: BTreeSet<[String; 2]>) -> io::Result<()> {
+        const PLUG: &str = r#"
+    command -v udevadm || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -yqq --no-install-recommends --option DPkg::Lock::Timeout=60 udev; }
+    mkdir -p /etc/udev/rules.d /dev/disk/by-id
+    printf 'SUBSYSTEM=="block", KERNEL=="zram%s", IMPORT{builtin}="blkid", ENV{ID_FS_UUID_ENC}=="?*", SYMLINK+="disk/by-uuid/$env{ID_FS_UUID_ENC}"\n' "$1" >"/etc/udev/rules.d/61-zram$1.rules"
+    systemctl start systemd-udevd.service
+    udevadm control --reload
+    IFS=: read -r major minor <"/sys/block/zram$1/dev"
+    test -b "/dev/zram$1" || mknod "/dev/zram$1" b "$major" "$minor"
+    udevadm trigger --settle --action=add "/sys/block/zram$1"
+    label=$(printf %s "$2" | sed 's/-/--/g; s#/#-#g')
+    test "${#label}" -le 14 || label=$(printf %s "$label" | sha256sum | cut -c 1-64 | tr a-f A-F | basenc --base16 --decode | basenc --base64url | cut -c 1-14)
+    ln -sfn "../../zram$1" "/dev/disk/by-id/virtio-incus_$label""#;
+        const UNPLUG: &str = r#"rm -f "/dev/zram$1" "/etc/udev/rules.d/61-zram$1.rules" && udevadm control --reload && find /dev/disk -lname "*/zram$1" -delete"#;
         let (system, present) = (self.servers.get(instance)?, self.drives(instance));
         let wiring = unblocked(move || {
             for [index, _] in &former - &present {
@@ -178,8 +164,6 @@ impl Project {
         });
         wiring.await
     }
-
-    // --- [ANSWERS]
 
     async fn answer(&self, request: Request<Bytes>) -> Reply { self.respond(request).await.unwrap_or_else(|failure| failed(StatusCode::INTERNAL_SERVER_ERROR, &failure.to_string())) }
 
@@ -242,9 +226,9 @@ impl Project {
         reply(StatusCode::ACCEPTED, json!({ "type": "async", "metadata": operation }).to_string())
     }
 
-    // --- [INSTANCES]
-
     async fn report(&self) -> io::Result<()> {
+        const CARD: &str = "eth0";
+        const HARDWARE_ADDRESS: &str = "10:66:6a:00:00:01";
         let systems = self.servers.all();
         let observed = unblocked(move || systems.into_iter().map(|(name, system)| system.is_running().map(|is_running| (name, system.address, is_running))).collect::<io::Result<Vec<_>>>()).await?;
         for (name, address, is_running) in observed {
@@ -262,5 +246,4 @@ impl Project {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn failed(status: StatusCode, message: &str) -> Reply { reply(status, json!({ "type": "error", "error": message, "error_code": status.as_u16() }).to_string()) }
-
 fn cut(system: &SystemContainer) -> io::Result<()> { system.interrupt(Outage::PowerLoss).map(drop) }

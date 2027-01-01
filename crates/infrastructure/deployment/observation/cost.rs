@@ -87,7 +87,7 @@ impl<T> From<Result<T, DeploymentError>> for Evidence<T> {
     fn from(read: Result<T, DeploymentError>) -> Self { read.map_or_else(|failure| Self::Failed { failure }, Self::Read) }
 }
 
-// --- [QUOTES]
+// --- [CATALOG]
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Quote {
@@ -97,6 +97,22 @@ pub struct Quote {
     pub product: String,
     pub account: Option<VariableName>,
     pub evidence: Evidence<Listing>,
+}
+
+impl Quote {
+    fn estimate(&self) -> Option<&Partial<Price>> { self.evidence.read().map(Listing::estimate) }
+    fn is_read(&self) -> bool { self.evidence.read().is_some_and(Listing::is_read) }
+}
+
+impl fmt::Display for Quote {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{} · {}", self.resources.iter().format(", "), self.product)?;
+        self.account.iter().try_for_each(|account| write!(out, " ({account})"))?;
+        match &self.evidence {
+            Evidence::Read(listing) => write!(out, " · {listing}"),
+            Evidence::Failed { failure } => write!(out, " · quote failed · {failure}"),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, derive_more::Display, derive_more::From, schemars::JsonSchema)]
@@ -119,24 +135,7 @@ impl Listing {
     fn is_read(&self) -> bool { if let Self::Machine(offering) = self { offering.is_read() } else { self.estimate().is_read() } }
 }
 
-impl Quote {
-    fn estimate(&self) -> Option<&Partial<Price>> { self.evidence.read().map(Listing::estimate) }
-
-    fn is_read(&self) -> bool { self.evidence.read().is_some_and(Listing::is_read) }
-}
-
-impl fmt::Display for Quote {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{} · {}", self.resources.iter().format(", "), self.product)?;
-        self.account.iter().try_for_each(|account| write!(out, " ({account})"))?;
-        match &self.evidence {
-            Evidence::Read(listing) => write!(out, " · {listing}"),
-            Evidence::Failed { failure } => write!(out, " · quote failed · {failure}"),
-        }
-    }
-}
-
-// --- [BILLING]
+// --- [STATEMENTS]
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Billing {
@@ -144,13 +143,6 @@ pub struct Billing {
     pub dates: Range<Date>,
     pub accounts: Vec<Account>,
     pub unread: BTreeSet<Address>,
-}
-
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Account {
-    pub scope: BillingScope,
-    pub resources: BTreeSet<Address>,
-    pub evidence: Evidence<Statement>,
 }
 
 impl Billing {
@@ -171,7 +163,14 @@ impl fmt::Display for Billing {
     }
 }
 
-// --- [RESOURCES]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Account {
+    pub scope: BillingScope,
+    pub resources: BTreeSet<Address>,
+    pub evidence: Evidence<Statement>,
+}
+
+// --- [ORDERS]
 
 struct Resource<'held> {
     address: Address,
@@ -219,8 +218,6 @@ impl Operator<'_> {
         let is_read = report.quotes.iter().all(Quote::is_read) && report.billing.iter().all(Billing::is_read);
         Ok((report, (!is_read).then_some(DeploymentError::unresolved("cost observations"))))
     }
-
-    // --- [RESOURCES]
 
     fn resources<'held>(&'held self, placed: &'held Intent, state: &'held Snapshot, at: Timestamp) -> impl Iterator<Item = (Resource<'held>, Option<Order<'held>>)> {
         let (named, accounts) = (self.environment, &self.accounts);
@@ -280,8 +277,6 @@ impl Operator<'_> {
         });
         quotes.await.into_iter().flatten().collect()
     }
-
-    // --- [BILLS]
 
     async fn bill(&self, dates: Range<Date>, resources: &[Resource<'_>], at: Timestamp) -> Billing {
         let (billed, unread): (Vec<_>, _) =

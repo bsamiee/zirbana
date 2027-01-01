@@ -12,15 +12,9 @@ use crate::shell;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const LIMIT: Duration = Duration::from_secs(10);
-
 const QUIET: Duration = Duration::from_millis(200);
 
-const PROJECT: &str = r"mkdir -p apps/web apps/empty dist/schema cache; : > backend.ts; printf 'dist/\ncache/\n*.log\n' > .gitignore
-for file in apps/web/index.ts apps/web/debug.log dist/kept.js dist/schema/orders.sql cache/bundle.js; do echo first > $file; done
-git init --quiet ..; git add --all; git add --force dist/kept.js
-git init --quiet apps/nested; echo first > apps/nested/main.ts; echo '*.log' > apps/nested/.gitignore";
-
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Followed {
     watcher: Watcher,
@@ -30,6 +24,10 @@ struct Followed {
 
 impl Followed {
     async fn start(repository: &TempDir) -> Result<Self, Box<dyn Error>> {
+        const PROJECT: &str = r"mkdir -p apps/web apps/empty dist/schema cache; : > backend.ts; printf 'dist/\ncache/\n*.log\n' > .gitignore
+for file in apps/web/index.ts apps/web/debug.log dist/kept.js dist/schema/orders.sql cache/bundle.js; do echo first > $file; done
+git init --quiet ..; git add --all; git add --force dist/kept.js
+git init --quiet apps/nested; echo first > apps/nested/main.ts; echo '*.log' > apps/nested/.gitignore";
         let root = fs_err::canonicalize(repository.path())?.join("shop");
         fs_err::create_dir(&root)?;
         shell(&root, PROJECT, &[]).await?;

@@ -29,12 +29,19 @@ mod seaweedfs;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const CREATE_ONLY: (&str, &str) = ("If-None-Match", "*");
-
-const PAUSE: Option<Duration> = Some(Duration::from_secs(1));
-
 const UNREAD: Refusal = Refusal::State("its settings were not read, and a lock among them limits who may write");
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[async_trait]
+trait Users: Debug + Send + Sync {
+    async fn find(&self, name: &str) -> Result<Option<User>, ProviderError>;
+    async fn create(&self, name: &str) -> Result<(), ProviderError>;
+    async fn put_policy(&self, name: &str, policy: &Policy) -> Result<(), ProviderError>;
+    async fn create_key(&self, name: &str, key: AccessKey<'_>) -> Result<(), ProviderError>;
+    async fn delete_key(&self, name: &str, id: &str) -> Result<(), ProviderError>;
+    async fn delete(&self, name: &str) -> Result<(), ProviderError>;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -151,9 +158,9 @@ impl BucketPlan {
         Self { observed, changes: changes.map_err(|refusal| provider.refuse(name, refusal)), lock }
     }
 
-    fn is_created(&self) -> bool { self.observed.is_none() && self.changes.as_ref().is_ok_and(|changes| !changes.is_empty()) }
-
     pub fn deletes_objects(&self) -> bool { self.observed.is_some() && self.changes.iter().flatten().any(|change| change.deletes_objects) }
+
+    fn is_created(&self) -> bool { self.observed.is_none() && self.changes.as_ref().is_ok_and(|changes| !changes.is_empty()) }
 }
 
 #[derive(Debug)]
@@ -181,10 +188,6 @@ impl<'request> UserPlan<'request> {
     }
 }
 
-fn superseded<'keys>(keys: &'keys BTreeMap<String, StatusType>, key: AccessKey<'_>, former: Option<&str>) -> impl Iterator<Item = &'keys str> {
-    keys.keys().map(String::as_str).filter(move |id| *id != key.id && Some(*id) != former)
-}
-
 #[derive(Debug)]
 pub struct Plan<'request> {
     pub buckets: BTreeMap<&'request str, BucketPlan>,
@@ -209,26 +212,7 @@ impl Failures<'_> {
     pub fn into_errors(self) -> impl Iterator<Item = ProviderError> { iter::chain(self.buckets.into_values(), self.users.into_values()) }
 }
 
-async fn failures<'name>(work: impl IntoIterator<Item = impl Future<Output = (&'name str, Result<(), ProviderError>)>>, concurrency: NonZero<usize>) -> BTreeMap<&'name str, ProviderError> {
-    stream::iter(work).buffer_unordered(concurrency.get()).filter_map(async |(key, done)| Some((key, done.err()?))).collect().await
-}
-
-// --- [SERVERS]
-
-#[async_trait]
-trait Users: Debug + Send + Sync {
-    async fn find(&self, name: &str) -> Result<Option<User>, ProviderError>;
-
-    async fn create(&self, name: &str) -> Result<(), ProviderError>;
-
-    async fn put_policy(&self, name: &str, policy: &Policy) -> Result<(), ProviderError>;
-
-    async fn create_key(&self, name: &str, key: AccessKey<'_>) -> Result<(), ProviderError>;
-
-    async fn delete_key(&self, name: &str, id: &str) -> Result<(), ProviderError>;
-
-    async fn delete(&self, name: &str) -> Result<(), ProviderError>;
-}
+// --- [CLIENT]
 
 #[derive(Debug, Clone)]
 pub struct Server {
@@ -239,6 +223,8 @@ pub struct Server {
 }
 
 impl Server {
+    const PAUSE: Option<Duration> = Some(Duration::from_secs(1));
+
     pub fn new(engine: Engine, config: &SdkConfig) -> Self {
         const LIMIT: Duration = Duration::from_secs(90);
         let storage = ObjectStorage::open(engine.into(), config);
@@ -266,8 +252,6 @@ impl Server {
             answer => answer.map(drop).map_err(write_error(self.storage.provider)),
         }
     }
-
-    // --- [RECONCILIATION]
 
     pub async fn plan<'request>(&self, desired: &Desired<'request>) -> Result<Plan<'request>, ProviderError> {
         let concurrency = self.storage.limits.concurrency.get();
@@ -310,6 +294,21 @@ impl Server {
 
     pub async fn converge(&self, desired: &Desired<'_>) -> Result<(), ProviderError> { self.apply(self.plan(desired).await?).await.into_errors().next().map_or(Ok(()), Err) }
 
+    pub async fn rotate(&self, user: &str, bucket: &str, key: AccessKey<'_>, former: Option<&str>) -> Result<(), ProviderError> {
+        let rotating = async |deadline: Deadline| {
+            let User { keys, .. } = self.users.find(user).await?.ok_or_else(|| self.storage.provider.refuse(user, Refusal::Absent))?;
+            self.exchange(user, &keys, Grant { bucket, key, former, .. }, deadline).await
+        };
+        self.bounded(rotating).await
+    }
+
+    pub async fn remove(&self, bucket: &str, users: impl IntoIterator<Item = &str>) -> Result<(), ProviderError> {
+        stream::iter(users).map(Ok).try_for_each(async |user| self.remove_user(user).await).await?;
+        present(self.storage.write(self.storage.s3.delete_bucket_policy().bucket(bucket).send()).await)?;
+        self.storage.empty(bucket).await?;
+        self.storage.delete_bucket(bucket).await
+    }
+
     async fn change_bucket(&self, name: &str, plan: BucketPlan) -> Result<(), ProviderError> {
         if plan.is_created() {
             self.create_bucket(name).await?;
@@ -346,16 +345,6 @@ impl Server {
         async move { deadline.run(work).await.unwrap_or_else(|| Err(ProviderError::TimedOut.unconfirmed())) }
     }
 
-    // --- [KEYS]
-
-    pub async fn rotate(&self, user: &str, bucket: &str, key: AccessKey<'_>, former: Option<&str>) -> Result<(), ProviderError> {
-        let rotating = async |deadline: Deadline| {
-            let User { keys, .. } = self.users.find(user).await?.ok_or_else(|| self.storage.provider.refuse(user, Refusal::Absent))?;
-            self.exchange(user, &keys, Grant { bucket, key, former, .. }, deadline).await
-        };
-        self.bounded(rotating).await
-    }
-
     async fn exchange(&self, user: &str, keys: &BTreeMap<String, StatusType>, Grant { bucket, key, former, .. }: Grant<'_>, deadline: Deadline) -> Result<(), ProviderError> {
         if keys.get(key.id) != Some(&StatusType::Active) {
             self.delete_keys(user, keys.keys().map(String::as_str).filter(|id| *id == key.id)).await?;
@@ -363,7 +352,7 @@ impl Server {
         }
         let login = self.login(key);
         let listing = async || match login.s3.list_objects_v2().bucket(bucket).max_keys(1).send().await.map_err(read_error(login.provider)) {
-            Err(unknown) if unknown.status() == Status::Unauthenticated => Ok(ControlFlow::Continue(Pending { reason: unknown, after: PAUSE })),
+            Err(unknown) if unknown.status() == Status::Unauthenticated => Ok(ControlFlow::Continue(Pending { reason: unknown, after: Self::PAUSE })),
             answer => answer.map(|_| ControlFlow::Break(())),
         };
         deadline.poll(listing, |last| last.unwrap_or(ProviderError::TimedOut)).await?;
@@ -375,7 +364,7 @@ impl Server {
         let entering = async || match login.s3.list_buckets().max_buckets(1).send().await.map_err(read_error(login.provider)) {
             Err(unknown) if unknown.status() == Status::Unauthenticated => Ok(ControlFlow::Break(())),
             Err(error) if error.status() != Status::Forbidden => Err(error),
-            Ok(_) | Err(_) => Ok(ControlFlow::Continue(Pending { reason: login.provider.refuse(user, Refusal::State("the server still accepts its former access key")), after: PAUSE })),
+            Ok(_) | Err(_) => Ok(ControlFlow::Continue(Pending { reason: login.provider.refuse(user, Refusal::State("the server still accepts its former access key")), after: Self::PAUSE })),
         };
         deadline.poll(entering, |last| last.unwrap_or(ProviderError::TimedOut)).await
     }
@@ -386,14 +375,15 @@ impl Server {
 
     fn login(&self, key: AccessKey<'_>) -> ObjectStorage { self.storage.configured(|config| config.credentials_provider(key.credentials())) }
 
-    // --- [REMOVAL]
-
-    pub async fn remove(&self, bucket: &str, users: impl IntoIterator<Item = &str>) -> Result<(), ProviderError> {
-        stream::iter(users).map(Ok).try_for_each(async |user| self.remove_user(user).await).await?;
-        present(self.storage.write(self.storage.s3.delete_bucket_policy().bucket(bucket).send()).await)?;
-        self.storage.empty(bucket).await?;
-        self.storage.delete_bucket(bucket).await
-    }
-
     async fn remove_user(&self, name: &str) -> Result<(), ProviderError> { self.change_user(name, UserPlan::new(self.users.find(name).await?, None)).await }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn superseded<'keys>(keys: &'keys BTreeMap<String, StatusType>, key: AccessKey<'_>, former: Option<&str>) -> impl Iterator<Item = &'keys str> {
+    keys.keys().map(String::as_str).filter(move |id| *id != key.id && Some(*id) != former)
+}
+
+async fn failures<'name>(work: impl IntoIterator<Item = impl Future<Output = (&'name str, Result<(), ProviderError>)>>, concurrency: NonZero<usize>) -> BTreeMap<&'name str, ProviderError> {
+    stream::iter(work).buffer_unordered(concurrency.get()).filter_map(async |(key, done)| Some((key, done.err()?))).collect().await
 }

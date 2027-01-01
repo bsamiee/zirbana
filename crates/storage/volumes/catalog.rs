@@ -127,8 +127,6 @@ pub struct Listing<T> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Mount {
-    // --- [READING]
-
     pub async fn volume<C: Kind>(&self, machine: &Machine, id: Uuid) -> Result<Option<Volume<C>>, VolumeError> {
         let directory = self.locate(machine, id).await?;
         let opening = async |ledger: Ledger| match ledger.open::<C>() {

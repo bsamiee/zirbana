@@ -39,9 +39,7 @@ impl Located<Instance> for RecordedName {
 
 pub(super) trait Partitioned: Default {
     fn parts(self) -> impl Iterator<Item = (Address, Self)>;
-
     fn changed<'held>(&'held self, base: &'held Self) -> impl Iterator<Item = Address>;
-
     fn join(&mut self, part: Self);
 }
 
@@ -57,17 +55,13 @@ impl<K: Located<V> + Ord, V: PartialEq> Partitioned for BTreeMap<K, V> {
 
 impl<T: PartialEq> Partitioned for Option<T> {
     fn parts(self) -> impl Iterator<Item = (Address, Self)> { self.into_iter().map(|value| (environment_address(), Some(value))) }
-
     fn changed<'held>(&'held self, base: &'held Self) -> impl Iterator<Item = Address> { (self != base).then(environment_address).into_iter() }
-
     fn join(&mut self, part: Self) { *self = part.or_else(|| self.take()); }
 }
 
 impl<T: Ord> Partitioned for BTreeSet<T> {
     fn parts(self) -> impl Iterator<Item = (Address, Self)> { (!self.is_empty()).then(|| (environment_address(), self)).into_iter() }
-
     fn changed<'held>(&'held self, base: &'held Self) -> impl Iterator<Item = Address> { (self != base).then(environment_address).into_iter() }
-
     fn join(&mut self, part: Self) { self.extend(part); }
 }
 
@@ -160,9 +154,10 @@ macro_rules! partitioned {
     };
 }
 
-pub(super) use partitioned;
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn shown<T: Rewrite<Infrastructure> + Disclosable>(field: T) -> T { field.rewritten(&mut Disclosure) }
+pub(super) fn disclosed<T: Disclose>(field: T) -> T { field.disclosed() }
 
 fn filled<T: Default>(fill: impl FnOnce(&mut T)) -> T {
     let mut value = T::default();
@@ -170,6 +165,6 @@ fn filled<T: Default>(fill: impl FnOnce(&mut T)) -> T {
     value
 }
 
-pub(super) fn shown<T: Rewrite<Infrastructure> + Disclosable>(field: T) -> T { field.rewritten(&mut Disclosure) }
+// --- [EXPORTS] -------------------------------------------------------------------------
 
-pub(super) fn disclosed<T: Disclose>(field: T) -> T { field.disclosed() }
+pub(super) use partitioned;

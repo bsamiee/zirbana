@@ -25,7 +25,6 @@ use crate::site::{CREATE, Call, HOUR, MINUTE, Machines, Outcome, Site, Work, add
 // --- [VALUES] --------------------------------------------------------------------------
 
 const ENTER: Call = Call::Enter(Stage::Ordering { offer: 1 });
-
 const NO_ROOM: Outcome = Outcome::Refused(Some(Refusal::State(NO_CAPACITY)));
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -49,27 +48,7 @@ enum Event {
     Apply(Work, Option<Finding>, Outcome),
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn cut(work: impl Into<Work>, fault: Fault, call: usize) -> Event { Event::Cut(work.into(), fault, call) }
-
-fn apply(work: impl Into<Work>, outcome: Outcome) -> Event { Event::Apply(work.into(), None, outcome) }
-
-fn settle(work: impl Into<Work>, finding: Finding, outcome: Outcome) -> Event { Event::Apply(work.into(), Some(finding), outcome) }
-
-fn adopt(id: &str) -> Call { Call::Obtain(Origin::Adopt { id: id.to_owned(), mark: None }) }
-
-fn existing(id: &str) -> Call { Call::Obtain(Origin::Existing(id.to_owned())) }
-
-fn rejected(reason: &str) -> Outcome { Outcome::Rejected(reason.to_owned()) }
-
-fn abandoned(failure: Option<&str>) -> Outcome { Outcome::Abandoned(vec![("object-1".to_owned(), failure.map(str::to_owned))]) }
-
-fn awaiting(reason: &str) -> Outcome { Outcome::Pending(Pending::Awaiting(reason.to_owned())) }
-
-fn nothing(reason: &str) -> Finding { Finding::Nothing(reason.to_owned()) }
-
-fn secret(key: &str) -> Secret { Secret::from(SecretString::from(key)) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn hold(record: &Record<Machines>, found: &Observation<Server>) -> Hold {
     let is_left = record.abandoned.iter().filter_map(Request::object).any(|object| object.identity == found.identity);
@@ -81,6 +60,22 @@ fn hold(record: &Record<Machines>, found: &Observation<Server>) -> Hold {
         None => Hold::Nothing,
     }
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn cut(work: impl Into<Work>, fault: Fault, call: usize) -> Event { Event::Cut(work.into(), fault, call) }
+fn apply(work: impl Into<Work>, outcome: Outcome) -> Event { Event::Apply(work.into(), None, outcome) }
+fn settle(work: impl Into<Work>, finding: Finding, outcome: Outcome) -> Event { Event::Apply(work.into(), Some(finding), outcome) }
+
+fn adopt(id: &str) -> Call { Call::Obtain(Origin::Adopt { id: id.to_owned(), mark: None }) }
+fn existing(id: &str) -> Call { Call::Obtain(Origin::Existing(id.to_owned())) }
+
+fn rejected(reason: &str) -> Outcome { Outcome::Rejected(reason.to_owned()) }
+fn abandoned(failure: Option<&str>) -> Outcome { Outcome::Abandoned(vec![("object-1".to_owned(), failure.map(str::to_owned))]) }
+fn awaiting(reason: &str) -> Outcome { Outcome::Pending(Pending::Awaiting(reason.to_owned())) }
+
+fn nothing(reason: &str) -> Finding { Finding::Nothing(reason.to_owned()) }
+fn secret(key: &str) -> Secret { Secret::from(SecretString::from(key)) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

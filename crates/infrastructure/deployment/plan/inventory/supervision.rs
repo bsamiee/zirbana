@@ -75,106 +75,6 @@ struct Host<'plan> {
     facts: &'plan Facts,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [OBSERVATIONS]
-
-impl ResourceObservation {
-    fn supervised(service: &Service, change: &Change, Baseline { unit: registered, secrets, program: baseline }: Baseline<'_>, comparison: &Comparison, pending: &BTreeSet<Difference>) -> Self {
-        let Comparison { status, enabled, is_installed, program, declared, installed, differences } = comparison;
-
-        // --- [SETTINGS]
-
-        let unit = joined([Some(&declared.fields), registered.map(|unit| &unit.settings), Some(&installed.fields)]).filter_map(|(name, [declared, recorded, live])| {
-            let shown = |entries: Option<&Vec<String>>| entries.map(|entries| json!(entries)).into();
-            Field::compared(name, [shown(declared), registered.map_or(Reading::Unknown, |_| shown(recorded)), shown(live)])
-        });
-        let environment = joined([Some(&declared.variables), secrets.map(|secrets| &secrets.variables), Some(&installed.variables)]).filter_map(|(name, [declared, recorded, live])| {
-            let difference = Difference::Variable(name.clone());
-            let is_pending = pending.contains(&difference);
-            let missing = registered.map_or(Reading::Unknown, |_| Reading::Absent);
-            let [declared, recorded, live] = private_readings(declared.filter(|_| !is_pending), recorded, missing, live, Reading::Absent);
-            Field::compared(difference.to_string(), [if is_pending { Reading::Unknown } else { declared }, recorded, live])
-        });
-        let installed = program.installed.map(hex::encode);
-        let uploaded = program.source.and_then(|digest| {
-            let recorded = Reading::known(baseline.map(hex::encode));
-            Field::compared(Difference::Program.to_string(), [json!(hex::encode(digest)).into(), recorded, installed.as_ref().map(|value| json!(value)).into()])
-        });
-
-        // --- [STATE]
-
-        let process = status.as_ref().map(|status| match status.process {
-            ProcessState::Running { .. } => "running".to_owned(),
-            ProcessState::Ended(ended) => ended.to_string(),
-            ProcessState::NotLoaded => status.active.map_or_else(|| "not loaded".to_owned(), |state| state.to_string()),
-        });
-        let process = process.unwrap_or_else(|| "unknown, as no manager reads its unit".to_owned());
-        let (expected, former) = (Activity::expected(service), registered.and_then(|unit| unit.process));
-        let activity = status.as_ref().map(|status| {
-            let stopped = [expected, former].into_iter().flatten().find(|activity| *activity == Activity::Stopped && !status.needs_stop());
-            let running = (status.is_active() || status.finished && service.trigger.schedule().is_none()).then_some(Activity::Running);
-            stopped.or(running).map_or(Either::Right(&process), Either::Left)
-        });
-        let mismatch = |difference: Difference, declared: bool| {
-            let is_different = differences.contains(&difference);
-            Field::of(difference.to_string(), declared, registered.map(|_| declared), declared != is_different)
-        };
-        let state = [
-            enabled.and_then(|live| Field::of(Difference::Enablement.to_string(), service.start == Activation::Automatic, registered.map(|unit| unit.enabled), live)),
-            Field::of(Difference::Process.to_string(), expected, former, activity.map(|activity| activity.either(|activity| json!(activity), |process| json!(process)))),
-            mismatch(Difference::Loaded, true),
-            mismatch(Difference::Interrupted, false),
-        ];
-
-        // --- [EVIDENCE]
-
-        let fields = unit.chain(environment).chain(uploaded).chain(state.into_iter().flatten()).collect::<Vec<_>>();
-        let drifted = fields.iter().filter(|field| field.is_drifted()).map(|field| field.name.clone());
-        let differs = differences.difference(pending).map(ToString::to_string).chain(drifted).collect::<BTreeSet<_>>();
-        let exchange = change.exchange();
-        let is_interrupted = exchange.is_some_and(|exchange| exchange.interrupts) || differences.contains(&Difference::Interrupted);
-        let effects = (if is_interrupted { Interruption::Service } else { Interruption::None }, DataEffect::None);
-        let shared = exchange.into_iter().flat_map(|exchange| &exchange.files).filter(|(_, file)| file.needs.is_some() && !file.readers.is_empty());
-        let readers = shared.map(|(path, file)| (path.display().to_string(), file.readers.iter().map(|reader| reader.name.clone()).collect()));
-        let (state, observed) = match change.action {
-            _ if !is_installed => (ObservedState::Absent, Some(Program { installed, ..Program::default() })),
-            Action::Unchanged if differs.is_empty() && pending.is_empty() => (ObservedState::Current, None),
-            _ => (differs.clone().into(), Some(Program { installed, process: Some(process), differs, readers: readers.collect() })),
-        };
-        Self { state, effects: Some(effects), fields, observed: observed.map(Observed::Program), .. }
-    }
-}
-
-fn joined<T>(sides: [Option<&BTreeMap<String, T>>; 3]) -> impl Iterator<Item = (&String, [Option<&T>; 3])> {
-    let names = sides.into_iter().flatten().flat_map(BTreeMap::keys).collect::<BTreeSet<_>>();
-    names.into_iter().map(move |name| (name, sides.map(|side| side?.get(name))))
-}
-
-impl Findings {
-    pub(crate) fn of_services<'plan>(
-        wanted: &[Service],
-        state: &Snapshot,
-        pending: &BTreeMap<Address, BTreeSet<Difference>>,
-        changes: impl Iterator<Item = (Address, &'plan Change)>,
-    ) -> (Self, BTreeSet<Address>) {
-        let wanted = wanted.iter().map(|service| (&service.id, service)).collect::<BTreeMap<_, _>>();
-        changes.partition_map(|(address, change)| match (&change.action, wanted.get(&change.service).zip(change.comparison.as_ref())) {
-            (Action::Overridden(paths), _) => {
-                let error = ServiceError::Overridden { service: change.service.clone(), paths: paths.clone() };
-                Either::Left(Self::from((address, DeploymentError::from(error))))
-            }
-            (_, Some((service, comparison))) => {
-                let observation = ResourceObservation::supervised(service, change, state.record(&address).into(), comparison, pending.get(&address).unwrap_or(&BTreeSet::new()));
-                Either::Left(Self::from((address, observation)))
-            }
-            (_, None) => Either::Right(address),
-        })
-    }
-}
-
-// --- [MACHINES]
-
 impl Host<'_> {
     async fn read(&self) -> Result<Findings, DeploymentError> {
         let Self { draft, connectivity: Connectivity { placement, state, .. }, id, reached, facts, .. } = *self;
@@ -189,8 +89,6 @@ impl Host<'_> {
         findings.extend(members);
         Ok(findings)
     }
-
-    // --- [MEMBERS]
 
     async fn members(&self, manager: &ServiceManager, architecture: &Arch) -> Vec<(Address, Result<ResourceObservation, DeploymentError>)> {
         let Self { draft, connectivity: Connectivity { placement, state, .. }, id, .. } = *self;
@@ -212,8 +110,6 @@ impl Host<'_> {
             tokio::join!(Attendance::read(&manager.machine, project, instance), Attended::read(&manager.machine, project, instance), self.draft.host.engine.release(self.id.name(), architecture));
         let (Some(installed), attended, release) = (read.0?, read.1?, read.2?) else { return Ok(ObservedState::Absent.into()) };
 
-        // --- [UNIT]
-
         let (service, former) = (installed.service(&release.version)?, manager.settings(&installed.service(&duty.engine)?)?);
         let plan = manager.group(&service.id.name).plan(slice::from_ref(&service)).await?;
         let unit = Unit { settings: former.fields, enabled: service.start == Activation::Automatic, process: Activity::expected(&service) };
@@ -225,8 +121,6 @@ impl Host<'_> {
             .find_map(|change| Some((change, change.comparison.as_ref()?)))
             .ok_or_else(|| refused(&self.id.into(), format!("holds a unit `{}` that could not be compared", service.id.name)))?;
         let ResourceObservation { state, mut fields, observed, .. } = ResourceObservation::supervised(&service, change.0, baseline, change.1, &BTreeSet::new());
-
-        // --- [SERVER]
 
         let failure = attended.and_then(|attended| match attended.turn {
             Err(reason) => Some(reason),
@@ -245,8 +139,6 @@ impl Host<'_> {
         fields.extend(own);
         Ok(ResourceObservation { state, effects: Some((Interruption::None, DataEffect::None)), fields, observed, .. })
     }
-
-    // --- [DAEMONS]
 
     async fn daemons(&self, services: &ProjectServices<'_>, duties: impl IntoIterator<Item = (HostDuty, Result<Option<Service>, DeploymentError>)>) -> Result<Findings, DeploymentError> {
         let Self { draft, connectivity: Connectivity { placement, state, .. }, id, .. } = *self;
@@ -305,6 +197,8 @@ impl Host<'_> {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 impl Draft<'_> {
     pub(crate) async fn supervision(&self, connectivity: &Connectivity<'_>, exchange: &MessageExchange) -> Findings {
         let hosts = self.environment.machines.iter().filter_map(|machine| {
@@ -314,4 +208,92 @@ impl Draft<'_> {
         let read = each(hosts, self.run.parallel, async |host| Box::pin(host.read()).await.map_err(|error| error.at(Address::from(StepKind::Daemons(host.id.name())))));
         read.await.into_iter().collect()
     }
+}
+
+impl Findings {
+    pub(crate) fn of_services<'plan>(
+        wanted: &[Service],
+        state: &Snapshot,
+        pending: &BTreeMap<Address, BTreeSet<Difference>>,
+        changes: impl Iterator<Item = (Address, &'plan Change)>,
+    ) -> (Self, BTreeSet<Address>) {
+        let wanted = wanted.iter().map(|service| (&service.id, service)).collect::<BTreeMap<_, _>>();
+        changes.partition_map(|(address, change)| match (&change.action, wanted.get(&change.service).zip(change.comparison.as_ref())) {
+            (Action::Overridden(paths), _) => {
+                let error = ServiceError::Overridden { service: change.service.clone(), paths: paths.clone() };
+                Either::Left(Self::from((address, DeploymentError::from(error))))
+            }
+            (_, Some((service, comparison))) => {
+                let observation = ResourceObservation::supervised(service, change, state.record(&address).into(), comparison, pending.get(&address).unwrap_or(&BTreeSet::new()));
+                Either::Left(Self::from((address, observation)))
+            }
+            (_, None) => Either::Right(address),
+        })
+    }
+}
+
+impl ResourceObservation {
+    fn supervised(service: &Service, change: &Change, Baseline { unit: registered, secrets, program: baseline }: Baseline<'_>, comparison: &Comparison, pending: &BTreeSet<Difference>) -> Self {
+        let Comparison { status, enabled, is_installed, program, declared, installed, differences } = comparison;
+
+        let unit = joined([Some(&declared.fields), registered.map(|unit| &unit.settings), Some(&installed.fields)]).filter_map(|(name, [declared, recorded, live])| {
+            let shown = |entries: Option<&Vec<String>>| entries.map(|entries| json!(entries)).into();
+            Field::compared(name, [shown(declared), registered.map_or(Reading::Unknown, |_| shown(recorded)), shown(live)])
+        });
+        let environment = joined([Some(&declared.variables), secrets.map(|secrets| &secrets.variables), Some(&installed.variables)]).filter_map(|(name, [declared, recorded, live])| {
+            let difference = Difference::Variable(name.clone());
+            let is_pending = pending.contains(&difference);
+            let missing = registered.map_or(Reading::Unknown, |_| Reading::Absent);
+            let [declared, recorded, live] = private_readings(declared.filter(|_| !is_pending), recorded, missing, live, Reading::Absent);
+            Field::compared(difference.to_string(), [if is_pending { Reading::Unknown } else { declared }, recorded, live])
+        });
+        let installed = program.installed.map(hex::encode);
+        let uploaded = program.source.and_then(|digest| {
+            let recorded = Reading::known(baseline.map(hex::encode));
+            Field::compared(Difference::Program.to_string(), [json!(hex::encode(digest)).into(), recorded, installed.as_ref().map(|value| json!(value)).into()])
+        });
+
+        let process = status.as_ref().map(|status| match status.process {
+            ProcessState::Running { .. } => "running".to_owned(),
+            ProcessState::Ended(ended) => ended.to_string(),
+            ProcessState::NotLoaded => status.active.map_or_else(|| "not loaded".to_owned(), |state| state.to_string()),
+        });
+        let process = process.unwrap_or_else(|| "unknown, as no manager reads its unit".to_owned());
+        let (expected, former) = (Activity::expected(service), registered.and_then(|unit| unit.process));
+        let activity = status.as_ref().map(|status| {
+            let stopped = [expected, former].into_iter().flatten().find(|activity| *activity == Activity::Stopped && !status.needs_stop());
+            let running = (status.is_active() || status.finished && service.trigger.schedule().is_none()).then_some(Activity::Running);
+            stopped.or(running).map_or(Either::Right(&process), Either::Left)
+        });
+        let mismatch = |difference: Difference, declared: bool| {
+            let is_different = differences.contains(&difference);
+            Field::of(difference.to_string(), declared, registered.map(|_| declared), declared != is_different)
+        };
+        let state = [
+            enabled.and_then(|live| Field::of(Difference::Enablement.to_string(), service.start == Activation::Automatic, registered.map(|unit| unit.enabled), live)),
+            Field::of(Difference::Process.to_string(), expected, former, activity.map(|activity| activity.either(|activity| json!(activity), |process| json!(process)))),
+            mismatch(Difference::Loaded, true),
+            mismatch(Difference::Interrupted, false),
+        ];
+
+        let fields = unit.chain(environment).chain(uploaded).chain(state.into_iter().flatten()).collect::<Vec<_>>();
+        let drifted = fields.iter().filter(|field| field.is_drifted()).map(|field| field.name.clone());
+        let differs = differences.difference(pending).map(ToString::to_string).chain(drifted).collect::<BTreeSet<_>>();
+        let exchange = change.exchange();
+        let is_interrupted = exchange.is_some_and(|exchange| exchange.interrupts) || differences.contains(&Difference::Interrupted);
+        let effects = (if is_interrupted { Interruption::Service } else { Interruption::None }, DataEffect::None);
+        let shared = exchange.into_iter().flat_map(|exchange| &exchange.files).filter(|(_, file)| file.needs.is_some() && !file.readers.is_empty());
+        let readers = shared.map(|(path, file)| (path.display().to_string(), file.readers.iter().map(|reader| reader.name.clone()).collect()));
+        let (state, observed) = match change.action {
+            _ if !is_installed => (ObservedState::Absent, Some(Program { installed, ..Program::default() })),
+            Action::Unchanged if differs.is_empty() && pending.is_empty() => (ObservedState::Current, None),
+            _ => (differs.clone().into(), Some(Program { installed, process: Some(process), differs, readers: readers.collect() })),
+        };
+        Self { state, effects: Some(effects), fields, observed: observed.map(Observed::Program), .. }
+    }
+}
+
+fn joined<T>(sides: [Option<&BTreeMap<String, T>>; 3]) -> impl Iterator<Item = (&String, [Option<&T>; 3])> {
+    let names = sides.into_iter().flatten().flat_map(BTreeMap::keys).collect::<BTreeSet<_>>();
+    names.into_iter().map(move |name| (name, sides.map(|side| side?.get(name))))
 }

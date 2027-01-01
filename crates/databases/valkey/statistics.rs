@@ -17,6 +17,16 @@ pub enum Reading {
     Text(String),
 }
 
+impl Reading {
+    pub fn number(&self) -> Option<u64> {
+        match self {
+            Self::Count(count) => Some(*count),
+            Self::Health(state) => Some((*state).into()),
+            Self::Text(_) => None,
+        }
+    }
+}
+
 impl From<&str> for Reading {
     fn from(value: &str) -> Self {
         match (value, value.parse::<u64>()) {
@@ -24,16 +34,6 @@ impl From<&str> for Reading {
             ("err" | "down", _) => Self::Health(false),
             (_, Ok(count)) if count.to_string() == value => Self::Count(count),
             _ => Self::Text(value.to_owned()),
-        }
-    }
-}
-
-impl Reading {
-    pub fn number(&self) -> Option<u64> {
-        match self {
-            Self::Count(count) => Some(*count),
-            Self::Health(state) => Some((*state).into()),
-            Self::Text(_) => None,
         }
     }
 }
@@ -79,7 +79,6 @@ impl ServerSample {
     }
 
     pub fn keys(&self) -> u64 { self.databases.values().map(|database| database.keys).sum() }
-
     pub fn max_memory(&self) -> Option<u64> { self.info.get("maxmemory")?.number() }
 }
 

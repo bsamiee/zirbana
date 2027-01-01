@@ -32,6 +32,11 @@ struct Report {
     fqdn: String,
 }
 
+impl Report {
+    fn address(&self) -> Option<IpAddr> { self.netbird_ip.parse::<IpNet>().map(|network| network.addr()).or_else(|_| self.netbird_ip.parse()).ok() }
+    fn is_of(&self, peer: &PeerDetails) -> bool { peer.owner().is_some() || peer.dns_label.trim_end_matches('.') == self.fqdn.trim_end_matches('.') }
+}
+
 #[derive(Clone, Copy, Deserialize)]
 enum DaemonStatus {
     #[serde(alias = "LoginFailed", alias = "SessionExpired")]
@@ -44,12 +49,6 @@ enum DaemonStatus {
 #[derive(Deserialize)]
 struct Management {
     url: String,
-}
-
-impl Report {
-    fn address(&self) -> Option<IpAddr> { self.netbird_ip.parse::<IpNet>().map(|network| network.addr()).or_else(|_| self.netbird_ip.parse()).ok() }
-
-    fn is_of(&self, peer: &PeerDetails) -> bool { peer.owner().is_some() || peer.dns_label.trim_end_matches('.') == self.fqdn.trim_end_matches('.') }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -43,15 +43,7 @@ use crate::{Cancel, DeploymentError, Failure, FailureClass, RunHandle, Suggested
 
 pub(crate) mod source;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const POLL: Duration = Duration::from_secs(1);
-
-const EVENT_PAGE: u16 = 128;
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [REPORTS]
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[serde(tag = "state", rename_all = "camelCase")]
@@ -80,8 +72,6 @@ pub enum RunState {
 }
 
 impl RunState {
-    const fn is_terminal(&self) -> bool { matches!(self, Self::Succeeded { .. } | Self::Failed { .. } | Self::Cancelled { .. }) }
-
     fn ended(run: &RunHandle, outcome: Result<(), DeploymentError>, stopped: Option<Stop>, result: Option<Value>) -> Result<Self, DeploymentError> {
         let failed = |error: &DeploymentError, result| Failure { run: Some(run.clone()), ..Failure::new(error, result) };
         match (outcome, stopped) {
@@ -93,6 +83,8 @@ impl RunState {
             (Err(error), Some(Stop::Worker(Cancel::Timeout(_))) | None) => Ok(Self::Failed { failure: failed(&error, result) }),
         }
     }
+
+    const fn is_terminal(&self) -> bool { matches!(self, Self::Succeeded { .. } | Self::Failed { .. } | Self::Cancelled { .. }) }
 
     fn in_directory(self, directory: Option<&Path>) -> Self {
         match self {
@@ -130,8 +122,6 @@ impl fmt::Display for RunReport {
     }
 }
 
-// --- [REQUESTS]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "lowercase")]
 pub enum Action {
@@ -158,8 +148,6 @@ struct Request {
     timeout: Option<quantities::Duration>,
 }
 
-// --- [RECORDS]
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Record {
     state: RunState,
@@ -176,8 +164,6 @@ struct Record {
 }
 
 impl Record {
-    fn entering(self, state: RunState) -> Self { Self { state, at: Timestamp::now(), ..self } }
-
     fn is_due(&self, lease: Duration) -> bool {
         let waited = Timestamp::now().duration_since(self.at).max(SignedDuration::ZERO).unsigned_abs();
         let starts = matches!(self.state, RunState::Queued) && !self.handoff && waited < lease;
@@ -185,6 +171,8 @@ impl Record {
     }
 
     fn replaces(&self, address: &Address) -> bool { self.deploys.as_ref().is_some_and(|apps| *address == environment_address() || covers(&covered(apps), address)) }
+
+    fn entering(self, state: RunState) -> Self { Self { state, at: Timestamp::now(), ..self } }
 }
 
 struct Performed {
@@ -200,8 +188,6 @@ enum Stop {
     Lost(StateFailure),
 }
 
-// --- [JOURNAL]
-
 struct Journal<'run> {
     context: &'run Context<'run>,
     runs: Partition,
@@ -210,26 +196,23 @@ struct Journal<'run> {
 }
 
 impl<'run> Journal<'run> {
+    const POLL: Duration = Duration::from_secs(1);
+    const EVENT_PAGE: u16 = 128;
+
     fn new(context: &'run Context<'run>, main: Partition, id: Uuid) -> Self { Self { context, runs: main.child("runs"), main, handle: RunHandle { environment: context.name().clone(), id } } }
 
     // --- [PLACES]
 
     fn folder(&self) -> Partition { self.runs.child(&self.handle.id.to_string()) }
-
     fn report(&self) -> zirbana_state::Document<Record> { self.folder().document("report") }
-
     fn cancellation(&self) -> zirbana_state::Document<Timestamp> { self.folder().document("cancel") }
-
     fn page(&self, number: u64) -> zirbana_state::Document<Vec<RunEvent>> { self.folder().child("events").document(&number.to_string()) }
-
     fn release(&self, attempt: u64) -> Uuid { Uuid::new_v5(&self.handle.id, &attempt.to_be_bytes()) }
 
     // --- [ANSWERS]
 
     fn receipt(&self) -> Result<Rendered<ApplyReport>, DeploymentError> { Rendered::new(&ApplyReport::Receipt(self.handle.clone())) }
-
     fn failed(&self, failure: Failure<Value>) -> DeploymentError { Failure { run: Some(self.handle.clone()), ..failure }.into() }
-
     fn missing(&self) -> DeploymentError { DeploymentError::refused(self.handle.id, format!("{} has no run with this identity", self.handle.environment)) }
 
     fn unattended(&self, state: &RunState, worker: Option<ExitStatus>) -> DeploymentError {
@@ -329,13 +312,13 @@ impl<'run> Journal<'run> {
     async fn append(&self, claim: &Claim<Uuid, Record>, attempt: u64, page: &mut u64, mut events: Vec<RunEvent>) -> Result<(), DeploymentError> {
         claim.require_current().await?;
         while !events.is_empty() {
-            let (document, start) = (self.page(*page), *page * u64::from(EVENT_PAGE));
+            let (document, start) = (self.page(*page), *page * u64::from(Self::EVENT_PAGE));
             let appending = document.try_revise(|held| {
                 let (held, mut added) = (held.unwrap_or_default(), events.iter().cloned());
                 let is_newest = held.last().is_none_or(|last| last.attempt <= attempt);
                 is_newest.ok_or_else(|| StateFailure::conflict(&format_args!("run {}", self.handle.id), "goes on with another worker, which has taken over its events"))?;
                 let next = held.last().map_or(start, |last| last.sequence) + 1;
-                let numbered = iter::zip(next..=start + u64::from(EVENT_PAGE), added.by_ref()).map(|(sequence, event)| RunEvent { sequence, ..event });
+                let numbered = iter::zip(next..=start + u64::from(Self::EVENT_PAGE), added.by_ref()).map(|(sequence, event)| RunEvent { sequence, ..event });
                 let next = held.into_iter().chain(numbered).collect::<Vec<_>>();
                 Ok::<_, StateFailure>((next, added.collect::<Vec<_>>()))
             });
@@ -346,10 +329,10 @@ impl<'run> Journal<'run> {
     }
 
     async fn events(&self, record: &Record, after: u64) -> Result<Vec<RunEvent>, DeploymentError> {
-        let (mut events, mut page) = (Vec::new(), after / u64::from(EVENT_PAGE));
+        let (mut events, mut page) = (Vec::new(), after / u64::from(Self::EVENT_PAGE));
         loop {
             let recorded = self.page(page).read().await?.unwrap_or_default();
-            let is_full = recorded.last().is_some_and(|event| event.sequence.is_multiple_of(EVENT_PAGE.into()));
+            let is_full = recorded.last().is_some_and(|event| event.sequence.is_multiple_of(Self::EVENT_PAGE.into()));
             events.extend(recorded.into_iter().filter(|event| event.sequence > after && event.attempt <= record.attempt).map(|event| event.in_directory(self.context.run.directory.as_deref())));
             if !is_full {
                 break Ok(events);
@@ -395,7 +378,7 @@ impl<'run> Journal<'run> {
                         exit = Some(ended?);
                     }
                     state = &mut leaving, if worker.is_none() => break Err(self.unattended(&state?, None)),
-                    () = sleep(POLL) => (),
+                    () = sleep(Self::POLL) => (),
                 },
             }
         }
@@ -416,7 +399,7 @@ impl<'run> Journal<'run> {
                 }
                 Some(true) | None => (),
             }
-            sleep(POLL).await;
+            sleep(Self::POLL).await;
         }
     }
 
@@ -482,7 +465,7 @@ impl<'run> Journal<'run> {
             worked
         };
         let writing = async {
-            let batches = stream::poll_fn(|context| recorded.poll_recv(context)).take_while(|event| ready(event.is_some())).filter_map(ready).ready_chunks(EVENT_PAGE.into());
+            let batches = stream::poll_fn(|context| recorded.poll_recv(context)).take_while(|event| ready(event.is_some())).filter_map(ready).ready_chunks(Self::EVENT_PAGE.into());
             let (mut batches, mut page) = (pin!(batches), 0);
             while let Some(events) = batches.next().await {
                 self.append(claim, attempt, &mut page, events).await.inspect_err(|_| stop.cancel())?;
@@ -508,7 +491,7 @@ impl<'run> Journal<'run> {
         }
     }
 
-    async fn cancel_requested(&self) { self.cancellation().changes(POLL).any(async |at| at.is_ok_and(|at| at.is_some())).await; }
+    async fn cancel_requested(&self) { self.cancellation().changes(Self::POLL).any(async |at| at.is_ok_and(|at| at.is_some())).await; }
 
     async fn execute(&self, run: &Run, record: &Record, lost: Range<u64>) -> Result<Performed, DeploymentError> {
         let Request { document, positions, payload, parallel, timeout } = zirbana::decoding::read(&self.runs.open(&record.request).await?)?;
@@ -546,21 +529,41 @@ impl<'run> Journal<'run> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) fn changes(main: &Partition, interval: Duration) -> impl Stream<Item = Result<(), StateFailure>> + Send + use<> { main.child("runs").changes(&Scope::everything(), interval) }
+
 fn newest(newer: &BTreeMap<Address, (Timestamp, Uuid)>, replaces: impl Fn(&Address) -> bool) -> Option<Uuid> {
     newer.iter().filter(|(address, _)| replaces(address)).map(|(_, release)| *release).max().map(|(_, release)| release)
 }
 
-pub(crate) fn changes(main: &Partition, interval: Duration) -> impl Stream<Item = Result<(), StateFailure>> + Send + use<> { main.child("runs").changes(&Scope::everything(), interval) }
-
 impl Context<'_> {
-    async fn journal(&self, id: Uuid) -> Result<Journal<'_>, DeploymentError> {
-        let opening = self.run.bounded(async || {
-            let main = self.partition().await?;
-            main.location().await?;
-            Ok::<_, DeploymentError>(main)
-        });
-        Ok(Journal::new(self, opening.await?, id))
+    pub async fn control_run(&self, id: Uuid, action: Action, after: Option<u64>) -> Result<RunReport, DeploymentError> {
+        let journal = self.journal(id).await?;
+        let start = after.unwrap_or_default();
+        let controlling = async {
+            match action {
+                Action::Follow => {
+                    self.run.progressed(Progress::Run { id, environment: self.name().clone() });
+                    return self.run.bounded(async || journal.follow(start, None).await).await;
+                }
+                Action::Resume => journal.resume().await?,
+                Action::Cancel => journal.cancel().await?,
+            }
+            let record = journal.read().await?;
+            let events = OptionFuture::from(after.map(|after| journal.replay(&record, after))).await.transpose()?.unwrap_or_default();
+            Ok((record, events))
+        };
+        let reading = async {
+            let (record, events) = controlling.await?;
+            let last = events.last().map(|event| event.sequence);
+            let later = OptionFuture::from(record.state.is_terminal().then(|| journal.events(&record, last.unwrap_or_default()))).await.transpose()?;
+            let end = later.map(|later| later.last().map(|event| event.sequence).or(last).unwrap_or_default());
+            Ok::<_, DeploymentError>((record, events, last.unwrap_or(start).min(end.unwrap_or(u64::MAX)), end))
+        };
+        let (Record { state, at, supersedes, .. }, events, cursor, end) = reading.await.map_err(|error| journal.failed(Failure::new(&error, None)))?;
+        Ok(RunReport { run: journal.handle, status: state.in_directory(self.run.directory.as_deref()), updated_at: at, supersedes, cursor, end, events })
     }
+
+    pub async fn work(&self, id: Uuid) -> Result<(), DeploymentError> { Box::pin(self.journal(id).await?.drive(|_| true)).await.map(drop) }
 
     pub(crate) async fn submit(&self, payload: Payload, parallel: Option<NonZero<usize>>, submission: Submission) -> Result<(Rendered<ApplyReport>, Option<DeploymentError>), DeploymentError> {
         const LAST_WORD: Duration = Duration::from_secs(5);
@@ -604,34 +607,14 @@ impl Context<'_> {
         answering.await.or_else(|error| Ok((journal.receipt()?, Some(journal.failed(Failure::new(&error, None))))))
     }
 
-    pub async fn control_run(&self, id: Uuid, action: Action, after: Option<u64>) -> Result<RunReport, DeploymentError> {
-        let journal = self.journal(id).await?;
-        let start = after.unwrap_or_default();
-        let controlling = async {
-            match action {
-                Action::Follow => {
-                    self.run.progressed(Progress::Run { id, environment: self.name().clone() });
-                    return self.run.bounded(async || journal.follow(start, None).await).await;
-                }
-                Action::Resume => journal.resume().await?,
-                Action::Cancel => journal.cancel().await?,
-            }
-            let record = journal.read().await?;
-            let events = OptionFuture::from(after.map(|after| journal.replay(&record, after))).await.transpose()?.unwrap_or_default();
-            Ok((record, events))
-        };
-        let reading = async {
-            let (record, events) = controlling.await?;
-            let last = events.last().map(|event| event.sequence);
-            let later = OptionFuture::from(record.state.is_terminal().then(|| journal.events(&record, last.unwrap_or_default()))).await.transpose()?;
-            let end = later.map(|later| later.last().map(|event| event.sequence).or(last).unwrap_or_default());
-            Ok::<_, DeploymentError>((record, events, last.unwrap_or(start).min(end.unwrap_or(u64::MAX)), end))
-        };
-        let (Record { state, at, supersedes, .. }, events, cursor, end) = reading.await.map_err(|error| journal.failed(Failure::new(&error, None)))?;
-        Ok(RunReport { run: journal.handle, status: state.in_directory(self.run.directory.as_deref()), updated_at: at, supersedes, cursor, end, events })
+    async fn journal(&self, id: Uuid) -> Result<Journal<'_>, DeploymentError> {
+        let opening = self.run.bounded(async || {
+            let main = self.partition().await?;
+            main.location().await?;
+            Ok::<_, DeploymentError>(main)
+        });
+        Ok(Journal::new(self, opening.await?, id))
     }
-
-    pub async fn work(&self, id: Uuid) -> Result<(), DeploymentError> { Box::pin(self.journal(id).await?.drive(|_| true)).await.map(drop) }
 
     fn reopened(&self, mut retained: Document) -> Document {
         retained.state.clone_from(&self.document.state);

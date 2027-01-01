@@ -52,6 +52,15 @@ impl Credential {
     }
 }
 
+impl<'login> From<&'login Credential> for connection::Credential<'login> {
+    fn from(credential: &'login Credential) -> Self {
+        match credential {
+            Credential::Password(login) => login.into(),
+            Credential::Key(key) => key.into(),
+        }
+    }
+}
+
 #[stored]
 pub struct PasswordLogin {
     pub user: String,
@@ -62,18 +71,6 @@ impl PasswordLogin {
     pub fn generate(user: String) -> Self { Self { user, password: secret(sample(&Alphanumeric)) } }
 
     pub(crate) fn random() -> Self { Self::generate(format!("login_{}", Uuid::new_v4().simple())) }
-}
-
-#[stored]
-pub struct AccessKey {
-    pub id: Secret,
-    pub secret: Secret,
-}
-
-impl AccessKey {
-    pub fn generate() -> Self { Self { id: secret(sample(&Alphabetic).to_ascii_uppercase()), secret: secret(sample(&Alphanumeric)) } }
-
-    pub(crate) fn access(&self) -> aws_sdk::AccessKey<'_> { aws_sdk::AccessKey { id: self.id.expose_secret(), secret: self.secret.expose_secret(), session_token: None } }
 }
 
 impl<'login> From<&'login PasswordLogin> for zirbana_postgres::roles::Login<'login> {
@@ -88,17 +85,20 @@ impl<'login> From<&'login PasswordLogin> for connection::Credential<'login> {
     fn from(PasswordLogin { user, password }: &'login PasswordLogin) -> Self { Self::Login { user, password } }
 }
 
-impl<'login> From<&'login AccessKey> for connection::Credential<'login> {
-    fn from(AccessKey { id, secret }: &'login AccessKey) -> Self { Self::Key { id, secret } }
+#[stored]
+pub struct AccessKey {
+    pub id: Secret,
+    pub secret: Secret,
 }
 
-impl<'login> From<&'login Credential> for connection::Credential<'login> {
-    fn from(credential: &'login Credential) -> Self {
-        match credential {
-            Credential::Password(login) => login.into(),
-            Credential::Key(key) => key.into(),
-        }
-    }
+impl AccessKey {
+    pub fn generate() -> Self { Self { id: secret(sample(&Alphabetic).to_ascii_uppercase()), secret: secret(sample(&Alphanumeric)) } }
+
+    pub(crate) fn access(&self) -> aws_sdk::AccessKey<'_> { aws_sdk::AccessKey { id: self.id.expose_secret(), secret: self.secret.expose_secret(), session_token: None } }
+}
+
+impl<'login> From<&'login AccessKey> for connection::Credential<'login> {
+    fn from(AccessKey { id, secret }: &'login AccessKey) -> Self { Self::Key { id, secret } }
 }
 
 // --- [PHASES]
@@ -163,7 +163,7 @@ pub(crate) enum Direction {
     Back,
 }
 
-// --- [LOGINS]
+// --- [RECORDS]
 
 #[stored]
 pub struct Renewal {
@@ -187,15 +187,14 @@ pub struct Login {
 impl Login {
     pub fn new(credential: Credential) -> Self { Self { credential, data: Uuid::new_v4(), .. } }
 
-    // --- [SUCCESSION]
+    pub fn current(&self) -> &Credential { self.renewed().map_or(&self.credential, |next| &next.credential) }
 
-    fn changes_in_place(&self) -> bool {
-        matches!((&self.credential, self.next.as_ref().map(|next| &next.credential)), (Credential::Password(former), Some(Credential::Password(next))) if former.user == next.user)
-    }
-
-    fn successor(&self, since: Phase) -> Option<&Renewal> { self.next.as_ref().filter(|next| (since..=Phase::Complete).contains(&next.phase)) }
-
-    fn renewed(&self) -> Option<&Renewal> { self.successor(if self.changes_in_place() { Phase::Retiring } else { Phase::Moving }) }
+    pub(crate) fn standby(&self) -> &Credential { self.successor(Phase::Retiring).map_or(&self.credential, |next| &next.credential) }
+    pub(crate) fn is_passing(&self) -> bool { self.next.as_ref().is_some_and(|next| next.owners.is_empty()) }
+    pub(crate) fn is_rotating(&self) -> bool { self.next.as_ref().is_some_and(|next| !next.owners.is_empty()) }
+    pub(crate) fn in_use(&self) -> impl Iterator<Item = &Credential> { iter::once(self.current()).chain(self.overlapping()) }
+    pub(crate) fn valid(&self) -> impl Iterator<Item = &Credential> { iter::once(self.current()).chain(self.other()) }
+    pub(crate) fn generation(&self) -> Option<Uuid> { self.renewed().map_or(self.generation, |next| Some(next.generation)) }
 
     pub(crate) fn toward(&self, direction: Direction) -> Option<(&Credential, &Credential)> {
         let next = &self.next.as_ref()?.credential;
@@ -204,16 +203,6 @@ impl Login {
             Direction::Back => (&self.credential, next),
         })
     }
-
-    pub(crate) fn is_passing(&self) -> bool { self.next.as_ref().is_some_and(|next| next.owners.is_empty()) }
-
-    pub(crate) fn is_rotating(&self) -> bool { self.next.as_ref().is_some_and(|next| !next.owners.is_empty()) }
-
-    // --- [CREDENTIALS]
-
-    pub fn current(&self) -> &Credential { self.renewed().map_or(&self.credential, |next| &next.credential) }
-
-    pub(crate) fn standby(&self) -> &Credential { self.successor(Phase::Retiring).map_or(&self.credential, |next| &next.credential) }
 
     pub(crate) fn other(&self) -> Option<&Credential> {
         let next = self.next.as_ref().filter(|_| !self.changes_in_place())?;
@@ -225,19 +214,16 @@ impl Login {
         self.other().filter(|_| self.next.as_ref().is_some_and(overlaps))
     }
 
-    pub(crate) fn in_use(&self) -> impl Iterator<Item = &Credential> { iter::once(self.current()).chain(self.overlapping()) }
-
-    pub(crate) fn valid(&self) -> impl Iterator<Item = &Credential> { iter::once(self.current()).chain(self.other()) }
-
-    pub(crate) fn generation(&self) -> Option<Uuid> { self.renewed().map_or(self.generation, |next| Some(next.generation)) }
-
-    // --- [TRANSITIONS]
-
     pub(crate) fn renew(&mut self, user: Option<String>, renewal: impl FnOnce(Credential) -> Renewal) { self.next = Some(renewal(self.credential.successor(user))); }
-
     pub(crate) fn settled(&self) -> Self { Self { credential: self.current().clone(), generation: self.generation(), next: None, ..self.clone() } }
-
     pub(crate) fn settle(&mut self) { *self = self.settled(); }
+
+    fn changes_in_place(&self) -> bool {
+        matches!((&self.credential, self.next.as_ref().map(|next| &next.credential)), (Credential::Password(former), Some(Credential::Password(next))) if former.user == next.user)
+    }
+
+    fn successor(&self, since: Phase) -> Option<&Renewal> { self.next.as_ref().filter(|next| (since..=Phase::Complete).contains(&next.phase)) }
+    fn renewed(&self) -> Option<&Renewal> { self.successor(if self.changes_in_place() { Phase::Retiring } else { Phase::Moving }) }
 }
 
 #[stored]
@@ -258,19 +244,16 @@ impl MemberCredentials {
 
 // --- [SECRETS]
 
-fn sample(characters: &impl SampleString) -> String { characters.sample_string(&mut UnwrapErr(SysRng), SECRET_LENGTH) }
-
-fn secret(text: String) -> Secret { SecretString::from(text).into() }
-
 pub(super) fn encryption_key() -> Secret { secret(base64::Engine::encode(&STANDARD, UnwrapErr(SysRng).random::<[u8; SECRET_LENGTH]>())) }
+
+fn sample(characters: &impl SampleString) -> String { characters.sample_string(&mut UnwrapErr(SysRng), SECRET_LENGTH) }
+fn secret(text: String) -> Secret { SecretString::from(text).into() }
 
 // --- [INSTANCES]
 
 impl Instance {
     pub fn administrator(&self) -> Option<&PasswordLogin> { self.administrator.as_ref()?.current().try_as_password_ref() }
-
     pub fn login(&self, role: &str) -> Option<&PasswordLogin> { self.logins.get(role)?.current().try_as_password_ref() }
-
     pub fn key(&self, role: &str) -> Option<&AccessKey> { self.logins.get(role)?.current().try_as_key_ref() }
 
     pub fn engine_logins(&self, role: EngineRole) -> BTreeMap<String, PasswordLogin> {
@@ -290,22 +273,22 @@ impl Instance {
         }
     }
 
+    pub fn issue(&mut self, share: &str, object: &str, roles: impl IntoIterator<Item = String>) {
+        self.logins_of(share).for_each(|login| login.is_revoked = false);
+        for role in roles {
+            let drawn = self.credential(&role);
+            let held = self.logins.remove(&role).filter(|held| mem::discriminant(&held.credential) == mem::discriminant(&drawn));
+            let login = held.unwrap_or_else(|| Login::new(drawn));
+            self.logins.insert(role, Login { object: object.to_owned(), is_revoked: false, ..login });
+        }
+    }
+
     pub(crate) fn users<'user>(&'user self, role: &'user str) -> impl Iterator<Item = &'user str> {
         iter::once(role).chain(self.logins.get(role).into_iter().flat_map(Login::in_use).filter_map(Credential::user)).unique()
     }
 
     pub(crate) fn is_revoked(&self, role: &str) -> bool { self.logins.get(role).is_some_and(|login| login.is_revoked) }
-
-    // --- [ROLES]
-
-    fn is_database(&self) -> bool { matches!(self.engine(), Some(Engine::Postgres(_))) }
-
     pub(crate) fn roles(&self, share: &str) -> BTreeSet<String> { if self.is_database() { role_names(share).iter().map(str::to_owned).collect() } else { BTreeSet::from([share.to_owned()]) } }
-
-    fn logins_of(&mut self, share: &str) -> impl Iterator<Item = &mut Login> {
-        let roles = self.roles(share);
-        self.logins.iter_mut().filter(move |(role, _)| roles.contains(*role)).map(|(_, login)| login)
-    }
 
     pub(crate) fn database_roles(&self, database: &str) -> RoleNames {
         let mut roles = role_names(database);
@@ -320,7 +303,6 @@ impl Instance {
     }
 
     pub(crate) fn rotating(&self) -> impl Iterator<Item = (&str, &Login)> { self.logins.iter().filter(|(_, login)| login.is_rotating()).map(|(role, login)| (role.as_str(), login)) }
-
     pub(crate) fn rotating_mut(&mut self) -> impl Iterator<Item = &mut Login> { self.logins.values_mut().chain(&mut self.administrator).filter(|login| login.is_rotating()) }
 
     pub(crate) fn rotating_relays(&self) -> impl Iterator<Item = (&str, &Login)> {
@@ -330,24 +312,18 @@ impl Instance {
 
     pub(crate) fn is_renewing(&self, share: &str) -> bool { self.roles(share).iter().filter_map(|role| self.logins.get(role)).any(|login| login.next.is_some()) }
 
-    // --- [ISSUE]
-
-    fn credential(&self, role: &str) -> Credential {
-        match self.engine() {
-            Some(Engine::ObjectStorage(_)) => Credential::Key(AccessKey::generate()),
-            Some(Engine::Postgres(_) | Engine::KeyValue(_) | Engine::ReverseProxy) | None => Credential::Password(PasswordLogin::generate(role.to_owned())),
-        }
+    pub(crate) fn passed_generation(&self, share: &Share, role: &str) -> Option<Uuid> {
+        let is_passed = self.passes(share) && login_roles(&share.native_name, true).any(|login| login == role);
+        self.logins.get(role).filter(|_| is_passed).map(|login| passed(login, role, &share.owner))
     }
 
-    pub fn issue(&mut self, share: &str, object: &str, roles: impl IntoIterator<Item = String>) {
-        self.logins_of(share).for_each(|login| login.is_revoked = false);
-        for role in roles {
-            let drawn = self.credential(&role);
-            let held = self.logins.remove(&role).filter(|held| mem::discriminant(&held.credential) == mem::discriminant(&drawn));
-            let login = held.unwrap_or_else(|| Login::new(drawn));
-            self.logins.insert(role, Login { object: object.to_owned(), is_revoked: false, ..login });
-        }
+    pub(crate) fn pass(&mut self, share: &Share) {
+        self.succeed(share, |login, role| passed(login, role, &share.owner));
+        self.logins_of(&share.native_name).filter(|login| login.is_revoked).for_each(Login::settle);
+        self.ownership.iter_mut().for_each(|held| drop(held.former.remove(&share.native_name)));
     }
+
+    pub(crate) fn renew(&mut self, share: &Share, restore: Uuid) { self.succeed(share, |_, role| Uuid::new_v5(&restore, role.as_bytes())); }
 
     pub(crate) fn revoke(&mut self, shares: impl IntoIterator<Item = String>) {
         for share in shares {
@@ -363,20 +339,19 @@ impl Instance {
         self.logins.retain(|role, _| !roles.contains(role));
     }
 
-    // --- [SUCCESSION]
+    fn is_database(&self) -> bool { matches!(self.engine(), Some(Engine::Postgres(_))) }
 
-    pub(crate) fn passed_generation(&self, share: &Share, role: &str) -> Option<Uuid> {
-        let is_passed = self.passes(share) && login_roles(&share.native_name, true).any(|login| login == role);
-        self.logins.get(role).filter(|_| is_passed).map(|login| passed(login, role, &share.owner))
+    fn logins_of(&mut self, share: &str) -> impl Iterator<Item = &mut Login> {
+        let roles = self.roles(share);
+        self.logins.iter_mut().filter(move |(role, _)| roles.contains(*role)).map(|(_, login)| login)
     }
 
-    pub(crate) fn pass(&mut self, share: &Share) {
-        self.succeed(share, |login, role| passed(login, role, &share.owner));
-        self.logins_of(&share.native_name).filter(|login| login.is_revoked).for_each(Login::settle);
-        self.ownership.iter_mut().for_each(|held| drop(held.former.remove(&share.native_name)));
+    fn credential(&self, role: &str) -> Credential {
+        match self.engine() {
+            Some(Engine::ObjectStorage(_)) => Credential::Key(AccessKey::generate()),
+            Some(Engine::Postgres(_) | Engine::KeyValue(_) | Engine::ReverseProxy) | None => Credential::Password(PasswordLogin::generate(role.to_owned())),
+        }
     }
-
-    pub(crate) fn renew(&mut self, share: &Share, restore: Uuid) { self.succeed(share, |_, role| Uuid::new_v5(&restore, role.as_bytes())); }
 
     fn succeed(&mut self, share: &Share, generation: impl Fn(&Login, &str) -> Uuid) {
         for role in login_roles(&share.native_name, true) {

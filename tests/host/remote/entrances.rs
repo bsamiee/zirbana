@@ -41,10 +41,6 @@ use crate::support::programs::{httpd, kill_on_stop, site, site_container};
 use crate::support::suppliers::Incus;
 use crate::support::{BUSYBOX, Invocation, Running, WITHIN};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const UNATTENDED: Duration = Duration::from_mins(4);
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn interrupted<const MACHINES: usize>(shop: &Deployment<MACHINES>, names: &Names, destination: impl Into<Destination>) -> Outcome {
@@ -86,8 +82,6 @@ async fn certificate(entrance: &Machine, root: &Certificate) -> Outcome<String> 
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-// --- [DEFINITIONS]
 
 fn public<const MACHINES: usize>(shop: &Deployment<MACHINES>, entrances: impl IntoIterator<Item = Entrance>) -> Environment {
     shop.production().networks(shop.office()).zone(zone(HOST)).ingress(ingress(entrances).ttl(TTL))
@@ -290,6 +284,7 @@ fn a_drained_entrance_finishes_a_download_leaves_its_names_and_comes_back_withou
 
 #[test]
 fn a_controller_leads_past_an_entrance_without_its_proxy_or_without_power_and_renews_the_certificate_that_both_serve_after_that() -> Outcome {
+    const UNATTENDED: Duration = Duration::from_mins(4);
     in_zone(async { Deployment::on("unattended", ["web", "edge"]).await?.with_shared_state().await }, async |shop, names| {
         let ([web, edge], page, root) = (&shop.machines, site("site", "page"), names.start_authority().await?);
         let lead = |entrances: &[Entrance]| {
@@ -513,8 +508,6 @@ async fn visitors_never_meet_a_copy_that_answers_in_part_or_stalls_and_an_addres
         shop.deploy(&lead(&page, shop.with_entrance(web).routes(inside(owner)))).await?;
         assert_eq!(web.served("example.org").await?, answer, "the hostname of an app that took it from another");
     }
-
-    // --- [LAST_ROUTE]
 
     let visitor = web.browser("example.org").timeout(WITHIN).build()?;
     let mut download = visitor.get(private_url("example.org", "/download")).send().await?.error_for_status()?;

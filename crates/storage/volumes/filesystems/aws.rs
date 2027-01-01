@@ -27,10 +27,7 @@ use crate::throughput::Throughput;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [ACCOUNTS]
-
 fn writer(account: &Account, location: &Location) -> Client { Client::from_conf(Builder::from(&account.at(location)).retry_classifier(SafeMutationRetries).build()) }
-
 fn tag(key: &str, owner: Uuid) -> Result<Tag, ProviderError> { Tag::builder().key(key).value(owner.to_string()).build().map_err(ProviderError::sdk(PROVIDER, "name an owner on the EFS filesystem")) }
 
 async fn put_tag(account: &Account, location: &Location, filesystem: &str, tag: Tag) -> Result<Operation, ProviderError> {
@@ -58,9 +55,7 @@ fn condition(state: &LifeCycleState, message: Option<String>) -> Condition {
 #[async_trait]
 impl Supplier<SharedFilesystem> for Account {
     fn guarantees(&self) -> Guarantees { Guarantees { idempotency: Idempotency::Name, .. } }
-
     fn capabilities(&self) -> Capabilities { Capabilities { changeable: &[Setting::Throughput, Setting::AutomaticBackups, Setting::Tls], .. } }
-
     fn list(&self) -> Discovery<'_, SharedFilesystem> { discover_filesystems(self, |call| call) }
 
     async fn find_by_id(&self, id: &str) -> Result<Option<Observation<SharedFilesystem>>, ProviderError> {
@@ -110,6 +105,10 @@ impl Supplier<SharedFilesystem> for Account {
     }
 }
 
+pub(crate) fn filesystems(call: DescribeFileSystemsFluentBuilder) -> BoxStream<'static, Result<FileSystemDescription, ProviderError>> {
+    existing(items(call.into_paginator().items().send()), FileSystemDescription::life_cycle_state)
+}
+
 fn throughput_mode(throughput: Throughput) -> (ThroughputMode, Option<f64>) {
     match throughput {
         Throughput::Bursting => (ThroughputMode::Bursting, None),
@@ -153,13 +152,7 @@ async fn observe_filesystem(account: &Account, Regional { region, native, .. }: 
     Ok(Observation { name: native.name, location, ..Observation::new(id, id, owner, condition(&native.life_cycle_state, None), observed) })
 }
 
-pub(crate) fn filesystems(call: DescribeFileSystemsFluentBuilder) -> BoxStream<'static, Result<FileSystemDescription, ProviderError>> {
-    existing(items(call.into_paginator().items().send()), FileSystemDescription::life_cycle_state)
-}
-
 async fn read_filesystem(client: &Client, id: &str) -> Result<Option<FileSystemDescription>, ProviderError> { filesystems(client.describe_file_systems().file_system_id(id)).try_next().await }
-
-// --- [BACKUPS]
 
 async fn has_automatic_backups(client: &Client, id: &str) -> Result<bool, ProviderError> {
     let has_none = |failure: &DescribeBackupPolicyError| failure.is_policy_not_found() || failure.is_validation_exception();
@@ -169,8 +162,6 @@ async fn has_automatic_backups(client: &Client, id: &str) -> Result<bool, Provid
     };
     Ok(answer.backup_policy.is_some_and(|policy| matches!(policy.status, Status::Enabled | Status::Enabling)))
 }
-
-// --- [POLICIES]
 
 fn requires_tls(policy: &Policy) -> bool {
     let covers_mounts = |action: &String| matches!(action.as_str(), "*" | "elasticfilesystem:*" | "elasticfilesystem:ClientMount");
@@ -206,7 +197,6 @@ async fn find_policy(client: &Client, id: &str) -> Result<Option<Policy>, Provid
 #[async_trait]
 impl Supplier<MountTarget> for Account {
     fn guarantees(&self) -> Guarantees { Guarantees { idempotency: Idempotency::Name, .. } }
-
     fn list(&self) -> Discovery<'_, MountTarget> { discover_targets(self, every_mount_target) }
 
     async fn find_by_id(&self, id: &str) -> Result<Option<Observation<MountTarget>>, ProviderError> {
@@ -248,6 +238,26 @@ impl Supplier<MountTarget> for Account {
     }
 }
 
+#[async_trait]
+impl Files for Account {
+    async fn mount_targets(&self, filesystem: &Observation<SharedFilesystem>) -> Result<Vec<Observation<MountTarget>>, ProviderError> {
+        let id = &filesystem.identity.id;
+        let account = &Self::new(self.config(), Location { region: filesystem.location.region.clone(), ..self.location().clone() });
+        discover_targets(account, |client| mount_targets(client.describe_mount_targets().file_system_id(id))).try_collect().await
+    }
+}
+
+pub(crate) fn mount_targets(call: DescribeMountTargetsFluentBuilder) -> BoxStream<'static, Result<MountTargetDescription, ProviderError>> {
+    existing(items(call.into_paginator().items().send()), MountTargetDescription::life_cycle_state)
+}
+
+pub(crate) fn every_mount_target(client: &Client) -> BoxStream<'static, Result<MountTargetDescription, ProviderError>> {
+    const CONCURRENT_READS: usize = 8;
+    let reader = client.clone();
+    let mounted = filesystems(client.describe_file_systems()).map_ok(move |filesystem| mount_targets(reader.describe_mount_targets().file_system_id(filesystem.file_system_id)));
+    mounted.try_flatten_unordered(CONCURRENT_READS).boxed()
+}
+
 fn target_key(subnet: &str) -> String { format!("{}/{subnet}", Owner::KEY) }
 
 fn discover_targets<'scope>(account: &'scope Account, list: impl Fn(&Client) -> BoxStream<'static, Result<MountTargetDescription, ProviderError>> + Send + 'scope) -> Discovery<'scope, MountTarget> {
@@ -274,34 +284,12 @@ async fn observe_target(account: &Account, Regional { region, native, .. }: Regi
     Ok(Observation { location, ..Observation::new(&id, &id, owner, condition(&native.life_cycle_state, native.status_message), observed) })
 }
 
-pub(crate) fn mount_targets(call: DescribeMountTargetsFluentBuilder) -> BoxStream<'static, Result<MountTargetDescription, ProviderError>> {
-    existing(items(call.into_paginator().items().send()), MountTargetDescription::life_cycle_state)
-}
-
-pub(crate) fn every_mount_target(client: &Client) -> BoxStream<'static, Result<MountTargetDescription, ProviderError>> {
-    const CONCURRENT_READS: usize = 8;
-    let reader = client.clone();
-    let mounted = filesystems(client.describe_file_systems()).map_ok(move |filesystem| mount_targets(reader.describe_mount_targets().file_system_id(filesystem.file_system_id)));
-    mounted.try_flatten_unordered(CONCURRENT_READS).boxed()
-}
-
-#[async_trait]
-impl Files for Account {
-    async fn mount_targets(&self, filesystem: &Observation<SharedFilesystem>) -> Result<Vec<Observation<MountTarget>>, ProviderError> {
-        let id = &filesystem.identity.id;
-        let account = &Self::new(self.config(), Location { region: filesystem.location.region.clone(), ..self.location().clone() });
-        discover_targets(account, |client| mount_targets(client.describe_mount_targets().file_system_id(id))).try_collect().await
-    }
-}
-
 // --- [SNAPSHOTS]
 
 #[async_trait]
 impl Supplier<Snapshot> for Account {
     fn guarantees(&self) -> Guarantees { Guarantees { .. } }
-
     fn list(&self) -> Discovery<'_, Snapshot> { stream::empty().boxed() }
-
     fn check(&self, filesystem: &&Observation<SharedFilesystem>) -> Result<(), ProviderError> { Err(without_snapshots(filesystem)) }
 }
 

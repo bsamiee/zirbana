@@ -33,6 +33,35 @@ impl Operator<'_> {
         DeploymentError::collected(<[_; 3]>::from(ended))
     }
 
+    pub(in crate::network) async fn attended(&self, machine: &Id<{ Kind::Machine }>, work: impl AsyncFnOnce(&Entrances<'_>) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
+        let scope = Scope::write([Address::from(machine).child(Segment::Ingress).operation()]);
+        let attending = self.claimed(scope, format!("look after the entrance of {machine}"), async |claimed| {
+            let waiting = DeploymentError::waited(work(&Entrances::new(claimed)).await)?;
+            waiting.into_iter().for_each(|reason| tracing::info!(%machine, %reason, "its entrance waits"));
+            Ok(())
+        });
+        Box::pin(attending).await.map_err(|error| error.at(machine))
+    }
+
+    pub(super) async fn unserved(&self, state: &Snapshot, machine: &Id<{ Kind::Machine }>, silence: Option<&Silence>) -> Option<WithdrawalCause> {
+        let declared = self.declared_machine(machine, state)?;
+        let locating = async { running_proxy(&self.docker(declared, state).await?, &self.entrance()).await };
+        match (look(locating.await).await, silence) {
+            (Err(unserved @ (Unserved::Absent | Unserved::Unserving(_))), _) => Some(WithdrawalCause::Unserving { evidence: unserved.to_string() }),
+            (Ok(_) | Err(Unserved::Unreached(_)), Some(Silence { since, observers, of })) =>
+                Some(WithdrawalCause::Unreached { evidence: format!("{observers} of {of} controllers get no answer there since {since}") }),
+            (Err(Unserved::Unreached(error)), None) => {
+                tracing::debug!(%machine, %error, "nobody knows whether its entrance serves");
+                let confirmed = self.confirmed_loss(state, declared).await.unwrap_or_else(|error| {
+                    tracing::debug!(%machine, %error, "its supplier did not say how it is");
+                    None
+                });
+                confirmed.map(|evidence| WithdrawalCause::Unserving { evidence })
+            }
+            (Ok(_), None) => None,
+        }
+    }
+
     async fn review_entrances(&self) -> Result<(), DeploymentError> {
         let state = self.state().await?;
         if state.is_stopped() {
@@ -53,54 +82,6 @@ impl Operator<'_> {
         let admitted = Box::pin(self.admit_entrances()).await;
         DeploymentError::all(failed.into_iter().chain([judged.err(), admitted.err()]).flatten())
     }
-
-    pub(in crate::network) async fn attended(&self, machine: &Id<{ Kind::Machine }>, work: impl AsyncFnOnce(&Entrances<'_>) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
-        let scope = Scope::write([Address::from(machine).child(Segment::Ingress).operation()]);
-        let attending = self.claimed(scope, format!("look after the entrance of {machine}"), async |claimed| {
-            let waiting = DeploymentError::waited(work(&Entrances::new(claimed)).await)?;
-            waiting.into_iter().for_each(|reason| tracing::info!(%machine, %reason, "its entrance waits"));
-            Ok(())
-        });
-        Box::pin(attending).await.map_err(|error| error.at(machine))
-    }
-}
-
-fn is_changing(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> bool { state.target(machine.name()).is_changing() }
-
-// --- [EVIDENCE]
-
-fn visited(routes: Visits) -> Visits {
-    let visits = routes.into_iter().filter_map(|(route, seen)| Some((route.parent()?, seen)));
-    let together = visits.into_grouping_map().reduce(|known, _, next| match (&known, &next) {
-        (Contact::Reachable { at, .. }, Contact::Reachable { at: later, .. }) if later > at => next,
-        (Contact::Reachable { .. }, _) | (Contact::Silent(_), Contact::Unknown { .. }) => known,
-        (_, Contact::Reachable { .. }) | (Contact::Unknown { .. }, _) => next,
-        (Contact::Silent(one), Contact::Silent(other)) => Contact::Silent(Silence { since: one.since.max(other.since), observers: one.observers.min(other.observers), of: one.of }),
-    });
-    together.into_iter().collect()
-}
-
-impl Operator<'_> {
-    pub(super) async fn unserved(&self, state: &Snapshot, machine: &Id<{ Kind::Machine }>, silence: Option<&Silence>) -> Option<WithdrawalCause> {
-        let declared = self.declared_machine(machine, state)?;
-        let locating = async { running_proxy(&self.docker(declared, state).await?, &self.entrance()).await };
-        match (look(locating.await).await, silence) {
-            (Err(unserved @ (Unserved::Absent | Unserved::Unserving(_))), _) => Some(WithdrawalCause::Unserving { evidence: unserved.to_string() }),
-            (Ok(_) | Err(Unserved::Unreached(_)), Some(Silence { since, observers, of })) =>
-                Some(WithdrawalCause::Unreached { evidence: format!("{observers} of {of} controllers get no answer there since {since}") }),
-            (Err(Unserved::Unreached(error)), None) => {
-                tracing::debug!(%machine, %error, "nobody knows whether its entrance serves");
-                let confirmed = self.confirmed_loss(state, declared).await.unwrap_or_else(|error| {
-                    tracing::debug!(%machine, %error, "its supplier did not say how it is");
-                    None
-                });
-                confirmed.map(|evidence| WithdrawalCause::Unserving { evidence })
-            }
-            (Ok(_), None) => None,
-        }
-    }
-
-    // --- [SERVICE]
 
     async fn withdraw_unserving(&self, state: &Snapshot, visits: &Visits, at: StoreTime) -> Result<(), DeploymentError> {
         let serving = state.serving_machines().collect::<BTreeSet<_>>();
@@ -143,4 +124,17 @@ impl Operator<'_> {
         let leading = stream::iter(joining).then(async |machine| self.attended(&machine, async |entrances| Box::pin(entrances.readmit(&machine)).await).await.err());
         DeploymentError::all(leading.collect::<Vec<_>>().await.into_iter().flatten())
     }
+}
+
+fn is_changing(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> bool { state.target(machine.name()).is_changing() }
+
+fn visited(routes: Visits) -> Visits {
+    let visits = routes.into_iter().filter_map(|(route, seen)| Some((route.parent()?, seen)));
+    let together = visits.into_grouping_map().reduce(|known, _, next| match (&known, &next) {
+        (Contact::Reachable { at, .. }, Contact::Reachable { at: later, .. }) if later > at => next,
+        (Contact::Reachable { .. }, _) | (Contact::Silent(_), Contact::Unknown { .. }) => known,
+        (_, Contact::Reachable { .. }) | (Contact::Unknown { .. }, _) => next,
+        (Contact::Silent(one), Contact::Silent(other)) => Contact::Silent(Silence { since: one.since.max(other.since), observers: one.observers.min(other.observers), of: one.of }),
+    });
+    together.into_iter().collect()
 }

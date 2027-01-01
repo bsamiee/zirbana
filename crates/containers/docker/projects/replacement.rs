@@ -54,10 +54,7 @@ pub(super) struct Replacement {
 
 impl Replacement {
     pub(super) fn records(&self) -> impl Iterator<Item = &Record> { self.successors.iter().chain(&self.predecessors) }
-
     pub(super) fn name(&self) -> &str { self.records().next().map_or_default(|record| record.name.as_str()) }
-
-    pub(super) fn conflict(&self, reason: ConflictReason) -> DockerError { Conflict { resource: Resource::Container(self.name().to_owned()), reason }.into() }
 
     pub(super) const fn sides(&self, handover: Handover) -> (&[Record], &[Record]) {
         match handover {
@@ -65,6 +62,8 @@ impl Replacement {
             Handover::RollBack => (self.predecessors.as_slice(), self.successors.as_slice()),
         }
     }
+
+    pub(super) fn conflict(&self, reason: ConflictReason) -> DockerError { Conflict { resource: Resource::Container(self.name().to_owned()), reason }.into() }
 
     fn includes(&self, container: &str) -> bool {
         let current = if self.successors.is_empty() { &self.predecessors } else { &self.successors };
@@ -83,7 +82,7 @@ impl Replacement {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [REPLACEMENTS]
+// --- [SETTLEMENT]
 
 impl ProjectClient {
     pub async fn replacements(&self) -> Result<BTreeSet<String>, DockerError> {
@@ -102,11 +101,7 @@ impl ProjectClient {
         self.finished().await;
         self.settle_each(|replacement| replacement.stage != Stage::Kept && is_selected(replacement.name()), None).await.map(drop)
     }
-}
 
-// --- [SETTLEMENT]
-
-impl ProjectClient {
     pub(super) async fn settle_each(&self, is_selected: impl Fn(&Replacement) -> bool, asked: Option<Handover>) -> Result<bool, DockerError> {
         self.abandoned().await;
         let selected = self.read_replacements().await?.into_iter().filter(is_selected);
@@ -183,8 +178,6 @@ impl ProjectClient {
     }
 }
 
-pub(super) fn outside(name: &str, holder: Container) -> DockerError { Conflict { resource: Resource::Container(name.to_owned()), reason: ConflictReason::Outside(Some(holder.id)) }.into() }
-
 // --- [ROLLBACK]
 
 impl ProjectClient {
@@ -252,6 +245,8 @@ impl ProjectClient {
         }
     }
 }
+
+pub(super) fn outside(name: &str, holder: Container) -> DockerError { Conflict { resource: Resource::Container(name.to_owned()), reason: ConflictReason::Outside(Some(holder.id)) }.into() }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

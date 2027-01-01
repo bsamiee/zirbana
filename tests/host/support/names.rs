@@ -39,77 +39,15 @@ use crate::support::{BUSYBOX, WITHIN};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const HOST: &str = "example.test";
-
 pub(crate) const BESIDE: &str = "beside.example.test";
-
 pub(crate) const TTL: u32 = 30;
+pub(crate) const TUNNEL: &str = "zone:example.test/tunnel";
 
 const AUTHORITY: &str = "acme.test";
 
-const NAME_SERVER: &str = "ns.test";
-
-const RECORDS: &str = "zones/shop/dns_records";
-
-const TUNNELS: &str = "accounts/023e105f4ecef8ad9ca31a8372d0c353/cfd_tunnel";
-
-pub(crate) const TUNNEL: &str = "zone:example.test/tunnel";
-
 const CLOUDFLARE: [(&str, IpAddr); 2] = [("A", IpAddr::V4(Ipv4Addr::new(104, 16, 0, 1))), ("AAAA", IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0x6810, 1)))];
 
-const STAND_IN: &str = r#"
-for word do
-    case "$command" in --metrics) metrics=$word ;; esac
-    command=$word
-done
-answer() { printf 'HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "${#1}" "$1"; }
-requests() { /busybox pgrep -f 'cloudflared .* [c]arry' | /busybox wc -l; }
-leave() {
-    : >/tmp/left
-    while [ "$(requests)" -gt 0 ]; do /busybox sleep 0.1; done
-    exit
-}
-case "$command" in
-    answer)
-        read -r _ path _
-        while read -r line && [ ${#line} -gt 1 ]; do :; done
-        case "$path" in
-            /ready) answer "{\"status\":200,\"readyConnections\":4,\"connectorId\":\"$connector\"}" ;;
-            /config) answer "$configuration" ;;
-            /metrics) answer "cloudflared_tunnel_concurrent_requests_per_tunnel $(requests)" ;;
-        esac ;;
-    carry)
-        [ -e /tmp/left ] && exit
-        origin=http://${configuration#*\"service\":\"http://}
-        page=$(/busybox wget -qO- --header "Host: $1" --header 'X-Forwarded-For: 203.0.113.9' "${origin%%\"*}$2") && printf %s "$page" || [ -e /tmp/left ]
-        exit ;;
-    ready) exec /busybox wget -qO- "http://$metrics/ready" ;;
-    run)
-        [ "$TUNNEL_TOKEN" = "$token" ] || { echo 'Provided Tunnel token is not valid.' >&2; exit 255; }
-        /busybox rm -f /tmp/left
-        trap leave TERM
-        /busybox nc -lk -s "${metrics%:*}" -p "${metrics##*:}" -e "$0" answer &
-        wait ;;
-    *) echo "cloudflared has no command $*" >&2; exit 1 ;;
-esac
-"#;
-
-const REPLACE: &str = r#"set -e
-export DOCKER_HOST=unix:///srv/docker/engine.sock
-folder=$(mktemp -d)
-cat >"$folder/cloudflared"
-chmod 755 "$folder/cloudflared"
-connector=$(docker ps --all --quiet --no-trunc --filter 'name=ingress\.proxy-' | head -n 1)
-donor=$(docker create "$0")
-docker cp "$donor:/bin/busybox" "$folder/busybox"
-docker cp "$folder/busybox" "$connector:/busybox"
-docker cp "$folder/cloudflared" "$connector:/usr/local/bin/cloudflared"
-docker rm "$donor"
-rm -r "$folder"
-echo "$connector""#;
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [RECORDS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Destination {
@@ -136,52 +74,6 @@ impl From<IpAddr> for Destination {
     fn from(address: IpAddr) -> Self { if CLOUDFLARE.iter().any(|(_, proxy)| *proxy == address) { Self::Cloudflare } else { Self::Address(address) } }
 }
 
-#[derive(Debug, Deserialize)]
-struct Record {
-    name: String,
-    #[serde(rename = "type")]
-    kind: String,
-    content: String,
-    ttl: u32,
-    proxied: bool,
-}
-
-impl Record {
-    fn destination(&self) -> Option<Destination> { if self.proxied { Some(Destination::Cloudflare) } else { self.content.parse().ok().map(Destination::Address) } }
-}
-
-impl fmt::Display for Record {
-    fn fmt(&self, zone: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { name, kind, content, ttl, .. } = self;
-        match self.destination() {
-            Some(Destination::Cloudflare) => CLOUDFLARE.iter().try_for_each(|(kind, address)| writeln!(zone, "{name}. {kind} {address}")),
-            Some(Destination::Address(_)) | None => writeln!(zone, "{name}. {ttl} {kind} {content}"),
-        }
-    }
-}
-
-// --- [SUPPLIERS]
-
-#[derive(Debug)]
-struct Authority {
-    address: Ipv4Addr,
-    client: reqwest::Client,
-}
-
-impl Authority {
-    async fn answer(&self, request: Request<Bytes>) -> reqwest::Result<Reply> {
-        let (head, body) = request.into_parts();
-        let asks_when_to_renew = head.uri.path().contains("/renewalInfo/");
-        let answer = self.client.request(head.method, format!("https://{}:14000{}", self.address, head.uri)).headers(head.headers).body(body).send().await?;
-        let (status, mut headers) = (answer.status(), answer.headers().clone());
-        headers.remove(header::TRANSFER_ENCODING);
-        headers.get_mut(header::RETRY_AFTER).filter(|_| asks_when_to_renew).into_iter().for_each(|pause| *pause = 0.into());
-        let mut answered = reply(status, answer.bytes().await?);
-        *answered.headers_mut() = headers;
-        Ok(answered)
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct Names {
     shelf: Arc<Shelf>,
@@ -191,43 +83,28 @@ pub(crate) struct Names {
     led: watch::Sender<BTreeMap<String, BTreeSet<Destination>>>,
 }
 
-#[async_trait::async_trait]
-impl Cloud for Names {
-    async fn answer(&self, request: Request<Bytes>) -> Reply {
-        if let Some(authority) = self.authority.get().filter(|_| request.headers().get(header::HOST).is_some_and(|host| host == AUTHORITY)) {
-            return authority.answer(request).await.unwrap_or_else(|error| reply(StatusCode::BAD_GATEWAY, error.to_string()));
-        }
-        let changes_records = *request.method() != Method::GET && request.uri().path().contains(RECORDS);
-        let answer = self.shelf.answer(request).await;
-        changes_records.then(|| self.publish()).transpose().map_or_else(|error| reply(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()), |_| answer)
-    }
-
-    async fn reset(&self) -> Outcome { self.shelf.reset().await }
-
-    fn is_near(&self) -> bool { false }
-}
-
 impl Names {
+    const NAME_SERVER: &str = "ns.test";
+    const RECORDS: &str = "zones/shop/dns_records";
+
     pub(crate) fn start(network: &Network) -> io::Result<Self> {
         let shelf = Shelf::cloudflare(|objects| {
-            objects.stock("zones/shop", &json!({ "name": HOST, "name_servers": [NAME_SERVER], "plan": { "legacy_id": "enterprise" } }));
+            objects.stock("zones/shop", &json!({ "name": HOST, "name_servers": [Self::NAME_SERVER], "plan": { "legacy_id": "enterprise" } }));
             objects.stock("zones/shop/ssl/certificate_packs", &json!([{ "hosts": [HOST, format!("*.{HOST}")], "status": "active" }]));
             objects.stock("zones/shop/custom_certificates", &json!([]));
         });
-        let dns = Hierarchy::start(network, [NAME_SERVER])?;
-        dns.delegate(&format!("{HOST}. NS {NAME_SERVER}."))?;
+        let dns = Hierarchy::start(network, [Self::NAME_SERVER])?;
+        dns.delegate(&format!("{HOST}. NS {}.", Self::NAME_SERVER))?;
         let names = Self { shelf: shelf.into(), dns: dns.into(), network: network.clone(), authority: Arc::default(), led: watch::Sender::default() };
         names.publish().map(|()| names)
     }
 
     pub(crate) fn resolver(&self) -> Ipv4Addr { self.dns.resolver_address() }
-
     pub(crate) fn guide(&self, machine: &Machine) -> io::Result<()> { machine.exec(&["sh", "-c", r#"echo "nameserver $0" >/etc/resolv.conf"#, &self.resolver().to_string()]).map(drop) }
 
     // --- [RECORDS]
 
     pub(crate) fn led(&self) -> BTreeMap<String, BTreeSet<Destination>> { self.led.borrow().clone() }
-
     pub(crate) fn leads(&self, host: &str) -> BTreeSet<Destination> { self.led().remove(host).unwrap_or_default() }
 
     pub(crate) async fn until_led_to(&self, destination: impl Into<Destination>) {
@@ -241,9 +118,9 @@ impl Names {
     }
 
     fn publish(&self) -> io::Result<()> {
-        let records = self.shelf.change(|objects| objects.rows(RECORDS).map(|(_, record)| serde_path_to_error::deserialize::<_, Record>(record)).collect::<Result<Vec<_>, _>>());
+        let records = self.shelf.change(|objects| objects.rows(Self::RECORDS).map(|(_, record)| serde_path_to_error::deserialize::<_, Record>(record)).collect::<Result<Vec<_>, _>>());
         let records = records.map_err(io::Error::other)?;
-        let zone = format!("@ NS {NAME_SERVER}.\n{}", records.iter().format(""));
+        let zone = format!("@ NS {}.\n{}", Self::NAME_SERVER, records.iter().format(""));
         self.dns.servers.iter().try_for_each(|server| server.serve(HOST, &zone))?;
         self.led.send_replace(grouped(records.into_iter().filter_map(|record| {
             let destination = record.destination()?;
@@ -297,6 +174,55 @@ impl Names {
     }
 
     async fn replace(&self, machine: &Machine, pause: Pause) -> Outcome {
+        const STAND_IN: &str = r#"
+for word do
+    case "$command" in --metrics) metrics=$word ;; esac
+    command=$word
+done
+answer() { printf 'HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s' "${#1}" "$1"; }
+requests() { /busybox pgrep -f 'cloudflared .* [c]arry' | /busybox wc -l; }
+leave() {
+    : >/tmp/left
+    while [ "$(requests)" -gt 0 ]; do /busybox sleep 0.1; done
+    exit
+}
+case "$command" in
+    answer)
+        read -r _ path _
+        while read -r line && [ ${#line} -gt 1 ]; do :; done
+        case "$path" in
+            /ready) answer "{\"status\":200,\"readyConnections\":4,\"connectorId\":\"$connector\"}" ;;
+            /config) answer "$configuration" ;;
+            /metrics) answer "cloudflared_tunnel_concurrent_requests_per_tunnel $(requests)" ;;
+        esac ;;
+    carry)
+        [ -e /tmp/left ] && exit
+        origin=http://${configuration#*\"service\":\"http://}
+        page=$(/busybox wget -qO- --header "Host: $1" --header 'X-Forwarded-For: 203.0.113.9' "${origin%%\"*}$2") && printf %s "$page" || [ -e /tmp/left ]
+        exit ;;
+    ready) exec /busybox wget -qO- "http://$metrics/ready" ;;
+    run)
+        [ "$TUNNEL_TOKEN" = "$token" ] || { echo 'Provided Tunnel token is not valid.' >&2; exit 255; }
+        /busybox rm -f /tmp/left
+        trap leave TERM
+        /busybox nc -lk -s "${metrics%:*}" -p "${metrics##*:}" -e "$0" answer &
+        wait ;;
+    *) echo "cloudflared has no command $*" >&2; exit 1 ;;
+esac
+"#;
+        const REPLACE: &str = r#"set -e
+export DOCKER_HOST=unix:///srv/docker/engine.sock
+folder=$(mktemp -d)
+cat >"$folder/cloudflared"
+chmod 755 "$folder/cloudflared"
+connector=$(docker ps --all --quiet --no-trunc --filter 'name=ingress\.proxy-' | head -n 1)
+donor=$(docker create "$0")
+docker cp "$donor:/bin/busybox" "$folder/busybox"
+docker cp "$folder/busybox" "$connector:/busybox"
+docker cp "$folder/cloudflared" "$connector:/usr/local/bin/cloudflared"
+docker rm "$donor"
+rm -r "$folder"
+echo "$connector""#;
         let created = pause.during(pending::<()>()).await?;
         let tunnel = self.tunnel().ok_or("a connector is created before its tunnel")?;
         let answered = async |part: &str| -> Outcome<Value> {
@@ -320,10 +246,27 @@ impl Names {
         Ok(())
     }
 
-    fn tunnel(&self) -> Option<String> { self.shelf.change(|objects| objects.rows(TUNNELS).find(|(_, tunnel)| tunnel.get("deleted_at").is_none_or(Value::is_null)).map(|(path, _)| path.clone())) }
+    fn tunnel(&self) -> Option<String> {
+        const TUNNELS: &str = "accounts/023e105f4ecef8ad9ca31a8372d0c353/cfd_tunnel";
+        self.shelf.change(|objects| objects.rows(TUNNELS).find(|(_, tunnel)| tunnel.get("deleted_at").is_none_or(Value::is_null)).map(|(path, _)| path.clone()))
+    }
 }
 
-// --- [VISITORS]
+#[async_trait::async_trait]
+impl Cloud for Names {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        if let Some(authority) = self.authority.get().filter(|_| request.headers().get(header::HOST).is_some_and(|host| host == AUTHORITY)) {
+            return authority.answer(request).await.unwrap_or_else(|error| reply(StatusCode::BAD_GATEWAY, error.to_string()));
+        }
+        let changes_records = *request.method() != Method::GET && request.uri().path().contains(Self::RECORDS);
+        let answer = self.shelf.answer(request).await;
+        changes_records.then(|| self.publish()).transpose().map_or_else(|error| reply(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()), |_| answer)
+    }
+
+    async fn reset(&self) -> Outcome { self.shelf.reset().await }
+
+    fn is_near(&self) -> bool { false }
+}
 
 pub(crate) struct Visitors<'case, const MACHINES: usize> {
     shop: &'case Deployment<MACHINES>,
@@ -416,7 +359,51 @@ impl<'case, const MACHINES: usize> Visitors<'case, MACHINES> {
     }
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+#[derive(Debug, Deserialize)]
+struct Record {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    content: String,
+    ttl: u32,
+    proxied: bool,
+}
+
+impl Record {
+    fn destination(&self) -> Option<Destination> { if self.proxied { Some(Destination::Cloudflare) } else { self.content.parse().ok().map(Destination::Address) } }
+}
+
+impl fmt::Display for Record {
+    fn fmt(&self, zone: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { name, kind, content, ttl, .. } = self;
+        match self.destination() {
+            Some(Destination::Cloudflare) => CLOUDFLARE.iter().try_for_each(|(kind, address)| writeln!(zone, "{name}. {kind} {address}")),
+            Some(Destination::Address(_)) | None => writeln!(zone, "{name}. {ttl} {kind} {content}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Authority {
+    address: Ipv4Addr,
+    client: reqwest::Client,
+}
+
+impl Authority {
+    async fn answer(&self, request: Request<Bytes>) -> reqwest::Result<Reply> {
+        let (head, body) = request.into_parts();
+        let asks_when_to_renew = head.uri.path().contains("/renewalInfo/");
+        let answer = self.client.request(head.method, format!("https://{}:14000{}", self.address, head.uri)).headers(head.headers).body(body).send().await?;
+        let (status, mut headers) = (answer.status(), answer.headers().clone());
+        headers.remove(header::TRANSFER_ENCODING);
+        headers.get_mut(header::RETRY_AFTER).filter(|_| asks_when_to_renew).into_iter().for_each(|pause| *pause = 0.into());
+        let mut answered = reply(status, answer.bytes().await?);
+        *answered.headers_mut() = headers;
+        Ok(answered)
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn in_zone<const MACHINES: usize>(booting: impl Future<Output = Outcome<Deployment<MACHINES>>>, run: impl AsyncFnOnce(&Deployment<MACHINES>, &Names) -> Outcome) -> Outcome {
     let systems = Runtime::new()?;

@@ -1,5 +1,8 @@
+use std::collections::HashSet;
+#[cfg(feature = "layout")]
+use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt, future};
 use http::HeaderValue;
@@ -11,10 +14,7 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{Descriptor, Digest};
 use serde::de::DeserializeOwned;
 #[cfg(feature = "layout")]
-use {
-    std::fs::File,
-    tokio::{io::AsyncWriteExt, task},
-};
+use tokio::{io::AsyncWriteExt, task};
 
 use crate::connection::{Registry, repeated};
 use crate::content::{BlobStream, Content, StandIn, all, first_of, walk, waves};
@@ -40,9 +40,9 @@ impl Repository {
 
     pub(crate) fn or(self, others: Vec<(StandIn, Self)>) -> Self { Self { others, ..self } }
 
-    fn others(&self) -> Vec<(StandIn, &Self)> { self.others.iter().map(|(place, other)| (*place, other)).collect() }
-
     pub(crate) fn at_digest(&self, id: &Digest) -> Reference { self.reference.clone_with_digest(id.to_string()) }
+
+    fn others(&self) -> Vec<(StandIn, &Self)> { self.others.iter().map(|(place, other)| (*place, other)).collect() }
 
     // --- [READING]
 
@@ -70,21 +70,6 @@ impl Repository {
         Ok(index.manifest.contents.children().to_vec())
     }
 
-    async fn read_manifest(&self, id: &Digest) -> Result<Document, RegistryError> {
-        const MEDIA_TYPES: &[&str] = &[IMAGE_MANIFEST_MEDIA_TYPE, IMAGE_MANIFEST_LIST_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE];
-        let target = self.at_digest(id);
-        let (bytes, _) = self.api.pull_manifest_raw(&target, &RegistryAuth::Anonymous, MEDIA_TYPES).await.map_err(RegistryError::refused(&target))?;
-        Document::decode(id.clone(), bytes)
-    }
-
-    async fn read_blob(&self, id: &Digest) -> Result<BlobStream, RegistryError> {
-        let target = self.at_digest(id);
-        let chunks = self.api.pull_blob_stream(&target, id.as_ref()).await.map_err(RegistryError::refused(&target))?;
-        let broken =
-            move |broken: io::Error| RegistryError::refused(&target)(broken.downcast().map_or_else(|broken| OciDistributionError::TransportError(broken.into()), OciDistributionError::DigestError));
-        Ok(chunks.map_err(broken).boxed())
-    }
-
     pub(crate) async fn configuration<C: DeserializeOwned>(&self, config: &Descriptor) -> Result<C, RegistryError> { decode(config.digest().as_ref(), &self.bytes(config.digest()).await?) }
 
     #[cfg(feature = "layout")]
@@ -100,6 +85,21 @@ impl Repository {
             Ok(file.into_std().await)
         });
         downloading.await
+    }
+
+    async fn read_manifest(&self, id: &Digest) -> Result<Document, RegistryError> {
+        const MEDIA_TYPES: &[&str] = &[IMAGE_MANIFEST_MEDIA_TYPE, IMAGE_MANIFEST_LIST_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE];
+        let target = self.at_digest(id);
+        let (bytes, _) = self.api.pull_manifest_raw(&target, &RegistryAuth::Anonymous, MEDIA_TYPES).await.map_err(RegistryError::refused(&target))?;
+        Document::decode(id.clone(), bytes)
+    }
+
+    async fn read_blob(&self, id: &Digest) -> Result<BlobStream, RegistryError> {
+        let target = self.at_digest(id);
+        let chunks = self.api.pull_blob_stream(&target, id.as_ref()).await.map_err(RegistryError::refused(&target))?;
+        let broken =
+            move |broken: io::Error| RegistryError::refused(&target)(broken.downcast().map_or_else(|broken| OciDistributionError::TransportError(broken.into()), OciDistributionError::DigestError));
+        Ok(chunks.map_err(broken).boxed())
     }
 
     // --- [WRITING]
@@ -120,21 +120,6 @@ impl Repository {
         repeated(async || self.upload(&target, part, source).await.map_err(RegistryError::refused(&target))).await
     }
 
-    async fn upload(&self, target: &Reference, part: &Descriptor, source: &impl Content) -> Result<(), OciDistributionError> {
-        let id = part.digest().as_ref();
-        let is_held = match (self.api.blob_exists(target, id).await?, source.mount_source(&self.registry.host)) {
-            (false, Some(origin)) => self.api.mount_blob(target, origin, id).await.is_ok(),
-            (is_held, _) => is_held,
-        };
-        if !is_held {
-            let _upload = self.registry.uploads.acquire().await.map_err(io::Error::other)?;
-            let broken = |failure: RegistryError| OciDistributionError::TransportError(failure.into());
-            let content = source.blob(part.digest()).await.map_err(broken)?.map_err(broken);
-            self.api.push_blob_stream(target, content, id, Some(part.size())).await?;
-        }
-        Ok(())
-    }
-
     pub(crate) async fn index_referrers(&self, subject: &Digest, artifacts: Vec<Descriptor>) -> Result<(), RegistryError> {
         if artifacts.is_empty() || self.registry.indexes_referrers() {
             return Ok(());
@@ -146,8 +131,6 @@ impl Repository {
         }
         self.write(&referrers_tag(subject), &Document::encode(Contents::Index { manifests: entries }.into())?).await
     }
-
-    // --- [COPYING]
 
     pub(crate) async fn receive(&self, source: &impl Content, image: &Digest) -> Result<PinnedImage, RegistryError> {
         if let Some(expected) = self.reference.digest().filter(|&expected| expected != image.as_ref()) {
@@ -182,19 +165,32 @@ impl Repository {
         let (root, ..) = nodes.get(image).ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
         self.write_name(root).await
     }
+
+    async fn upload(&self, target: &Reference, part: &Descriptor, source: &impl Content) -> Result<(), OciDistributionError> {
+        let id = part.digest().as_ref();
+        let is_held = match (self.api.blob_exists(target, id).await?, source.mount_source(&self.registry.host)) {
+            (false, Some(origin)) => self.api.mount_blob(target, origin, id).await.is_ok(),
+            (is_held, _) => is_held,
+        };
+        if !is_held {
+            let _upload = self.registry.uploads.acquire().await.map_err(io::Error::other)?;
+            let broken = |failure: RegistryError| OciDistributionError::TransportError(failure.into());
+            let content = source.blob(part.digest()).await.map_err(broken)?.map_err(broken);
+            self.api.push_blob_stream(target, content, id, Some(part.size())).await?;
+        }
+        Ok(())
+    }
 }
 
 impl Content for Repository {
     async fn manifest(&self, id: &Digest) -> Result<Document, RegistryError> { repeated(async || first_of(self, self.others(), RegistryError::kind, |place| place.read_manifest(id)).await).await }
-
     async fn referrers(&self, subject: &Digest) -> Result<Vec<Descriptor>, RegistryError> { self.referrers_of(subject, None).await }
+    async fn blob(&self, id: &Digest) -> Result<BlobStream, RegistryError> { first_of(self, self.others(), RegistryError::kind, |place| place.read_blob(id)).await }
 
     async fn attachments(&self, subject: &Digest) -> Result<Vec<(String, Digest)>, RegistryError> {
         let looking = attachment_tags(subject).map(async |tag| Ok(self.find(&tagged(&self.reference, &tag)).await?.map(|image| (tag, image.digest))));
         Ok(all(looking).await?.into_iter().flatten().collect())
     }
-
-    async fn blob(&self, id: &Digest) -> Result<BlobStream, RegistryError> { first_of(self, self.others(), RegistryError::kind, |place| place.read_blob(id)).await }
 
     fn mount_source(&self, host: &Host) -> Option<&Reference> { (self.registry.host == *host).then_some(&self.reference) }
 }

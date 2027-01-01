@@ -18,29 +18,18 @@ use crate::support::fixtures::{Holder, Kind, settles};
 use crate::support::programs::httpd;
 use crate::support::{BUSYBOX, Invocation};
 
-// --- [VALUES] --------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [RESOURCES]
+async fn lines(database: &mut PgConnection) -> Outcome<Vec<String>> { Ok(sqlx::query_scalar("SELECT place || ' ' || body FROM line ORDER BY place, body").fetch_all(database).await?) }
 
-const DB: Resource<RelationalDatabase, Request> = leased("ZIRBANA_DB", "db");
+// --- [FIXTURES] ------------------------------------------------------------------------
 
-const HISTORY: Resource<RelationalDatabase, Request> = leased("ZIRBANA_HISTORY", "history");
+const fn leased<T>(variable: &'static str, key: &'static str) -> Resource<T, Request> { Resource::new("notes", variable).with_request(Request { key, declaration: "{}", local: None }) }
 
-const PHOTOS: Resource<ObjectStorage, Request> = leased("ZIRBANA_PHOTOS", "photos");
-
-const RECEIPTS: Resource<QueueReceiver, Request> = leased("ZIRBANA_RECEIPTS", "receipts");
-
-const WEB: AppProcess<Endpoint> = AppProcess::new("site", "web");
-
-const WORKER: AppProcess<()> = AppProcess::new("notes", "worker");
-
-// --- [SCRIPTS]
-
-const TABLE: &str = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "create table line (place text, body text)""#;
-
-const SEED: &str = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "insert into line values ('seed', 'indigo')""#;
-
-const WORK: &str = r#"
+fn declare_shared(trial: &Checkout) -> io::Result<()> {
+    const TABLE: &str = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "create table line (place text, body text)""#;
+    const SEED: &str = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "insert into line values ('seed', 'indigo')""#;
+    const WORK: &str = r#"
 exec 3<>"/dev/tcp/$ZIRBANA_PAGES_HOST/$ZIRBANA_PAGES_PORT"
 printf 'GET / HTTP/1.0\r\n\r\n' >&3
 bucket=$(tail -n 1 <&3)
@@ -48,14 +37,7 @@ ledger=$(psql "$LEDGER_URL" -XAt --set=ON_ERROR_STOP=1 -c "select substring(curr
 psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "insert into line values ('bucket', '$bucket'), ('ledger', '$ledger')"
 take="insert into line select 'job', payload::text from jobs.lease(:'queue', array[gen_random_uuid()], 1, '1 min', 'clerk') where jobs.complete(id, delivery)"
 while echo "$take" | psql "$ZIRBANA_RECEIPTS_URL" -Xq --set=ON_ERROR_STOP=1 --set=queue="$ZIRBANA_RECEIPTS_NAME"; do sleep 0.2; done"#;
-
-const SHELF: &str = r#"mkdir /tmp/page && printf %s "$ZIRBANA_PHOTOS_BUCKET" >/tmp/page/index.html && exec httpd -f -p 8080 -h /tmp/page"#;
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const fn leased<T>(variable: &'static str, key: &'static str) -> Resource<T, Request> { Resource::new("notes", variable).with_request(Request { key, declaration: "{}", local: None }) }
-
-fn declare_shared(trial: &Checkout) -> io::Result<()> {
+    const SHELF: &str = r#"mkdir /tmp/page && printf %s "$ZIRBANA_PHOTOS_BUCKET" >/tmp/page/index.html && exec httpd -f -p 8080 -h /tmp/page"#;
     let run = |shell: &str, script: &str| Process::new().entry([shell, "-c", script]);
     let (ledger_db, receipts, rows) = (postgres(), queue("receipts"), volume("rows"));
     let shelf = app("shelf", image(BUSYBOX)).resources("photos", bucket("photos")).processes("web", run("sh", SHELF).port(8080));
@@ -77,12 +59,15 @@ fn declare_shared(trial: &Checkout) -> io::Result<()> {
     trial.declare(&trial.backend().apps([notes, shelf, ledger, till]).local(local))
 }
 
-async fn lines(database: &mut PgConnection) -> Outcome<Vec<String>> { Ok(sqlx::query_scalar("SELECT place || ' ' || body FROM line ORDER BY place, body").fetch_all(database).await?) }
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn leased_apps_run_beside_each_other_on_data_of_their_own_and_leave_nothing() -> Outcome {
+    const DB: Resource<RelationalDatabase, Request> = leased("ZIRBANA_DB", "db");
+    const HISTORY: Resource<RelationalDatabase, Request> = leased("ZIRBANA_HISTORY", "history");
+    const PHOTOS: Resource<ObjectStorage, Request> = leased("ZIRBANA_PHOTOS", "photos");
+    const RECEIPTS: Resource<QueueReceiver, Request> = leased("ZIRBANA_RECEIPTS", "receipts");
+    const WORKER: AppProcess<()> = AppProcess::new("notes", "worker");
     let trial = Checkout::new("leases").await?;
     declare_shared(&trial)?;
     let _session = trial.session_process().await?;
@@ -119,6 +104,7 @@ async fn leased_apps_run_beside_each_other_on_data_of_their_own_and_leave_nothin
 
 #[tokio::test]
 async fn a_leased_process_stops_and_returns_at_its_address_beside_the_session_of_its_checkout() -> Outcome {
+    const WEB: AppProcess<Endpoint> = AppProcess::new("site", "web");
     let trial = Checkout::new("beside").await?;
     let site = trial.static_site("amber")?;
     trial.declare(&trial.backend().apps(&site))?;

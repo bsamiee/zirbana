@@ -13,11 +13,7 @@ use zirbana_filesystem::existing;
 
 use crate::{shell, unasked};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const REPOSITORY: &str = "mkdir -p apps/api apps/web libs/x
-echo api > apps/api/main.py; echo web > apps/web/index.js; echo {} > apps/web/package.json; echo lib > libs/x/lib.js; echo root > root.txt; echo '*.log' > .gitignore
-git init -qb main; git add -A; git commit -qm first";
+// --- [VALUES] --------------------------------------------------------------------------
 
 const EDITS: &str = "echo changed > apps/web/index.js; echo new > apps/web/new.js; echo ignored > apps/web/debug.log
 echo staged > root.txt; echo staged > apps/web/package.json; git add root.txt apps/web/package.json; echo disk > apps/web/package.json
@@ -54,29 +50,28 @@ git checkout -q main; echo main > apps/web/index.js; git commit -qam main";
 
 const JUJUTSU: &str = "rm -r .git; jj git init --no-colocate";
 
-const CHECKSUMS: &str = "find . -path ./.jj -prune -o -type f -exec cksum {} + | sort";
-
 const UNCOMMITTED: &str = "echo third > apps/sub/file.txt; echo new > apps/sub/leaf/new.txt; echo ignored > apps/sub/web.log; echo '*.log' > apps/sub/.gitignore
 git init -q apps/nest; echo first > apps/nest/main.js; echo '*.js' > apps/nest/.gitignore; echo kept > apps/nest/kept.txt
 git config diff.ignoreSubmodules all; git config -f .gitmodules submodule.apps/sub.ignore all";
 
-const GIT_TREE: &str = r#"cp -a . ../added; cd ../added; [ -d .git ] || git init -q
-git ls-files -s | grep ^160000 | cut -f 2 | xargs -r git update-index --force-remove
-find . -mindepth 2 -name .git -prune -exec rm -rf {} +
-git -c filter.lfs.clean=cat add -A
-git ls-tree -r "$(git write-tree):$1" $2"#;
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn captured_paths(working: &WorkingTree, paths: &[&str]) -> Result<String, SourceError> {
+    let snapshot = working.scope(paths.iter().map(PathBuf::from).collect()).await?;
+    Ok(shell(snapshot.repository(), r#"git ls-tree -r "$1""#, &[&snapshot.tree().to_string()]).await?)
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn checkout(changes: &[&str]) -> io::Result<(TempDir, PathBuf)> {
+    const REPOSITORY: &str = "mkdir -p apps/api apps/web libs/x
+echo api > apps/api/main.py; echo web > apps/web/index.js; echo {} > apps/web/package.json; echo lib > libs/x/lib.js; echo root > root.txt; echo '*.log' > .gitignore
+git init -qb main; git add -A; git commit -qm first";
     let home = TempDir::new()?;
     let folder = home.path().join("repository");
     fs_err::create_dir(&folder)?;
     shell(&folder, &[REPOSITORY, &changes.join("\n")].join("\n"), &[]).await?;
     Ok((home, folder))
-}
-
-async fn captured_paths(working: &WorkingTree, paths: &[&str]) -> Result<String, SourceError> {
-    let snapshot = working.scope(paths.iter().map(PathBuf::from).collect()).await?;
-    Ok(shell(snapshot.repository(), r#"git ls-tree -r "$1""#, &[&snapshot.tree().to_string()]).await?)
 }
 
 async fn handed_over(working: &WorkingTree) -> Result<TempDir, Box<dyn Error>> {
@@ -107,6 +102,12 @@ async fn captured_context(working: &WorkingTree, dockerfile: Dockerfile, generat
 #[case::a_jujutsu_workspace(&["echo ignored > apps/web/debug.log", JUJUTSU], "apps", &["web"])]
 #[tokio::test]
 async fn a_snapshot_is_what_git_adds_in_a_copy_and_the_checkout_stays_as_it_was(#[case] changes: &[&str], #[case] project: &str, #[case] paths: &[&str]) -> Result<(), Box<dyn Error>> {
+    const CHECKSUMS: &str = "find . -path ./.jj -prune -o -type f -exec cksum {} + | sort";
+    const GIT_TREE: &str = r#"cp -a . ../added; cd ../added; [ -d .git ] || git init -q
+git ls-files -s | grep ^160000 | cut -f 2 | xargs -r git update-index --force-remove
+find . -mindepth 2 -name .git -prune -exec rm -rf {} +
+git -c filter.lfs.clean=cat add -A
+git ls-tree -r "$(git write-tree):$1" $2"#;
     let (_home, folder) = checkout(changes).await?;
     let (held, added) = (shell(&folder, CHECKSUMS, &[]).await?, shell(&folder, GIT_TREE, &[project, &paths.join(" ")]).await?);
     let working = WorkingTree::read(&folder.join(project), None).await?;

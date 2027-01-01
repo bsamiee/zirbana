@@ -21,17 +21,6 @@ struct Objects {
     uploads: TaskTracker,
 }
 
-impl fmt::Debug for Objects {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_struct("Objects").field("provider", &self.provider).finish_non_exhaustive() }
-}
-
-impl Store {
-    pub fn objects(client: Arc<dyn ObjectStore>, provider: Provider, part_bytes: Option<NonZero<u64>>) -> Self {
-        const PART_BYTES: NonZero<u64> = NonZero::new(16 << 20).unwrap();
-        Self::new(Objects { client, provider, part_bytes: part_bytes.unwrap_or(PART_BYTES), uploads: TaskTracker::new() })
-    }
-}
-
 impl Objects {
     fn path(&self, key: &str, version: Option<&str>) -> Result<Path, ProviderError> {
         version.is_none().ok_or_else(|| self.provider.refuse(key, Refusal::Unsupported("its client selects no versions")))?;
@@ -71,6 +60,10 @@ impl Objects {
         }
         created
     }
+}
+
+impl fmt::Debug for Objects {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_struct("Objects").field("provider", &self.provider).finish_non_exhaustive() }
 }
 
 #[async_trait]
@@ -137,5 +130,14 @@ impl Backend for Objects {
     async fn finished(&self) {
         self.uploads.close();
         self.uploads.wait().await;
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Store {
+    pub fn objects(client: Arc<dyn ObjectStore>, provider: Provider, part_bytes: Option<NonZero<u64>>) -> Self {
+        const PART_BYTES: NonZero<u64> = NonZero::new(16 << 20).unwrap();
+        Self::new(Objects { client, provider, part_bytes: part_bytes.unwrap_or(PART_BYTES), uploads: TaskTracker::new() })
     }
 }

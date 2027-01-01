@@ -31,8 +31,6 @@ mod typescript;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [LANGUAGES]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 #[value(rename_all = "lower")]
@@ -43,37 +41,7 @@ pub enum Language {
     Rust,
 }
 
-impl fmt::Display for Language {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "`{}`", self.file()) }
-}
-
 impl Language {
-    pub(super) const fn runtime(self) -> &'static Runtime {
-        match self {
-            Self::TypeScript => &typescript::RUNTIME,
-            Self::Python => &python::RUNTIME,
-            Self::CSharp => &csharp::RUNTIME,
-            Self::Rust => &rust::RUNTIME,
-        }
-    }
-
-    pub const fn file(self) -> &'static str { self.runtime().file }
-
-    pub(crate) const fn sdk_variable(self) -> &'static str { self.runtime().sdk_variable }
-
-    // --- [STARTERS]
-
-    pub(super) const fn of(content: &Content) -> Self {
-        match content {
-            Content::Application(Application { ecosystem: Ecosystem::Python { .. }, .. }) => Self::Python,
-            Content::Application(Application { ecosystem: Ecosystem::Dotnet { .. }, .. }) => Self::CSharp,
-            Content::Application(Application { ecosystem: Ecosystem::Rust { .. }, .. }) => Self::Rust,
-            Content::Application(Application { ecosystem: Ecosystem::Node { .. }, .. }) | Content::Dockerfile(_) | Content::Files(_) => Self::TypeScript,
-        }
-    }
-
-    // --- [PROJECTS]
-
     pub async fn project_at(directory: &Path) -> Result<(PathBuf, Option<Self>), DeploymentError> {
         let directory = fs_err::tokio::canonicalize(directory).await.map_err(during("resolve the project directory"))?;
         for folder in directory.ancestors() {
@@ -84,6 +52,30 @@ impl Language {
         Ok((directory, None))
     }
 
+    pub const fn file(self) -> &'static str { self.runtime().file }
+
+    pub(crate) const fn sdk_variable(self) -> &'static str { self.runtime().sdk_variable }
+
+    pub(super) const fn of(content: &Content) -> Self {
+        match content {
+            Content::Application(Application { ecosystem: Ecosystem::Python { .. }, .. }) => Self::Python,
+            Content::Application(Application { ecosystem: Ecosystem::Dotnet { .. }, .. }) => Self::CSharp,
+            Content::Application(Application { ecosystem: Ecosystem::Rust { .. }, .. }) => Self::Rust,
+            Content::Application(Application { ecosystem: Ecosystem::Node { .. }, .. }) | Content::Dockerfile(_) | Content::Files(_) => Self::TypeScript,
+        }
+    }
+
+    pub(super) async fn detect(folder: &Path) -> Result<Self, DeploymentError> { Self::in_folder(folder).await?.ok_or_else(|| EvaluationError::Missing.into()) }
+
+    pub(super) const fn runtime(self) -> &'static Runtime {
+        match self {
+            Self::TypeScript => &typescript::RUNTIME,
+            Self::Python => &python::RUNTIME,
+            Self::CSharp => &csharp::RUNTIME,
+            Self::Rust => &rust::RUNTIME,
+        }
+    }
+
     async fn in_folder(folder: &Path) -> Result<Option<Self>, DeploymentError> {
         let reading = Self::value_variants().iter().map(async |language| {
             let file = existing(fs_err::tokio::metadata(folder.join(language.file())).await).map_err(unread)?;
@@ -92,11 +84,11 @@ impl Language {
         let languages = join_all(reading).await.into_iter().filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?;
         languages.into_iter().at_most_one().map_err(|languages| EvaluationError::Ambiguous { folder: folder.to_owned(), languages: languages.collect() }.into())
     }
-
-    pub(super) async fn detect(folder: &Path) -> Result<Self, DeploymentError> { Self::in_folder(folder).await?.ok_or_else(|| EvaluationError::Missing.into()) }
 }
 
-// --- [RUNTIMES]
+impl fmt::Display for Language {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "`{}`", self.file()) }
+}
 
 pub(super) struct Runtime {
     file: &'static str,
@@ -109,11 +101,6 @@ pub(super) struct Runtime {
     pub(super) install_state: fn(&Host) -> Vec<PathBuf> = |_| Vec::new(),
     install_locks: fn(&Host) -> Vec<PathBuf> = |_| Vec::new(),
     build_lock: fn(&Path) -> Option<PathBuf> = |_| None,
-}
-
-pub(super) struct Installer {
-    command: Command,
-    programs: Option<PathBuf> = None,
 }
 
 impl Runtime {
@@ -131,13 +118,12 @@ impl Runtime {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) fn repository_folders(project: &Path) -> Vec<&Path> {
-    let is_repository = |folder: &&Path| [".git", ".jj"].iter().any(|store| fs_err::metadata(folder.join(store)).is_ok());
-    let root = project.ancestors().find(is_repository).unwrap_or(project);
-    project.ancestors().take_while(|folder| folder.starts_with(root)).collect()
+pub(super) struct Installer {
+    command: Command,
+    programs: Option<PathBuf> = None,
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn install(host: Host, withheld: &[&str]) -> Result<Host, DeploymentError> {
     let (runtime, project) = (Language::detect(&host.root).await?.runtime(), host.root.clone());
@@ -160,4 +146,10 @@ pub(crate) async fn install(host: Host, withheld: &[&str]) -> Result<Host, Deplo
     });
     installed.map_err(during("install the packages of the definition"))?;
     Ok(Host { path, ..host })
+}
+
+pub(super) fn repository_folders(project: &Path) -> Vec<&Path> {
+    let is_repository = |folder: &&Path| [".git", ".jj"].iter().any(|store| fs_err::metadata(folder.join(store)).is_ok());
+    let root = project.ancestors().find(is_repository).unwrap_or(project);
+    project.ancestors().take_while(|folder| folder.starts_with(root)).collect()
 }

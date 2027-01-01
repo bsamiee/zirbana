@@ -24,17 +24,9 @@ use crate::provider::Provider;
 use crate::resource::{Condition, Location, Lookup, Observation, Owner, Ownership};
 use crate::supplier::Scope;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const NAME: &str = "resource";
-
-pub const VIRTUAL_MACHINES: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "virtualMachines", version: "2026-04-01" };
-pub const NETWORK_INTERFACES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "networkInterfaces", version: "2026-03-01" };
-pub const PUBLIC_ADDRESSES: ResourceType = ResourceType { name: "publicIPAddresses", ..NETWORK_INTERFACES };
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [RESOURCE_PATHS]
+// --- [PATHS]
 
 #[derive(Debug, Clone, Copy)]
 pub struct ResourceType {
@@ -43,13 +35,13 @@ pub struct ResourceType {
     pub version: &'static str,
 }
 
-impl Endpoint for ResourceType {}
-
 impl ResourceType {
-    fn ownership(self) -> Ownership { if self.name.contains('/') { Ownership::ReadOnly } else { Ownership::Writable } }
-
     pub fn child(self, parent: &str, owner: Uuid) -> String { format!("{parent}/{}/{}", self.name.rsplit('/').next().unwrap_or_default().to_ascii_lowercase(), Owner::name(NAME, owner)) }
+
+    fn ownership(self) -> Ownership { if self.name.contains('/') { Ownership::ReadOnly } else { Ownership::Writable } }
 }
+
+impl Endpoint for ResourceType {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceId<'path> {
@@ -72,7 +64,7 @@ impl<'path> ResourceId<'path> {
     pub fn parent(self, kind: &str, child: &str) -> Option<&'path str> { (self.kind.eq_ignore_ascii_case(child) && Self::parse(self.parent)?.kind.eq_ignore_ascii_case(kind)).then_some(self.parent) }
 }
 
-// --- [RESOURCE_REPRESENTATIONS]
+// --- [REPRESENTATIONS]
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", remote = "Resource")]
@@ -95,28 +87,11 @@ pub struct Resource<P> {
     pub rest: Map<String, Value>,
 }
 
-impl<'wire, P: DeserializeOwned> Deserialize<'wire> for Resource<P> {
-    fn deserialize<D: Deserializer<'wire>>(wire: D) -> Result<Self, D::Error> {
-        let (native, mut track) = (Value::deserialize(wire)?, Track::new());
-        let provisioning = provisioning(&native);
-        let resource = Self::deserialize(serde_path_to_error::Deserializer::new(native, &mut track));
-        resource.map(|resource| Self { provisioning, ..resource }).map_err(|error| D::Error::custom(format_args!("{}: {error}", track.path())))
-    }
-}
-
-impl<P: Serialize> Serialize for Resource<P> {
-    fn serialize<S: Serializer>(&self, wire: S) -> Result<S::Ok, S::Error> { Self::serialize(self, wire) }
-}
-
 impl<P> Resource<P> {
     pub fn tag(&self, tag: &str) -> Option<&str> { self.tags.as_ref()?.iter().find_map(|(key, value)| key.eq_ignore_ascii_case(tag).then_some(value.as_str())) }
-
     pub fn owner(&self) -> Option<Owner> { self.tag(Owner::KEY).map_or_else(|| Owner::named(NAME, self.id.as_deref()?.rsplit('/').next()?), Owner::parse) }
-
     pub fn created_at(&self) -> Option<&str> { self.rest.get("systemData")?.get("createdAt")?.as_str() }
-
     pub fn path(&self) -> Result<&str, ProviderError> { self.id.as_deref().ok_or_else(|| self.incomplete()) }
-
     pub fn incomplete(&self) -> ProviderError { ProviderError::incomplete(PROVIDER, self.id.as_deref().or(self.name.as_deref()).unwrap_or("an Azure resource")) }
 
     pub fn condition(&self) -> Condition {
@@ -138,8 +113,26 @@ impl<P> Resource<P> {
     }
 }
 
+impl<'wire, P: DeserializeOwned> Deserialize<'wire> for Resource<P> {
+    fn deserialize<D: Deserializer<'wire>>(wire: D) -> Result<Self, D::Error> {
+        let (native, mut track) = (Value::deserialize(wire)?, Track::new());
+        let provisioning = provisioning(&native);
+        let resource = Self::deserialize(serde_path_to_error::Deserializer::new(native, &mut track));
+        resource.map(|resource| Self { provisioning, ..resource }).map_err(|error| D::Error::custom(format_args!("{}: {error}", track.path())))
+    }
+}
+
+impl<P: Serialize> Serialize for Resource<P> {
+    fn serialize<S: Serializer>(&self, wire: S) -> Result<S::Ok, S::Error> { Self::serialize(self, wire) }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResourceIndex<P>(BTreeMap<String, Resource<P>>);
+
+impl<P> ResourceIndex<P> {
+    pub fn get(&self, id: &str) -> Option<&Resource<P>> { self.0.get(&id.to_ascii_lowercase()) }
+    pub fn values(&self) -> impl Iterator<Item = &Resource<P>> { self.0.values() }
+}
 
 impl<P> Default for ResourceIndex<P> {
     fn default() -> Self { Self(BTreeMap::new()) }
@@ -149,12 +142,6 @@ impl<P> Extend<Resource<P>> for ResourceIndex<P> {
     fn extend<Resources: IntoIterator<Item = Resource<P>>>(&mut self, resources: Resources) {
         self.0.extend(resources.into_iter().filter_map(|resource| Some((resource.id.as_ref()?.to_ascii_lowercase(), resource))));
     }
-}
-
-impl<P> ResourceIndex<P> {
-    pub fn get(&self, id: &str) -> Option<&Resource<P>> { self.0.get(&id.to_ascii_lowercase()) }
-
-    pub fn values(&self) -> impl Iterator<Item = &Resource<P>> { self.0.values() }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -176,7 +163,7 @@ pub enum Revision<'revision> {
     Match(&'revision str),
 }
 
-// --- [NETWORK_INTERFACES]
+// --- [NETWORKING]
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -237,7 +224,6 @@ pub struct PublicAddress {
 
 impl PublicAddress {
     pub fn is_bundled(&self) -> bool { self.delete_option == Some(DeleteOption::Delete) }
-
     pub const fn ipv4(&self) -> Option<Ipv4Addr> { if let Some(IpAddr::V4(address)) = self.ip_address { Some(address) } else { None } }
 }
 
@@ -257,14 +243,10 @@ impl Subscription {
         Self { client, id: id.to_ascii_lowercase(), group: group.map(str::to_owned), location: Location { region, ..location } }
     }
 
+    pub fn zones(&self) -> Option<[&str; 1]> { self.location.zone.as_deref().map(|zone| [zone]) }
+
     pub fn provider_url<'path>(&'path self, kind: ResourceType, path: impl IntoIterator<Item = &'path str>) -> Result<Url, ProviderError> {
         self.resource_url(["providers", kind.namespace].into_iter().chain(path), kind.version)
-    }
-
-    fn resource_url<'path>(&'path self, path: impl IntoIterator<Item = &'path str>, version: &str) -> Result<Url, ProviderError> {
-        let mut url = self.client.url(["subscriptions", &self.id].into_iter().chain(path))?;
-        url.query_pairs_mut().append_pair("api-version", version);
-        Ok(url)
     }
 
     pub fn url(&self, kind: ResourceType, id: &str) -> Result<Url, ProviderError> {
@@ -287,8 +269,6 @@ impl Subscription {
         url.path_segments_mut().map_err(|()| ProviderError::incomplete(PROVIDER, id))?.extend(path);
         Ok(url)
     }
-
-    pub fn zones(&self) -> Option<[&str; 1]> { self.location.zone.as_deref().map(|zone| [zone]) }
 
     pub fn resources<P>(&self, kind: ResourceType) -> BoxStream<'_, Result<Resource<P>, ProviderError>>
     where P: DeserializeOwned + Send + 'static {
@@ -354,14 +334,18 @@ impl Subscription {
         };
         uncontended(self.limits(), Status::Changed, send).await
     }
+
+    fn resource_url<'path>(&'path self, path: impl IntoIterator<Item = &'path str>, version: &str) -> Result<Url, ProviderError> {
+        let mut url = self.client.url(["subscriptions", &self.id].into_iter().chain(path))?;
+        url.query_pairs_mut().append_pair("api-version", version);
+        Ok(url)
+    }
 }
 
 #[async_trait]
 impl Scope for Subscription {
     fn provider(&self) -> Provider { PROVIDER }
-
     fn location(&self) -> &Location { &self.location }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.id.clone())) }
 
     async fn progress(&self, receipt: &Value) -> Result<Progress, ProviderError> {
@@ -400,6 +384,14 @@ impl<P: DeserializeOwned + Clone + Send + Sync + 'static> Natives<Resource<P>> f
         self.discard(endpoint, &found.identity.id, found.revision.as_deref(), request).await
     }
 }
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub const VIRTUAL_MACHINES: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "virtualMachines", version: "2026-04-01" };
+pub const NETWORK_INTERFACES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "networkInterfaces", version: "2026-03-01" };
+pub const PUBLIC_ADDRESSES: ResourceType = ResourceType { name: "publicIPAddresses", ..NETWORK_INTERFACES };
+
+const NAME: &str = "resource";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

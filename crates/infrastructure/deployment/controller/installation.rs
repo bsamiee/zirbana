@@ -23,8 +23,6 @@ use crate::state::controllers::{Bundle, Settings, Trial};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const CONFIGURATION: &str = "document.json";
-const REVISIONS: &str = "revisions";
-const TRIAL: &str = "trial.json";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,13 +41,14 @@ pub(super) struct Installation {
 }
 
 impl Installation {
+    const REVISIONS: &str = "revisions";
+    const TRIAL: &str = "trial.json";
+
     pub(super) fn new(operator: &Operator<'_>) -> Self {
         let root = EngineHome::System.path(Location::Controllers).join(&operator.project.name);
         let lock = root.with_added_extension("lock");
         Self { root, lock, name: service_name(&format!("controller-{}", operator.project)) }
     }
-
-    fn current(&self) -> PathBuf { self.root.join("current") }
 
     pub(super) fn document(&self) -> PathBuf { self.current().join(CONFIGURATION) }
 
@@ -67,8 +66,6 @@ impl Installation {
         }
     }
 
-    // --- [REVISIONS]
-
     pub(super) async fn revision(&self, machine: &Machine) -> Result<Option<PathBuf>, DeploymentError> {
         let current = self.current();
         let nodes = machine.root().observe::<()>([&current]).await?;
@@ -76,7 +73,7 @@ impl Installation {
     }
 
     pub(super) async fn stage(&self, machine: &Machine, configuration: &Configuration, place: impl AsyncFn(&str, &Path) -> Result<(), DeploymentError>) -> Result<PathBuf, DeploymentError> {
-        let revision = Path::new(REVISIONS).join(Fingerprint::of(configuration)?.to_string());
+        let revision = Path::new(Self::REVISIONS).join(Fingerprint::of(configuration)?.to_string());
         let folder = self.root.join(&revision);
         let checksums = configuration.bundle.engines.iter().map(|(asset, artifact)| format!("{}  {asset}\n", hex::encode(artifact.sha256))).join("");
         let engines = configuration.bundle.engines.iter().map(|(asset, engine)| {
@@ -99,12 +96,12 @@ impl Installation {
     }
 
     pub(super) async fn activate(&self, machine: &Machine, revision: &Path) -> Result<(), DeploymentError> {
-        Ok(machine.root().place([(self.current(), Content::Link(revision.into())), (self.root.join(TRIAL), Content::Absent)]).await.map(drop)?)
+        Ok(machine.root().place([(self.current(), Content::Link(revision.into())), (self.root.join(Self::TRIAL), Content::Absent)]).await.map(drop)?)
     }
 
     pub(super) async fn prune(&self) -> Result<(), DeploymentError> {
         let current = self.root.join(fs_err::tokio::read_link(self.current()).await?);
-        let mut revisions = fs_err::tokio::read_dir(self.root.join(REVISIONS)).await?;
+        let mut revisions = fs_err::tokio::read_dir(self.root.join(Self::REVISIONS)).await?;
         while let Some(revision) = revisions.next_entry().await? {
             match revision.path() {
                 path if path == current => (),
@@ -114,15 +111,15 @@ impl Installation {
         Ok(())
     }
 
-    // --- [TRIALS]
-
     pub(super) async fn trial(&self) -> io::Result<Option<Trial>> {
-        let recorded = existing(fs_err::tokio::read(self.root.join(TRIAL)).await)?;
+        let recorded = existing(fs_err::tokio::read(self.root.join(Self::TRIAL)).await)?;
         Ok(recorded.and_then(|contents| zirbana::decoding::read(&contents).ok()))
     }
 
     pub(super) async fn record_trial(&self, trial: Option<&Trial>) -> Result<(), DeploymentError> {
         let recorded = trial.map(serde_json::to_vec).transpose()?.map_or(Content::Absent, |contents| Content::file(contents, 0o600));
-        Ok(Machine::LOCAL.root().place([(self.root.join(TRIAL), recorded)]).await.map(drop)?)
+        Ok(Machine::LOCAL.root().place([(self.root.join(Self::TRIAL), recorded)]).await.map(drop)?)
     }
+
+    fn current(&self) -> PathBuf { self.root.join("current") }
 }

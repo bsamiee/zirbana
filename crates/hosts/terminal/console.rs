@@ -34,8 +34,6 @@ pub struct Console<'caller> {
 }
 
 impl<'caller> Console<'caller> {
-    // --- [CONSTRUCTION]
-
     pub fn stdio() -> Result<Self, TerminalError> {
         let terminal = Terminal::open(io::stdin().as_fd(), io::stdout().as_fd())?;
         Ok(Self { terminal, ..Self::new(Writer::stdout()?, Writer::stderr()?).with_input(Reader::stdin()?) })

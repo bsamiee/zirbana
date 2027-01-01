@@ -9,9 +9,11 @@ use zirbana_provisioning::outputs::Outputs;
 
 use crate::{Object, TestResources, change};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const MEMBERS: [Object; 5] = [Object::Server, Object::Database, Object::Cache, Object::Api, Object::Web];
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn planned(work: &BTreeMap<Object, u32>) -> Result<Graph<TestResources<Object, u32>>, Invalid<Object>> {
     let plan = |address: Object| change(address, Action::Check, work.get(&address).copied().unwrap_or_default());

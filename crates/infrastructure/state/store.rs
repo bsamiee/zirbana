@@ -21,31 +21,11 @@ mod replaceable;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct Stored {
-    pub version: UpdateVersion,
-    pub modified: Timestamp,
-    pub bytes: Bytes,
-}
-
-#[derive(Debug, Clone)]
-pub enum Since {
-    Unchanged,
-    Changed(Option<Stored>),
-}
-
-impl Since {
-    pub fn new(known: Option<&UpdateVersion>, current: Option<Stored>) -> Self { if current.as_ref().map(|stored| &stored.version) == known { Self::Unchanged } else { Self::Changed(current) } }
-}
-
 #[async_trait]
 pub trait Store: Debug + Display + Send + Sync {
     async fn read(&self, key: &Path) -> Result<Option<Stored>>;
-
     async fn read_since(&self, key: &Path, known: Option<&UpdateVersion>) -> Result<Since> { Ok(Since::new(known, self.read(key).await?)) }
-
     async fn write(&self, key: &Path, at: Option<&UpdateVersion>, bytes: Bytes) -> Result<Option<UpdateVersion>>;
-
     async fn list(&self, prefix: &Path) -> Result<Vec<Path>>;
 
     async fn folders(&self, prefix: &Path) -> Result<BTreeSet<Path>> {
@@ -58,11 +38,8 @@ pub trait Store: Debug + Display + Send + Sync {
     }
 
     async fn remove(&self, key: &Path) -> Result<()>;
-
     async fn watch(&self, _prefix: &Path) -> Result<BoxStream<'static, ()>> { Ok(stream::empty().boxed()) }
-
     async fn time(&self) -> Result<Option<Timestamp>> { Ok(None) }
-
     fn locks(&self) -> Option<&dyn Locks> { None }
 }
 
@@ -100,8 +77,24 @@ impl dyn Store + '_ {
 #[async_trait]
 pub trait Locks: Send + Sync {
     async fn lock(&self, key: &Path) -> Result<Box<dyn Any + Send + Sync>>;
-
     async fn is_locked(&self, key: &Path) -> Result<bool>;
+}
+
+#[derive(Debug, Clone)]
+pub struct Stored {
+    pub version: UpdateVersion,
+    pub modified: Timestamp,
+    pub bytes: Bytes,
+}
+
+#[derive(Debug, Clone)]
+pub enum Since {
+    Unchanged,
+    Changed(Option<Stored>),
+}
+
+impl Since {
+    pub fn new(known: Option<&UpdateVersion>, current: Option<Stored>) -> Self { if current.as_ref().map(|stored| &stored.version) == known { Self::Unchanged } else { Self::Changed(current) } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -129,7 +122,6 @@ impl<T: ObjectStore> Store for T {
     }
 
     async fn list(&self, prefix: &Path) -> Result<Vec<Path>> { ObjectStore::list(self, Some(prefix)).map_ok(|object| object.location).try_collect().await }
-
     async fn folders(&self, prefix: &Path) -> Result<BTreeSet<Path>> { Ok(self.list_with_delimiter(Some(prefix)).await?.common_prefixes.into_iter().collect()) }
 
     async fn remove(&self, key: &Path) -> Result<()> {

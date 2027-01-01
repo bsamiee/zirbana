@@ -60,7 +60,7 @@ pub mod local;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [PLANS]
+// --- [ENVIRONMENT]
 
 #[serde_as]
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -114,49 +114,6 @@ pub struct Plan {
     pub inventory: Box<Inventory>,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("the plan for `{}` has unresolved parts{}", _0.environment, _0.unresolved().format_with("", |cause, out| out(&format_args!("\n{cause}"))))]
-pub struct PartialPlan(pub Arc<Plan>);
-
-impl Classified for PartialPlan {
-    fn class(&self) -> FailureClass { self.0.unresolved().map(|cause| cause.class()).min().unwrap_or(FailureClass::Refused) }
-
-    fn next(&self, _: Option<&Name>) -> Option<SuggestedCall> { self.0.failures().find_map(DeploymentError::advice) }
-
-    fn diagnostics(&self) -> Vec<Diagnostic<String>> { self.0.failures().flat_map(DeploymentError::diagnostics).collect() }
-}
-
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Volume {
-    pub id: Id<{ Kind::Volume }>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub on: BTreeSet<ComputeTarget>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub storage: Option<Storage>,
-}
-
-#[derive(Debug, Serialize, Deserialize, derive_more::Deref, schemars::JsonSchema)]
-#[serde(bound(deserialize = "T: Rewrite + Disclosable + Deserialize<'de>"))]
-#[schemars(rename = "Placed_{T}")]
-pub struct Placed<T> {
-    #[deref(forward)]
-    #[serde(flatten)]
-    pub declared: Withheld<T>,
-    pub on: Option<Id<{ Kind::Machine }>>,
-}
-
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Archiving {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub backup: Option<Withheld<Backups>>,
-    #[serde(rename = "backupCoverage")]
-    pub coverage: Coverage,
-}
-
-impl Archiving {
-    fn lacks_data(&self) -> bool { self.coverage.lacks_data() && self.backup.as_ref().is_some_and(|backup| backup.schedule.is_some()) }
-}
-
 impl Plan {
     pub fn new<On: Stage>(view: &View<'_>, intent: &Intent<On>) -> Self
     where for<'server> Hosting<BTreeSet<Id<{ Kind::Machine }>>>: From<&'server On::Server> {
@@ -191,10 +148,6 @@ impl Plan {
         }
     }
 
-    // --- [FAILURES]
-
-    pub(crate) fn failures(&self) -> impl Iterator<Item = &DeploymentError> { self.inventory.unscheduled.iter().chain(&self.inventory.failures) }
-
     pub fn is_partial(&self) -> bool { self.unresolved().next().is_some() }
 
     pub fn unresolved(&self) -> impl Iterator<Item = Cause> {
@@ -212,11 +165,15 @@ impl Plan {
         self.inventory.unresolved().chain(unconnected.chain(archives).flat_map(|failure| failure.causes().cloned().collect_vec()))
     }
 
-    pub(crate) fn resolved(self) -> Result<Self, DeploymentError> { if self.is_partial() { Err(PartialPlan(Arc::new(self)).into()) } else { Ok(self) } }
-
+    pub(crate) fn failures(&self) -> impl Iterator<Item = &DeploymentError> { self.inventory.unscheduled.iter().chain(&self.inventory.failures) }
     pub(crate) fn lacks_archives(&self) -> bool { self.archiving.as_deref().is_some_and(Archiving::lacks_data) }
 
-    // --- [CHANGES]
+    pub(crate) fn joining_builders(&self) -> impl Iterator<Item = &Address> {
+        let meshed = self.inventory.notes.iter().filter(|_| self.inventory.mesh.is_some());
+        meshed.filter_map(|note| if let Note::OrderedBuilder { pool, .. } = note { Some(pool) } else { None })
+    }
+
+    pub(crate) fn resolved(self) -> Result<Self, DeploymentError> { if self.is_partial() { Err(PartialPlan(Arc::new(self)).into()) } else { Ok(self) } }
 
     fn selected_apps(&self) -> impl Iterator<Item = (&Name, &Application)> {
         self.applications.iter().filter(|(app, _)| self.selection.is_empty() || self.selection.includes(&Segment::App((*app).clone()).into()))
@@ -230,11 +187,47 @@ impl Plan {
         });
         described.filter(|(_, callers)| !callers.is_empty())
     }
+}
 
-    pub(crate) fn joining_builders(&self) -> impl Iterator<Item = &Address> {
-        let meshed = self.inventory.notes.iter().filter(|_| self.inventory.mesh.is_some());
-        meshed.filter_map(|note| if let Note::OrderedBuilder { pool, .. } = note { Some(pool) } else { None })
-    }
+#[derive(Debug, thiserror::Error)]
+#[error("the plan for `{}` has unresolved parts{}", _0.environment, _0.unresolved().format_with("", |cause, out| out(&format_args!("\n{cause}"))))]
+pub struct PartialPlan(pub Arc<Plan>);
+
+impl Classified for PartialPlan {
+    fn class(&self) -> FailureClass { self.0.unresolved().map(|cause| cause.class()).min().unwrap_or(FailureClass::Refused) }
+    fn next(&self, _: Option<&Name>) -> Option<SuggestedCall> { self.0.failures().find_map(DeploymentError::advice) }
+    fn diagnostics(&self) -> Vec<Diagnostic<String>> { self.0.failures().flat_map(DeploymentError::diagnostics).collect() }
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Volume {
+    pub id: Id<{ Kind::Volume }>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub on: BTreeSet<ComputeTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage: Option<Storage>,
+}
+
+#[derive(Debug, Serialize, Deserialize, derive_more::Deref, schemars::JsonSchema)]
+#[serde(bound(deserialize = "T: Rewrite + Disclosable + Deserialize<'de>"))]
+#[schemars(rename = "Placed_{T}")]
+pub struct Placed<T> {
+    #[deref(forward)]
+    #[serde(flatten)]
+    pub declared: Withheld<T>,
+    pub on: Option<Id<{ Kind::Machine }>>,
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Archiving {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<Withheld<Backups>>,
+    #[serde(rename = "backupCoverage")]
+    pub coverage: Coverage,
+}
+
+impl Archiving {
+    fn lacks_data(&self) -> bool { self.coverage.lacks_data() && self.backup.as_ref().is_some_and(|backup| backup.schedule.is_some()) }
 }
 
 // --- [WORKLOADS]

@@ -30,11 +30,17 @@ mod switch;
 #[cfg(feature = "opentelemetry")]
 mod traffic;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const RECONNECTS_WITHIN: Duration = Duration::from_secs(10);
-
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[async_trait]
+pub trait Host: Send + Sync {
+    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, RouteError>;
+    async fn write(&self, files: &BTreeMap<String, Option<SecretSlice<u8>>>) -> Result<(), RouteError>;
+    async fn restart_with(&self, files: &BTreeMap<String, SecretSlice<u8>>) -> Result<(), RouteError>;
+    async fn get(&self, url: &str) -> Result<Vec<u8>, RouteError>;
+    async fn check(&self, requests: &[HealthRequest]) -> Result<Vec<Result<StatusCode, String>>, RouteError>;
+    async fn log(&self) -> Result<Vec<u8>, RouteError>;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Administration {
@@ -47,27 +53,79 @@ impl Administration {
     fn address(self) -> SocketAddr { (Ipv4Addr::LOCALHOST, self.port.get()).into() }
 }
 
-#[async_trait]
-pub trait Host: Send + Sync {
-    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, RouteError>;
-
-    async fn write(&self, files: &BTreeMap<String, Option<SecretSlice<u8>>>) -> Result<(), RouteError>;
-
-    async fn restart_with(&self, files: &BTreeMap<String, SecretSlice<u8>>) -> Result<(), RouteError>;
-
-    async fn get(&self, url: &str) -> Result<Vec<u8>, RouteError>;
-
-    async fn check(&self, requests: &[HealthRequest]) -> Result<Vec<Result<StatusCode, String>>, RouteError>;
-
-    async fn log(&self) -> Result<Vec<u8>, RouteError>;
-}
-
 #[derive(Debug, Clone)]
 #[expect(unevaluated_default_field_value, reason = "the default is the same for every host")]
 pub struct Proxy<H> {
     pub host: H,
     pub administration: Administration = Administration { .. },
     pub directory: String,
+}
+
+impl<H: Host> Proxy<H> {
+    pub async fn loaded(&self) -> Result<LoadedConfiguration, RouteError> { self.get_json("rawdata").await }
+    pub async fn answering(&self, within: Duration) -> Result<LoadedConfiguration, RouteError> { poll_until(within, async || self.loaded().await, |_| true).await }
+
+    pub async fn entry_points(&self) -> Result<BTreeSet<String>, RouteError> {
+        #[derive(Deserialize)]
+        struct Listed {
+            name: String,
+        }
+        let entry_points = self.get_json::<Vec<Listed>>(&format!("entrypoints?per_page={}", i32::MAX)).await?;
+        Ok(entry_points.into_iter().map(|entry_point| entry_point.name).collect())
+    }
+
+    pub async fn is_installed(&self, file: &str, routes: &Routes) -> Result<bool, RouteError> {
+        let contents = self.host.read(&self.path(file)).await?;
+        Ok(contents.as_deref() == routes.file(file).as_ref().map(|file| file.contents.expose_secret()))
+    }
+
+    pub async fn install<'files>(&self, files: impl IntoIterator<Item = (&'files str, &'files Routes)>, within: Duration) -> Result<(), RouteError> {
+        let (started, files) = (Instant::now(), files.into_iter().collect::<Vec<_>>());
+        if files.is_empty() {
+            return Ok(());
+        }
+        let loaded = self.answering(within).await?;
+        let unserved = files.into_iter().filter(|(file, routes)| !loaded.serves(file, routes));
+        self.load(&rendered(unserved), within.saturating_sub(started.elapsed())).await
+    }
+
+    async fn get_json<T: DeserializeOwned>(&self, endpoint: &str) -> Result<T, RouteError> { decode(&self.host.get(&format!("http://{}/api/{endpoint}", self.administration.address())).await?) }
+
+    async fn logged_errors(&self, field: &str, matches: impl Fn(&str) -> bool) -> BTreeMap<String, String> {
+        let log = self.host.log().await.unwrap_or_default();
+        let errors = log.split(|byte| *byte == b'\n').filter_map(|line| {
+            let entry = decode::<Value>(line).ok()?;
+            let text = |key: &str| entry.get(key)?.as_str();
+            let value = text(field).filter(|value| text("level") == Some("error") && matches(value))?;
+            Some((value.to_owned(), text("error").or_else(|| text("message")).unwrap_or_default().to_owned()))
+        });
+        errors.collect()
+    }
+
+    fn path(&self, file: &str) -> String { format!("{}/{file}.yml", self.directory) }
+
+    async fn load(&self, files: &BTreeMap<String, Option<File>>, within: Duration) -> Result<(), RouteError> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        self.upload(files, within).await?;
+        let is_loaded = |loaded: &LoadedConfiguration| files.iter().all(|(name, file)| loaded.holds(name, file.as_ref()));
+        let loaded = poll_until(within, async || self.loaded().await, is_loaded).await?;
+        let reasons = if is_loaded(&loaded) {
+            files.keys().filter_map(|file| loaded.routes(file)).flat_map(|routes| loaded.issues(routes)).collect()
+        } else {
+            let rejected = self.logged_errors("providerName", |provider| provider == "file").await.into_values().next();
+            let error = rejected.unwrap_or_else(|| format!("its log names the file in {} that is invalid", self.directory));
+            vec![format!("it keeps its earlier configuration while one file in the folder is invalid: {error}")]
+        };
+        reasons.is_empty().ok_or_else(|| RouteError::Unloaded { files: files.keys().map(|name| self.path(name)).collect(), reasons })
+    }
+
+    async fn upload(&self, files: &BTreeMap<String, Option<File>>, within: Duration) -> Result<(), RouteError> {
+        let limit = request_limit(within);
+        let contents = files.iter().map(|(name, file)| (self.path(name), file.as_ref().map(|file| file.contents.clone()))).collect();
+        timeout(limit, self.host.write(&contents)).await.unwrap_or_else(|_| Err(RouteError::Unanswered { within: limit }))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -128,98 +186,16 @@ impl From<DockerError> for RouteError {
     fn from(source: DockerError) -> Self { Self::Docker(Box::new(source)) }
 }
 
-fn listed(reasons: &[String]) -> impl fmt::Display { reasons.iter().format_with("", |reason, written| written(&format_args!("; {reason}"))) }
-
-fn unready(backends: &BTreeMap<HealthRequest, Result<StatusCode, String>>) -> impl fmt::Display {
-    backends.iter().format_with("\n", |(request, answer), written| match answer {
-        Ok(status) => written(&format_args!("backend {request} is not ready: it answered HTTP {status}")),
-        Err(reason) => written(&format_args!("backend {request} is not ready: {reason}")),
-    })
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl<H: Host> Proxy<H> {
-    // --- [OBSERVATION]
-
-    async fn get_json<T: DeserializeOwned>(&self, endpoint: &str) -> Result<T, RouteError> { decode(&self.host.get(&format!("http://{}/api/{endpoint}", self.administration.address())).await?) }
-
-    pub async fn loaded(&self) -> Result<LoadedConfiguration, RouteError> { self.get_json("rawdata").await }
-
-    pub async fn answering(&self, within: Duration) -> Result<LoadedConfiguration, RouteError> { poll_until(within, async || self.loaded().await, |_| true).await }
-
-    pub async fn entry_points(&self) -> Result<BTreeSet<String>, RouteError> {
-        #[derive(Deserialize)]
-        struct Listed {
-            name: String,
-        }
-        let entry_points = self.get_json::<Vec<Listed>>(&format!("entrypoints?per_page={}", i32::MAX)).await?;
-        Ok(entry_points.into_iter().map(|entry_point| entry_point.name).collect())
-    }
-
-    async fn logged_errors(&self, field: &str, matches: impl Fn(&str) -> bool) -> BTreeMap<String, String> {
-        let log = self.host.log().await.unwrap_or_default();
-        let errors = log.split(|byte| *byte == b'\n').filter_map(|line| {
-            let entry = decode::<Value>(line).ok()?;
-            let text = |key: &str| entry.get(key)?.as_str();
-            let value = text(field).filter(|value| text("level") == Some("error") && matches(value))?;
-            Some((value.to_owned(), text("error").or_else(|| text("message")).unwrap_or_default().to_owned()))
-        });
-        errors.collect()
-    }
-
-    // --- [FILES]
-
-    fn path(&self, file: &str) -> String { format!("{}/{file}.yml", self.directory) }
-
-    pub async fn is_installed(&self, file: &str, routes: &Routes) -> Result<bool, RouteError> {
-        let contents = self.host.read(&self.path(file)).await?;
-        Ok(contents.as_deref() == routes.file(file).as_ref().map(|file| file.contents.expose_secret()))
-    }
-
-    pub async fn install<'files>(&self, files: impl IntoIterator<Item = (&'files str, &'files Routes)>, within: Duration) -> Result<(), RouteError> {
-        let (started, files) = (Instant::now(), files.into_iter().collect::<Vec<_>>());
-        if files.is_empty() {
-            return Ok(());
-        }
-        let loaded = self.answering(within).await?;
-        let unserved = files.into_iter().filter(|(file, routes)| !loaded.serves(file, routes));
-        self.load(&rendered(unserved), within.saturating_sub(started.elapsed())).await
-    }
-
-    async fn load(&self, files: &BTreeMap<String, Option<File>>, within: Duration) -> Result<(), RouteError> {
-        if files.is_empty() {
-            return Ok(());
-        }
-        self.upload(files, within).await?;
-        let is_loaded = |loaded: &LoadedConfiguration| files.iter().all(|(name, file)| loaded.holds(name, file.as_ref()));
-        let loaded = poll_until(within, async || self.loaded().await, is_loaded).await?;
-        let reasons = if is_loaded(&loaded) {
-            files.keys().filter_map(|file| loaded.routes(file)).flat_map(|routes| loaded.issues(routes)).collect()
-        } else {
-            let rejected = self.logged_errors("providerName", |provider| provider == "file").await.into_values().next();
-            let error = rejected.unwrap_or_else(|| format!("its log names the file in {} that is invalid", self.directory));
-            vec![format!("it keeps its earlier configuration while one file in the folder is invalid: {error}")]
-        };
-        reasons.is_empty().ok_or_else(|| RouteError::Unloaded { files: files.keys().map(|name| self.path(name)).collect(), reasons })
-    }
-
-    async fn upload(&self, files: &BTreeMap<String, Option<File>>, within: Duration) -> Result<(), RouteError> {
-        let limit = request_limit(within);
-        let contents = files.iter().map(|(name, file)| (self.path(name), file.as_ref().map(|file| file.contents.clone()))).collect();
-        timeout(limit, self.host.write(&contents)).await.unwrap_or_else(|_| Err(RouteError::Unanswered { within: limit }))
-    }
-}
 
 fn rendered<'files>(files: impl IntoIterator<Item = (&'files str, &'files Routes)>) -> BTreeMap<String, Option<File>> {
     files.into_iter().map(|(name, routes)| (name.to_owned(), routes.file(name))).collect()
 }
 
-// --- [POLLING]
-
 fn request_limit(left: Duration) -> Duration { left.clamp(Duration::from_secs(5), Duration::from_secs(30)) }
 
 async fn poll_until<T>(within: Duration, observe: impl AsyncFn() -> Result<T, RouteError>, is_settled: impl Fn(&T) -> bool) -> Result<T, RouteError> {
+    const RECONNECTS_WITHIN: Duration = Duration::from_secs(10);
     let started = Instant::now();
     let left = || within.saturating_sub(started.elapsed());
     let longest = (within / 100).clamp(Duration::from_secs(1), Duration::from_secs(5));
@@ -235,6 +211,15 @@ async fn poll_until<T>(within: Duration, observe: impl AsyncFn() -> Result<T, Ro
             _ => sleep(waits.next().unwrap_or(longest).min(left())).await,
         }
     }
+}
+
+fn listed(reasons: &[String]) -> impl fmt::Display { reasons.iter().format_with("", |reason, written| written(&format_args!("; {reason}"))) }
+
+fn unready(backends: &BTreeMap<HealthRequest, Result<StatusCode, String>>) -> impl fmt::Display {
+    backends.iter().format_with("\n", |(request, answer), written| match answer {
+        Ok(status) => written(&format_args!("backend {request} is not ready: it answered HTTP {status}")),
+        Err(reason) => written(&format_args!("backend {request} is not ready: {reason}")),
+    })
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

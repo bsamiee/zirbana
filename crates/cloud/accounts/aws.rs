@@ -60,8 +60,8 @@ impl Account {
     }
 
     pub const fn config(&self) -> &SdkConfig { &self.config }
-
     pub fn at(&self, location: &Location) -> SdkConfig { regional(&self.config, location).build() }
+    pub fn zone(&self, id: Option<&str>, name: Option<&str>) -> Option<String> { name.filter(|name| self.location.zone.as_deref() == Some(*name)).or(id).or(name).map(str::to_owned) }
 
     pub fn in_zone(&self, zone: Option<&str>) -> Self { Self { location: Location { zone: zone.map(str::to_owned), ..self.location.clone() }, ..self.clone() } }
 
@@ -72,18 +72,13 @@ impl Account {
         };
         self.cache.get("account", identify).await
     }
-
-    pub fn zone(&self, id: Option<&str>, name: Option<&str>) -> Option<String> { name.filter(|name| self.location.zone.as_deref() == Some(*name)).or(id).or(name).map(str::to_owned) }
 }
 
 #[async_trait]
 impl Scope for Account {
     fn provider(&self) -> Provider { PROVIDER }
-
     fn location(&self) -> &Location { &self.location }
-
     fn region(&self) -> Result<&str, ProviderError> { self.config.region().map(AsRef::as_ref).ok_or_else(|| PROVIDER.refuse("the request", "it needs a region")) }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { self.account_id().await.map(Some) }
 
     async fn progress(&self, receipt: &serde_json::Value) -> Result<Progress, ProviderError> {

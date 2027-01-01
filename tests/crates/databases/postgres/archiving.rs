@@ -17,20 +17,6 @@ use zirbana_postgres::pgbackrest::{
 };
 use zirbana_postgres::replication::{Lsn, Position};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(super) const AZURE: &str = "https://shop.blob.core.windows.net";
-
-const DAY: i64 = 86_400;
-
-const SYSTEM: u64 = 7_431_804_457_120_934_401;
-
-const POLICY: Policy = Policy { objective: Duration::from_mins(5), every: Duration::from_hours(24), full: Duration::from_hours(7 * 24), keep: Duration::from_hours(14 * 24) };
-
-const FORKED: Stored = Stored { wal: &[(1, [2, 8], 0), (2, [6, 9], 60)], forks: &[(2, "1\t0/6000148")], backups: &[(1, [3, 3]), (1, [7, 7])], .. };
-
-const CONTINUED: Stored = Stored { wal: &[(1, [2, 5], 0), (2, [6, 9], -60)], backups: &[(1, [3, 3])], ..FORKED };
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
@@ -77,7 +63,46 @@ struct Span<'archive> {
     backups: Vec<&'archive str>,
 }
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(super) const AZURE: &str = "https://shop.blob.core.windows.net";
+
+const DAY: i64 = 86_400;
+const SYSTEM: u64 = 7_431_804_457_120_934_401;
+const POLICY: Policy = Policy { objective: Duration::from_mins(5), every: Duration::from_hours(24), full: Duration::from_hours(7 * 24), keep: Duration::from_hours(14 * 24) };
+const FORKED: Stored = Stored { wal: &[(1, [2, 8], 0), (2, [6, 9], 60)], forks: &[(2, "1\t0/6000148")], backups: &[(1, [3, 3]), (1, [7, 7])], .. };
+const CONTINUED: Stored = Stored { wal: &[(1, [2, 5], 0), (2, [6, 9], -60)], backups: &[(1, [3, 3])], ..FORKED };
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn spans(archive: &Archive) -> Vec<Span<'_>> {
+    let spans = archive.intervals().map(|interval| Span {
+        along: [interval.timeline, interval.followed],
+        instants: [interval.instants.start(), interval.instants.end()].map(|instant| instant.as_second()),
+        is_current: interval.is_current,
+        backups: interval.backups.iter().map(|backup| backup.label.as_str()).collect(),
+    });
+    spans.collect()
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
+
+// --- [REPOSITORIES]
+
+pub(super) fn s3(endpoint: &str, key: Option<AccessKey>) -> Result<Archiving, Box<dyn Error>> {
+    stored_at(endpoint, "archives", Service::S3 { region: "eu-central-1".to_owned(), uri_style: UriStyle::Path, key })
+}
+
+pub(super) fn google(bucket: &str, service_account: Option<SecretString>) -> Result<Archiving, Box<dyn Error>> {
+    stored_at("https://storage.googleapis.com", bucket, Service::Google { service_account })
+}
+
+pub(super) fn azure(endpoint: &str, account: &str, key: Option<AzureKey>) -> Result<Archiving, Box<dyn Error>> { stored_at(endpoint, "archives", Service::Azure { account: account.to_owned(), key }) }
+
+fn stored_at(endpoint: &str, bucket: &str, service: Service) -> Result<Archiving, Box<dyn Error>> {
+    let repository = Repository { endpoint: endpoint.parse()?, bucket: bucket.to_owned(), service, path: "production".to_owned(), authority: None, passphrase: None };
+    Ok(Archiving { stanza: "shop.main".to_owned().try_into()?, repository, policy: POLICY, .. })
+}
 
 // --- [PGBACKREST]
 
@@ -133,16 +158,6 @@ async fn read(clusters: &[Stored], known: &Archive, writer: impl Into<Option<Wri
 
 const fn writer(timeline: u32, through: i64) -> Writer { Writer { system: SYSTEM, timeline, archived: None, archived_through: Some(Timestamp::constant(through, 0)) } }
 
-fn spans(archive: &Archive) -> Vec<Span<'_>> {
-    let spans = archive.intervals().map(|interval| Span {
-        along: [interval.timeline, interval.followed],
-        instants: [interval.instants.start(), interval.instants.end()].map(|instant| instant.as_second()),
-        is_current: interval.is_current,
-        backups: interval.backups.iter().map(|backup| backup.label.as_str()).collect(),
-    });
-    spans.collect()
-}
-
 fn base_backup(label: &str, kind: BackupKind, day: i64) -> BaseBackup {
     let (started, first, position) = (Timestamp::constant(day * DAY, 0), Segment { timeline: 1, number: 2 }, Position { system: SYSTEM, timeline: 1, lsn: Lsn(0x200_0158) });
     BaseBackup { label: label.to_owned(), kind, position, first, last: first, started, completed: started, bytes: 1, stored_bytes: 1, image: None, settings: BTreeMap::new(), is_damaged: false }
@@ -151,25 +166,7 @@ fn base_backup(label: &str, kind: BackupKind, day: i64) -> BaseBackup {
 // --- [TARGETS]
 
 const fn instant(second: i64, timeline: Option<u32>) -> Target { Target::Instant { at: Timestamp::constant(second, 0), timeline } }
-
 const fn position(system: u64, timeline: u32, lsn: u64) -> Target { Target::Position(Position { system, timeline, lsn: Lsn(lsn) }) }
-
-// --- [REPOSITORIES]
-
-fn stored_at(endpoint: &str, bucket: &str, service: Service) -> Result<Archiving, Box<dyn Error>> {
-    let repository = Repository { endpoint: endpoint.parse()?, bucket: bucket.to_owned(), service, path: "production".to_owned(), authority: None, passphrase: None };
-    Ok(Archiving { stanza: "shop.main".to_owned().try_into()?, repository, policy: POLICY, .. })
-}
-
-pub(super) fn s3(endpoint: &str, key: Option<AccessKey>) -> Result<Archiving, Box<dyn Error>> {
-    stored_at(endpoint, "archives", Service::S3 { region: "eu-central-1".to_owned(), uri_style: UriStyle::Path, key })
-}
-
-pub(super) fn google(bucket: &str, service_account: Option<SecretString>) -> Result<Archiving, Box<dyn Error>> {
-    stored_at("https://storage.googleapis.com", bucket, Service::Google { service_account })
-}
-
-pub(super) fn azure(endpoint: &str, account: &str, key: Option<AzureKey>) -> Result<Archiving, Box<dyn Error>> { stored_at(endpoint, "archives", Service::Azure { account: account.to_owned(), key }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

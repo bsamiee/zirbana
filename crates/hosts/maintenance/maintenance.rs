@@ -22,8 +22,6 @@ pub enum Work {
     Restart,
 }
 
-// --- [ANSWERS]
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     Settled { system: System, updates: Option<Execution> },
@@ -81,8 +79,6 @@ impl fmt::Display for Failure {
     }
 }
 
-// --- [MAINTENANCE]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Maintenance {
     boot: Boot,
@@ -128,9 +124,11 @@ impl Maintenance {
         let (since, is_same_boot) = (self.since.unwrap_or(now), system.boot == self.boot);
         match (self.work, updates.filter(|_| is_same_boot)) {
             _ if system.boot.host != self.boot.host => Next::Stopped(Stop::Replaced),
+
             (Work::Restart, _) if !is_same_boot => system.conclude(true),
             (Work::Restart, _) if now.duration_since(since) < RESPONSE => Next::Wait(Self { silent_since: None, ..self }),
             (Work::Restart, _) => Next::Stopped(Stop::Ignored { requested: since }),
+
             (Work::Updates, None) => Next::Stopped(Stop::Interrupted { since }),
             (Work::Updates, Some(execution)) if execution.result != UnitResult::Success => Next::Stopped(Stop::Failed(execution.into())),
             (Work::Updates, Some(_)) => {

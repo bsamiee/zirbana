@@ -26,7 +26,7 @@ use crate::{Context, DeploymentError, Operator, RemovalSelection};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [REVIEWS]
+// --- [ARGUMENTS]
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(from = "Option<PathBuf>")]
@@ -68,10 +68,6 @@ pub struct Reviewer<'run> {
     review: &'run Review,
 }
 
-impl fmt::Debug for Reviewer<'_> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Reviewer").field("review", self.review).finish_non_exhaustive() }
-}
-
 impl Reviewer<'_> {
     pub(super) async fn answer<Planned: Reviewable, Planning: Future<Output = Result<Planned, DeploymentError>>>(
         self,
@@ -108,7 +104,9 @@ impl Reviewer<'_> {
     }
 }
 
-// --- [RELEASES]
+impl fmt::Debug for Reviewer<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Reviewer").field("review", self.review).finish_non_exhaustive() }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(try_from = "ReleaseArguments")]
@@ -143,24 +141,6 @@ impl TryFrom<ReleaseArguments> for Release {
     }
 }
 
-choice! {
-    Submission {
-        Detach { #[arg(long, help = "Return the run identity immediately while the release continues")] detach: bool } => Self::Detach,
-        Handoff { #[arg(long, help = "Leave the release for the environment's controller and return its run identity")] handoff: bool } => Self::Handoff,
-        Follow {} => Self::Follow,
-    }
-}
-
-choice! {
-    RemovalSelection {
-        Workloads { #[arg(long, help = "Select all workloads instead of obsolete resources")] workloads: bool } => Self::Workloads,
-        Obsolete {
-            #[arg(long, value_name = "RESOURCE", help = "Select retained data or a failed order by its full address in the plan (volume:data or machine:web/order:<uuid>)")]
-            delete: Vec<Address>,
-        } => Self::Obsolete { delete: delete.into_iter().collect() },
-    }
-}
-
 // --- [REPORTS]
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -186,6 +166,24 @@ impl fmt::Display for Removed {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+choice! {
+    Submission {
+        Detach { #[arg(long, help = "Return the run identity immediately while the release continues")] detach: bool } => Self::Detach,
+        Handoff { #[arg(long, help = "Leave the release for the environment's controller and return its run identity")] handoff: bool } => Self::Handoff,
+        Follow {} => Self::Follow,
+    }
+}
+
+choice! {
+    RemovalSelection {
+        Workloads { #[arg(long, help = "Select all workloads instead of obsolete resources")] workloads: bool } => Self::Workloads,
+        Obsolete {
+            #[arg(long, value_name = "RESOURCE", help = "Select retained data or a failed order by its full address in the plan (volume:data or machine:web/order:<uuid>)")]
+            delete: Vec<Address>,
+        } => Self::Obsolete { delete: delete.into_iter().collect() },
+    }
+}
 
 impl Folder<'_> {
     async fn plan(self, target: Target, apps: Apps, out: Option<PathBuf>) -> Result<(Reviewed<report::Plan>, Vec<DeploymentError>), DeploymentError> {

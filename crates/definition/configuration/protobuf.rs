@@ -30,13 +30,6 @@ pub(crate) struct Protos {
     pub(crate) digest: String,
 }
 
-pub(crate) struct Service {
-    pub(crate) file: String,
-    pub(crate) name: String,
-    pub(crate) title: String,
-    pub(crate) address: String,
-}
-
 impl Protos {
     pub(crate) fn compile(folder: &Path) -> Result<Self, ProjectError> {
         let entries = WalkDir::new(folder).sort_by_file_name().into_iter().filter_ok(|entry| entry.file_type().is_file() && entry.path().extension().is_some_and(|extension| extension == "proto"));
@@ -73,9 +66,16 @@ impl Protos {
         Ok(config.generate(files.collect())?.into_iter().map(|(module, text)| (module.parts().map(str::to_owned).collect(), text)).collect())
     }
 
-    fn request(&self, parameter: String) -> Vec<u8> { Request { sources: self.sources.clone(), parameter, files: self.encoded.clone() }.encode_to_vec() }
-
     pub(crate) fn descriptors(&self) -> Vec<u8> { Descriptors { files: self.encoded.clone() }.encode_to_vec() }
+
+    fn request(&self, parameter: String) -> Vec<u8> { Request { sources: self.sources.clone(), parameter, files: self.encoded.clone() }.encode_to_vec() }
+}
+
+pub(crate) struct Service {
+    pub(crate) file: String,
+    pub(crate) name: String,
+    pub(crate) title: String,
+    pub(crate) address: String,
 }
 
 #[derive(Clone, PartialEq, Message)]

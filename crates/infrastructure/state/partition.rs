@@ -21,22 +21,14 @@ use crate::store::Store;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const HEAD: &str = "head";
-
 pub(crate) const ATTACHMENTS: &str = "attachments";
-
 pub(crate) const CHECKPOINTS: &str = "checkpoints";
-
 pub(crate) const CLAIMS: &str = "claims";
-
 pub(crate) const DOCUMENTS: &str = "documents";
-
 pub(crate) const LEASE: &str = "lease";
 
-const RESERVED: [&str; 5] = [HEAD, ATTACHMENTS, CHECKPOINTS, CLAIMS, DOCUMENTS];
-
 pub(crate) const OBJECTS: [&str; 3] = [CHECKPOINTS, CLAIMS, ATTACHMENTS];
-
-const EMPTY: &[u8] = b"[]";
+const RESERVED: [&str; 5] = [HEAD, ATTACHMENTS, CHECKPOINTS, CLAIMS, DOCUMENTS];
 
 pub(crate) const CLOSED: Bytes = Bytes::from_static(b"closed");
 
@@ -52,47 +44,24 @@ pub struct Partition {
     pub lease: Duration = Duration::from_secs(60),
 }
 
-impl Display for Partition {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "`{}` of {}", self.root, self.store) }
-}
-
-#[derive(Debug)]
-pub struct Inspection<A, V> {
-    pub state: Snapshot<A, V>,
-    pub claims: Vec<(Holder, Scope)>,
-    pub readers: Option<Readers>,
-}
-
-#[derive(Debug)]
-pub(crate) struct Loaded<A, V> {
-    pub head: Head,
-    pub seal: Seal,
-    pub state: Snapshot<A, V>,
-}
-
-// --- [PARTITIONS]
-
 impl Partition {
-    // --- [PLACES]
+    const EMPTY: &[u8] = b"[]";
 
     pub fn child(&self, name: &str) -> Self { self.at(self.folder(&if is_reserved(name) { format!("{name}~") } else { name.to_owned() })) }
-
     pub async fn children(&self) -> Result<BTreeMap<String, Self>, StateFailure> { Ok(self.headed().await?.into_iter().map(|(child, _)| (child.name(), child)).collect()) }
-
     pub async fn location(&self) -> Result<Option<Uuid>, StateFailure> { Ok(self.current().await?.and_then(|head| head.lineage.last().copied())) }
 
     pub(crate) fn at(&self, root: Path) -> Self { Self { root, ..self.clone() } }
-
     pub(crate) fn is_document(&self) -> bool { self.root.parent().is_some_and(|folder| folder.filename() == Some(DOCUMENTS)) }
-
-    fn around(&self) -> Option<Self> {
-        let folder = self.root.parent()?;
-        Some(self.at(if self.is_document() { folder.parent()? } else { folder }))
-    }
 
     pub(crate) async fn ancestors(&self) -> Result<Vec<(Self, Head)>, StateFailure> {
         let reading = stream::iter(iter::successors(self.around(), Self::around)).map(async |ancestor| Ok::<_, StateFailure>(ancestor.current().await?.map(|head| (ancestor, head))));
         reading.buffered(MAX_CONCURRENT_REQUESTS).try_filter_map(|ancestor| ready(Ok(ancestor))).try_collect().await
+    }
+
+    fn around(&self) -> Option<Self> {
+        let folder = self.root.parent()?;
+        Some(self.at(if self.is_document() { folder.parent()? } else { folder }))
     }
 
     async fn headed(&self) -> Result<Vec<(Self, Head)>, StateFailure> {
@@ -107,13 +76,9 @@ impl Partition {
     // --- [HEADS]
 
     pub(crate) fn head(&self) -> Object<Head> { Object::new(&self.store, self.folder(HEAD)) }
-
     pub(crate) async fn read_head(&self) -> Result<Option<Head>, StateFailure> { Ok(self.head().read().await?.map(|(_, head)| head).filter(|head| !head.is_removed())) }
-
     pub(crate) async fn current(&self) -> Result<Option<Head>, StateFailure> { self.active(self.read_head().await?) }
-
     pub(crate) async fn staying(&self) -> Result<Option<Head>, StateFailure> { self.active(self.read_head().await?.filter(|head| !head.is_moved())) }
-
     pub(crate) fn active(&self, head: Option<Head>) -> Result<Option<Head>, StateFailure> { head.map(|head| self.require_active(&head).map(|()| head)).transpose() }
 
     pub(crate) fn require_active(&self, head: &Head) -> Result<(), StateFailure> {
@@ -160,7 +125,7 @@ impl Partition {
         let entries = logs.iter().flat_map(|&(claim, compacted)| (compacted + 1..=self.last_entry(claim, &listed)).map(move |position| self.entry(claim, position)));
         let reading = stream::iter(self.saved(head).into_iter().chain(entries)).map(async |path| {
             let stored = self.store.read(&path).await?;
-            let list = stored.map(|stored| if stored.bytes == CLOSED { Ok(EMPTY.to_vec()) } else { seal.open(&path, &stored.bytes) }).transpose()?;
+            let list = stored.map(|stored| if stored.bytes == CLOSED { Ok(Self::EMPTY.to_vec()) } else { seal.open(&path, &stored.bytes) }).transpose()?;
             Ok::<_, StateFailure>(list.map(|list| (path, list)))
         });
         let lists = reading.buffered(MAX_CONCURRENT_REQUESTS).try_collect::<Vec<_>>().await?.into_iter().collect::<Option<Vec<_>>>();
@@ -193,7 +158,7 @@ impl Partition {
             return Ok(false);
         }
         let lists = self.lists(head, &Seal::of(head.vault.as_ref(), self.key.as_deref())?, &head.logs().collect::<Vec<_>>()).await?;
-        Ok(lists.is_some_and(|lists| lists.iter().all(|(_, list)| list == EMPTY)))
+        Ok(lists.is_some_and(|lists| lists.iter().all(|(_, list)| list == Self::EMPTY)))
     }
 
     pub(crate) fn value(&self, head: &Head, seal: &Seal) -> Result<Option<serde_json::Value>, StateFailure> {
@@ -247,27 +212,39 @@ impl Partition {
     }
 
     pub(crate) fn folder(&self, name: &str) -> Path { self.root.clone().join(name) }
-
     pub(crate) fn checkpoint(&self, id: Uuid) -> Path { self.folder(CHECKPOINTS).join(id.to_string()) }
-
     pub(crate) fn saved(&self, head: &Head) -> Option<Path> { if let Some(Contents::Checkpoint(id)) = head.contents { Some(self.checkpoint(id)) } else { None } }
-
     pub(crate) fn log(&self, claim: Uuid) -> Path { self.folder(CLAIMS).join(claim.to_string()) }
-
     pub(crate) fn entry(&self, claim: Uuid, position: usize) -> Path { self.log(claim).join(position.to_string()) }
+    pub(crate) fn lease_of(&self, claim: Uuid) -> Object<Duration> { Object::new(&self.store, self.log(claim).join(LEASE)) }
 
     pub(crate) fn last_entry(&self, claim: Uuid, listed: &[Path]) -> usize {
         let log = self.log(claim);
         listed.iter().filter(|key| key.prefix_matches(&log)).filter_map(|key| key.filename()?.parse().ok()).max().unwrap_or_default()
     }
 
-    pub(crate) fn lease_of(&self, claim: Uuid) -> Object<Duration> { Object::new(&self.store, self.log(claim).join(LEASE)) }
-
     // --- [FAILURES]
 
     pub(crate) fn ended(&self) -> StateFailure { StateFailure::Ended { partition: self.name() } }
-
     pub(crate) fn altered(&self, key: &Path) -> StateFailure { StateFailure::altered(format_args!("`{key}` of {}", self.store)) }
+}
+
+impl Display for Partition {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "`{}` of {}", self.root, self.store) }
+}
+
+#[derive(Debug)]
+pub struct Inspection<A, V> {
+    pub state: Snapshot<A, V>,
+    pub claims: Vec<(Holder, Scope)>,
+    pub readers: Option<Readers>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Loaded<A, V> {
+    pub head: Head,
+    pub seal: Seal,
+    pub state: Snapshot<A, V>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

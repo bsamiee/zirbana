@@ -19,32 +19,6 @@ pub const PROVIDER: Provider = Provider::Cloudflare;
 
 // --- [ANSWERS]
 
-fn open(answer: Response) -> Result<Response, ProviderError> {
-    #[derive(Deserialize)]
-    struct Envelope<'body> {
-        success: bool,
-        #[serde(borrow)]
-        result: Option<&'body RawValue>,
-        result_info: Option<Pagination>,
-        errors: Option<Vec<Problem>>,
-    }
-    match (answer.status.is_success(), answer.decode()) {
-        (true, Ok(Envelope { success: true, result, result_info, .. })) => {
-            let next = result_info.and_then(|info| info.next(&answer.call, result));
-            Ok(Response { body: result.map_or(Bytes::from_static(b"null"), |result| answer.body.slice_ref(result.get().as_bytes())), next, ..answer })
-        }
-        (true, Err(undecoded)) => Err(undecoded),
-        (_, Ok(Envelope { errors: Some(problems), .. })) if !problems.is_empty() => {
-            let (codes, body) = (problems.iter().flat_map(Problem::codes).collect(), problems.iter().format(", ").to_string());
-            Err(ProviderError::Answered { answer: answer.answer(), call: answer.call, status: answer.status, codes, body })
-        }
-        _ => {
-            let refusal = answer.answer();
-            Err(answer.refused(refusal))
-        }
-    }
-}
-
 #[derive(Deserialize)]
 struct Pagination {
     cursor: Option<String>,
@@ -94,17 +68,6 @@ pub struct Account {
     pub id: Option<String>,
 }
 
-#[derive(Clone, Deserialize, Display)]
-#[display("{name} ({id})")]
-struct AccountSummary {
-    id: String,
-    name: String,
-}
-
-impl From<Client> for Account {
-    fn from(client: Client) -> Self { Self { client: client.with_protocol(Protocol { open, .. }), id: None } }
-}
-
 impl Account {
     pub fn connect(token: &str) -> Result<Self, ProviderError> { Client::hosted(PROVIDER, "https://api.cloudflare.com/client/v4/")?.authorized("Bearer", token).map(Self::from) }
 
@@ -120,13 +83,51 @@ impl Account {
     async fn accounts(&self) -> Result<Vec<AccountSummary>, ProviderError> { self.client.cache.get("accounts", async || self.client.list(["accounts"], []).await).await }
 }
 
+impl From<Client> for Account {
+    fn from(client: Client) -> Self { Self { client: client.with_protocol(Protocol { open, .. }), id: None } }
+}
+
 #[async_trait]
 impl Scope for Account {
     fn provider(&self) -> Provider { PROVIDER }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { self.id().await.map(Some) }
 
     async fn reaches(&self, account: &str) -> Result<bool, ProviderError> {
         Ok(self.id.as_deref().is_none_or(|selected| selected == account) && self.accounts().await?.iter().any(|listed| listed.id == account))
+    }
+}
+
+#[derive(Clone, Deserialize, Display)]
+#[display("{name} ({id})")]
+struct AccountSummary {
+    id: String,
+    name: String,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn open(answer: Response) -> Result<Response, ProviderError> {
+    #[derive(Deserialize)]
+    struct Envelope<'body> {
+        success: bool,
+        #[serde(borrow)]
+        result: Option<&'body RawValue>,
+        result_info: Option<Pagination>,
+        errors: Option<Vec<Problem>>,
+    }
+    match (answer.status.is_success(), answer.decode()) {
+        (true, Ok(Envelope { success: true, result, result_info, .. })) => {
+            let next = result_info.and_then(|info| info.next(&answer.call, result));
+            Ok(Response { body: result.map_or(Bytes::from_static(b"null"), |result| answer.body.slice_ref(result.get().as_bytes())), next, ..answer })
+        }
+        (true, Err(undecoded)) => Err(undecoded),
+        (_, Ok(Envelope { errors: Some(problems), .. })) if !problems.is_empty() => {
+            let (codes, body) = (problems.iter().flat_map(Problem::codes).collect(), problems.iter().format(", ").to_string());
+            Err(ProviderError::Answered { answer: answer.answer(), call: answer.call, status: answer.status, codes, body })
+        }
+        _ => {
+            let refusal = answer.answer();
+            Err(answer.refused(refusal))
+        }
     }
 }

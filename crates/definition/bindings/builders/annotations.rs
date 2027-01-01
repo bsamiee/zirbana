@@ -14,8 +14,6 @@ use crate::errors::DeclarationError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DEFINITIONS]
-
 #[derive(Debug)]
 pub(super) struct Definitions(pub(super) BTreeMap<String, Subschema>);
 
@@ -23,9 +21,7 @@ impl Definitions {
     pub(super) fn get(&self, reference: &Reference) -> Option<(&str, &Subschema)> { self.0.get_key_value(&reference.names().last()?).map(|(name, schema)| (name.as_str(), schema)) }
 
     fn target(&self, schema: &Subschema) -> Option<(&str, &Subschema)> { self.get(schema.reference()?) }
-
     fn resolve<'schema>(&'schema self, schema: &'schema Subschema) -> &'schema Subschema { self.target(schema).map_or(schema, |(_, target)| target) }
-
     fn is_expression(&self, name: &str) -> bool { matches!(self.0.get(name).and_then(annotation), Some(Annotation::Outputs(_))) }
 
     fn part(&self, schema: &Subschema) -> Option<&str> {
@@ -33,8 +29,6 @@ impl Definitions {
         self.target(item).filter(|(_, target)| matches!(annotation(target), Some(Annotation::Builder(_)))).map(|(name, _)| name)
     }
 }
-
-// --- [BUILDERS]
 
 #[derive(Debug)]
 pub(super) struct Builder {
@@ -118,16 +112,14 @@ impl Builder {
     }
 
     pub(super) fn module(&self) -> Option<&str> { split_qualified(&self.source).0 }
-
     pub(super) fn name(&self) -> String { function_name(&self.source) }
-
     pub(super) fn kind(&self) -> String { self.variant.map_or_else(|| self.name(), |_| self.definition.clone()) }
-
     pub(super) fn qualified(&self, name: &str) -> String { self.module().into_iter().chain([name]).join(".") }
-
     pub(super) fn parameters(&self) -> impl Iterator<Item = &Parameter> { iter::chain(&self.arguments, &self.options) }
-
     pub(super) fn fields(&self) -> impl Iterator<Item = &Parameter> { self.parameters().chain(&self.constants).chain(&self.parts) }
+    pub(super) fn encoding(&self) -> Option<Encoding> { Encoding::deserialize(StrDeserializer::<Error>::new(self.tag.as_deref().filter(|_| self.is_expression)?)).ok() }
+    pub(super) fn is_private(&self) -> bool { self.encoding().is_some_and(|encoding| !encoding.is_public()) }
+    pub(super) fn is_recorded(&self) -> bool { matches!(self.identity(), Some((_, None))) }
 
     pub(super) fn identity(&self) -> Option<(&Parameter, Option<&str>)> {
         self.parameters().find_map(|parameter| match parameter.role() {
@@ -136,12 +128,6 @@ impl Builder {
             Some(_) | None => None,
         })
     }
-
-    pub(super) fn encoding(&self) -> Option<Encoding> { Encoding::deserialize(StrDeserializer::<Error>::new(self.tag.as_deref().filter(|_| self.is_expression)?)).ok() }
-
-    pub(super) fn is_private(&self) -> bool { self.encoding().is_some_and(|encoding| !encoding.is_public()) }
-
-    pub(super) fn is_recorded(&self) -> bool { matches!(self.identity(), Some((_, None))) }
 
     pub(super) fn shared(&self) -> Option<(&Parameter, &str)> {
         self.parameters().find_map(|parameter| if let Some(Annotation::Named(kind)) = parameter.role() { Some((parameter, kind)) } else { None })
@@ -170,17 +156,11 @@ pub(super) struct Parameter {
 
 impl Parameter {
     pub(super) fn role(&self) -> Option<Annotation<'_>> { annotation(&self.schema) }
-
     pub(super) fn name(&self) -> &str { if let Some(Annotation::Kind { part, .. }) = self.role() { part } else { &self.key } }
-
     pub(super) const fn is_list(&self) -> bool { matches!(self.schema.form, Form::Array { .. }) }
-
     pub(super) fn description(&self) -> Option<&str> { self.schema.description.as_deref() }
-
     pub(super) fn group(&self) -> Option<&str> { self.schema.extensions.get(GROUP)?.as_str() }
 }
-
-// --- [ROWS]
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub(super) struct Child<'schema> {
@@ -197,9 +177,7 @@ pub(super) struct Child<'schema> {
 
 impl Child<'_> {
     pub(super) fn handle(&self) -> String { format!("{}Handle", self.definition) }
-
     pub(super) fn description(&self, builder: &str) -> String { format!("One of the {} of `{builder}()`, for builders that take one.", self.field) }
-
     pub(super) fn listing(&self) -> String { format!("The {} by name. Without any stated, the only one is `{}`.", self.field, self.implied) }
 }
 
@@ -214,8 +192,6 @@ impl Rows<'_> {
     pub(super) fn description(&self) -> String { format!("Select a {} by its declaration, to read its outputs elsewhere.", self.word) }
 }
 
-// --- [CONVERSIONS]
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Conversion<'schema> {
@@ -226,8 +202,6 @@ pub(super) enum Conversion<'schema> {
     Sole,
     Tree,
 }
-
-// --- [ANNOTATIONS]
 
 #[derive(Debug)]
 pub(super) struct Annotations {
@@ -259,8 +233,8 @@ impl Annotations {
     // --- [BUILDERS]
 
     pub(super) fn built(&self, handle: &str) -> Option<&Builder> { self.builders.iter().find(|built| built.handle == handle) }
-
     pub(super) fn tagged(&self, tag: &str) -> Option<&Builder> { self.builders.iter().find(|built| built.tag.as_deref() == Some(tag)) }
+    pub(super) fn children(&self) -> impl Iterator<Item = Child<'_>> { self.builders.iter().filter_map(|built| self.child(built)) }
 
     pub(super) fn handle(&self, definition: &str, variant: Option<usize>) -> Option<&str> {
         self.builders.iter().find(|built| built.definition == definition && built.variant == variant).map(|built| built.handle.as_str())
@@ -273,8 +247,6 @@ impl Annotations {
             Some(Child { parent, field: &parameter.key, kind, implied, definition, outputs: self.outputs.get(kind) })
         })
     }
-
-    pub(super) fn children(&self) -> impl Iterator<Item = Child<'_>> { self.builders.iter().filter_map(|built| self.child(built)) }
 
     pub(super) fn rows<'schema>(&'schema self, built: &'schema Builder) -> impl Iterator<Item = Rows<'schema>> {
         built.parameters().filter_map(|parameter| {
@@ -376,14 +348,15 @@ impl Annotations {
 // --- [SCHEMAS]
 
 pub(super) fn annotation(schema: &Subschema) -> Option<Annotation<'_>> { Annotation::deserialize(schema.extensions.get(EXTENSION)?).ok() }
-
 pub(super) fn fields(schema: &Subschema) -> Option<&Object> { if let Form::Object(object) = &schema.form { row(schema).is_none().then_some(object) } else { None } }
+pub(super) fn handed(handle: &str) -> Subschema { Form::Reference(Reference::new([handle])).into() }
 
 pub(super) fn row(schema: &Subschema) -> Option<&Subschema> {
     if let Form::Object(Object { properties, others, is_typed: true, .. }) = &schema.form { Some(&**others).filter(|others| properties.is_empty() && others.form != Form::Never) } else { None }
 }
 
 fn members(schema: &Subschema) -> &[Subschema] { if let Form::AnyOf { members, .. } = &schema.form { members } else { &[] } }
+fn is_sole(kinds: &[&str], parent: &Builder) -> bool { !kinds.contains(&parent.name().as_str()) }
 
 fn label(object: &Object, title: Option<&str>) -> String {
     let constant = object.properties.values().find_map(|property| if let Form::Constants(values) = &property.form { values.iter().exactly_one().ok()?.as_str() } else { None });
@@ -391,14 +364,9 @@ fn label(object: &Object, title: Option<&str>) -> String {
     title.or(constant).map_or_else(|| keys.map(ToUpperCamelCase::to_upper_camel_case).collect(), ToUpperCamelCase::to_upper_camel_case)
 }
 
-pub(super) fn handed(handle: &str) -> Subschema { Form::Reference(Reference::new([handle])).into() }
-
-fn is_sole(kinds: &[&str], parent: &Builder) -> bool { !kinds.contains(&parent.name().as_str()) }
-
 // --- [NAMES]
 
 fn function_name(source: &str) -> String { split_qualified(source).1.to_lower_camel_case() }
-
 fn recorded_name(module: &str, kind: &str) -> String { format!("{module}.{}", kind.to_upper_camel_case()) }
 
 fn handle_name(definitions: &Definitions, source: &str, variant: Option<&str>) -> String {

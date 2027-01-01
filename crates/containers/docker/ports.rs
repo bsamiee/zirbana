@@ -102,6 +102,12 @@ pub fn requested(host: Option<&HostConfig>) -> impl Iterator<Item = PublishedPor
 
 pub(crate) fn served(ports: Option<&PortMap>) -> impl Iterator<Item = PublishedPort> { bound(ports, &[]) }
 
+pub(crate) fn allocated(message: &str) -> Option<NonZero<u16>> {
+    let is_taken = ["address already in use", "port is already allocated"].into_iter().any(|cause| message.contains(cause));
+    let port = |word: &str| word.trim_end_matches(':').split('/').next()?.rsplit_once(':')?.1.parse().ok();
+    is_taken.then(|| message.split_whitespace().rev().find_map(port)).flatten()
+}
+
 fn bound(ports: Option<&PortMap>, unstated: &'static [PortBinding]) -> impl Iterator<Item = PublishedPort> {
     let bindings = ports.into_iter().flatten().flat_map(move |(container, bindings)| {
         let stated = bindings.as_deref().filter(|bindings| !bindings.is_empty()).unwrap_or(unstated);
@@ -111,12 +117,6 @@ fn bound(ports: Option<&PortMap>, unstated: &'static [PortBinding]) -> impl Iter
         let address = host_ip.as_deref().and_then(|address| address.parse::<IpAddr>().ok());
         Some(PublishedPort { container: container?, address: address.map(|address| address.to_canonical()), port: host_port.as_deref().and_then(|port| port.parse().ok()) })
     })
-}
-
-pub(crate) fn allocated(message: &str) -> Option<NonZero<u16>> {
-    let is_taken = ["address already in use", "port is already allocated"].into_iter().any(|cause| message.contains(cause));
-    let port = |word: &str| word.trim_end_matches(':').split('/').next()?.rsplit_once(':')?.1.parse().ok();
-    is_taken.then(|| message.split_whitespace().rev().find_map(port)).flatten()
 }
 
 // --- [RESERVATION]

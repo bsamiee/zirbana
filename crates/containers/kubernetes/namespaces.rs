@@ -14,6 +14,10 @@ use crate::errors::{KubernetesError, ObjectName};
 use crate::objects::{Object, each};
 use crate::proposal::Finding;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ACCOUNT: &str = "default";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +35,12 @@ impl From<v1::Namespace> for NamespaceStatus {
 
 impl Namespace {
     pub async fn observe(&self) -> Result<Option<NamespaceStatus>, KubernetesError> { Ok(self.objects::<v1::Namespace>().get_opt(&self.name).await?.map(NamespaceStatus::from)) }
+
+    pub async fn others(&self) -> Result<Vec<ObjectName>, KubernetesError> {
+        let (pods, claims, services) = join3(self.contents::<Pod>(), self.contents::<PersistentVolumeClaim>(), self.contents::<Service>()).await;
+        let ((_, pods), (_, claims), (_, services)) = (pods?, claims?, services?);
+        Ok([pods, claims, services].concat())
+    }
 
     pub async fn propose(&self) -> Result<Vec<Finding>, KubernetesError> {
         let named = |name: &str| ListParams::default().fields(&format!("metadata.name={name}"));
@@ -62,12 +72,6 @@ impl Namespace {
         self.vacated(&self.name, deadline, remainder).await
     }
 
-    pub async fn others(&self) -> Result<Vec<ObjectName>, KubernetesError> {
-        let (pods, claims, services) = join3(self.contents::<Pod>(), self.contents::<PersistentVolumeClaim>(), self.contents::<Service>()).await;
-        let ((_, pods), (_, claims), (_, services)) = (pods?, claims?, services?);
-        Ok([pods, claims, services].concat())
-    }
-
     async fn contents<K: Object>(&self) -> Result<(Vec<ObjectName>, Vec<ObjectName>), KubernetesError> {
         let objects = self.objects::<K>().list(&ListParams::default()).await?;
         Ok(objects.iter().partition_map(|object| {
@@ -78,8 +82,6 @@ impl Namespace {
 
     fn object(&self) -> v1::Namespace { v1::Namespace { metadata: ObjectMeta { name: Some(self.name.clone()), ..ObjectMeta::default() }, ..v1::Namespace::default() } }
 }
-
-const ACCOUNT: &str = "default";
 
 fn remainder(namespace: &v1::Namespace) -> String {
     let conditions = namespace.status.iter().flat_map(|status| status.conditions.iter().flatten());

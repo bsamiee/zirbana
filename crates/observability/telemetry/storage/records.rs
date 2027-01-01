@@ -121,19 +121,11 @@ pub(super) fn span_extent(span: &Span, received: Timestamp) -> [Timestamp; 2] {
 }
 
 pub(super) fn body(log: &LogRecord) -> Option<Cow<'_, str>> { value_text(log.body.as_ref()?) }
-
 pub(super) fn attribute_text(attribute: &KeyValue) -> Option<Cow<'_, str>> { value_text(attribute.value.as_ref()?) }
 
-fn value_text(value: &AnyValue) -> Option<Cow<'_, str>> {
-    Some(match value.value.as_ref()? {
-        Value::StringValue(text) => Cow::Borrowed(text),
-        _ => Cow::Owned(json(value).to_string()),
-    })
-}
-
 pub(super) fn name_key(name: &str) -> String { hex::encode(name) }
-
 pub(super) fn attribute_key(name: &str, value: &str) -> Option<String> { (name.len() + value.len() <= 128).then(|| hex::encode(format!("{name}={value}"))) }
+pub(super) fn hex_identifier<const LENGTH: usize>(bytes: &[u8]) -> Option<String> { bytes.as_array::<LENGTH>().filter(|identifier| **identifier != [0; LENGTH]).map(hex::encode) }
 
 pub(super) async fn index_batch(connection: &mut SqliteConnection, sequence: i64, rows: &[RecordRow<'_>]) -> sqlx::Result<()> {
     let sources = rows.chunk_by(|left, right| left.source == right.source);
@@ -149,4 +141,9 @@ pub(super) async fn index_batch(connection: &mut SqliteConnection, sequence: i64
     sqlx::query(include_str!("records.sql")).bind(Json((sources, texts, records))).bind(sequence).execute(connection).await.map(drop)
 }
 
-pub(super) fn hex_identifier<const LENGTH: usize>(bytes: &[u8]) -> Option<String> { bytes.as_array::<LENGTH>().filter(|identifier| **identifier != [0; LENGTH]).map(hex::encode) }
+fn value_text(value: &AnyValue) -> Option<Cow<'_, str>> {
+    Some(match value.value.as_ref()? {
+        Value::StringValue(text) => Cow::Borrowed(text),
+        _ => Cow::Owned(json(value).to_string()),
+    })
+}

@@ -67,26 +67,22 @@ pub(crate) struct Active {
 }
 
 impl Active {
-    fn address(&self) -> Address { Segment::Environment(self.name().clone()).into() }
+    pub(super) const fn name(&self) -> &Name { self.environment.id.name() }
+    pub(super) fn serves(&self, preview: Preview) -> bool { self.preview == preview && self.phase == Phase::Ready }
+    pub(super) fn endpoint(&self) -> Option<Url> { self.urls.first().and_then(|url| url.parse().ok()) }
+
+    pub(super) fn supersedes(&self, previous: &Self) -> bool {
+        self.phase == Phase::Ready && self.generation > previous.generation && self.name() != previous.name() && self.belongs_to(previous.preview)
+    }
 
     pub(super) fn failing(&self) -> impl Fn(DeploymentError) -> DeploymentError + use<> {
         let (name, address) = (self.name().clone(), self.address());
         move |error| error.within(Some(&name)).of_preview(Some(&name)).at(address.clone())
     }
 
-    pub(super) const fn name(&self) -> &Name { self.environment.id.name() }
-
-    fn entering(self, phase: Phase) -> Self { Self { summary: Summary { phase, ..self.summary }, ..self } }
-
-    pub(super) fn serves(&self, preview: Preview) -> bool { self.preview == preview && self.phase == Phase::Ready }
-
+    fn address(&self) -> Address { Segment::Environment(self.name().clone()).into() }
     fn belongs_to(&self, preview: Preview) -> bool { self.preview.pull == preview.pull && self.preview.source.repository == preview.source.repository }
-
-    pub(super) fn supersedes(&self, previous: &Self) -> bool {
-        self.phase == Phase::Ready && self.generation > previous.generation && self.name() != previous.name() && self.belongs_to(previous.preview)
-    }
-
-    pub(super) fn endpoint(&self) -> Option<Url> { self.urls.first().and_then(|url| url.parse().ok()) }
+    fn entering(self, phase: Phase) -> Self { Self { summary: Summary { phase, ..self.summary }, ..self } }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, strum::Display)]
@@ -137,49 +133,6 @@ pub(super) struct Previews<'run> {
     pub operator: &'run Operator<'run>,
     recorded: zirbana_state::Snapshot<Name, Active>,
     index: zirbana_state::Partition,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [INDEX]
-
-pub(crate) fn index_environment(document: &Document) -> &Environment {
-    let production = || document.delivery.as_ref().and_then(|Delivery::GitHub(delivery)| document.environments.find(&delivery.production));
-    let own = document.secrets.state.is_none().then(|| production().or_else(|| document.environments.first()));
-    own.flatten().unwrap_or(&document.local.environment)
-}
-
-pub(crate) fn environments(previews: &zirbana_state::Snapshot<Name, Active>) -> BTreeMap<Name, Environment> {
-    previews.iter().map(|(name, active)| (name.clone(), active.environment.clone())).collect()
-}
-
-async fn index(context: &Context<'_>) -> Result<zirbana_state::Partition, DeploymentError> {
-    let view = View::new(context.document, index_environment(context.document));
-    Ok(ClaimStore::declared(&view, context.run, context.host).await?.preview_index())
-}
-
-impl Operator<'_> {
-    pub async fn previews(&self) -> Result<Listed, DeploymentError> {
-        let previews = Previews::read(self).await?.delivered(None).map(|active| active.summary.clone()).collect();
-        Ok(Listed { environment: self.name().clone(), previews })
-    }
-
-    pub async fn remove_preview(&self, name: &Name) -> Result<Option<retirement::Applied>, DeploymentError> {
-        let previews = Previews::read(self).await?;
-        match previews.delivered(None).find(|active| active.name() == name) {
-            Some(active) => previews.retire(active, None, None).await,
-            None => Ok(None),
-        }
-    }
-
-    pub(crate) async fn with_preview_ingress<T>(&self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        if !self.environment.preview {
-            return Box::pin(work()).await;
-        }
-        let index = index(self).await?;
-        let holder = self.host.claimant(format_args!("preview ingress {}", self.environment.id));
-        index.claim::<Name, Active>(Scope::write([Segment::Ingress]), &holder).until(self.run.interrupted()).during(async |_| work().await).await
-    }
 }
 
 impl<'run> Previews<'run> {
@@ -255,25 +208,6 @@ impl<'run> Previews<'run> {
         Ok(Candidate { operator: staged.previews.operator, source: preview.source, staged: Some(staged) })
     }
 
-    fn name(&self, template: &Name, preview: Preview) -> Result<Name, DeploymentError> {
-        let production = self.operator.name();
-        let origin = Sha256::new()
-            .chain_update(preview.source.repository.get().to_be_bytes())
-            .chain_update(self.operator.document.backend.as_ref())
-            .chain_update([0])
-            .chain_update(production.as_ref())
-            .chain_update([0])
-            .chain_update(template.as_ref())
-            .finalize();
-        let name = Name::try_new(format!("pr-{}-{:.12}", preview.pull, hex::encode(origin)))?;
-        let is_same = |active: &Active| active.template == *template && active.belongs_to(preview);
-        match self.recorded.get(&name) {
-            Some(active) if is_same(active) && active.production == *production => Ok(name),
-            Some(_) => Err(DeploymentError::refused(name, "this preview name is already assigned to another preview")),
-            None => Ok(self.delivered(None).filter(|active| is_same(active)).exactly_one().map_or(name, |active| active.name().clone())),
-        }
-    }
-
     pub(super) async fn host(
         &self,
         candidate: &Active,
@@ -304,112 +238,27 @@ impl<'run> Previews<'run> {
         Box::pin(applying).await
     }
 
-    // --- [REMOVAL]
-
-    pub(super) async fn retire(&self, retiring: &Active, delivery: Option<&super::Delivery<'_>>, replacement: Option<&Active>) -> Result<Option<retirement::Applied>, DeploymentError> {
-        let (run, host, document) = (self.operator.run, self.operator.host, self.operator.document);
-        let (name, holder) = (retiring.name(), host.claimant(format_args!("retire {}", retiring.address())));
-        let scope = Scope::write([name]).reading(replacement.map(Active::name));
-        let claim = run.bounded(async || Ok::<_, DeploymentError>(self.index.claim::<Name, Active>(scope, &holder).await?)).await.map_err(retiring.failing())?;
-        let removing = claim.during(async |claim| {
-            let previews = claim.found();
-            let Some(active) = previews.get(name) else { return Ok::<_, DeploymentError>(None) };
-            let is_replaced = replacement.is_none_or(|ready| ready.supersedes(active) && previews.get(ready.name()) == Some(ready));
-            (active == retiring && is_replaced).ok_or(Superseded::Preview(retiring.preview.pull))?;
-            match active.phase {
-                Phase::Removing => claim.require_current().await?,
-                Phase::Preparing | Phase::Ready => {
-                    self.keep_ready(active).await?;
-                    claim.set(name.clone(), Some(active.clone().entering(Phase::Removing))).await?;
-                }
-            }
-            let store = ClaimStore::declared(&View::new(document, &retiring.environment), run, host).await?.previews();
-            let Observation { snapshot, readers, .. } = store.inspect(name).await?;
-            let environment = (snapshot.is_some() || readers.is_some()).then(|| store.environment(name));
-            let applied = match snapshot.and_then(|state| state.declared) {
-                Some(declared) => {
-                    let declared = Environment { preview: true, ..*declared };
-                    (declared.id == retiring.environment.id).ok_or(Superseded::Preview(retiring.preview.pull))?;
-                    let machines = declared.machines.iter().rev().map(|machine| ((&machine.capacity, &machine.origin, &machine.connection.jump), machine)).collect::<BTreeMap<_, _>>();
-                    let reachable = Environment { machines: machines.into_values().cloned().collect(), preview: true, ..retiring.environment.clone() };
-                    let document = Document { apps: Vec::new(), ..project(document, reachable) };
-                    Box::pin(clear(&Context::new(run, host, &document).operator(name)?, &declared, claim)).await?
-                }
-                None => retirement::Applied { outcomes: Vec::new(), failures: Vec::new() },
-            };
-            if applied.is_partial() {
-                return Ok(Some(applied));
-            }
-            let finish = async {
-                if let Some(environment) = environment {
-                    let resources = environment.claim::<Address, Snapshot>(Scope::everything(), &holder).await?;
-                    let resetting = async {
-                        claim.require_current().await?;
-                        Ledger::of(&environment).reset(&holder).await
-                    };
-                    match resetting.await {
-                        Ok(()) => resources.reset().await?,
-                        Err(error) => return resources.during(async |_| Err(error.into())).await,
-                    }
-                }
-                self.deactivate(retiring, delivery).await?;
-                Ok::<_, DeploymentError>(claim.set(name.clone(), None).await?)
-            };
-            Ok(Some(match finish.await {
-                Ok(()) => applied,
-                Err(error) => retirement::Applied { failures: vec![error], ..applied },
-            }))
-        });
-        Box::pin(removing).await.map_err(retiring.failing())
-    }
-
-    async fn deactivate(&self, active: &Active, delivery: Option<&super::Delivery<'_>>) -> Result<(), DeploymentError> {
-        if active.deployment.is_none() {
-            return Ok(());
-        }
-        let journal = Journal::open(self.operator, &active.production).await?;
-        match delivery {
-            Some(delivery) => journal.retire(&delivery.github, active.name(), delivery.recorded.as_ref().map(|job| &job.run.url)).await,
-            None => {
-                let client = GitHub::client(credential().as_ref())?;
-                let github = self.operator.run.bounded(async || Ok::<_, DeploymentError>(GitHub::by_id(client, active.preview.source.repository).await?)).await?;
-                journal.retire(&github, active.name(), None).await
-            }
+    fn name(&self, template: &Name, preview: Preview) -> Result<Name, DeploymentError> {
+        let production = self.operator.name();
+        let origin = Sha256::new()
+            .chain_update(preview.source.repository.get().to_be_bytes())
+            .chain_update(self.operator.document.backend.as_ref())
+            .chain_update([0])
+            .chain_update(production.as_ref())
+            .chain_update([0])
+            .chain_update(template.as_ref())
+            .finalize();
+        let name = Name::try_new(format!("pr-{}-{:.12}", preview.pull, hex::encode(origin)))?;
+        let is_same = |active: &Active| active.template == *template && active.belongs_to(preview);
+        match self.recorded.get(&name) {
+            Some(active) if is_same(active) && active.production == *production => Ok(name),
+            Some(_) => Err(DeploymentError::refused(name, "this preview name is already assigned to another preview")),
+            None => Ok(self.delivered(None).filter(|active| is_same(active)).exactly_one().map_or(name, |active| active.name().clone())),
         }
     }
-}
 
-fn prior(previews: &zirbana_state::Snapshot<Name, Active>, preview: Preview) -> impl Iterator<Item = &Active> {
-    previews.iter().map(|(_, active)| active).filter(move |active| active.belongs_to(preview))
-}
+    // --- [ENVIRONMENTS]
 
-async fn clear(operator: &Operator<'_>, declared: &Environment, index: &zirbana_state::Claim<Name, Active>) -> Result<retirement::Applied, DeploymentError> {
-    let recorded = operator.with_environment(declared);
-    let settling = recorded.claimed(Scope::everything(), format!("retire {}", operator.name()), async |claimed| {
-        index.require_current().await?;
-        let state = &claimed.state();
-        let suppliers = Suppliers { claimed: *claimed, state, .. };
-        let is_supplied = |address: &Address| matches!(StepKind::of(address), Some(StepKind::Tunnel(_))) || state.hosted_server(address).is_some();
-        let open = state.records.iter().filter(|(address, _)| is_supplied(address)).filter_map(|(address, record)| Some((address, record.open().filter(|order| order.action != Action::Remove)?)));
-        let ordered = Graph::new(open.map(|(address, order)| order.resumed(address.clone())), [])?;
-        Executor { claimed: claimed.context(), .. }.execute(ordered, async |step| Box::pin(suppliers.perform(step, None)).await).await.completed()?;
-        let entrances = Entrances::new(claimed);
-        let serves = |machine: &&Machine| state.entrance(&machine.id).is_some() || state.record(&StepKind::Proxy(machine.id.name()).into()).is_some();
-        for machine in operator.environment.machines.iter().filter(serves) {
-            let docker = claimed.claim.fenced(recorded.docker(machine, state).await?);
-            entrances.close(&docker, &machine.id).await?;
-        }
-        Ok(())
-    });
-    settling.await?;
-    let planned = operator.retirement(RemovalSelection::Workloads).await?;
-    index.require_current().await?;
-    Box::pin(planned.apply(operator)).await
-}
-
-// --- [ENVIRONMENTS]
-
-impl<'run> Previews<'run> {
     fn policy(&self, template: &Name) -> Option<&'run PreviewPolicy> {
         let Delivery::GitHub(delivery) = self.operator.document.delivery.as_ref().filter(|Delivery::GitHub(delivery)| delivery.production.name() == self.operator.name())?;
         delivery.preview.as_ref().filter(|policy| policy.environment.name() == template)
@@ -497,6 +346,149 @@ impl<'run> Previews<'run> {
         }
         Ok(Environment { preview_routes, ..environment })
     }
+
+    // --- [REMOVAL]
+
+    pub(super) async fn retire(&self, retiring: &Active, delivery: Option<&super::Delivery<'_>>, replacement: Option<&Active>) -> Result<Option<retirement::Applied>, DeploymentError> {
+        let (run, host, document) = (self.operator.run, self.operator.host, self.operator.document);
+        let (name, holder) = (retiring.name(), host.claimant(format_args!("retire {}", retiring.address())));
+        let scope = Scope::write([name]).reading(replacement.map(Active::name));
+        let claim = run.bounded(async || Ok::<_, DeploymentError>(self.index.claim::<Name, Active>(scope, &holder).await?)).await.map_err(retiring.failing())?;
+        let removing = claim.during(async |claim| {
+            let previews = claim.found();
+            let Some(active) = previews.get(name) else { return Ok::<_, DeploymentError>(None) };
+            let is_replaced = replacement.is_none_or(|ready| ready.supersedes(active) && previews.get(ready.name()) == Some(ready));
+            (active == retiring && is_replaced).ok_or(Superseded::Preview(retiring.preview.pull))?;
+            match active.phase {
+                Phase::Removing => claim.require_current().await?,
+                Phase::Preparing | Phase::Ready => {
+                    self.keep_ready(active).await?;
+                    claim.set(name.clone(), Some(active.clone().entering(Phase::Removing))).await?;
+                }
+            }
+            let store = ClaimStore::declared(&View::new(document, &retiring.environment), run, host).await?.previews();
+            let Observation { snapshot, readers, .. } = store.inspect(name).await?;
+            let environment = (snapshot.is_some() || readers.is_some()).then(|| store.environment(name));
+            let applied = match snapshot.and_then(|state| state.declared) {
+                Some(declared) => {
+                    let declared = Environment { preview: true, ..*declared };
+                    (declared.id == retiring.environment.id).ok_or(Superseded::Preview(retiring.preview.pull))?;
+                    let machines = declared.machines.iter().rev().map(|machine| ((&machine.capacity, &machine.origin, &machine.connection.jump), machine)).collect::<BTreeMap<_, _>>();
+                    let reachable = Environment { machines: machines.into_values().cloned().collect(), preview: true, ..retiring.environment.clone() };
+                    let document = Document { apps: Vec::new(), ..project(document, reachable) };
+                    Box::pin(clear(&Context::new(run, host, &document).operator(name)?, &declared, claim)).await?
+                }
+                None => retirement::Applied { outcomes: Vec::new(), failures: Vec::new() },
+            };
+            if applied.is_partial() {
+                return Ok(Some(applied));
+            }
+            let finish = async {
+                if let Some(environment) = environment {
+                    let resources = environment.claim::<Address, Snapshot>(Scope::everything(), &holder).await?;
+                    let resetting = async {
+                        claim.require_current().await?;
+                        Ledger::of(&environment).reset(&holder).await
+                    };
+                    match resetting.await {
+                        Ok(()) => resources.reset().await?,
+                        Err(error) => return resources.during(async |_| Err(error.into())).await,
+                    }
+                }
+                self.deactivate(retiring, delivery).await?;
+                Ok::<_, DeploymentError>(claim.set(name.clone(), None).await?)
+            };
+            Ok(Some(match finish.await {
+                Ok(()) => applied,
+                Err(error) => retirement::Applied { failures: vec![error], ..applied },
+            }))
+        });
+        Box::pin(removing).await.map_err(retiring.failing())
+    }
+
+    async fn deactivate(&self, active: &Active, delivery: Option<&super::Delivery<'_>>) -> Result<(), DeploymentError> {
+        if active.deployment.is_none() {
+            return Ok(());
+        }
+        let journal = Journal::open(self.operator, &active.production).await?;
+        match delivery {
+            Some(delivery) => journal.retire(&delivery.github, active.name(), delivery.recorded.as_ref().map(|job| &job.run.url)).await,
+            None => {
+                let client = GitHub::client(credential().as_ref())?;
+                let github = self.operator.run.bounded(async || Ok::<_, DeploymentError>(GitHub::by_id(client, active.preview.source.repository).await?)).await?;
+                journal.retire(&github, active.name(), None).await
+            }
+        }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Operator<'_> {
+    pub async fn previews(&self) -> Result<Listed, DeploymentError> {
+        let previews = Previews::read(self).await?.delivered(None).map(|active| active.summary.clone()).collect();
+        Ok(Listed { environment: self.name().clone(), previews })
+    }
+
+    pub async fn remove_preview(&self, name: &Name) -> Result<Option<retirement::Applied>, DeploymentError> {
+        let previews = Previews::read(self).await?;
+        match previews.delivered(None).find(|active| active.name() == name) {
+            Some(active) => previews.retire(active, None, None).await,
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn with_preview_ingress<T>(&self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        if !self.environment.preview {
+            return Box::pin(work()).await;
+        }
+        let index = index(self).await?;
+        let holder = self.host.claimant(format_args!("preview ingress {}", self.environment.id));
+        index.claim::<Name, Active>(Scope::write([Segment::Ingress]), &holder).until(self.run.interrupted()).during(async |_| work().await).await
+    }
+}
+
+pub(crate) fn index_environment(document: &Document) -> &Environment {
+    let production = || document.delivery.as_ref().and_then(|Delivery::GitHub(delivery)| document.environments.find(&delivery.production));
+    let own = document.secrets.state.is_none().then(|| production().or_else(|| document.environments.first()));
+    own.flatten().unwrap_or(&document.local.environment)
+}
+
+pub(crate) fn environments(previews: &zirbana_state::Snapshot<Name, Active>) -> BTreeMap<Name, Environment> {
+    previews.iter().map(|(name, active)| (name.clone(), active.environment.clone())).collect()
+}
+
+async fn index(context: &Context<'_>) -> Result<zirbana_state::Partition, DeploymentError> {
+    let view = View::new(context.document, index_environment(context.document));
+    Ok(ClaimStore::declared(&view, context.run, context.host).await?.preview_index())
+}
+
+fn prior(previews: &zirbana_state::Snapshot<Name, Active>, preview: Preview) -> impl Iterator<Item = &Active> {
+    previews.iter().map(|(_, active)| active).filter(move |active| active.belongs_to(preview))
+}
+
+async fn clear(operator: &Operator<'_>, declared: &Environment, index: &zirbana_state::Claim<Name, Active>) -> Result<retirement::Applied, DeploymentError> {
+    let recorded = operator.with_environment(declared);
+    let settling = recorded.claimed(Scope::everything(), format!("retire {}", operator.name()), async |claimed| {
+        index.require_current().await?;
+        let state = &claimed.state();
+        let suppliers = Suppliers { claimed: *claimed, state, .. };
+        let is_supplied = |address: &Address| matches!(StepKind::of(address), Some(StepKind::Tunnel(_))) || state.hosted_server(address).is_some();
+        let open = state.records.iter().filter(|(address, _)| is_supplied(address)).filter_map(|(address, record)| Some((address, record.open().filter(|order| order.action != Action::Remove)?)));
+        let ordered = Graph::new(open.map(|(address, order)| order.resumed(address.clone())), [])?;
+        Executor { claimed: claimed.context(), .. }.execute(ordered, async |step| Box::pin(suppliers.perform(step, None)).await).await.completed()?;
+        let entrances = Entrances::new(claimed);
+        let serves = |machine: &&Machine| state.entrance(&machine.id).is_some() || state.record(&StepKind::Proxy(machine.id.name()).into()).is_some();
+        for machine in operator.environment.machines.iter().filter(serves) {
+            let docker = claimed.claim.fenced(recorded.docker(machine, state).await?);
+            entrances.close(&docker, &machine.id).await?;
+        }
+        Ok(())
+    });
+    settling.await?;
+    let planned = operator.retirement(RemovalSelection::Workloads).await?;
+    index.require_current().await?;
+    Box::pin(planned.apply(operator)).await
 }
 
 fn project(document: &Document, environment: Environment) -> Document {

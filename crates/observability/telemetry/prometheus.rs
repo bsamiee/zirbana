@@ -17,7 +17,6 @@ use reqwest::{Body, Client, StatusCode, Url};
 use tokio::task::{JoinError, spawn_blocking};
 use tokio::time::Instant;
 
-use self::exposition::OFFERS;
 use self::families::{Origin, attributes, is_target};
 use crate::Batch;
 use crate::protocol::encoding::excerpt;
@@ -59,6 +58,44 @@ pub struct Scraper {
     user_agent: &'static str,
     direct: OnceLock<Client>,
     proxied: OnceLock<Client>,
+}
+
+impl Scraper {
+    pub const fn new(user_agent: &'static str) -> Self { Self { user_agent, direct: OnceLock::new(), proxied: OnceLock::new() } }
+
+    pub async fn scrape(&self, endpoint: &Url, timeout: Duration, max_bytes: NonZero<u64>, mut target: Target) -> Result<Scrape, ScrapeError> {
+        let started = Instant::now();
+        let address = endpoint.authority().rsplit('@').next().filter(|_| !target.states(SERVICE_INSTANCE_ID));
+        target.resource.attributes.extend(attributes(address.map(|address| (SERVICE_INSTANCE_ID, address))));
+        let scraped = async |accept: String| {
+            let (received, left) = (Timestamp::now(), timeout.saturating_sub(started.elapsed()));
+            let request = self.client(endpoint)?.get(endpoint.clone()).timeout(left).header(ACCEPT, accept).header("x-prometheus-scrape-timeout-seconds", left.as_secs_f64().to_string());
+            let response = request.send().await.map_err(reqwest::Error::without_url)?;
+            let (status, content_type) = (response.status(), response.headers().get(CONTENT_TYPE).cloned());
+            let body = Limited::new(Body::from(response), usize::try_from(max_bytes.get()).unwrap_or(usize::MAX)).collect().await.map(Collected::to_bytes);
+            if !status.is_success() {
+                let is_plain = endpoint.query().is_none() && endpoint.username().is_empty() && endpoint.password().is_none();
+                let message = body.ok().filter(|_| is_plain).and_then(|body| excerpt(&String::from_utf8_lossy(&body))).unwrap_or_default();
+                return Err(ScrapeError::Status { status, message });
+            }
+            let format = content_type.map(|content_type| Exposition::announced(&content_type).ok_or(ScrapeError::ContentType(content_type))).transpose()?;
+            let body = body.map_err(|error| error.downcast::<reqwest::Error>().map_or(ScrapeError::Size(max_bytes.get()), |error| error.without_url().into()))?;
+            let target = target.clone();
+            let read = spawn_blocking(move || format.unwrap_or_else(|| Exposition::guessed(&body)).parse(&body, received, &target)).await?;
+            Ok::<_, ScrapeError>((format, read))
+        };
+        let [_, texts @ ..] = &Exposition::OFFERS;
+        Ok(match scraped(Exposition::accept(&Exposition::OFFERS)).await? {
+            (Some(Exposition::Protobuf), read) if read.errors.iter().any(|error| matches!(error, FamilyError::Syntax(_))) => scraped(Exposition::accept(texts)).await.map_or(read, |(_, text)| text),
+            (_, read) => read,
+        })
+    }
+
+    fn client(&self, endpoint: &Url) -> reqwest::Result<&Client> {
+        let client = Client::builder().user_agent(self.user_agent);
+        let (cell, client) = if is_loopback(endpoint) { (&self.direct, client.no_proxy()) } else { (&self.proxied, client) };
+        cell.get_or_try_init(|| client.build())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -107,48 +144,6 @@ pub enum SeriesFault {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [ENDPOINTS]
-
-impl Scraper {
-    pub const fn new(user_agent: &'static str) -> Self { Self { user_agent, direct: OnceLock::new(), proxied: OnceLock::new() } }
-
-    pub async fn scrape(&self, endpoint: &Url, timeout: Duration, max_bytes: NonZero<u64>, mut target: Target) -> Result<Scrape, ScrapeError> {
-        let started = Instant::now();
-        let address = endpoint.authority().rsplit('@').next().filter(|_| !target.states(SERVICE_INSTANCE_ID));
-        target.resource.attributes.extend(attributes(address.map(|address| (SERVICE_INSTANCE_ID, address))));
-        let scraped = async |accept: String| {
-            let (received, left) = (Timestamp::now(), timeout.saturating_sub(started.elapsed()));
-            let request = self.client(endpoint)?.get(endpoint.clone()).timeout(left).header(ACCEPT, accept).header("x-prometheus-scrape-timeout-seconds", left.as_secs_f64().to_string());
-            let response = request.send().await.map_err(reqwest::Error::without_url)?;
-            let (status, content_type) = (response.status(), response.headers().get(CONTENT_TYPE).cloned());
-            let body = Limited::new(Body::from(response), usize::try_from(max_bytes.get()).unwrap_or(usize::MAX)).collect().await.map(Collected::to_bytes);
-            if !status.is_success() {
-                let is_plain = endpoint.query().is_none() && endpoint.username().is_empty() && endpoint.password().is_none();
-                let message = body.ok().filter(|_| is_plain).and_then(|body| excerpt(&String::from_utf8_lossy(&body))).unwrap_or_default();
-                return Err(ScrapeError::Status { status, message });
-            }
-            let format = content_type.map(|content_type| Exposition::announced(&content_type).ok_or(ScrapeError::ContentType(content_type))).transpose()?;
-            let body = body.map_err(|error| error.downcast::<reqwest::Error>().map_or(ScrapeError::Size(max_bytes.get()), |error| error.without_url().into()))?;
-            let target = target.clone();
-            let read = spawn_blocking(move || format.unwrap_or_else(|| Exposition::guessed(&body)).parse(&body, received, &target)).await?;
-            Ok::<_, ScrapeError>((format, read))
-        };
-        let [_, texts @ ..] = &OFFERS;
-        Ok(match scraped(Exposition::accept(&OFFERS)).await? {
-            (Some(Exposition::Protobuf), read) if read.errors.iter().any(|error| matches!(error, FamilyError::Syntax(_))) => scraped(Exposition::accept(texts)).await.map_or(read, |(_, text)| text),
-            (_, read) => read,
-        })
-    }
-
-    fn client(&self, endpoint: &Url) -> reqwest::Result<&Client> {
-        let client = Client::builder().user_agent(self.user_agent);
-        let (cell, client) = if is_loopback(endpoint) { (&self.direct, client.no_proxy()) } else { (&self.proxied, client) };
-        cell.get_or_try_init(|| client.build())
-    }
-}
-
-// --- [EXPOSITIONS]
 
 impl Exposition {
     pub fn parse(self, exposition: &[u8], received: Timestamp, target: &Target) -> Scrape {

@@ -35,27 +35,10 @@ pub struct Hazard {
 #[serde(try_from = "BTreeMap<String, Renamed>")]
 pub struct Renames(pub(crate) BTreeMap<String, Renamed>);
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(untagged, deny_unknown_fields)]
-pub enum Renamed {
-    Same(String),
-    Converted { to: String, up: String, down: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum InvalidRenames {
-    #[error("`{former}` becomes `{target}`, which gets another name itself. Lead both to the last name")]
-    Chained { former: String, target: String },
-    #[error("`{0}` stands in no schema, as an object does that a plan prints")]
-    Unqualified(String),
-}
-
 impl Renames {
     pub const fn new() -> Self { Self(BTreeMap::new()) }
 
     pub fn pairs(&self) -> impl Iterator<Item = (&str, &Renamed)> { self.0.iter().map(|(former, renamed)| (former.as_str(), renamed)) }
-
     pub fn target(&self, former: &str) -> Option<String> { self.0.get(former)?.path(former) }
 }
 
@@ -71,12 +54,28 @@ impl TryFrom<BTreeMap<String, Renamed>> for Renames {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Renamed {
+    Same(String),
+    Converted { to: String, up: String, down: String },
+}
+
 impl Renamed {
     pub fn path(&self, former: &str) -> Option<String> {
         let (Self::Same(to) | Self::Converted { to, .. }) = self;
         let [parent, _, arguments] = split_path(former)?;
         Some(split_path(to).map_or_else(|| format!("{parent}.{to}{arguments}"), |_| format!("{to}{arguments}")))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidRenames {
+    #[error("`{former}` becomes `{target}`, which gets another name itself. Lead both to the last name")]
+    Chained { former: String, target: String },
+    #[error("`{0}` stands in no schema, as an object does that a plan prints")]
+    Unqualified(String),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

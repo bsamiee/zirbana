@@ -14,11 +14,14 @@ use crate::errors::VolumeRefusal;
 use crate::manifest::VersionId;
 use crate::trees::Attribute;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const FILES: &str = "files";
-
 // --- [TYPES] ---------------------------------------------------------------------------
+
+pub impl(crate) trait Kind: Clone + PartialEq + Into<Contents> + TryFrom<Contents, Error = VolumeRefusal> + 'static {
+    fn new(permissions: Permissions) -> Self;
+    fn permissions(&mut self) -> &mut Permissions;
+    fn current(&self) -> Option<Uuid>;
+    fn folders(&self) -> BTreeSet<Uuid>;
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,18 +29,6 @@ pub struct Permissions {
     #[serde(with = "As::<Option<DisplayFromStr>>")]
     pub owner: Option<Owner> = None,
     pub mode: Option<u32> = None,
-}
-
-// --- [KINDS]
-
-pub impl(crate) trait Kind: Clone + PartialEq + Into<Contents> + TryFrom<Contents, Error = VolumeRefusal> + 'static {
-    fn new(permissions: Permissions) -> Self;
-
-    fn permissions(&mut self) -> &mut Permissions;
-
-    fn current(&self) -> Option<Uuid>;
-
-    fn folders(&self) -> BTreeSet<Uuid>;
 }
 
 // --- [DATA]
@@ -71,9 +62,7 @@ pub struct Data {
 
 impl Kind for Data {
     fn new(permissions: Permissions) -> Self { Self { current: Uuid::new_v4(), permissions, .. } }
-
     fn permissions(&mut self) -> &mut Permissions { &mut self.permissions }
-
     fn current(&self) -> Option<Uuid> { Some(self.current) }
 
     fn folders(&self) -> BTreeSet<Uuid> {
@@ -125,22 +114,9 @@ impl Dataset {
 
 impl Kind for Dataset {
     fn new(permissions: Permissions) -> Self { Self { versions: BTreeMap::new(), permissions } }
-
     fn permissions(&mut self) -> &mut Permissions { &mut self.permissions }
-
     fn current(&self) -> Option<Uuid> { None }
-
     fn folders(&self) -> BTreeSet<Uuid> { self.versions.values().map(|stored| stored.folder).collect() }
-}
-
-// --- [TRANSFERS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, strum::Display, strum::EnumString)]
-#[serde(rename_all = "camelCase")]
-#[strum(serialize_all = "camelCase")]
-pub(crate) enum Direction {
-    Inbound,
-    Outbound,
 }
 
 // --- [RECORDS]
@@ -162,6 +138,14 @@ impl From<TryIntoError<Contents>> for VolumeRefusal {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, strum::Display, strum::EnumString)]
+#[serde(rename_all = "camelCase")]
+#[strum(serialize_all = "camelCase")]
+pub(crate) enum Direction {
+    Inbound,
+    Outbound,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Record<C = Contents> {
@@ -172,10 +156,12 @@ pub(crate) struct Record<C = Contents> {
 
 impl<C: Kind> Record<C> {
     pub(crate) fn folders(&self) -> BTreeSet<Uuid> { self.contents.folders().into_iter().chain(self.transfers.values().copied()).collect() }
-
     pub(crate) fn require_transfer(&self, folder: Uuid) -> Result<(), VolumeRefusal> { self.transfers.values().any(|transfer| *transfer == folder).ok_or(VolumeRefusal::Superseded) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn subpath(folder: Uuid) -> PathBuf { Path::new(&folder.to_string()).join(FILES) }
+pub fn subpath(folder: Uuid) -> PathBuf {
+    const FILES: &str = "files";
+    Path::new(&folder.to_string()).join(FILES)
+}

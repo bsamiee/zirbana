@@ -13,19 +13,7 @@ use crate::support::fixtures::eventually;
 use crate::support::machines::Machine;
 use crate::support::programs::{idle_daemon, kill_on_stop, site, unrouted};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const MIGRATION: &str = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "create table greeting as select 'migrated' as word""#;
-
-const READER: &str = r#"exec /nix/store/*-perl-5*[0-9]/bin/perl -MIO::Socket::INET -e '
-    my $listener = IO::Socket::INET->new(LocalPort => 8080, Listen => 16, ReuseAddr => 1) or die $!;
-    while (my $client = $listener->accept) {
-        while (<$client>) { last if /^\r?\n$/ }
-        my $page = $client->sockhost . " " . `psql "\$ZIRBANA_DB_POOL_URL" -XAtc "select word from greeting"`;
-        my $status = $? ? "503 Service Unavailable" : "200 OK";
-        print $client "HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: ", length($page), "\r\n\r\n", $page;
-        close $client;
-    }'"#;
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn answers(web: &Machine, copies: [Ipv4Addr; 2]) -> Outcome {
     let expected = BTreeSet::from(copies.map(|address| format!("{address} migrated\n")));
@@ -43,6 +31,16 @@ fn copy(process: &ProcessHandle<Named>, number: u8) -> Outcome<Address> { Ok(for
 
 #[tokio::test]
 async fn a_whole_backend_starts_on_a_new_machine_rests_until_it_changes_and_answers_from_new_addresses() -> Outcome {
+    const MIGRATION: &str = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 -c "create table greeting as select 'migrated' as word""#;
+    const READER: &str = r#"exec /nix/store/*-perl-5*[0-9]/bin/perl -MIO::Socket::INET -e '
+    my $listener = IO::Socket::INET->new(LocalPort => 8080, Listen => 16, ReuseAddr => 1) or die $!;
+    while (my $client = $listener->accept) {
+        while (<$client>) { last if /^\r?\n$/ }
+        my $page = $client->sockhost . " " . `psql "\$ZIRBANA_DB_POOL_URL" -XAtc "select word from greeting"`;
+        my $status = $? ? "503 Service Unavailable" : "200 OK";
+        print $client "HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: ", length($page), "\r\n\r\n", $page;
+        close $client;
+    }'"#;
     let shop = Deployment::bare("journey").await?;
     let [web] = &shop.machines;
     let reader = app("web", image(ServiceEngine::Postgres.image().to_string()))

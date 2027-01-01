@@ -23,8 +23,6 @@ use super::archiving::Archived;
 
 const FORMER: &str = "/var/lib/postgresql/19/docker";
 
-const NOW: &str = "SELECT to_json(clock_timestamp()) #>> '{}'";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Shop {
@@ -37,6 +35,7 @@ struct Shop {
 
 impl Shop {
     async fn new() -> Result<Self, Box<dyn Error>> {
+        const NOW: &str = "SELECT to_json(clock_timestamp()) #>> '{}'";
         const POSITION: &str = "SELECT concat_ws('-', system_identifier, timeline_id, pg_current_wal_insert_lsn()) FROM pg_control_system(), pg_control_checkpoint()";
         const ROLES: &str = "CREATE ROLE writer LOGIN PASSWORD 'former'; CREATE ROLE visitor LOGIN PASSWORD 'former'; CREATE ROLE retired LOGIN PASSWORD 'former'";
         let archived = Archived::new(Service::rustfs, Duration::from_secs(2)).await?;
@@ -97,13 +96,17 @@ impl Shop {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn has_note(isolated: IsolatedServer<'_>) -> Result<Vec<bool>, PostgresError> { isolated.read("shop", "SELECT to_jsonb(to_regclass('note') IS NOT NULL)").await }
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const fn at(at: Timestamp) -> Target { Target::Instant { at, timeline: None } }
 
-async fn has_note(isolated: IsolatedServer<'_>) -> Result<Vec<bool>, PostgresError> { isolated.read("shop", "SELECT to_jsonb(to_regclass('note') IS NOT NULL)").await }
-
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [DATABASES]
 
 #[tokio::test]
 async fn databases_return_from_before_the_drop_and_no_recovery_leaves_anything() -> Result<(), Box<dyn Error>> {

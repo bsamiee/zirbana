@@ -13,13 +13,6 @@ use crate::http::{REPEATS, reachability, record_reachable, record_unreachable};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct RetryThrottling;
-
-impl RetryPolicy for RetryThrottling {
-    fn on_error(&self, state: &RetryState, error: Error) -> RetryResult { if status(&error) == Some(Status::Throttled) { RetryResult::Continue(error) } else { Aip194Strict.on_error(state, error) } }
-}
-
-#[derive(Debug)]
 pub(super) struct ReachabilityRetry {
     host: Arc<str>,
     credential_key: Arc<str>,
@@ -51,7 +44,6 @@ impl RetryPolicy for ReachabilityRetry {
     }
 
     fn on_throttle(&self, state: &RetryState, error: Error) -> ThrottleResult { self.policy.on_throttle(state, error) }
-
     fn remaining_time(&self, state: &RetryState) -> Option<Duration> { self.policy.remaining_time(state) }
 }
 
@@ -67,11 +59,17 @@ impl ReachabilityThrottler {
 
 impl RetryThrottler for ReachabilityThrottler {
     fn throttle_retry_attempt(&self) -> bool { self.throttler.throttle_retry_attempt() }
-
     fn on_retry_failure(&mut self, flow: &RetryResult) { self.throttler.on_retry_failure(flow); }
 
     fn on_success(&mut self) {
         record_reachable(&self.host);
         self.throttler.on_success();
     }
+}
+
+#[derive(Debug)]
+struct RetryThrottling;
+
+impl RetryPolicy for RetryThrottling {
+    fn on_error(&self, state: &RetryState, error: Error) -> RetryResult { if status(&error) == Some(Status::Throttled) { RetryResult::Continue(error) } else { Aip194Strict.on_error(state, error) } }
 }

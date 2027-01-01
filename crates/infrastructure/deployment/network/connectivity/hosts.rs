@@ -32,12 +32,6 @@ pub(crate) struct Reported<'host> {
 }
 
 impl Reported<'_> {
-    fn addresses(self) -> Option<Vec<(IpAddr, Option<String>)>> {
-        let interfaces = self.facts.and_then(|facts| facts.connectivity.0.as_ref().ok());
-        let read = interfaces.map(|interfaces| interfaces.iter().flat_map(|interface| interface.routable_addresses().map(|address| (address, Some(interface.name.clone())))).collect());
-        read.or_else(|| self.server.map(|server| server.observed.private.iter().map(|address| (*address, None)).collect()).filter(|supplied: &Vec<_>| !supplied.is_empty()))
-    }
-
     pub(crate) fn public(self, machine: &Machine) -> Option<BTreeSet<IpAddr>> {
         let global = |addresses: Vec<IpAddr>| addresses.iter().map(IpAddr::to_canonical).filter(IpAddr::is_global).collect::<BTreeSet<_>>();
         let own = global(self.addresses().into_iter().flatten().map(|(address, _)| address).collect());
@@ -53,6 +47,12 @@ impl Reported<'_> {
     }
 
     pub(crate) fn is_located(self) -> bool { self.addresses().is_some() }
+
+    fn addresses(self) -> Option<Vec<(IpAddr, Option<String>)>> {
+        let interfaces = self.facts.and_then(|facts| facts.connectivity.0.as_ref().ok());
+        let read = interfaces.map(|interfaces| interfaces.iter().flat_map(|interface| interface.routable_addresses().map(|address| (address, Some(interface.name.clone())))).collect());
+        read.or_else(|| self.server.map(|server| server.observed.private.iter().map(|address| (*address, None)).collect()).filter(|supplied: &Vec<_>| !supplied.is_empty()))
+    }
 }
 
 pub(crate) struct Reports<'run> {
@@ -83,8 +83,6 @@ struct Networking<'run> {
 }
 
 impl Networking<'_> {
-    // --- [HOSTS]
-
     fn machine(&self, machine: &Machine) -> Host<Address> {
         let (id, name, Reports { machines, starting, networks, .. }) = (&machine.id, machine.id.name(), &self.reports);
         let reported = machines.get(name).copied().unwrap_or_default();
@@ -125,8 +123,6 @@ impl Networking<'_> {
         let interfaces = within.map(|(network, range)| Interface::new(self.network(network), Attachment { range: *range, address: None }));
         Host { id: id.into(), egress: (!egress.is_empty()).then(|| egress.iter().copied().collect()), interfaces: interfaces.collect(), .. }
     }
-
-    // --- [NETWORKS]
 
     fn meshed(&self, machine: &Id<{ Kind::Machine }>) -> Vec<Interface<Address>> {
         let interface = |mesh: &Mesh, prefixes: BTreeSet<IpNet>, attachment: Attachment| {
@@ -178,8 +174,6 @@ impl Operator<'_> {
         machines.chain(clusters).collect()
     }
 
-    // --- [EGRESS]
-
     pub(crate) fn egress<'gateway>(&self, machine: &Machine, reported: Reported<'_>, gateway: impl Fn(&ResourceKey) -> Option<&'gateway Resource>) -> Option<BTreeSet<IpNet>> {
         let public = reported.public(machine);
         let translated = self.nat_gateways(machine, public.as_ref()).map(|(key, nat)| match gateway(&key) {
@@ -200,15 +194,15 @@ impl Operator<'_> {
     }
 }
 
+pub(super) fn routes(network: &Vpc, subnet: &Subnet) -> BTreeMap<IpNet, Address> {
+    let routes = subnet.routes.iter().filter(|_| egress(network).is_none_or(|egress| egress.reaches_subnets));
+    routes.map(|route| (route.to, (&route.via).into())).collect()
+}
+
 fn is_closed(network: &Vpc, subnet: &Subnet) -> bool {
     let is_ours = [&network.origin, &subnet.origin].into_iter().all(|origin| *origin == Origin::Create);
     let has_exit = subnet.nat.is_some() || subnet.routes.iter().any(|route| route.to.prefix_len() == 0);
     is_ours && !has_exit && egress(network).is_some_and(|egress| egress.needs_exit)
-}
-
-pub(super) fn routes(network: &Vpc, subnet: &Subnet) -> BTreeMap<IpNet, Address> {
-    let routes = subnet.routes.iter().filter(|_| egress(network).is_none_or(|egress| egress.reaches_subnets));
-    routes.map(|route| (route.to, (&route.via).into())).collect()
 }
 
 fn egress(network: &Vpc) -> Option<Egress> { network.provider.as_ref().map(|provider| network_capabilities(provider).egress) }

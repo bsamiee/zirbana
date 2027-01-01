@@ -207,7 +207,6 @@ impl<'run> Transaction<'run> {
 
 impl ServiceManager {
     pub async fn install(&self, service: &Service) -> Result<(), NEVec<ServiceError>> { self.group(&service.id.name).reconcile(slice::from_ref(service)).await }
-
     pub async fn uninstall(&self, name: &str) -> Result<(), NEVec<ServiceError>> { self.group(name).reconcile(&[]).await }
 }
 
@@ -228,12 +227,12 @@ impl ServiceGroup<'_> {
 
     // --- [RECOVERY]
 
-    async fn unfinished_scopes(&self) -> Result<BTreeSet<Scope>, ServiceError> { Ok(self.journals(&Scope::ALL.into()).await?.into_keys().map(|id| id.scope).collect()) }
-
     pub async fn recover(&self) -> Result<(), NEVec<ServiceError>> {
         let scopes = self.unfinished_scopes().await?;
         self.while_locked(&scopes, async { raised(self.resume(&scopes).await?) }.boxed_local()).await
     }
+
+    async fn unfinished_scopes(&self) -> Result<BTreeSet<Scope>, ServiceError> { Ok(self.journals(&Scope::ALL.into()).await?.into_keys().map(|id| id.scope).collect()) }
 
     async fn resume(&self, scopes: &BTreeSet<Scope>) -> Result<Vec<Failure>, ServiceError> {
         let journals = self.journals(scopes).await?;
@@ -292,5 +291,4 @@ impl ServiceGroup<'_> {
 }
 
 fn is_disconnected(failures: &[Failure]) -> bool { failures.iter().any(|failure| failure.error.is_connection_lost()) }
-
 fn raised(failures: Vec<Failure>) -> Result<(), NEVec<ServiceError>> { NEVec::try_from_vec(failures.into_iter().map(|failure| failure.error).collect()).map_or(Ok(()), Err) }

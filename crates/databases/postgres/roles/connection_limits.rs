@@ -11,8 +11,6 @@ use crate::roles::{Client, LoginSpec};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DEMAND]
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Demand {
     pub replicas: usize = 1,
@@ -23,11 +21,100 @@ pub struct Demand {
 
 impl Demand {
     const fn copies(&self) -> u64 { self.replicas.saturating_add(self.surge) as u64 }
-
     fn pools(&self) -> u64 { u64::from(self.poolers).min(self.copies() + 1).max(1) }
 }
 
-// --- [SHARES]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capacity {
+    pub max_connections: u32,
+    pub reserved_connections: u32,
+    pub free_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shortage {
+    pub served: u64,
+    pub copies: u64,
+    pub surge: u64,
+}
+
+impl fmt::Display for Shortage {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { served, copies, surge } = self;
+        match served.checked_sub(*copies) {
+            None => write!(out, "copies above {served} of {copies} find no session of their own"),
+            Some(releasing) => write!(out, "{} of {surge} copies that a release starts find no session of their own", surge - releasing),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct ConnectionLimits<'spec> {
+    pub roles: BTreeMap<&'spec str, i32>,
+    pub temp_files: BTreeMap<&'spec str, i32>,
+    pub pooled: BTreeMap<&'spec str, u64>,
+    pub copies: BTreeMap<&'spec str, u64>,
+    pub unserved: BTreeMap<&'spec str, Shortage>,
+    pub available: i32,
+    pub required: u32,
+    shares: Vec<Share<'spec>>,
+    issued: Vec<(&'spec str, &'spec str)>,
+}
+
+impl<'spec> ConnectionLimits<'spec> {
+    pub fn divide(spec: &ServerSpec<'spec>, capacity: Capacity, concurrency: NonZero<usize>) -> Self {
+        let demanded = Share::demanded(spec).collect::<Vec<_>>();
+        let owners = spec.databases.iter().filter(|database| match database.acquisition {
+            Acquisition::Create(contents) | Acquisition::Adopt(contents) => contents.schema.is_some(),
+            Acquisition::Retain { schema } => schema,
+            Acquisition::Contents(_) | Acquisition::Read => false,
+        });
+        let owners = owners.map(|database| LoginSpec { role: &database.roles.owner, direct_connections: 1, pooled_clients: BTreeMap::new(), poolers: 0 });
+        let fixed = owners.chain(spec.logins.iter().cloned()).map(Share::fixed).collect::<Vec<_>>();
+        let administrators = concurrency.get().min(spec.databases.iter().map(|database| database.name).unique().count().max(1)) as u64;
+        let reserved = u64::from(capacity.reserved_connections) + u64::from(spec.other_sessions);
+        let unshared = administrators + reserved + demanded.iter().map(|share| share.reserved).chain(fixed.iter().map(Share::connections)).sum::<u64>();
+        let available = u64::from(capacity.max_connections).saturating_sub(unshared);
+        let required = unshared + demanded.iter().flat_map(|share| share.claims).sum::<u64>();
+
+        let served = Share::serve(demanded, available);
+        let pooled = served.iter().map(|share| (share.consumer, share.pooled())).into_grouping_map().min();
+        let copies = served.iter().map(|share| (share.consumer, share.served_copies())).into_grouping_map().min();
+        let sessions = served.iter().chain(&fixed).map(|share| (share.login, share.connections())).into_grouping_map().sum();
+        let apps = served.iter().map(|share| (share.app, sessions.get(share.login).copied().unwrap_or_default())).into_grouping_map().sum();
+        let temp_files = |free: u64| {
+            let limited = spec.databases.iter().map(|database| {
+                let writer = database.roles.writer.as_str();
+                let own = database.temp_files.and_then(|part| Some((part, *apps.get(writer)?)));
+                let (part, sessions) = own.unwrap_or_else(|| (Fraction::HALF, apps.values().sum()));
+                let kibibytes = part.of(free) / 1024 / sessions.max(1);
+                (writer, i32::try_from(kibibytes).unwrap_or(i32::MAX).isolate_highest_one())
+            });
+            limited.collect()
+        };
+        let backends = |sessions: u64| i32::try_from(sessions.min(capacity.max_connections.into())).unwrap_or(i32::MAX);
+        Self {
+            roles: sessions.iter().map(|(role, sessions)| (*role, backends(*sessions))).collect(),
+            temp_files: capacity.free_bytes.map_or_default(temp_files),
+            pooled: pooled.into_iter().collect(),
+            copies: copies.into_iter().collect(),
+            unserved: served.iter().filter_map(|share| Some((share.login, share.shortage()?))).collect(),
+            available: backends(available),
+            required: u32::try_from(required).unwrap_or(u32::MAX),
+            shares: served.into_iter().chain(fixed).collect(),
+            issued: spec.issued.iter().map(|login| (login.user, login.principal.role())).collect(),
+        }
+    }
+
+    pub fn pooler(&self, serves: impl Fn(&str) -> bool) -> PoolerLimits {
+        let pooled = self.shares.iter().filter(|share| share.poolers > 0 && share.transactions() > 0 && serves(share.consumer)).collect::<Vec<_>>();
+        let clients = OPEN_FILES.saturating_sub(pooled.iter().map(|share| share.transactions() + share.sessions()).sum());
+        let admitted = portions(clients, pooled.iter().map(|share| share.copies + 1));
+        let users = iter::zip(&pooled, admitted).map(|(share, clients)| (share.login, share.limits(clients))).collect::<BTreeMap<_, _>>();
+        let issued = self.issued.iter().filter_map(|(user, principal)| Some((*user, *users.get(principal)?)));
+        PoolerLimits { clients, users: users.iter().map(|(user, limits)| (*user, *limits)).chain(issued).map(|(user, limits)| (user.to_owned(), limits)).collect() }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Share<'spec> {
@@ -125,101 +212,7 @@ impl<'spec> Share<'spec> {
     fn limits(&self, clients: u64) -> UserLimits { UserLimits { pool_size: self.transactions(), connections: self.transactions() + self.sessions(), clients } }
 }
 
-// --- [LIMITS]
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Capacity {
-    pub max_connections: u32,
-    pub reserved_connections: u32,
-    pub free_bytes: Option<u64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Shortage {
-    pub served: u64,
-    pub copies: u64,
-    pub surge: u64,
-}
-
-impl fmt::Display for Shortage {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { served, copies, surge } = self;
-        match served.checked_sub(*copies) {
-            None => write!(out, "copies above {served} of {copies} find no session of their own"),
-            Some(releasing) => write!(out, "{} of {surge} copies that a release starts find no session of their own", surge - releasing),
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct ConnectionLimits<'spec> {
-    pub roles: BTreeMap<&'spec str, i32>,
-    pub temp_files: BTreeMap<&'spec str, i32>,
-    pub pooled: BTreeMap<&'spec str, u64>,
-    pub copies: BTreeMap<&'spec str, u64>,
-    pub unserved: BTreeMap<&'spec str, Shortage>,
-    pub available: i32,
-    pub required: u32,
-    shares: Vec<Share<'spec>>,
-    issued: Vec<(&'spec str, &'spec str)>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl<'spec> ConnectionLimits<'spec> {
-    pub fn divide(spec: &ServerSpec<'spec>, capacity: Capacity, concurrency: NonZero<usize>) -> Self {
-        let demanded = Share::demanded(spec).collect::<Vec<_>>();
-        let owners = spec.databases.iter().filter(|database| match database.acquisition {
-            Acquisition::Create(contents) | Acquisition::Adopt(contents) => contents.schema.is_some(),
-            Acquisition::Retain { schema } => schema,
-            Acquisition::Contents(_) | Acquisition::Read => false,
-        });
-        let owners = owners.map(|database| LoginSpec { role: &database.roles.owner, direct_connections: 1, pooled_clients: BTreeMap::new(), poolers: 0 });
-        let fixed = owners.chain(spec.logins.iter().cloned()).map(Share::fixed).collect::<Vec<_>>();
-        let administrators = concurrency.get().min(spec.databases.iter().map(|database| database.name).unique().count().max(1)) as u64;
-        let reserved = u64::from(capacity.reserved_connections) + u64::from(spec.other_sessions);
-        let unshared = administrators + reserved + demanded.iter().map(|share| share.reserved).chain(fixed.iter().map(Share::connections)).sum::<u64>();
-        let available = u64::from(capacity.max_connections).saturating_sub(unshared);
-        let required = unshared + demanded.iter().flat_map(|share| share.claims).sum::<u64>();
-
-        let served = Share::serve(demanded, available);
-        let pooled = served.iter().map(|share| (share.consumer, share.pooled())).into_grouping_map().min();
-        let copies = served.iter().map(|share| (share.consumer, share.served_copies())).into_grouping_map().min();
-        let sessions = served.iter().chain(&fixed).map(|share| (share.login, share.connections())).into_grouping_map().sum();
-        let apps = served.iter().map(|share| (share.app, sessions.get(share.login).copied().unwrap_or_default())).into_grouping_map().sum();
-        let temp_files = |free: u64| {
-            let limited = spec.databases.iter().map(|database| {
-                let writer = database.roles.writer.as_str();
-                let own = database.temp_files.and_then(|part| Some((part, *apps.get(writer)?)));
-                let (part, sessions) = own.unwrap_or_else(|| (Fraction::HALF, apps.values().sum()));
-                let kibibytes = part.of(free) / 1024 / sessions.max(1);
-                (writer, i32::try_from(kibibytes).unwrap_or(i32::MAX).isolate_highest_one())
-            });
-            limited.collect()
-        };
-        let backends = |sessions: u64| i32::try_from(sessions.min(capacity.max_connections.into())).unwrap_or(i32::MAX);
-        Self {
-            roles: sessions.iter().map(|(role, sessions)| (*role, backends(*sessions))).collect(),
-            temp_files: capacity.free_bytes.map_or_default(temp_files),
-            pooled: pooled.into_iter().collect(),
-            copies: copies.into_iter().collect(),
-            unserved: served.iter().filter_map(|share| Some((share.login, share.shortage()?))).collect(),
-            available: backends(available),
-            required: u32::try_from(required).unwrap_or(u32::MAX),
-            shares: served.into_iter().chain(fixed).collect(),
-            issued: spec.issued.iter().map(|login| (login.user, login.principal.role())).collect(),
-        }
-    }
-
-    pub fn pooler(&self, serves: impl Fn(&str) -> bool) -> PoolerLimits {
-        let pooled = self.shares.iter().filter(|share| share.poolers > 0 && share.transactions() > 0 && serves(share.consumer)).collect::<Vec<_>>();
-        let clients = OPEN_FILES.saturating_sub(pooled.iter().map(|share| share.transactions() + share.sessions()).sum());
-        let admitted = portions(clients, pooled.iter().map(|share| share.copies + 1));
-        let users = iter::zip(&pooled, admitted).map(|(share, clients)| (share.login, share.limits(clients))).collect::<BTreeMap<_, _>>();
-        let issued = self.issued.iter().filter_map(|(user, principal)| Some((*user, *users.get(principal)?)));
-        PoolerLimits { clients, users: users.iter().map(|(user, limits)| (*user, *limits)).chain(issued).map(|(user, limits)| (user.to_owned(), limits)).collect() }
-    }
-}
 
 fn portions(amount: u64, weights: impl Iterator<Item = u64> + Clone) -> impl Iterator<Item = u64> + Clone {
     let total = u128::from(weights.clone().sum::<u64>().max(1));

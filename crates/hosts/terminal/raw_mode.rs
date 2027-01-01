@@ -21,18 +21,6 @@ use crate::{TerminalError, during};
 
 static RAW_TERMINALS: Mutex<BTreeMap<u64, Weak<Terminal>>> = Mutex::new(BTreeMap::new());
 
-const RESET_SEQUENCES: &str = concat!(
-    "\x1b\\",
-    "\x1b[?1049h\x1b[=0u\x1b[?1049l",
-    "\x1b[>4m\x1b[?1l\x1b>",
-    "\x1b[?9;1000;1001;1002;1003;1005;1006;1015;1016l",
-    "\x1b[?1004;2031;2048l\x1b[?2004l",
-    "\x1b[4l\x1b[?7;25h",
-    "\x0f\x1b(B\x1b[m",
-    "\x1b7\x1b[=0u\x1b[r\x1b8",
-    "\x1b[?2026l",
-);
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -46,10 +34,7 @@ impl Terminal {
         (isatty(input) && isatty(output)).then(|| output.try_clone_to_owned().map_err(during("open a stream for terminal I/O")).and_then(|fd| Self::snapshot(Arc::new(fd.into())))).transpose()
     }
 
-    fn snapshot(fd: Arc<File>) -> Result<Self, TerminalError> { tcgetattr(&fd).map(|settings| Self { fd, settings }).map_err(during("read terminal settings")) }
-
     pub fn size(&self) -> Result<Winsize, TerminalError> { tcgetwinsize(&self.fd).map_err(during("read terminal size")) }
-
     pub fn special_code(&self, index: SpecialCodeIndex) -> Option<u8> { Some(self.settings.special_codes[index]).filter(|code| *code != libc::_POSIX_VDISABLE) }
 
     pub fn raw(&self) -> Result<RawGuard, TerminalError> {
@@ -70,6 +55,33 @@ impl Terminal {
         Ok(guard)
     }
 
+    pub(crate) fn foreground(&self) -> Option<&File> {
+        let active = tcgetpgrp(&self.fd).map_or_else(|error| matches!(error, Errno::NOTTY | Errno::OPNOTSUPP), |group| group == getpgrp());
+        active.then_some(&self.fd)
+    }
+
+    pub(crate) fn reset(&self) -> Result<(), TerminalError> {
+        const RESET_SEQUENCES: &str = concat!(
+            "\x1b\\",
+            "\x1b[?1049h\x1b[=0u\x1b[?1049l",
+            "\x1b[>4m\x1b[?1l\x1b>",
+            "\x1b[?9;1000;1001;1002;1003;1005;1006;1015;1016l",
+            "\x1b[?1004;2031;2048l\x1b[?2004l",
+            "\x1b[4l\x1b[?7;25h",
+            "\x0f\x1b(B\x1b[m",
+            "\x1b7\x1b[=0u\x1b[r\x1b8",
+            "\x1b[?2026l",
+        );
+        let restored = self.restore();
+        let patience = Timespec { tv_sec: 1, tv_nsec: 0 };
+        let Some(mut fd) = self.foreground() else { return restored };
+        let Ok(1) = retry_on_intr(|| poll(&mut [PollFd::new(fd, PollFlags::OUT)], Some(&patience))) else { return restored };
+        drop(fd.write_all(RESET_SEQUENCES.as_bytes()));
+        restored
+    }
+
+    fn snapshot(fd: Arc<File>) -> Result<Self, TerminalError> { tcgetattr(&fd).map(|settings| Self { fd, settings }).map_err(during("read terminal settings")) }
+
     fn share(&self, device: u64) -> Result<Arc<Self>, TerminalError> {
         let mut terminals = RAW_TERMINALS.lock();
         match terminals.get(&device).and_then(Weak::upgrade) {
@@ -83,31 +95,17 @@ impl Terminal {
         Arc::into_inner(shared).map_or(Ok(()), |terminal| last(&terminal))
     }
 
-    fn restore(&self) -> Result<(), TerminalError> { self.set(&self.settings) }
-
-    pub(crate) fn reset(&self) -> Result<(), TerminalError> {
-        let restored = self.restore();
-        let patience = Timespec { tv_sec: 1, tv_nsec: 0 };
-        let Some(mut fd) = self.foreground() else { return restored };
-        let Ok(1) = retry_on_intr(|| poll(&mut [PollFd::new(fd, PollFlags::OUT)], Some(&patience))) else { return restored };
-        drop(fd.write_all(RESET_SEQUENCES.as_bytes()));
-        restored
-    }
-
     fn make_raw(&self) -> Result<(), TerminalError> {
         let mut settings = self.settings.clone();
         settings.make_raw();
         self.set(&settings)
     }
 
+    fn restore(&self) -> Result<(), TerminalError> { self.set(&self.settings) }
+
     fn set(&self, settings: &Termios) -> Result<(), TerminalError> {
         let set = || self.foreground().map_or(Ok(()), |fd| tcsetattr(fd, OptionalActions::Now, settings));
         retry_on_intr(set).map_err(during("set terminal mode"))
-    }
-
-    pub(crate) fn foreground(&self) -> Option<&File> {
-        let active = tcgetpgrp(&self.fd).map_or_else(|error| matches!(error, Errno::NOTTY | Errno::OPNOTSUPP), |group| group == getpgrp());
-        active.then_some(&self.fd)
     }
 }
 

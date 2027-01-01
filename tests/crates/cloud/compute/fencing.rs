@@ -15,15 +15,14 @@ use crate::accounts::{OWNER, WEB, ZONE, account, found, server, stock_azure};
 use crate::incus::silent;
 use crate::machines::without_reason;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const WITHIN: Duration = Duration::from_mins(10);
 
-const VPS: &str = "api/vps/v1/virtual-machines/7000";
-
 const UNPROVEN: Result<Evidence, Option<Refusal>> = Err(None);
-
 const ONLY_ITS_DELETION: Result<Evidence, Option<Refusal>> = Err(Some(Refusal::Unsupported("")));
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn powered(objects: &mut Objects, states: &[&str]) {
     objects.publish("instanceView", &json!({ "statuses": states.iter().map(|state| json!({ "code": state })).collect::<Vec<_>>() }));
@@ -70,6 +69,7 @@ fn unlock(request: &Request<Bytes>) -> Option<Request<Bytes>> {
 }
 
 fn backed_up() -> impl Cloud + 'static {
+    const VPS: &str = "api/vps/v1/virtual-machines/7000";
     let shelf = Shelf::hostinger(|objects| {
         objects.stock(VPS, &json!({ "hostname": format!("{}.internal", Owner::name("vm", OWNER)), "actions_lock": "locked" }));
         objects.stock(&format!("{VPS}/ongoing-action"), &json!({ "name": "Create backup action", "action": "ct_backup_create", "time": 600 }));

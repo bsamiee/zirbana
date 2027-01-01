@@ -26,7 +26,6 @@ impl<'held> Runs<'held> {
     }
 
     pub(super) fn timeline(&self) -> Timeline { self.claim.state().get(&active(&self.workload)).and_then(Entry::timeline).cloned().unwrap_or_default() }
-
     pub(super) fn find(&self, id: Uuid) -> Option<WorkloadRun> { recorded(&self.claim.state(), &self.workload, id) }
 
     pub(super) async fn admit(&self) -> Result<(), DeploymentError> {
@@ -56,18 +55,9 @@ impl<'held> Runs<'held> {
 pub(super) fn scope<'owner>(owners: impl IntoIterator<Item = &'owner Address>) -> Scope { Scope::write(owners.into_iter().flat_map(sections)) }
 
 fn sections(owner: &Address) -> [impl fmt::Display; 2] { [Section::Active, Section::History].map(|section| fmt::from_fn(move |out| write!(out, "{section}/{owner}"))) }
-
 fn active(workload: &Address) -> Key { Key { workload: workload.clone(), run: None } }
 
 // --- [RECEIPTS]
-
-fn receipts<'held>(held: &'held Snapshot<Key, Entry>, workload: &Address) -> Vec<&'held Receipt> {
-    let receipts = held.iter().filter_map(|(key, entry)| match entry {
-        Entry::Completed(receipt) if key.workload == *workload => Some(receipt),
-        Entry::Completed(_) | Entry::Active(_) | Entry::Archived(_) => None,
-    });
-    receipts.collect()
-}
 
 fn retain(held: &mut Snapshot<Key, Entry>, workload: &Address, finished: Vec<WorkloadRun>) {
     let key = |id: Uuid| Key { workload: workload.clone(), run: Some(id) };
@@ -89,12 +79,12 @@ fn retain(held: &mut Snapshot<Key, Entry>, workload: &Address, finished: Vec<Wor
     }
 }
 
-fn recorded(journal: &Snapshot<Key, Entry>, workload: &Address, id: Uuid) -> Option<WorkloadRun> {
-    let entry = |run| journal.get(&Key { workload: workload.clone(), run });
-    match entry(Some(id)).or_else(|| entry(None))? {
-        Entry::Archived(run) | Entry::Completed(Receipt { run, .. }) => Some(run.clone()),
-        Entry::Active(timeline) => timeline.runs.get(&id).map(|invocation| invocation.run.clone()),
-    }
+fn receipts<'held>(held: &'held Snapshot<Key, Entry>, workload: &Address) -> Vec<&'held Receipt> {
+    let receipts = held.iter().filter_map(|(key, entry)| match entry {
+        Entry::Completed(receipt) if key.workload == *workload => Some(receipt),
+        Entry::Completed(_) | Entry::Active(_) | Entry::Archived(_) => None,
+    });
+    receipts.collect()
 }
 
 // --- [READS]
@@ -121,4 +111,12 @@ pub(super) async fn history(ledger: &Ledger, moves: &[Renames], workload: &Addre
 pub(super) async fn find(ledger: &Ledger, workload: &Address, id: Uuid) -> Result<Option<WorkloadRun>, StateFailure> {
     let scope = Scope::default().reading([None, Some(id)].map(|run| Key { workload: workload.clone(), run }));
     Ok(recorded(&ledger.read(&scope, &[]).await?, workload, id))
+}
+
+fn recorded(journal: &Snapshot<Key, Entry>, workload: &Address, id: Uuid) -> Option<WorkloadRun> {
+    let entry = |run| journal.get(&Key { workload: workload.clone(), run });
+    match entry(Some(id)).or_else(|| entry(None))? {
+        Entry::Archived(run) | Entry::Completed(Receipt { run, .. }) => Some(run.clone()),
+        Entry::Active(timeline) => timeline.runs.get(&id).map(|invocation| invocation.run.clone()),
+    }
 }

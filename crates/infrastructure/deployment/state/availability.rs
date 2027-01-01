@@ -60,17 +60,11 @@ pub enum Availability {
 
 impl Availability {
     pub const fn accepts_work(&self) -> bool { matches!(self, Self::Active) }
-
     pub const fn retains_work(&self) -> bool { matches!(self, Self::Active | Self::Cordoned { .. }) }
-
     pub const fn returning_since(&self) -> Option<Timestamp> { if let Self::Cordoned { cause: Cause::Return, since } = self { Some(*since) } else { None } }
-
     pub const fn is_returning(&self) -> bool { self.returning_since().is_some() }
-
     pub const fn is_lost(&self) -> bool { matches!(self, Self::Lost { .. }) }
-
     pub const fn is_down(&self) -> bool { matches!(self, Self::Lost { .. } | Self::Off { .. }) }
-
     pub const fn is_out_of_service(&self) -> bool { self.is_down() || self.is_returning() || matches!(self, Self::Ordered { .. }) }
 }
 
@@ -84,6 +78,18 @@ pub enum Cause {
     Retirement,
     Return,
     Update,
+}
+
+impl From<MachineChange> for Cause {
+    fn from(change: MachineChange) -> Self {
+        match change {
+            MachineChange::Drain { .. } => Self::Drain,
+            MachineChange::Replacement { .. } => Self::Replacement,
+            MachineChange::Resize => Self::Resize,
+            MachineChange::Retirement => Self::Retirement,
+            MachineChange::Update => Self::Update,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display, Rewrite)]
@@ -124,20 +130,11 @@ pub struct Target<'state> {
 }
 
 impl<'state> Target<'state> {
-    fn open(&self) -> Option<OpenOperation<'state>> { OpenOperation::of(self.record?) }
-
-    fn comes_back(&self) -> bool { self.open().is_some_and(|open| open.stage.is_back()) }
-
     pub(crate) const fn is_gone(&self) -> bool { self.is_proven_off || matches!(self.availability, Availability::Absent) }
-
     pub(crate) fn is_changing(&self) -> bool { self.open().is_some_and(|open| open.availability().is_some()) }
-
     pub(crate) fn is_given_back(&self) -> bool { self.open().is_some_and(|open| open.is_given_back()) }
-
     pub(crate) fn takes_work_again(&self) -> bool { self.resumes.is_none() && self.comes_back() }
-
     pub(crate) fn is_open_to_visitors(&self) -> bool { self.resumes.is_none() && (self.comes_back() || !self.is_changing()) }
-
     pub(crate) fn resumed(&self) -> Option<MachineChange> { self.resumes.filter(|_| self.open().is_none()) }
 
     pub(crate) fn has_missed(&self, at: Timestamp) -> bool {
@@ -148,6 +145,9 @@ impl<'state> Target<'state> {
         };
         self.is_down() || self.record.and_then(Record::last).is_some_and(was_away)
     }
+
+    fn open(&self) -> Option<OpenOperation<'state>> { OpenOperation::of(self.record?) }
+    fn comes_back(&self) -> bool { self.open().is_some_and(|open| open.stage.is_back()) }
 }
 
 // --- [CONDITIONS]
@@ -250,39 +250,9 @@ impl From<Halted> for Evidence {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl From<MachineChange> for Cause {
-    fn from(change: MachineChange) -> Self {
-        match change {
-            MachineChange::Drain { .. } => Self::Drain,
-            MachineChange::Replacement { .. } => Self::Replacement,
-            MachineChange::Resize => Self::Resize,
-            MachineChange::Retirement => Self::Retirement,
-            MachineChange::Update => Self::Update,
-        }
-    }
-}
-
 pub(crate) fn guards_itself(writer: &Address) -> bool { matches!(writer.segments(), [Segment::Instance(_), Segment::Machine(_), ..]) }
 
-impl OpenOperation<'_> {
-    fn availability(&self) -> Option<Availability> {
-        let since = self.request.at;
-        match (self.operation, self.stage) {
-            (MachineOperation::Change(MachineChange::Replacement { drained: false }), MachineStage::Ordering | MachineStage::Connecting(_) | MachineStage::Dismissing { next: None, .. }) => None,
-            (_, MachineStage::Serving { .. }) => Some(Availability::Active),
-            (_, &MachineStage::Returning { since, .. }) => Some(Availability::Cordoned { cause: Cause::Return, since }),
-            (_, MachineStage::Removing { .. }) => Some(Availability::Cordoned { cause: Cause::Retirement, since }),
-            (MachineOperation::Addition(_), _) | (_, MachineStage::Replacing { .. }) => Some(Availability::Ordered { since }),
-            (MachineOperation::Loss(MachineLoss { since, confirmation, .. }), _) => Some(Availability::Lost { since: *since, confirmation: confirmation.clone() }),
-            (MachineOperation::Change(MachineChange::Drain { off: true }), MachineStage::Drained) => Some(Availability::Off { since }),
-            (&MachineOperation::Change(change), _) => Some(Availability::Cordoned { cause: change.into(), since }),
-        }
-    }
-}
-
 impl Snapshot {
-    // --- [TARGETS]
-
     pub fn target<'on>(&self, on: impl Into<Site<'on>>) -> Target<'_> {
         let on = on.into();
         let Some(name) = on.machine() else { return Target { availability: Availability::Active, record: None, resumes: None, is_proven_off: false } };
@@ -312,11 +282,7 @@ impl Snapshot {
     }
 
     pub(crate) fn machine_operation(&self, machine: &Name) -> Option<OpenOperation<'_>> { OpenOperation::of(self.record(&Address::from(Segment::Machine(machine.clone())).operation())?) }
-
-    // --- [SERVERS]
-
     pub(crate) fn server(&self, machine: &Id<{ Kind::Machine }>) -> Option<&ObjectReference> { self.object(&machine.into()) }
-
     pub(crate) fn capacity<'held>(&'held self, machine: &'held Machine) -> &'held Capacity { self.work_of::<MachineOrder>(&(&machine.id).into()).map_or(&machine.capacity, |order| &order.capacity) }
 
     pub(crate) fn is_departing(&self, machine: &Name) -> bool {
@@ -333,4 +299,20 @@ impl Snapshot {
     }
 
     pub(crate) fn successors(&self) -> impl Iterator<Item = &Successor> { self.operations.values().filter_map(|record| OpenOperation::of(record)?.stage.successor()) }
+}
+
+impl OpenOperation<'_> {
+    fn availability(&self) -> Option<Availability> {
+        let since = self.request.at;
+        match (self.operation, self.stage) {
+            (MachineOperation::Change(MachineChange::Replacement { drained: false }), MachineStage::Ordering | MachineStage::Connecting(_) | MachineStage::Dismissing { next: None, .. }) => None,
+            (_, MachineStage::Serving { .. }) => Some(Availability::Active),
+            (_, &MachineStage::Returning { since, .. }) => Some(Availability::Cordoned { cause: Cause::Return, since }),
+            (_, MachineStage::Removing { .. }) => Some(Availability::Cordoned { cause: Cause::Retirement, since }),
+            (MachineOperation::Addition(_), _) | (_, MachineStage::Replacing { .. }) => Some(Availability::Ordered { since }),
+            (MachineOperation::Loss(MachineLoss { since, confirmation, .. }), _) => Some(Availability::Lost { since: *since, confirmation: confirmation.clone() }),
+            (MachineOperation::Change(MachineChange::Drain { off: true }), MachineStage::Drained) => Some(Availability::Off { since }),
+            (&MachineOperation::Change(change), _) => Some(Availability::Cordoned { cause: change.into(), since }),
+        }
+    }
 }

@@ -14,7 +14,7 @@ use zirbana_filesystem::Cache;
 
 use crate::folder_in_memory;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 enum Step {
@@ -23,6 +23,8 @@ enum Step {
     RemoveOwner,
     Prune,
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn step() -> impl Strategy<Value = (&'static str, &'static str, Step)> {
     let read = (prop::sample::select(vec!["one", "a/b", ".."]), prop::bool::weighted(0.2)).prop_map(|(key, is_failing)| Step::Read(key, is_failing));

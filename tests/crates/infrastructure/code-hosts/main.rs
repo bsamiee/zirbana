@@ -22,12 +22,14 @@ mod deployments;
 mod github;
 mod publications;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const REPOSITORY: u64 = 1_296_269;
 const SHOP: &str = "repositories/1296269";
 const COMMIT: &str = "7638417db6d59f3c431d3e1f261cc637155684cd";
 const SUBMODULE_HOST: &str = "code.example";
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Repository<'run> {
     internet: &'run Internet,
@@ -41,6 +43,8 @@ impl Repository<'_> {
 
     async fn checkout(&self, commit: Commit, token: Option<&str>) -> Result<TempDir, GitHubError> { self.github.checkout(commit, token.map(SecretString::from).as_ref(), self.scratch).await }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn run(id: u64) -> Outcome<Run> { Ok(Run { id: id.try_into()?, attempt: 2_u64.try_into()?, url: format!("https://github.com/acme/shop/actions/runs/{id}").parse()? }) }
 
@@ -64,13 +68,6 @@ fn with_api(shelf: Shelf, run: impl AsyncFnOnce(&Internet, &Shelf, &GitHub, Comm
     })
 }
 
-fn moved(request: &Request<Bytes>) -> Option<Reply> {
-    let rest = request.uri().path_and_query()?.as_str().strip_prefix("/acme/moved.git")?;
-    let mut redirect = reply(StatusCode::MOVED_PERMANENTLY, "");
-    redirect.headers_mut().insert(LOCATION, HeaderValue::from_str(&format!("https://{SUBMODULE_HOST}/far.git{rest}")).ok()?);
-    Some(redirect)
-}
-
 fn with_repository(variables: impl IntoIterator<Item = (&'static str, OsString)>, run: impl AsyncFnOnce(Repository<'_>) -> Outcome) -> Outcome {
     let (folder, scratch) = (TempDir::new()?, TempDir::new()?);
     let remote = format!("https://{SUBMODULE_HOST}/far.git");
@@ -86,4 +83,11 @@ fn with_repository(variables: impl IntoIterator<Item = (&'static str, OsString)>
         let environment = iter::chain(trusted, variables).map(|(name, value)| (name, Some(value))).collect::<Vec<_>>();
         temp_env::with_vars(environment, || runtime.block_on(async { run(Repository { internet, hosts: &hosts, github: open("shop").await?, scratch: scratch.path() }).await }))
     })
+}
+
+fn moved(request: &Request<Bytes>) -> Option<Reply> {
+    let rest = request.uri().path_and_query()?.as_str().strip_prefix("/acme/moved.git")?;
+    let mut redirect = reply(StatusCode::MOVED_PERMANENTLY, "");
+    redirect.headers_mut().insert(LOCATION, HeaderValue::from_str(&format!("https://{SUBMODULE_HOST}/far.git{rest}")).ok()?);
+    Some(redirect)
 }

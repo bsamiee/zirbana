@@ -1,8 +1,9 @@
 use core::{assert_matches, error::Error};
+use std::fs::Permissions;
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 
 use itertools::Itertools;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
@@ -58,75 +59,6 @@ const PYTHON: [(&str, &str); 8] = [
     ("shop/stock.py", include_str!("clients/stock.py")),
 ];
 
-const RUST: [(&str, &str); 5] = [
-    (
-        "shop/Cargo.toml",
-        concat!(
-            r#"[workspace]
-
-[package]
-name = "shop"
-edition = "2024"
-
-[[bin]]
-name = "shop"
-path = "main.rs"
-
-[dependencies]
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-prost = "0.14"
-reqwest = { version = "0.13", default-features = false, features = ["multipart", "rustls"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
-tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "tls-aws-lc", "tls-native-roots"] }
-tonic-prost = "0.14"
-zirbana-resources = { path = ""#,
-            env!("CARGO_MANIFEST_DIR"),
-            r#"/../resources", features = ["clients"] }
-
-[lints.clippy]
-all = { level = "deny", priority = -1 }
-
-[lints.rust]
-elided_lifetimes_in_paths = "deny"
-missing_debug_implementations = "deny"
-missing_docs = "deny"
-single_use_lifetimes = "deny"
-unreachable_pub = "deny"
-unsafe_code = "forbid"
-unused_lifetimes = "deny"
-unused_qualifications = "deny"
-unused_results = "deny"
-warnings = "deny"
-"#
-        ),
-    ),
-    (
-        "shop/main.rs",
-        r#"#![doc = "Shop that calls its orders and its stock."]
-
-mod answers;
-mod embedded;
-mod orders;
-mod resources;
-mod stock;
-
-const _: fn(resources::clients::CallError) -> zirbana_resources::clients::CallError = |error| error;
-
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    answers::run().await?;
-    orders::run().await?;
-    stock::run().await
-}
-"#,
-    ),
-    ("shop/answers.rs", include_str!("clients/answers.rs")),
-    ("shop/orders.rs", include_str!("clients/orders.rs")),
-    ("shop/stock.rs", include_str!("clients/stock.rs")),
-];
-
 const CSHARP: [(&str, &str); 7] = [
     (
         "shop/Directory.Build.props",
@@ -142,7 +74,7 @@ const CSHARP: [(&str, &str); 7] = [
     ("shop/Stock.cs", include_str!("clients/Stock.cs")),
 ];
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Servers {
     processes: Vec<Child>,
@@ -180,6 +112,8 @@ impl Drop for Servers {
     fn drop(&mut self) { self.processes.iter_mut().for_each(|process| drop(process.kill().and_then(|()| process.wait()))); }
 }
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 fn calling(shop: App) -> Backend {
     let api = app("api", node("api"))
         .processes("frameworks", Process::new().port(8000).api(openapi("frameworks.yaml")))
@@ -190,6 +124,8 @@ fn calling(shop: App) -> Backend {
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [CALLS]
 
 #[rstest]
 #[case::typescript(Language::TypeScript, Library::Embedded, &TYPESCRIPT, &CONNECT)]
@@ -216,6 +152,74 @@ async fn a_program_calls_each_process_it_requests_with_the_types_of_each_answer(
 
 #[tokio::test]
 async fn a_rust_program_under_the_lints_of_its_team_calls_each_process_with_its_own_types_and_with_those_of_the_sdk() -> Result<(), Box<dyn Error>> {
+    const RUST: [(&str, &str); 5] = [
+        (
+            "shop/Cargo.toml",
+            concat!(
+                r#"[workspace]
+
+[package]
+name = "shop"
+edition = "2024"
+
+[[bin]]
+name = "shop"
+path = "main.rs"
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+prost = "0.14"
+reqwest = { version = "0.13", default-features = false, features = ["multipart", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
+tonic = { version = "0.14", default-features = false, features = ["channel", "codegen", "tls-aws-lc", "tls-native-roots"] }
+tonic-prost = "0.14"
+zirbana-resources = { path = ""#,
+                env!("CARGO_MANIFEST_DIR"),
+                r#"/../resources", features = ["clients"] }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[lints.rust]
+elided_lifetimes_in_paths = "deny"
+missing_debug_implementations = "deny"
+missing_docs = "deny"
+single_use_lifetimes = "deny"
+unreachable_pub = "deny"
+unsafe_code = "forbid"
+unused_lifetimes = "deny"
+unused_qualifications = "deny"
+unused_results = "deny"
+warnings = "deny"
+"#
+            ),
+        ),
+        (
+            "shop/main.rs",
+            r#"#![doc = "Shop that calls its orders and its stock."]
+
+mod answers;
+mod embedded;
+mod orders;
+mod resources;
+mod stock;
+
+const _: fn(resources::clients::CallError) -> zirbana_resources::clients::CallError = |error| error;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    answers::run().await?;
+    orders::run().await?;
+    stock::run().await
+}
+"#,
+        ),
+        ("shop/answers.rs", include_str!("clients/answers.rs")),
+        ("shop/orders.rs", include_str!("clients/orders.rs")),
+        ("shop/stock.rs", include_str!("clients/stock.rs")),
+    ];
     let project = Project::new(Language::Rust, APIS.into_iter().chain(RUST))?;
     let backend = calling(shop(Language::Rust));
     let document = document(&backend)?;

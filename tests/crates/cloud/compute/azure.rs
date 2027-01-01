@@ -14,7 +14,7 @@ use zirbana_compute::machines::{Lifecycle, LocalStorage, Machine};
 
 use crate::accounts::{OWNER, WEB, azure, found, order, owned, request, stock_azure};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const CARD: &str = "/subscriptions/prod/resourcegroups/shop/providers/microsoft.network/networkinterfaces/web";
 

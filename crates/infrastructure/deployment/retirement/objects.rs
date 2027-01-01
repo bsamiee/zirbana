@@ -45,34 +45,6 @@ use crate::suppliers::{Held, Suppliers};
 // --- [LOOKUP]
 
 impl Survey<'_> {
-    async fn find(&self, owner: &Address, work: &Work, object: &ObjectReference) -> Result<Option<String>, DeploymentError> {
-        match self.as_recorded().held(owner, work, self.state).await? {
-            Held::Asset(asset) => self.find_asset(&asset, object).await,
-            Held::Network(operator) => component(&operator, self.state, owner, object).await,
-            Held::Server(account) => shown(&*account as &dyn Supplier<Server>, object, |server| server.identity.id).await,
-            Held::Filesystem(account) => hosted::describe(&*account, object).await,
-            Held::MountTarget(account) => shown::<MountTarget>(&*account, object, |target| target.identity.id).await,
-            Held::Zone(zones) => shown::<Zone>(&*zones, object, |zone| zone.observed.to_string()).await,
-            Held::Tunnel(tunnels) => shown::<Tunnel>(&*tunnels, object, |tunnel| tunnel.identity.id).await,
-        }
-    }
-
-    async fn find_asset(&self, work: &AssetWork<'_>, object: &ObjectReference) -> Result<Option<String>, DeploymentError> {
-        let Some(found) = work.recorded(object).await? else { return Ok(None) };
-        let requests = self.operator.environment.retire_machines.iter().filter(|request| provider(&request.capacity) == Some(work.provider()));
-        let retiring = requests.filter_map(|request| self.state.object(&(&request.machine).into())).collect::<Vec<_>>();
-        let is_retiring =
-            |held: &Attachment| retiring.iter().any(|&retired| held.is_at(&retired.into()) && object.account.as_ref().zip(retired.account.as_ref()).is_none_or(|(account, owner)| account == owner));
-        match (&found.observed, found.observed.attachments().iter().find(|attached| !is_retiring(attached))) {
-            (AssetDetails::Address(_), _) if found.owner.is_none() && found.identity.id == found.identity.immutable =>
-                Err(Reason::Stated("the provider cannot identify this address reservation for release".to_owned()).into()),
-            (_, Some(attached)) => Err(Reason::Stated(format!("it is attached to machine {}", attached.machine)).into()),
-            (AssetDetails::Address(address), None) => Ok(Some(address.ip.map_or_else(|| found.identity.id.clone(), |ip| ip.to_string()))),
-            (AssetDetails::Disk(disk), None) => Ok(Some(disk.bytes.map_or_else(|| found.identity.id.clone(), |bytes| format!("{} of {}", found.identity.id, bytesize::ByteSize(bytes))))),
-            (AssetDetails::Snapshot(_) | AssetDetails::Image(_), None) => Ok(Some(found.identity.id.clone())),
-        }
-    }
-
     pub(super) async fn look(&self, target: &Address) -> Result<Effect, DeploymentError> {
         let request = self.state.current(target).ok_or_else(|| refused(target, "has no recorded request"))?;
         let found = match self.state.object(target) {
@@ -99,6 +71,34 @@ impl Survey<'_> {
             _ => BTreeSet::new(),
         };
         Ok((!others.is_empty()).then(|| format!("it also holds {}, which nobody named", others.iter().join(", "))))
+    }
+
+    async fn find(&self, owner: &Address, work: &Work, object: &ObjectReference) -> Result<Option<String>, DeploymentError> {
+        match self.as_recorded().held(owner, work, self.state).await? {
+            Held::Asset(asset) => self.find_asset(&asset, object).await,
+            Held::Network(operator) => component(&operator, self.state, owner, object).await,
+            Held::Server(account) => shown(&*account as &dyn Supplier<Server>, object, |server| server.identity.id).await,
+            Held::Filesystem(account) => hosted::describe(&*account, object).await,
+            Held::MountTarget(account) => shown::<MountTarget>(&*account, object, |target| target.identity.id).await,
+            Held::Zone(zones) => shown::<Zone>(&*zones, object, |zone| zone.observed.to_string()).await,
+            Held::Tunnel(tunnels) => shown::<Tunnel>(&*tunnels, object, |tunnel| tunnel.identity.id).await,
+        }
+    }
+
+    async fn find_asset(&self, work: &AssetWork<'_>, object: &ObjectReference) -> Result<Option<String>, DeploymentError> {
+        let Some(found) = work.recorded(object).await? else { return Ok(None) };
+        let requests = self.operator.environment.retire_machines.iter().filter(|request| provider(&request.capacity) == Some(work.provider()));
+        let retiring = requests.filter_map(|request| self.state.object(&(&request.machine).into())).collect::<Vec<_>>();
+        let is_retiring =
+            |held: &Attachment| retiring.iter().any(|&retired| held.is_at(&retired.into()) && object.account.as_ref().zip(retired.account.as_ref()).is_none_or(|(account, owner)| account == owner));
+        match (&found.observed, found.observed.attachments().iter().find(|attached| !is_retiring(attached))) {
+            (AssetDetails::Address(_), _) if found.owner.is_none() && found.identity.id == found.identity.immutable =>
+                Err(Reason::Stated("the provider cannot identify this address reservation for release".to_owned()).into()),
+            (_, Some(attached)) => Err(Reason::Stated(format!("it is attached to machine {}", attached.machine)).into()),
+            (AssetDetails::Address(address), None) => Ok(Some(address.ip.map_or_else(|| found.identity.id.clone(), |ip| ip.to_string()))),
+            (AssetDetails::Disk(disk), None) => Ok(Some(disk.bytes.map_or_else(|| found.identity.id.clone(), |bytes| format!("{} of {}", found.identity.id, bytesize::ByteSize(bytes))))),
+            (AssetDetails::Snapshot(_) | AssetDetails::Image(_), None) => Ok(Some(found.identity.id.clone())),
+        }
     }
 }
 

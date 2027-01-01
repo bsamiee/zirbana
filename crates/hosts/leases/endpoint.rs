@@ -27,10 +27,6 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    fn start_lock(&self) -> PathBuf { self.socket.with_added_extension("start.lock") }
-
-    fn server_lock(&self) -> PathBuf { self.socket.with_added_extension("server.lock") }
-
     pub fn claim(&self) -> Result<Claim, LeaseError> {
         let path = self.server_lock();
         let server = try_lock(&path)?.ok_or(LeaseError::Locked { path })?;
@@ -70,6 +66,9 @@ impl Endpoint {
         };
         timeout(limit, connecting).await.unwrap_or(Err(LeaseError::Timeout { limit }))
     }
+
+    fn start_lock(&self) -> PathBuf { self.socket.with_added_extension("start.lock") }
+    fn server_lock(&self) -> PathBuf { self.socket.with_added_extension("server.lock") }
 
     async fn admitted(&self) -> Result<Option<Client<UnixStream>>, LeaseError> {
         let (start, server) = (self.start_lock(), self.server_lock());
@@ -198,7 +197,6 @@ impl Listener {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn at(path: &Path) -> impl FnOnce(io::Error) -> LeaseError + '_ { |source| LeaseError::Endpoint { path: path.to_owned(), source } }
-
 fn try_lock(path: &Path) -> Result<Option<Lock>, LeaseError> { LockFile::new(path).try_lock(Access::Exclusive).map_err(at(path)) }
 
 fn unlink_socket(path: &Path) -> Result<(), LeaseError> {

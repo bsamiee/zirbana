@@ -19,27 +19,6 @@ struct Lowering<'schema> {
     schemas: BTreeMap<Reference, Subschema>,
 }
 
-impl Catalog {
-    pub(super) fn new(annotations: &Annotations) -> Self {
-        let handles = iter::chain(annotations.builders.iter().map(|built| built.handle.clone()), annotations.children().map(|child| child.handle()));
-        let mut lowering = Lowering { annotations, targets: handles.map(|handle| (handle, Target::Handle)).collect(), schemas: BTreeMap::new() };
-        let parameters = annotations.builders.iter().flat_map(Builder::fields).map(|parameter| (parameter.place.clone(), lowering.accepted(None, &parameter.schema))).collect_vec();
-
-        let Lowering { targets, mut schemas, .. } = lowering;
-        let mut taken = targets.keys().filter(|name| !schemas.contains_key(&Reference::definition(name))).cloned().collect();
-        let foreign = targets.keys().map(|name| (Reference::new([name.as_str()]), BuilderDirective::Foreign.on(Subschema::default())));
-        schemas.extend(foreign.chain(parameters));
-        let ([places], mut types) = Types::lower([Contract::new(Direction::Sent, &schemas)], "", &mut taken, |_, reference| reference.names().join(""));
-
-        let trees = targets.iter().filter(|(_, target)| **target == Target::Tree).filter_map(|(name, _)| {
-            let (leaf, schema) = (places.get(&Reference::definition(name))?, annotations.definitions.0.get(name)?);
-            Some((name.clone(), Declaration { description: schema.description.clone(), is_generic: false, union: None, body: Body::Alias(leaf.clone()) }))
-        });
-        types.declarations.extend(trees);
-        Self { types, targets, places }
-    }
-}
-
 impl Lowering<'_> {
     fn accepted(&mut self, definition: Option<&str>, schema: &Subschema) -> Subschema {
         let annotations = self.annotations;
@@ -107,8 +86,6 @@ impl Lowering<'_> {
         if others.form == Form::Any { Form::Any } else { Form::Object(Object { names: None, others: Box::new(others), ..object.clone() }) }
     }
 
-    // --- [DEFINITIONS]
-
     fn referred(&mut self, reference: &Reference) -> Form {
         let annotations = self.annotations;
         let Some((name, schema)) = annotations.definitions.get(reference) else { return Form::Any };
@@ -147,6 +124,27 @@ impl Lowering<'_> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Catalog {
+    pub(super) fn new(annotations: &Annotations) -> Self {
+        let handles = iter::chain(annotations.builders.iter().map(|built| built.handle.clone()), annotations.children().map(|child| child.handle()));
+        let mut lowering = Lowering { annotations, targets: handles.map(|handle| (handle, Target::Handle)).collect(), schemas: BTreeMap::new() };
+        let parameters = annotations.builders.iter().flat_map(Builder::fields).map(|parameter| (parameter.place.clone(), lowering.accepted(None, &parameter.schema))).collect_vec();
+
+        let Lowering { targets, mut schemas, .. } = lowering;
+        let mut taken = targets.keys().filter(|name| !schemas.contains_key(&Reference::definition(name))).cloned().collect();
+        let foreign = targets.keys().map(|name| (Reference::new([name.as_str()]), BuilderDirective::Foreign.on(Subschema::default())));
+        schemas.extend(foreign.chain(parameters));
+        let ([places], mut types) = Types::lower([Contract::new(Direction::Sent, &schemas)], "", &mut taken, |_, reference| reference.names().join(""));
+
+        let trees = targets.iter().filter(|(_, target)| **target == Target::Tree).filter_map(|(name, _)| {
+            let (leaf, schema) = (places.get(&Reference::definition(name))?, annotations.definitions.0.get(name)?);
+            Some((name.clone(), Declaration { description: schema.description.clone(), is_generic: false, union: None, body: Body::Alias(leaf.clone()) }))
+        });
+        types.declarations.extend(trees);
+        Self { types, targets, places }
+    }
+}
 
 fn accepting(schema: &Subschema, form: Form) -> Subschema { Subschema { form, default: None, extensions: BTreeMap::new(), ..schema.clone() } }
 

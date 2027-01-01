@@ -1,5 +1,4 @@
-use core::future::ready;
-use core::{num::NonZero, str::FromStr};
+use core::{future::ready, num::NonZero, str::FromStr};
 use std::sync::Arc;
 
 use bytesize::{GIB, MIB};
@@ -28,6 +27,10 @@ pub(crate) struct ResourceSku {
 
 impl ResourceSku {
     pub(crate) fn cores(&self) -> Option<u32> { self.capability("vCPUs").map(NonZero::get) }
+    pub(crate) fn has_premium_storage(&self) -> bool { self.value("PremiumIO").is_some_and(|value| value.eq_ignore_ascii_case("true")) }
+    pub(crate) fn temporary_disk(&self) -> Option<u64> { self.capability::<u64>("MaxResourceVolumeMB")?.checked_mul(MIB) }
+    pub(crate) fn nvme_disks(&self) -> Option<u64> { self.optional::<u64>("NvmeDiskSizeInMiB")?.checked_mul(MIB) }
+    pub(crate) fn capability<T: FromStr>(&self, name: &str) -> Option<T> { self.value(name)?.parse().ok() }
 
     pub(crate) fn hardware(&self) -> Hardware {
         let memory = self.capability::<Decimal>("MemoryGB").and_then(|gibibytes| gibibytes.checked_mul(GIB.into())?.to_u64());
@@ -40,16 +43,7 @@ impl ResourceSku {
         }
     }
 
-    pub(crate) fn has_premium_storage(&self) -> bool { self.value("PremiumIO").is_some_and(|value| value.eq_ignore_ascii_case("true")) }
-
-    pub(crate) fn temporary_disk(&self) -> Option<u64> { self.capability::<u64>("MaxResourceVolumeMB")?.checked_mul(MIB) }
-
-    pub(crate) fn nvme_disks(&self) -> Option<u64> { self.optional::<u64>("NvmeDiskSizeInMiB")?.checked_mul(MIB) }
-
     fn value(&self, name: &str) -> Option<&str> { self.capabilities.iter().find(|capability| capability.name == name)?.value.as_deref() }
-
-    pub(crate) fn capability<T: FromStr>(&self, name: &str) -> Option<T> { self.value(name)?.parse().ok() }
-
     fn optional<T: FromStr + Default>(&self, name: &str) -> Option<T> { self.value(name).map_or_else(|| Some(T::default()), |value| value.parse().ok()) }
 }
 

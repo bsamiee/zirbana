@@ -38,17 +38,12 @@ pub struct LoadedConfiguration {
 }
 
 impl LoadedConfiguration {
-    // --- [FILES]
+    pub fn files(&self) -> impl Iterator<Item = &str> { self.files.iter().filter(|(_, file)| matches!(file.marker, None | Some(Marker::Routes(_)))).map(|(file, _)| file.as_str()) }
+    pub fn routes(&self, file: &str) -> Option<&Routes> { self.files.get(file).and_then(LoadedFile::routes) }
+    pub fn serves(&self, file: &str, routes: &Routes) -> bool { self.holds(file, routes.file(file).as_ref()) && self.issues(routes).next().is_none() }
 
     pub(super) fn markers(&self) -> impl Iterator<Item = &Marker> { self.files.values().filter_map(|file| file.marker.as_ref()) }
-
     pub(super) fn holds(&self, file: &str, stated: Option<&File>) -> bool { self.files.get(file).map(|loaded| loaded.digest) == stated.map(|stated| stated.digest) }
-
-    pub fn files(&self) -> impl Iterator<Item = &str> { self.files.iter().filter(|(_, file)| matches!(file.marker, None | Some(Marker::Routes(_)))).map(|(file, _)| file.as_str()) }
-
-    pub fn routes(&self, file: &str) -> Option<&Routes> { self.files.get(file).and_then(LoadedFile::routes) }
-
-    pub fn serves(&self, file: &str, routes: &Routes) -> bool { self.holds(file, routes.file(file).as_ref()) && self.issues(routes).next().is_none() }
 
     pub(super) fn issues(&self, routes: &Routes) -> impl Iterator<Item = String> {
         let shadowed = routes.iter().filter(|(name, route)| self.route(name) != Some(*route)).map(|(name, _)| format!("another file states {name}"));
@@ -57,13 +52,6 @@ impl LoadedConfiguration {
     }
 
     // --- [ROUTES]
-
-    fn elements(&self) -> impl Iterator<Item = (&str, &Element)> { self.sections.values().flatten().filter_map(|(name, element)| Some((name.strip_suffix("@file")?, element))) }
-
-    fn route(&self, name: &str) -> Option<&Route> {
-        let stating = self.files.iter().filter_map(|(file, loaded)| Some((file, loaded.routes()?.get(name)?)));
-        stating.min_by_key(|(file, _)| format!("{file}.yml")).map(|(_, route)| route)
-    }
 
     pub fn is_enabled(&self, route: &str) -> bool { self.route(route).is_some() && self.elements().all(|(name, element)| owner(name) != route || element.errors.is_empty()) }
 
@@ -79,6 +67,13 @@ impl LoadedConfiguration {
     }
 
     pub(super) fn orders_certificates(&self) -> bool { self.sections.values().any(|elements| elements.contains_key("acme-http@internal")) }
+
+    fn elements(&self) -> impl Iterator<Item = (&str, &Element)> { self.sections.values().flatten().filter_map(|(name, element)| Some((name.strip_suffix("@file")?, element))) }
+
+    fn route(&self, name: &str) -> Option<&Route> {
+        let stating = self.files.iter().filter_map(|(file, loaded)| Some((file, loaded.routes()?.get(name)?)));
+        stating.min_by_key(|(file, _)| format!("{file}.yml")).map(|(_, route)| route)
+    }
 
     // --- [BACKENDS]
 

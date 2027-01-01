@@ -1,5 +1,4 @@
-use core::num::NonZero;
-use core::ops::Deref;
+use core::{num::NonZero, ops::Deref};
 use std::path::Path;
 
 use crate::names::{HttpsEndpoint, VariableName, text};

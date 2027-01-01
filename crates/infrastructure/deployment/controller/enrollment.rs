@@ -101,78 +101,6 @@ impl<'run> Seat<'run> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn require_absolute(path: &Path) -> Result<(), DeploymentError> {
-    let is_absolute = path.is_absolute() && path.to_str().is_some();
-    is_absolute.ok_or_else(|| DeploymentError::refused(path.display(), "state an absolute UTF-8 path on the controller machine"))
-}
-
-fn sealed_file(operator: &Operator<'_>) -> Option<String> {
-    let Resolved { application, suppliers, state, exchange } = operator.secret_sources();
-    [application, suppliers, state, exchange].into_iter().find_map(|source| if let Source::Sealed { file, .. } = source { Some(file.display().to_string()) } else { None })
-}
-
-fn require_workspace(sealed: Option<&String>, missing: Option<&Name>) -> Result<(), DeploymentError> {
-    missing.zip(sealed).map_or(Ok(()), |(machine, file)| Err(DeploymentError::refused(machine, format!("install with a controller workspace holding the sealed file `{file}`"))))
-}
-
-impl Fleet {
-    async fn change<T>(&self, operator: &Operator<'_>, change: impl AsyncFnOnce(&Claim<String, Enrollment>, Enrollment) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let holder = operator.host.claimant("manage controllers");
-        let changing = self.enrollment.claim::<String, Enrollment>(Scope::everything(), &holder).until(operator.run.interrupted()).during(async |claim| {
-            let changed = change(claim, claim.found().get(&String::new()).cloned().unwrap_or_default()).await?;
-            self.prune(claim).await?;
-            Ok(changed)
-        });
-        changing.await
-    }
-}
-
-// --- [REQUESTS]
-
-impl Bundle {
-    async fn new(document: &Document, engines: &BTreeMap<String, Release>) -> Result<Self, DeploymentError> {
-        let artifacts = stream::iter(engines).then(async |(asset, release)| Ok::<_, DeploymentError>((asset.clone(), Artifact { version: release.version.clone(), sha256: release.sha256().await? })));
-        Ok(Self { document: serde_json::to_value(document)?, engines: artifacts.try_collect().await? })
-    }
-}
-
-impl Enrollment {
-    async fn request(
-        self,
-        record: &Claim<String, Self>,
-        bundle: Bundle,
-        engines: impl IntoIterator<Item = (&String, &Release)>,
-        obstacle: impl Fn(&Member) -> Option<String>,
-    ) -> Result<(), DeploymentError> {
-        let saving = stream::iter(engines).then(async |(asset, release)| {
-            let stored = self.desired.as_ref().and_then(|update| Some((update.bundle.engines.get(asset)?, update.blobs.get(asset)?)));
-            let blob = match stored.filter(|(engine, _)| bundle.engines.get(asset).is_some_and(|wanted| wanted.sha256 == engine.sha256)) {
-                Some((_, blob)) => blob.clone(),
-                None => record.attach(&String::new(), release.read().await?).await?,
-            };
-            Ok::<_, DeploymentError>((asset.clone(), blob))
-        });
-        let (fingerprint, blobs) = (Fingerprint::of(&bundle)?, saving.try_collect().await?);
-        let machines = self.machines.into_iter().map(|(machine, member)| (machine, Member { obstacle: obstacle(&member), ..member })).collect();
-        Ok(record.set(String::new(), Some(Self { machines, desired: Some(Update { fingerprint, bundle, blobs }), ..self })).await?)
-    }
-}
-
-async fn engines(host: &Host, machine: &Name, own: &str, others: &BTreeSet<&str>) -> Result<(BTreeMap<String, Release>, BTreeMap<String, String>), DeploymentError> {
-    let engines = host.engine.releases(machine, |asset| asset == own).await?;
-    let absent = others.iter().filter(|other| !engines.contains_key(**other));
-    let asked = join_all(absent.map(async |other| (*other, host.engine.releases(machine, |asset| asset == *other).await))).await;
-    let answers = asked.into_iter().map(|(other, found)| match found {
-        Ok(found) => Ok(Either::Left(found)),
-        Err(error) if error.class().is_transient() => Err(error),
-        Err(error) => Ok(Either::Right((other.to_owned(), error.to_string()))),
-    });
-    let (found, missing): (Vec<_>, BTreeMap<_, _>) = answers.collect::<Result<Vec<_>, _>>()?.into_iter().partition_map(convert::identity);
-    Ok((iter::chain(engines, found.into_iter().flatten()).collect(), missing))
-}
-
-// --- [ENROLLMENT]
-
 impl Operator<'_> {
     pub async fn install_controller(&self, machine: &Id<{ Kind::Machine }>, settings: Settings) -> Result<Status, DeploymentError> {
         settings.credentials.iter().chain(&settings.workspace).try_for_each(|path| require_absolute(path))?;
@@ -225,26 +153,6 @@ impl Operator<'_> {
         self.controllers().await
     }
 
-    // --- [WITHDRAWAL]
-
-    async fn withdraw_controllers(&self, fleet: &Fleet, leaving: &BTreeSet<Id<{ Kind::Machine }>>) -> Result<Vec<DeploymentError>, DeploymentError> {
-        if leaving.is_empty() {
-            return Ok(Vec::new());
-        }
-        let withdrawing = async |claimed: &Claimed<'_>| {
-            let changing = async |record: &Claim<String, Enrollment>, enrollment: Enrollment| {
-                let machines = enrollment.machines.into_iter().filter(|(machine, _)| !leaving.contains(machine)).collect();
-                let left = Enrollment { machines, ..enrollment };
-                let session = fleet.session(&left);
-                let left = Enrollment { desired: left.desired.filter(|_| session.is_some()), ..left };
-                Ok::<_, DeploymentError>(record.set(String::new(), Some(left).filter(|left| !left.machines.is_empty())).await?)
-            };
-            let ((), untold) = claimed.change_controllers(fleet, changing).await?;
-            Ok(untold.into_iter().map(|error| error.during("withdraw the last controller. Repeat it once the monitor answers, or apply")).collect())
-        };
-        self.claimed(Scope::default().reading([environment_address()]), "withdraw controllers", withdrawing).await
-    }
-
     pub async fn remove_controller(&self, machine: &Id<{ Kind::Machine }>) -> Result<(Status, Option<DeploymentError>), DeploymentError> {
         let fleet = self.controller_fleet().await?;
         let untold = self.withdraw_controllers(&fleet, &BTreeSet::from([machine.clone()])).await?;
@@ -265,30 +173,25 @@ impl Operator<'_> {
             Err(unread) => both(failure.map_or(Ok(()), Err), Err(unread)).map(|((), status)| (status, None)),
         }
     }
-}
 
-impl Claimed<'_> {
-    async fn change_controllers<T>(
-        &self,
-        fleet: &Fleet,
-        change: impl AsyncFnOnce(&Claim<String, Enrollment>, Enrollment) -> Result<T, DeploymentError>,
-    ) -> Result<(T, Vec<DeploymentError>), DeploymentError> {
-        let changing = async |record: &Claim<String, Enrollment>, enrollment: Enrollment| {
-            let former = fleet.session(&enrollment);
-            let changed = change(record, enrollment).await;
-            let session = record.state().get(&String::new()).and_then(|enrollment| fleet.session(enrollment));
-            let current = async || {
-                self.claim.require_current().await?;
-                record.require_current().await
+    async fn withdraw_controllers(&self, fleet: &Fleet, leaving: &BTreeSet<Id<{ Kind::Machine }>>) -> Result<Vec<DeploymentError>, DeploymentError> {
+        if leaving.is_empty() {
+            return Ok(Vec::new());
+        }
+        let withdrawing = async |claimed: &Claimed<'_>| {
+            let changing = async |record: &Claim<String, Enrollment>, enrollment: Enrollment| {
+                let machines = enrollment.machines.into_iter().filter(|(machine, _)| !leaving.contains(machine)).collect();
+                let left = Enrollment { machines, ..enrollment };
+                let session = fleet.session(&left);
+                let left = Enrollment { desired: left.desired.filter(|_| session.is_some()), ..left };
+                Ok::<_, DeploymentError>(record.set(String::new(), Some(left).filter(|left| !left.machines.is_empty())).await?)
             };
-            let untold = if session.is_some() && session == former { Vec::new() } else { self.monitors(&self.state()).tell_leadership(session, current).await };
-            Ok::<_, DeploymentError>((changed?, untold))
+            let ((), untold) = claimed.change_controllers(fleet, changing).await?;
+            Ok(untold.into_iter().map(|error| error.during("withdraw the last controller. Repeat it once the monitor answers, or apply")).collect())
         };
-        fleet.change(self, changing).await
+        self.claimed(Scope::default().reading([environment_address()]), "withdraw controllers", withdrawing).await
     }
 }
-
-// --- [REPLACED_SERVERS]
 
 impl Controller {
     pub(super) async fn attend(&self, operator: &Operator<'_>, state: &Snapshot) -> Result<(), DeploymentError> {
@@ -331,6 +234,95 @@ impl Controller {
         let reading = spawn_blocking(move || pairs.iter().map(|(source, destination)| placements(source, destination)).flatten_ok().collect::<io::Result<Vec<_>>>());
         Ok(node.root().place(reading.await.map_err(io::Error::from)??).await.map(drop)?)
     }
+}
+
+impl Claimed<'_> {
+    async fn change_controllers<T>(
+        &self,
+        fleet: &Fleet,
+        change: impl AsyncFnOnce(&Claim<String, Enrollment>, Enrollment) -> Result<T, DeploymentError>,
+    ) -> Result<(T, Vec<DeploymentError>), DeploymentError> {
+        let changing = async |record: &Claim<String, Enrollment>, enrollment: Enrollment| {
+            let former = fleet.session(&enrollment);
+            let changed = change(record, enrollment).await;
+            let session = record.state().get(&String::new()).and_then(|enrollment| fleet.session(enrollment));
+            let current = async || {
+                self.claim.require_current().await?;
+                record.require_current().await
+            };
+            let untold = if session.is_some() && session == former { Vec::new() } else { self.monitors(&self.state()).tell_leadership(session, current).await };
+            Ok::<_, DeploymentError>((changed?, untold))
+        };
+        fleet.change(self, changing).await
+    }
+}
+
+impl Fleet {
+    async fn change<T>(&self, operator: &Operator<'_>, change: impl AsyncFnOnce(&Claim<String, Enrollment>, Enrollment) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let holder = operator.host.claimant("manage controllers");
+        let changing = self.enrollment.claim::<String, Enrollment>(Scope::everything(), &holder).until(operator.run.interrupted()).during(async |claim| {
+            let changed = change(claim, claim.found().get(&String::new()).cloned().unwrap_or_default()).await?;
+            self.prune(claim).await?;
+            Ok(changed)
+        });
+        changing.await
+    }
+}
+
+impl Bundle {
+    async fn new(document: &Document, engines: &BTreeMap<String, Release>) -> Result<Self, DeploymentError> {
+        let artifacts = stream::iter(engines).then(async |(asset, release)| Ok::<_, DeploymentError>((asset.clone(), Artifact { version: release.version.clone(), sha256: release.sha256().await? })));
+        Ok(Self { document: serde_json::to_value(document)?, engines: artifacts.try_collect().await? })
+    }
+}
+
+impl Enrollment {
+    async fn request(
+        self,
+        record: &Claim<String, Self>,
+        bundle: Bundle,
+        engines: impl IntoIterator<Item = (&String, &Release)>,
+        obstacle: impl Fn(&Member) -> Option<String>,
+    ) -> Result<(), DeploymentError> {
+        let saving = stream::iter(engines).then(async |(asset, release)| {
+            let stored = self.desired.as_ref().and_then(|update| Some((update.bundle.engines.get(asset)?, update.blobs.get(asset)?)));
+            let blob = match stored.filter(|(engine, _)| bundle.engines.get(asset).is_some_and(|wanted| wanted.sha256 == engine.sha256)) {
+                Some((_, blob)) => blob.clone(),
+                None => record.attach(&String::new(), release.read().await?).await?,
+            };
+            Ok::<_, DeploymentError>((asset.clone(), blob))
+        });
+        let (fingerprint, blobs) = (Fingerprint::of(&bundle)?, saving.try_collect().await?);
+        let machines = self.machines.into_iter().map(|(machine, member)| (machine, Member { obstacle: obstacle(&member), ..member })).collect();
+        Ok(record.set(String::new(), Some(Self { machines, desired: Some(Update { fingerprint, bundle, blobs }), ..self })).await?)
+    }
+}
+
+async fn engines(host: &Host, machine: &Name, own: &str, others: &BTreeSet<&str>) -> Result<(BTreeMap<String, Release>, BTreeMap<String, String>), DeploymentError> {
+    let engines = host.engine.releases(machine, |asset| asset == own).await?;
+    let absent = others.iter().filter(|other| !engines.contains_key(**other));
+    let asked = join_all(absent.map(async |other| (*other, host.engine.releases(machine, |asset| asset == *other).await))).await;
+    let answers = asked.into_iter().map(|(other, found)| match found {
+        Ok(found) => Ok(Either::Left(found)),
+        Err(error) if error.class().is_transient() => Err(error),
+        Err(error) => Ok(Either::Right((other.to_owned(), error.to_string()))),
+    });
+    let (found, missing): (Vec<_>, BTreeMap<_, _>) = answers.collect::<Result<Vec<_>, _>>()?.into_iter().partition_map(convert::identity);
+    Ok((iter::chain(engines, found.into_iter().flatten()).collect(), missing))
+}
+
+fn require_absolute(path: &Path) -> Result<(), DeploymentError> {
+    let is_absolute = path.is_absolute() && path.to_str().is_some();
+    is_absolute.ok_or_else(|| DeploymentError::refused(path.display(), "state an absolute UTF-8 path on the controller machine"))
+}
+
+fn sealed_file(operator: &Operator<'_>) -> Option<String> {
+    let Resolved { application, suppliers, state, exchange } = operator.secret_sources();
+    [application, suppliers, state, exchange].into_iter().find_map(|source| if let Source::Sealed { file, .. } = source { Some(file.display().to_string()) } else { None })
+}
+
+fn require_workspace(sealed: Option<&String>, missing: Option<&Name>) -> Result<(), DeploymentError> {
+    missing.zip(sealed).map_or(Ok(()), |(machine, file)| Err(DeploymentError::refused(machine, format!("install with a controller workspace holding the sealed file `{file}`"))))
 }
 
 fn placements(source: &Path, destination: &Path) -> io::Result<Vec<(PathBuf, Content)>> {

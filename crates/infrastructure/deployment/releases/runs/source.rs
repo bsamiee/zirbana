@@ -25,8 +25,6 @@ use crate::state::Snapshot;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SOURCES]
-
 #[serde_as]
 #[derive(Serialize, Deserialize)]
 struct Archive {
@@ -59,13 +57,6 @@ impl Source {
         Ok(Self::Portable { archive: claim.attach(&id, packing.await.map_err(io::Error::other)??).await? })
     }
 
-    const fn archive(&self) -> Option<&Blob> {
-        match self {
-            Self::Local { .. } => None,
-            Self::Portable { archive } => Some(archive),
-        }
-    }
-
     pub(super) async fn open(&self, runs: &Partition, host: &Host) -> Result<(Host, Option<TempDir>), DeploymentError> {
         match self {
             Self::Local { folder } => {
@@ -87,9 +78,14 @@ impl Source {
             }
         }
     }
-}
 
-// --- [RELEASES]
+    const fn archive(&self) -> Option<&Blob> {
+        match self {
+            Self::Local { .. } => None,
+            Self::Portable { archive } => Some(archive),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Retained {
@@ -107,22 +103,6 @@ pub(crate) struct Deployed {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-async fn programs(root: &Path, environment: &Environment) -> Result<BTreeMap<PathBuf, Vec<u8>>, DeploymentError> {
-    let uploads = environment.daemons.iter().filter_map(|daemon| match &daemon.binary {
-        Binary::File(path) if path.is_relative() => Some((daemon, path)),
-        Binary::File(_) | Binary::Present => None,
-    });
-    let reading = uploads.map(async |(daemon, path)| {
-        let is_inside = path.components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
-        is_inside.ok_or_else(|| Site::from(&daemon.id).keys(&["binary", "file"]).refuse("leads out of the project, and a run in a named environment takes its inputs from the project alone"))?;
-        let bytes = existing(fs_err::tokio::read(root.join(path)).await).map_err(|error| DeploymentError::from(error).at(&daemon.id))?;
-        Ok::<_, DeploymentError>(bytes.map(|bytes| (path.clone(), bytes)))
-    });
-    Ok(DeploymentError::settled::<_, Vec<_>>(reading).await?.into_iter().flatten().collect())
-}
-
-fn retained(main: &Partition, revision: Uuid) -> zirbana_state::Document<Retained> { main.child("runs").child("releases").document(&revision.to_string()) }
 
 impl Context<'_> {
     pub(crate) async fn forget_inputs(&self) {
@@ -177,8 +157,6 @@ impl Context<'_> {
     }
 }
 
-fn operated(state: &Snapshot) -> Option<Uuid> { state.releases.whole().filter(|_| state.is_operated()).map(|release| release.revision.id) }
-
 impl Operator<'_> {
     pub(crate) async fn deployment(&self, main: &Partition, state: &Snapshot, cached: &mut Option<Arc<Deployed>>) -> Result<Option<Arc<Deployed>>, DeploymentError> {
         let Some(revision) = operated(state) else {
@@ -227,3 +205,20 @@ impl Claimed<'_> {
         Ok(retained.write(&Retained { document: self.document.clone(), source }).await?)
     }
 }
+
+async fn programs(root: &Path, environment: &Environment) -> Result<BTreeMap<PathBuf, Vec<u8>>, DeploymentError> {
+    let uploads = environment.daemons.iter().filter_map(|daemon| match &daemon.binary {
+        Binary::File(path) if path.is_relative() => Some((daemon, path)),
+        Binary::File(_) | Binary::Present => None,
+    });
+    let reading = uploads.map(async |(daemon, path)| {
+        let is_inside = path.components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+        is_inside.ok_or_else(|| Site::from(&daemon.id).keys(&["binary", "file"]).refuse("leads out of the project, and a run in a named environment takes its inputs from the project alone"))?;
+        let bytes = existing(fs_err::tokio::read(root.join(path)).await).map_err(|error| DeploymentError::from(error).at(&daemon.id))?;
+        Ok::<_, DeploymentError>(bytes.map(|bytes| (path.clone(), bytes)))
+    });
+    Ok(DeploymentError::settled::<_, Vec<_>>(reading).await?.into_iter().flatten().collect())
+}
+
+fn retained(main: &Partition, revision: Uuid) -> zirbana_state::Document<Retained> { main.child("runs").child("releases").document(&revision.to_string()) }
+fn operated(state: &Snapshot) -> Option<Uuid> { state.releases.whole().filter(|_| state.is_operated()).map(|release| release.revision.id) }

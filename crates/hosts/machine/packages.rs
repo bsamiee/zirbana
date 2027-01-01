@@ -17,8 +17,6 @@ use crate::machine::Machine;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [MANAGERS]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray)]
 pub enum PackageManager {
     Apt,
@@ -26,13 +24,6 @@ pub enum PackageManager {
     Apk,
     Pacman,
     Zypper,
-}
-
-struct Scripts {
-    families: &'static [&'static str],
-    list: &'static str,
-    offered: &'static str,
-    change: &'static str,
 }
 
 impl PackageManager {
@@ -72,11 +63,12 @@ impl PackageManager {
     }
 }
 
-impl Distribution {
-    pub fn package_manager(&self) -> Option<PackageManager> { PackageManager::VARIANTS.iter().copied().find(|manager| manager.scripts().families.iter().any(|family| self.is_like(family))) }
+struct Scripts {
+    families: &'static [&'static str],
+    list: &'static str,
+    offered: &'static str,
+    change: &'static str,
 }
-
-// --- [PACKAGES]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Package {
@@ -86,20 +78,20 @@ pub struct Package {
     pub state: PackageState,
 }
 
+impl Package {
+    pub fn is_installed_as(&self, specification: &str) -> bool { self.state == PackageState::Installed && self.is_named(specification) }
+
+    fn is_named(&self, specification: &str) -> bool {
+        let architecture = specification.strip_prefix(self.name.as_str());
+        architecture.is_some_and(|rest| rest.is_empty() || rest.strip_prefix([':', '.']) == Some(self.architecture.as_str()))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PackageState {
     Installed,
     Unconfigured,
     Leaving,
-}
-
-impl Package {
-    fn is_named(&self, specification: &str) -> bool {
-        let architecture = specification.strip_prefix(self.name.as_str());
-        architecture.is_some_and(|rest| rest.is_empty() || rest.strip_prefix([':', '.']) == Some(self.architecture.as_str()))
-    }
-
-    pub fn is_installed_as(&self, specification: &str) -> bool { self.state == PackageState::Installed && self.is_named(specification) }
 }
 
 struct Installed {
@@ -119,8 +111,6 @@ impl Installed {
     fn missing<'name>(&self, packages: &[&'name str]) -> Vec<&'name str> { packages.iter().copied().filter(|name| !self.packages.iter().any(|package| package.is_installed_as(name))).collect() }
 }
 
-// --- [REPOSITORIES]
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Repository {
     Apt { uri: String, suite: String, components: Vec<String>, key: Download<'static> },
@@ -128,6 +118,15 @@ pub enum Repository {
 }
 
 impl Repository {
+    async fn is_listed(&self, machine: &Machine) -> Result<bool, MachineError> {
+        const TARGETS: [&str; 5] = ["apt-get", "indextargets", "--no-release-info", "--format", "$(REPO_URI) $(RELEASE)"];
+        match self {
+            Self::Apt { uri, suite, .. } =>
+                Ok(machine.text(TARGETS).await?.lines().filter_map(|line| line.split_once(' ')).any(|(listed, release)| listed.trim_end_matches('/') == uri.trim_end_matches('/') && release == suite)),
+            Self::Dnf { .. } => Ok(false),
+        }
+    }
+
     async fn outdated(&self, machine: &Machine, name: &str, missing: &[&str]) -> Result<Vec<(String, Content)>, MachineError> {
         const ARMOR: &[u8] = b"-----BEGIN PGP PUBLIC KEY BLOCK-----";
         let ([source, armored, binary], key) = match self {
@@ -154,29 +153,12 @@ impl Repository {
         let is_current = digest(&source) == Some(&Sha256::digest(&text).0);
         Ok(replaced.into_iter().chain((!is_current).then(|| (source, Content::file(text, 0o644)))).collect())
     }
-
-    async fn is_listed(&self, machine: &Machine) -> Result<bool, MachineError> {
-        const TARGETS: [&str; 5] = ["apt-get", "indextargets", "--no-release-info", "--format", "$(REPO_URI) $(RELEASE)"];
-        match self {
-            Self::Apt { uri, suite, .. } =>
-                Ok(machine.text(TARGETS).await?.lines().filter_map(|line| line.split_once(' ')).any(|(listed, release)| listed.trim_end_matches('/') == uri.trim_end_matches('/') && release == suite)),
-            Self::Dnf { .. } => Ok(false),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
 #[strum(serialize_all = "lowercase")]
 pub enum Conflicts {
     Refuse,
-    Remove,
-}
-
-#[derive(Clone, Copy, derive_more::Display)]
-enum Change {
-    #[display("verb=install {_0}=1")]
-    Install(Conflicts),
-    #[display("verb=remove")]
     Remove,
 }
 
@@ -209,25 +191,19 @@ impl Software<'_> {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn listed(printed: &str) -> impl Iterator<Item = Package> {
-    printed.split("\n\n").filter_map(|paragraph| {
-        let fields = paragraph.lines().rev().filter_map(|line| line.split_once(':')).map(|(field, value)| (field.trim(), value.trim())).collect::<BTreeMap<_, _>>();
-        let field = |names: &[&str]| names.iter().find_map(|name| fields.get(name)).map(|value| (*value).to_owned());
-        let state = match fields.get("State").and_then(|state| state.split_once(' ')) {
-            Some((_, "not-installed" | "config-files")) => return None,
-            None | Some((_, "installed")) => PackageState::Installed,
-            Some(("deinstall" | "purge", _)) => PackageState::Leaving,
-            Some(_) => PackageState::Unconfigured,
-        };
-        Some(Package { name: field(&["Name", "Package"])?, architecture: field(&["Architecture", "Arch"])?, version: field(&["Version"])?, state })
-    })
+#[derive(Clone, Copy, derive_more::Display)]
+enum Change {
+    #[display("verb=install {_0}=1")]
+    Install(Conflicts),
+    #[display("verb=remove")]
+    Remove,
 }
 
-fn apt_files(name: &str) -> [String; 3] { [format!("/etc/apt/sources.list.d/{name}.sources"), format!("/etc/apt/keyrings/{name}.asc"), format!("/etc/apt/keyrings/{name}.gpg")] }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn dnf_files(name: &str) -> [String; 3] { [format!("/etc/yum.repos.d/{name}.repo"), format!("/etc/pki/rpm-gpg/{name}.asc"), format!("/etc/pki/rpm-gpg/{name}.gpg")] }
+impl Distribution {
+    pub fn package_manager(&self) -> Option<PackageManager> { PackageManager::VARIANTS.iter().copied().find(|manager| manager.scripts().families.iter().any(|family| self.is_like(family))) }
+}
 
 impl Machine {
     pub async fn package_versions(&self, packages: &[&str]) -> Result<BTreeMap<String, String>, MachineError> {
@@ -294,6 +270,20 @@ impl Machine {
     }
 }
 
+fn listed(printed: &str) -> impl Iterator<Item = Package> {
+    printed.split("\n\n").filter_map(|paragraph| {
+        let fields = paragraph.lines().rev().filter_map(|line| line.split_once(':')).map(|(field, value)| (field.trim(), value.trim())).collect::<BTreeMap<_, _>>();
+        let field = |names: &[&str]| names.iter().find_map(|name| fields.get(name)).map(|value| (*value).to_owned());
+        let state = match fields.get("State").and_then(|state| state.split_once(' ')) {
+            Some((_, "not-installed" | "config-files")) => return None,
+            None | Some((_, "installed")) => PackageState::Installed,
+            Some(("deinstall" | "purge", _)) => PackageState::Leaving,
+            Some(_) => PackageState::Unconfigured,
+        };
+        Some(Package { name: field(&["Name", "Package"])?, architecture: field(&["Architecture", "Arch"])?, version: field(&["Version"])?, state })
+    })
+}
+
 fn is_locked(failure: &MachineError) -> bool {
     const LOCKED: [&str; 7] = [
         "E: Could not get lock ",
@@ -306,3 +296,6 @@ fn is_locked(failure: &MachineError) -> bool {
     ];
     matches!(failure, MachineError::Command { source, .. } if LOCKED.iter().any(|message| source.diagnostic.contains(message)))
 }
+
+fn apt_files(name: &str) -> [String; 3] { [format!("/etc/apt/sources.list.d/{name}.sources"), format!("/etc/apt/keyrings/{name}.asc"), format!("/etc/apt/keyrings/{name}.gpg")] }
+fn dnf_files(name: &str) -> [String; 3] { [format!("/etc/yum.repos.d/{name}.repo"), format!("/etc/pki/rpm-gpg/{name}.asc"), format!("/etc/pki/rpm-gpg/{name}.gpg")] }

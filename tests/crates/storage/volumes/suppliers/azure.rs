@@ -10,12 +10,14 @@ use zirbana_volumes::{Locality, Throughput, Transport, Tunnel};
 
 use super::AZURE_FILES;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const SUBNET: &str = "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Network/virtualNetworks/shop/subnets/files";
 
 const NETWORKING: &str = "subscriptions/prod/resourcegroups/shop/providers/microsoft.network";
 const SHARES: &str = "subscriptions/prod/resourcegroups/shop/providers/microsoft.fileshares/fileshares";
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) fn shares(objects: &mut Objects) {
     interface(objects, "share", "10.0.0.7");

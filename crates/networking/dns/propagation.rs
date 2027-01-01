@@ -18,8 +18,6 @@ use crate::zones::{Visibility, ZoneClient};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [EXPECTATIONS]
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
 pub enum Expectation {
     #[display("published")]
@@ -60,8 +58,6 @@ impl Expectation {
 
     const fn is_withdrawal(&self) -> bool { matches!(self, Self::Withdrawn(_) | Self::Absent(_)) }
 }
-
-// --- [PROOFS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Propagation {
@@ -105,7 +101,6 @@ impl fmt::Display for Propagation {
 
 impl ZoneClient {
     pub fn with_resolver(self, resolver: TokioResolver) -> Self { Self { resolver, ..self } }
-
     pub fn listed(self) -> Self { Self { servers: Servers::Listed, ..self } }
 
     pub async fn propagation(&self, expected: Vec<Expectation>) -> Result<Vec<Propagation>, DnsError> {
@@ -125,10 +120,6 @@ impl ZoneClient {
         Ok(expected.into_iter().enumerate().map(|(position, expected)| Propagation { expected, answers: servers.answers(|ip| answers.get(ip)?.get(position).cloned()) }).collect())
     }
 
-    pub(crate) async fn unproven(&self, expected: Vec<Expectation>) -> Result<Vec<Propagation>, DnsError> {
-        Ok(self.propagation(expected).await?.into_iter().filter(|proof| !proof.is_proven()).collect())
-    }
-
     pub async fn private_resolution(&self, server: SocketAddr, records: &RecordSet) -> Result<Answer, DnsError> {
         let (zone, key) = (&self.zone.observed, records.key());
         zone.check_record_name(key)?;
@@ -138,7 +129,9 @@ impl ZoneClient {
         Ok(Answer::of(&query, &reply))
     }
 
-    // --- [QUESTIONS]
+    pub(crate) async fn unproven(&self, expected: Vec<Expectation>) -> Result<Vec<Propagation>, DnsError> {
+        Ok(self.propagation(expected).await?.into_iter().filter(|proof| !proof.is_proven()).collect())
+    }
 
     async fn answers(&self, ip: IpAddr, apex: &Name, expected: &[Expectation], concurrent: usize) -> Vec<Answer> {
         let [first, rest @ ..] = expected else { return Vec::new() };

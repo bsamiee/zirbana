@@ -43,8 +43,6 @@ pub struct Generation {
     pub server: Option<Uuid> = None,
 }
 
-// --- [ARTIFACTS]
-
 #[stored]
 pub enum Artifacts {
     Image(Option<ImageDigest>),
@@ -86,10 +84,6 @@ impl Exclusive {
         published.map(Self::Port).into_iter().chain(gpus.map(|_| Self::Gpu)).chain(unshared.cloned().map(Self::Volume)).collect()
     }
 }
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Rewrite, derive_more::Deref, derive_more::From)]
-#[serde(transparent)]
-pub struct Containers(pub BTreeMap<ComputeTarget, BTreeMap<String, String>>);
 
 #[stored(strum::EnumTryAs)]
 pub enum Attempt {
@@ -135,8 +129,6 @@ pub enum Purpose {
     Seed(Address),
 }
 
-zirbana::Rewrite! { Infrastructure: Exit }
-
 // --- [CONTAINERS]
 
 #[stored(flattened)]
@@ -151,3 +143,11 @@ pub struct Container {
     pub imports: BTreeMap<RecordedAddress, Receipt> = BTreeMap::new(),
     pub entrances: BTreeSet<Id<{ Kind::Machine }>> = BTreeSet::new(),
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Rewrite, derive_more::Deref, derive_more::From)]
+#[serde(transparent)]
+pub struct Containers(pub BTreeMap<ComputeTarget, BTreeMap<String, String>>);
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+zirbana::Rewrite! { Infrastructure: Exit }

@@ -130,7 +130,6 @@ impl NativeRecord {
 #[async_trait]
 impl Supplier<Zone> for Account {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Unrecorded, idempotency: Idempotency::None } }
-
     fn capabilities(&self) -> Capabilities { CAPABILITIES }
 
     fn list(&self) -> Discovery<'_, Zone> { observed(zones(self, None, "full,partial,secondary,internal")) }

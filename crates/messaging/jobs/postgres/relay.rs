@@ -16,8 +16,6 @@ use crate::errors::JobsError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [RELAYS]
-
 #[derive(Debug, Clone)]
 pub struct Login {
     pub options: PgConnectOptions,
@@ -47,11 +45,10 @@ impl OutboxRelay {
         Self { supervising: AbortOnDropHandle::new(supervising), deliveries, destinations, failures }
     }
 
-    pub fn connect(&self, destination: String, login: Login) { self.destinations.send_modify(|destinations| drop(destinations.insert(destination, Arc::new(login)))); }
-
-    pub fn disconnect(&self, destination: &str) { self.destinations.send_if_modified(|destinations| destinations.remove(destination).is_some()); }
-
     pub fn failures(&self) -> watch::Receiver<BTreeMap<String, JobsError>> { self.failures.clone() }
+
+    pub fn connect(&self, destination: String, login: Login) { self.destinations.send_modify(|destinations| drop(destinations.insert(destination, Arc::new(login)))); }
+    pub fn disconnect(&self, destination: &str) { self.destinations.send_if_modified(|destinations| destinations.remove(destination).is_some()); }
 
     pub async fn close(self) -> BTreeMap<String, JobsError> {
         self.supervising.abort();
@@ -62,18 +59,35 @@ impl OutboxRelay {
     }
 }
 
+#[derive(Debug, sqlx::FromRow)]
+pub(super) struct Reply {
+    text: String,
+    serves: bool,
+    is_busy: bool,
+    missing: Vec<String>,
+    foreign: Vec<String>,
+}
+
+impl Reply {
+    pub(super) fn pause(&self) -> Duration { RETRY_INTERVAL * u32::from(self.is_busy) }
+
+    pub(super) fn unserved(&self, destination: &str, is_asked: impl Fn(&str) -> bool) -> Option<JobsError> {
+        let [foreign, missing] = [&self.foreign, &self.missing].map(|queues| queues.iter().filter(|queue| is_asked(queue)).cloned().collect::<Vec<_>>());
+        let destination = destination.to_owned();
+        match (foreign.as_slice(), missing.as_slice()) {
+            ([_, ..], _) => Some(JobsError::UnexpectedReceiver { destination, queues: foreign }),
+            ([], [_, ..]) => Some(JobsError::MissingQueues { destination, queues: missing }),
+            ([], []) => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Source {
     address: String,
     login: Login,
     failures: watch::Sender<BTreeMap<String, JobsError>>,
     deliveries: TaskTracker,
-}
-
-#[derive(Debug)]
-struct Delivery {
-    login: Arc<Login>,
-    delivering: AbortOnDropHandle<!>,
 }
 
 impl Source {
@@ -143,8 +157,6 @@ impl Source {
         }
     }
 
-    // --- [DELIVERY]
-
     async fn deliver(self: Arc<Self>, destination: String, login: Arc<Login>) -> ! {
         Reconnection { .. }.run(|| Box::pin(self.exchange(&destination, &login)), |error| self.interrupted(&destination, error)).await
     }
@@ -180,8 +192,6 @@ impl Source {
         }
     }
 
-    // --- [FAILURES]
-
     fn interrupted(&self, destination: &str, error: JobsError) {
         if error.is_transient() {
             tracing::warn!(destination, error = %Report::new(&error), "Outbox relay interrupted");
@@ -200,30 +210,13 @@ impl Source {
     }
 }
 
-// --- [EXCHANGES]
-
-#[derive(Debug, sqlx::FromRow)]
-pub(super) struct Reply {
-    text: String,
-    serves: bool,
-    is_busy: bool,
-    missing: Vec<String>,
-    foreign: Vec<String>,
+#[derive(Debug)]
+struct Delivery {
+    login: Arc<Login>,
+    delivering: AbortOnDropHandle<!>,
 }
 
-impl Reply {
-    pub(super) fn pause(&self) -> Duration { RETRY_INTERVAL * u32::from(self.is_busy) }
-
-    pub(super) fn unserved(&self, destination: &str, is_asked: impl Fn(&str) -> bool) -> Option<JobsError> {
-        let [foreign, missing] = [&self.foreign, &self.missing].map(|queues| queues.iter().filter(|queue| is_asked(queue)).cloned().collect::<Vec<_>>());
-        let destination = destination.to_owned();
-        match (foreign.as_slice(), missing.as_slice()) {
-            ([_, ..], _) => Some(JobsError::UnexpectedReceiver { destination, queues: foreign }),
-            ([], [_, ..]) => Some(JobsError::MissingQueues { destination, queues: missing }),
-            ([], []) => None,
-        }
-    }
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Schema {
     pub(super) async fn elect_relay(&self, source: &mut PgConnection, destination: &str) -> Result<bool, JobsError> { Ok(ask!(self, source, "jobs.elect_relay($1)", destination)) }
@@ -245,8 +238,6 @@ impl Schema {
         Ok(Some(accept.bind(batch.get()).fetch_one(target).await?))
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn changed(source: &mut PgListener, target: &mut PgListener) -> Result<bool, JobsError> {
     tokio::select! {

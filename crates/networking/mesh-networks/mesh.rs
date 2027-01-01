@@ -23,11 +23,8 @@ use crate::peers::Peer;
 #[async_trait]
 pub(crate) trait Driver: Debug + Send + Sync {
     async fn prerequisites(&self) -> Result<BTreeSet<Prerequisite>, MeshError>;
-
     async fn enroll(&self, machine: &Machine, enrollment: &Enrollment<'_>) -> Result<Membership, MeshError>;
-
     async fn observe(&self, machine: &Machine) -> Result<Membership, MeshError>;
-
     async fn withdraw(&self, request: Uuid, member: Option<&ObjectReference>, machine: Option<&Machine>) -> Result<Departure, MeshError>;
 
     fn isolation(&self, Membership { interface, addresses, ranges, .. }: &Membership) -> Isolation {
@@ -35,7 +32,6 @@ pub(crate) trait Driver: Debug + Send + Sync {
     }
 
     fn supplier(&self) -> Option<&dyn Supplier<Peer>> { None }
-
     async fn revise(&self, _: Uuid, _: &BTreeSet<Connection>) -> Result<Revision<'_>, ProviderError> { Ok(Revision::default()) }
 }
 
@@ -48,12 +44,8 @@ pub(crate) struct Revision<'network> {
 #[derive(Debug, Clone)]
 pub struct Mesh(Arc<dyn Driver>);
 
-impl<Network: Driver + 'static> From<Network> for Mesh {
-    fn from(network: Network) -> Self { Self(Arc::new(network)) }
-}
-
 impl Mesh {
-    // --- [MEMBERS]
+    pub fn peers(&self) -> Option<&dyn Supplier<Peer>> { self.0.supplier() }
 
     pub async fn prerequisites(&self) -> Result<BTreeSet<Prerequisite>, MeshError> { self.0.prerequisites().await }
 
@@ -72,18 +64,6 @@ impl Mesh {
         if is_isolated { Ok(membership) } else { Err(MeshError::Exposed { membership: Box::new(membership), source: None }) }
     }
 
-    pub async fn leave(&self, request: Uuid, membership: Option<&Membership>, machine: Option<&Machine>) -> Result<Departure, MeshError> {
-        let departure = self.0.withdraw(request, membership.map(|membership| &membership.member), machine).await?;
-        if let Some(machine) = machine {
-            Isolation::remove(machine, request).await?;
-        }
-        Ok(departure)
-    }
-
-    // --- [ACCESS]
-
-    pub fn peers(&self) -> Option<&dyn Supplier<Peer>> { self.0.supplier() }
-
     pub async fn compare(&self, owner: Uuid, connections: &BTreeSet<Connection>) -> Result<Rules, ProviderError> { Ok(self.0.revise(owner, connections).await?.rules) }
 
     pub async fn reconcile(&self, owner: Uuid, connections: &BTreeSet<Connection>) -> Result<Rules, ProviderError> {
@@ -95,6 +75,18 @@ impl Mesh {
         };
         uncontended(Limits::default(), Status::Changed, revise).await
     }
+
+    pub async fn leave(&self, request: Uuid, membership: Option<&Membership>, machine: Option<&Machine>) -> Result<Departure, MeshError> {
+        let departure = self.0.withdraw(request, membership.map(|membership| &membership.member), machine).await?;
+        if let Some(machine) = machine {
+            Isolation::remove(machine, request).await?;
+        }
+        Ok(departure)
+    }
+}
+
+impl<Network: Driver + 'static> From<Network> for Mesh {
+    fn from(network: Network) -> Self { Self(Arc::new(network)) }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -179,9 +171,6 @@ pub enum MeshError {
 }
 
 impl MeshError {
-    #[cfg(any(feature = "netbird", feature = "tailscale", feature = "wireguard"))]
-    pub(crate) fn detached(host: impl Into<String>, member: Option<ObjectReference>, reason: Detachment) -> Self { Self::Detached { host: host.into(), member: member.map(Box::new), reason } }
-
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Provider(source) => source.kind(),
@@ -195,4 +184,7 @@ impl MeshError {
             Self::Detached { .. } | Self::Exposed { source: None, .. } => ErrorKind::AddrNotAvailable,
         }
     }
+
+    #[cfg(any(feature = "netbird", feature = "tailscale", feature = "wireguard"))]
+    pub(crate) fn detached(host: impl Into<String>, member: Option<ObjectReference>, reason: Detachment) -> Self { Self::Detached { host: host.into(), member: member.map(Box::new), reason } }
 }

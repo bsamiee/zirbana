@@ -36,19 +36,23 @@ use zirbana_provisioning::record::Request;
 
 use super::{Invocation, Project, WITHIN, hurried};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const UNUSED: &str = "1.4.2";
 const FORMER: &str = "former";
 const CURRENT: &str = "current";
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn binding(store: &ClaimStore) -> Outcome<Option<CheckoutDocker>> { Ok(store.read(&literal!(Name, LOCAL)).await?.checkout.and_then(|checkout| checkout.docker)) }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn unused_engine(project: &Project) -> io::Result<PathBuf> {
     let folder = project.place(Location::Engines).join(UNUSED);
     fs_err::create_dir_all(&folder)?;
     Ok(folder)
 }
-
-// --- [BINDINGS]
 
 fn former_docker(project: &Project) -> CheckoutDocker { CheckoutDocker { daemon: FORMER.to_owned(), socket: project.home.path().join("former.sock") } }
 
@@ -58,8 +62,6 @@ async fn recorded(project: &Project, docker: Option<CheckoutDocker>) -> Outcome<
     project.update_state(LOCAL, |state| state.checkout = Some(checkout)).await?;
     Ok(folder)
 }
-
-async fn binding(store: &ClaimStore) -> Outcome<Option<CheckoutDocker>> { Ok(store.read(&literal!(Name, LOCAL)).await?.checkout.and_then(|checkout| checkout.docker)) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -106,7 +108,7 @@ async fn a_second_prune_leaves_the_work_to_the_one_that_runs() -> Outcome {
     Ok(())
 }
 
-// --- [ENGINE_OF_A_CHECKOUT]
+// --- [BINDINGS]
 
 #[rstest]
 #[case::removed(None, ExitCode::Ok, CURRENT)]

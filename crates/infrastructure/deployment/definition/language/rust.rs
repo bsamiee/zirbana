@@ -17,14 +17,6 @@ pub(super) const RUNTIME: Runtime =
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn cargo() -> Command {
-    let mut cargo = Command::new(RUNTIME.program);
-    cargo.envs([("RUSTUP_TOOLCHAIN", env!("RUST_TOOLCHAIN")), ("CARGO_RESOLVER_LOCKFILE_PATH", ".zirbana/Cargo.lock"), ("CARGO_BUILD_BUILD_DIR", "{cargo-cache-home}/build/{workspace-path-hash}")]);
-    let declarations = env::var_os(RUNTIME.sdk_variable).map(|folder| setting("patch.crates-io.zirbana-declarations.path", Path::new(&folder)));
-    cargo.arg("-Zscript").args(setting("build.target", Path::new("host-tuple"))).args(declarations.into_iter().flatten());
-    cargo
-}
-
 fn evaluator(output: &Path) -> Command {
     let mut script = cargo();
     script.env_remove("CARGO_TARGET_DIR").args(setting("build.target-dir", &output.join("target"))).arg(RUNTIME.file).arg(output);
@@ -67,9 +59,15 @@ fn build() -> Command {
     build
 }
 
-fn setting(key: &str, value: &Path) -> [String; 2] { ["--config".to_owned(), format!("{key}={}", quoted(value.display().to_string()))] }
+fn cargo() -> Command {
+    let mut cargo = Command::new(RUNTIME.program);
+    cargo.envs([("RUSTUP_TOOLCHAIN", env!("RUST_TOOLCHAIN")), ("CARGO_RESOLVER_LOCKFILE_PATH", ".zirbana/Cargo.lock"), ("CARGO_BUILD_BUILD_DIR", "{cargo-cache-home}/build/{workspace-path-hash}")]);
+    let declarations = env::var_os(RUNTIME.sdk_variable).map(|folder| setting("patch.crates-io.zirbana-declarations.path", Path::new(&folder)));
+    cargo.arg("-Zscript").args(setting("build.target", Path::new("host-tuple"))).args(declarations.into_iter().flatten());
+    cargo
+}
 
-// --- [DECLARATIONS]
+fn setting(key: &str, value: &Path) -> [String; 2] { ["--config".to_owned(), format!("{key}={}", quoted(value.display().to_string()))] }
 
 fn expression(Call { builder, keys, declared, options }: &Call) -> String {
     let (entrances, stated) = match *builder {

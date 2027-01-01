@@ -1,7 +1,4 @@
-use core::fmt;
-use std::ffi::OsString;
-use std::io::{self, Write};
-use std::{path::PathBuf, process::ExitCode, sync::LazyLock};
+use std::{ffi::OsString, path::PathBuf, process::ExitCode, sync::LazyLock};
 
 use clap::{Arg, ArgAction, ArgMatches, Args, FromArgMatches, Parser, Subcommand, ValueEnum, ValueHint, error::ErrorKind};
 use clap_verbosity_flag::{Verbosity, WarnLevel};
@@ -14,16 +11,13 @@ use tracing_subscriber::filter::EnvFilter;
 use zirbana::quantities::Duration;
 use zirbana_deployment::definition::Language;
 use zirbana_deployment::requests::{Invocation, Kind, Operation, OperationResult, Visitor, each};
-use zirbana_deployment::{DeploymentError, FailureClass, during};
-use zirbana_terminal::process::ignore_closed;
+use zirbana_deployment::{DeploymentError, FailureClass};
 
 use crate::service::ServiceCommand;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const JSON: &str = "shared.json";
-
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [OPTIONS]
 
 #[derive(Parser)]
 #[command(about = "Plan, deploy and operate a backend from one definition", long_about = None)]
@@ -70,6 +64,13 @@ impl From<OsString> for CompiledDefinition {
     fn from(text: OsString) -> Self { Some(text).filter(|text| text != "-").map_or(Self::Input, |file| Self::File(file.into())) }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum ProgressFormat {
+    Text,
+    Json,
+    None,
+}
+
 // --- [COMMANDS]
 
 #[derive(Subcommand)]
@@ -106,9 +107,7 @@ impl RegisteredCommand {
 
 impl Subcommand for RegisteredCommand {
     fn augment_subcommands(command: clap::Command) -> clap::Command { command.subcommands(subcommands(REGISTRATIONS.0.iter().map(|registration| (registration.name, registration)))) }
-
     fn augment_subcommands_for_update(command: clap::Command) -> clap::Command { Self::augment_subcommands(command) }
-
     fn has_subcommand(name: &str) -> bool { REGISTRATIONS.0.iter().any(|registration| registration.name.split(' ').next() == Some(name)) }
 }
 
@@ -137,6 +136,7 @@ struct Registrations(Vec<Registration>);
 
 impl Visitor for Registrations {
     fn operation<O: Operation>(&mut self) {
+        const JSON: &str = "shared.json";
         self.0.push(Registration {
             name: O::NAME,
             id: O::ID,
@@ -151,15 +151,6 @@ impl Visitor for Registrations {
             invoke: |project| Box::pin(project.invoke::<O>()),
         });
     }
-}
-
-// --- [OUTPUT]
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub(crate) enum ProgressFormat {
-    Text,
-    Json,
-    None,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -180,11 +171,6 @@ fn subcommands<'held>(registered: impl IntoIterator<Item = (&'static str, &'held
             }
         })
         .collect()
-}
-
-pub(crate) fn print_result(result: fmt::Arguments<'_>) -> Result<(), DeploymentError> {
-    let mut out = io::stdout().lock();
-    ignore_closed(out.write_fmt(result).and_then(|()| out.flush())).map_err(during("print the result"))
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

@@ -8,6 +8,33 @@ use zirbana_virtual_networks::topology::{Part, ResourceKey};
 
 use super::fixtures::{AZURE, Account, DIGITALOCEAN, GOOGLE, WITHIN};
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn part(found: &Observation<Resource>) -> Option<Occupant> {
+    let id = found.identity.id.clone();
+    match &found.observed {
+        Resource::Subnet(subnet) if !subnet.default => Some(Occupant::Subnet(id)),
+        Resource::NatGateway(_) => Some(Occupant::NatGateway(id)),
+        Resource::Peering(_) => Some(Occupant::Peering(id)),
+        Resource::Network(_) | Resource::Subnet(_) | Resource::Firewall(_) | Resource::IpForwarding(_) | Resource::RouteTable(_) => None,
+    }
+}
+
+fn named(occupants: &[Occupant]) -> Vec<String> {
+    let last = |occupant: &Occupant| occupant.to_string().split(' ').map(|word| word.rsplit('/').next().unwrap_or(word)).join(" ");
+    occupants.iter().map(last).sorted().collect()
+}
+
+async fn tells_all(internet: &Internet, want: &[String], read: impl AsyncFn() -> Result<Vec<Occupant>, ProviderError>) -> Outcome {
+    assert_eq!(named(&read().await?), want, "who is inside");
+    let reading = internet.sweep(async |line| {
+        let partial = line.during(read()).await.map(|occupants| named(&occupants)).ok().filter(|told| told != want);
+        assert_eq!(partial, None, "{line}, and the answer leaves out some of {want:?}");
+        Ok(())
+    });
+    reading.await
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn occupy_azure(objects: &mut Objects, _: &str, [near, _]: [&str; 2]) {
@@ -40,31 +67,6 @@ fn occupy_google(objects: &mut Objects, _: &str, [near, far]: [&str; 2]) {
         let interface = json!({ "subnetwork": format!("https://www.googleapis.com/compute/v1/{subnet}") });
         objects.stock(&format!("compute/v1/projects/prod/zones/{place}"), &json!({ "id": "7002", "networkInterfaces": [interface] }));
     }
-}
-
-fn part(found: &Observation<Resource>) -> Option<Occupant> {
-    let id = found.identity.id.clone();
-    match &found.observed {
-        Resource::Subnet(subnet) if !subnet.default => Some(Occupant::Subnet(id)),
-        Resource::NatGateway(_) => Some(Occupant::NatGateway(id)),
-        Resource::Peering(_) => Some(Occupant::Peering(id)),
-        Resource::Network(_) | Resource::Subnet(_) | Resource::Firewall(_) | Resource::IpForwarding(_) | Resource::RouteTable(_) => None,
-    }
-}
-
-fn named(occupants: &[Occupant]) -> Vec<String> {
-    let last = |occupant: &Occupant| occupant.to_string().split(' ').map(|word| word.rsplit('/').next().unwrap_or(word)).join(" ");
-    occupants.iter().map(last).sorted().collect()
-}
-
-async fn tells_all(internet: &Internet, want: &[String], read: impl AsyncFn() -> Result<Vec<Occupant>, ProviderError>) -> Outcome {
-    assert_eq!(named(&read().await?), want, "who is inside");
-    let reading = internet.sweep(async |line| {
-        let partial = line.during(read()).await.map(|occupants| named(&occupants)).ok().filter(|told| told != want);
-        assert_eq!(partial, None, "{line}, and the answer leaves out some of {want:?}");
-        Ok(())
-    });
-    reading.await
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

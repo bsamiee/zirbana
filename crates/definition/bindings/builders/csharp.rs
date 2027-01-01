@@ -118,39 +118,28 @@ fn type_name(name: &str) -> String {
 }
 
 fn parameter_name(word: &str) -> String { variable(word).trim_start_matches('@').to_owned() }
-
 fn variable(word: &str) -> String { identifier(word.to_lower_camel_case()) }
-
 fn property_name(owner: &str, key: &str) -> String { Some(pascal(key)).filter(|member| member != owner).unwrap_or_else(|| format!("{}Value", pascal(key))) }
-
 fn several(choice: &str) -> String { format!("{choice}s") }
-
 fn public_name(local: &str) -> String { format!("Public{local}") }
-
 fn part_name(built: &Builder) -> String { format!("{}Part", type_name(&built.handle)) }
-
 fn contract(definition: &str) -> String { format!("I{}", type_name(definition)) }
-
-const fn is_composed(built: &Builder) -> bool { built.parts.len() > 1 }
 
 // --- [LAYOUT]
 
 fn parameter_summary(word: &str, text: &str) -> String { documentation(&format!("param name=\"{}\"", parameter_name(word)), text) }
+fn key_values<'key>(rows: impl IntoIterator<Item = (&'key str, String)>) -> String { rows.into_iter().map(|(key, value)| format!("({}, {value})", literal(key))).join(", ") }
+fn address(kind: &str, name: &str) -> String { format!("$\"{kind}:{{{name}}}\"") }
+fn conversion(owner: &str, accepted: &str, held: &str) -> csharp::Tokens { quote!(public static implicit operator $owner($accepted value) => new(($held)value);) }
 
 fn stated(annotation: &Annotation, word: &str, is_required: bool) -> String {
     let name = variable(word);
     if is_required { format!("{annotation} {name}") } else { format!("{}? {name} = null", annotation.name) }
 }
 
-fn key_values<'key>(rows: impl IntoIterator<Item = (&'key str, String)>) -> String { rows.into_iter().map(|(key, value)| format!("({}, {value})", literal(key))).join(", ") }
-
-fn address(kind: &str, name: &str) -> String { format!("$\"{kind}:{{{name}}}\"") }
-
 fn word_property(owner: &str, Word { text, description }: &Word) -> csharp::Tokens {
     described(description.as_deref(), format!("public static {owner} {} {{ get; }} = new({});", pascal(text), literal(text)))
 }
-
-fn conversion(owner: &str, accepted: &str, held: &str) -> csharp::Tokens { quote!(public static implicit operator $owner($accepted value) => new(($held)value);) }
 
 // --- [TYPE_DECLARATIONS]
 
@@ -289,6 +278,8 @@ fn composition(module: Module<'_>, built: &Builder) -> csharp::Tokens {
 }
 
 // --- [BUILDERS]
+
+const fn is_composed(built: &Builder) -> bool { built.parts.len() > 1 }
 
 fn contents<'builders>(own: &str, argument: &'builders Parameter, content: &Content<'_>) -> [Accepted<'builders>; 2] {
     let private = if matches!(content, Content::Expression) { format!("Private{own}") } else { own.to_owned() };

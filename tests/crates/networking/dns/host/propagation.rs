@@ -17,6 +17,10 @@ use zirbana_docker_tests::Network;
 
 use crate::publications::{InMemoryProvider, Publisher, SETS, SHOP, WITHIN};
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn proven(zone: &ZoneClient, expected: Vec<Expectation>) -> Result<Vec<bool>, DnsError> { Ok(zone.propagation(expected).await?.iter().map(Propagation::is_proven).collect()) }
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn record(name: &str, kind: &str, text: &str) -> Result<RecordSet, DnsError> { RecordSet::parse(name, kind, Ttl::Seconds(300), [text]) }
@@ -25,8 +29,6 @@ async fn copy(domain: &str, server: &str, resolver: &TokioResolver) -> Result<Zo
     let capabilities = Capabilities { flattens_cnames: true, proxies: true, ..SETS };
     Ok(InMemoryProvider::for_zone(domain, Visibility::Public, &[server], capabilities).client().await?.with_resolver(resolver.clone()))
 }
-
-async fn proven(zone: &ZoneClient, expected: Vec<Expectation>) -> Result<Vec<bool>, DnsError> { Ok(zone.propagation(expected).await?.iter().map(Propagation::is_proven).collect()) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

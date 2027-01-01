@@ -14,13 +14,10 @@ use crate::state::work::{Outputs, Work};
 
 impl Review<'_> {
     pub(super) fn opens_release(self, state: &Snapshot) -> bool { !self.is_repair() || state.releases.pending().is_some() }
-
     pub(super) const fn decides_versions(self) -> bool { self.restates() && !self.is_repair() }
 }
 
 impl Snapshot {
-    // --- [BEGINNING]
-
     pub(super) fn declare(&mut self, current: &Environment, is_whole: bool) -> Result<(), StateFailure> {
         self.leave_store(current)?;
         let mut declared = self.declaration(current);
@@ -45,8 +42,6 @@ impl Snapshot {
         self.services.place(instances.clone());
         instances.for_each(|instance| self.services.leave(instance));
     }
-
-    // --- [END]
 
     pub(super) fn record_containers<'placed>(&mut self, placed: impl IntoIterator<Item = (&'placed Address, Containers)>) {
         for (address, containers) in placed {

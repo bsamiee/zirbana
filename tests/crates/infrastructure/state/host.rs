@@ -20,6 +20,18 @@ use crate::key;
 use crate::model::{End, Rivals};
 use crate::stores::{keeps, notifies};
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn keeps_sealed_state(runtime: &Runtime, store: impl Store + 'static) -> Result<(), Box<dyn Error>> {
+    let environment = Partition { key: Some(key()?), ..over(store) };
+    runtime.block_on(keeps(&environment))?;
+    TestRunner::new(ProptestConfig { max_shrink_iters: 32, ..ProptestConfig::with_cases(8) }).run(&Rivals::ending(&[End::Release, End::TakeOver]), |rivals| {
+        let environment = Partition { root: Path::from(Uuid::new_v4().to_string()), ..environment.clone() };
+        Ok(runtime.block_on(rivals.hold(&environment))?)
+    })?;
+    Ok(())
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn s3(bucket: &str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
@@ -34,16 +46,6 @@ async fn s3(bucket: &str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
 }
 
 async fn azure(container: &str) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> { Ok(azurite(container).await?.1) }
-
-fn keeps_sealed_state(runtime: &Runtime, store: impl Store + 'static) -> Result<(), Box<dyn Error>> {
-    let environment = Partition { key: Some(key()?), ..over(store) };
-    runtime.block_on(keeps(&environment))?;
-    TestRunner::new(ProptestConfig { max_shrink_iters: 32, ..ProptestConfig::with_cases(8) }).run(&Rivals::ending(&[End::Release, End::TakeOver]), |rivals| {
-        let environment = Partition { root: Path::from(Uuid::new_v4().to_string()), ..environment.clone() };
-        Ok(runtime.block_on(rivals.hold(&environment))?)
-    })?;
-    Ok(())
-}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

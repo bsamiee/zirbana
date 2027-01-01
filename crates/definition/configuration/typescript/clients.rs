@@ -22,10 +22,6 @@ use crate::reader::Files;
 
 pub(super) const TYPES: &str = include_str!("calls.d.ts");
 
-const ARGUMENTS: openapi::Spelling = openapi::Spelling { name: camel, body: "Blob | Uint8Array", field: "string", file: "Blob | Uint8Array", .. };
-
-const CONNECT: [&str; 3] = ["@bufbuild/protobuf", "@connectrpc/connect", "@connectrpc/connect-node"];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Method {
@@ -42,6 +38,7 @@ struct Methods {
 
 impl Methods {
     fn method(&mut self, name: String, operation: &Operation) -> Method {
+        const ARGUMENTS: openapi::Spelling = openapi::Spelling { name: camel, body: "Blob | Uint8Array", field: "string", file: "Blob | Uint8Array", .. };
         let Operation { description, is_deprecated, results, failures, .. } = operation;
         let arguments = self.client.arguments(operation, &ARGUMENTS);
         let members = arguments.iter().map(|Argument { field: types::Field { key, is_required, annotation, .. }, .. }| {
@@ -66,7 +63,6 @@ impl Methods {
     }
 
     fn received(&self, case: &Case, absent: &str) -> String { case.content.as_ref().map_or_else(|| absent.to_owned(), |content| self.annotation(content)) }
-
     fn annotation(&self, content: &Content) -> String { SPELLING.annotation(&self.client.value(content, "Uint8Array<ArrayBuffer>")) }
 
     fn results(&self, results: &Results) -> String {
@@ -178,6 +174,7 @@ fn camel(name: &str) -> String { AsLowerCamelCase(name).to_string() }
 // --- [GRPC]
 
 fn grpc(access: &Access<'_>, client: &Client<'_>, protos: &Protos) -> Result<String, NEVec<RenderError>> {
+    const CONNECT: [&str; 3] = ["@bufbuild/protobuf", "@connectrpc/connect", "@connectrpc/connect-node"];
     let missing = CONNECT.into_iter().filter(|&package| !access.features.contains(package));
     let missing = missing.map(|package| RenderError::MissingDependency { process: client.process.clone(), dependency: format!("`{package}`") });
     NEVec::try_from_vec(missing.collect()).map_or(Ok(()), Err)?;

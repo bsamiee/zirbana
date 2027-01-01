@@ -42,9 +42,11 @@ pub(super) struct SharedState {
     endpoint: Endpoint,
 }
 
-impl<const MACHINES: usize> Deployment<MACHINES> {
-    // --- [SHARED_STATE]
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [SHARED_STATE]
+
+impl<const MACHINES: usize> Deployment<MACHINES> {
     pub(crate) async fn with_shared_state(self) -> Outcome<Self> {
         let (server, key) = (SharedServer::of_this_run()?, StateKey::generate());
         let (database, endpoint) = (server.database("state").await?, self.network.join(&server.container())?);
@@ -82,7 +84,6 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
     }
 
     pub(crate) fn lose_state(&self) -> io::Result<()> { fs_err::remove_dir_all(EngineHome::User(self.home.path()).path(Location::Store)) }
-
     pub(crate) async fn inspect(&self) -> Outcome<Inspection> { self.answer(&["state", "inspect", "production"]).await }
 
     pub(crate) async fn unlock(&self) -> Outcome<Vec<String>> {
@@ -91,9 +92,11 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
     }
 
     pub(super) fn stored(&self, backend: Backend) -> Backend { self.shared.iter().fold(backend, |backend, shared| backend.state(postgres_store(&shared.url))) }
+}
 
-    // --- [CONTROLLERS]
+// --- [CONTROLLERS]
 
+impl<const MACHINES: usize> Deployment<MACHINES> {
     pub(crate) async fn place_credentials(&self, on: &Machine) -> Outcome<&'static str> {
         const CREDENTIALS: &str = "/root/controller.env";
         let supplied = self.supply(on).await?;
@@ -108,29 +111,8 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
         self.controllers_until(|status| status.leader.is_some()).await
     }
 
-    async fn supply(&self, on: &Machine) -> Outcome<BTreeMap<String, String>> {
-        const AUTHORITIES: &str = "/root/authorities.pem";
-        let proxy = env::var("https_proxy").ok().and_then(|proxy| proxy.strip_prefix("http://")?.parse::<SocketAddr>().ok());
-        let Some((proxy, authorities)) = proxy.zip(env::var_os("SSL_CERT_FILE")) else { return Ok(BTreeMap::new()) };
-        on.place(AUTHORITIES, fs_err::read_to_string(authorities)?).await?;
-        let published = on.publish(proxy).await?;
-        let stated = internet().map(|(name, value)| {
-            let value = match name {
-                "https_proxy" => format!("http://{}", published.address),
-                "SSL_CERT_FILE" => AUTHORITIES.to_owned(),
-                _ => value.into_string().map_err(|_| format!("{name} is no text"))?,
-            };
-            Ok::<_, Box<dyn Error>>((name.to_owned(), value))
-        });
-        let stated = stated.collect::<Result<_, _>>()?;
-        self.suppliers.lock().push(published);
-        Ok(stated)
-    }
-
     pub(crate) async fn hand_off(&self) -> Outcome<RunHandle> { self.engine(&["apply", "production", "--handoff"]).recorded().await }
-
     pub(crate) async fn controllers(&self) -> Outcome<Status> { self.answer(&["controller", "status", "production"]).await }
-
     pub(crate) async fn controllers_until(&self, is_reached: impl Fn(&Status) -> bool) -> Outcome<Status> { self.until(WITHIN, async || self.controllers().await, is_reached).await }
 
     pub(crate) async fn until<T: Debug>(&self, limit: Duration, mut observe: impl AsyncFnMut() -> Outcome<T>, is_reached: impl Fn(&T) -> bool) -> Outcome<T> {
@@ -166,12 +148,30 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
     }
 
     pub(crate) fn controller_unit(&self) -> String { format!("{RESOURCE_PREFIX}controller-{}.service", self.project) }
-
     pub(crate) fn controller_journals(&self) -> String { self.journals("controller-") }
 
     pub(crate) fn journals(&self, units: &str) -> String {
         let pattern = format!("{RESOURCE_PREFIX}{units}{}*", self.project);
         let journals = self.machines.iter().map(|machine| (machine.name(), machine.exec(&["journalctl", "--no-pager", "--lines=30", "--unit", &pattern]).unwrap_or_else(|error| error.to_string())));
         journals.map(|(machine, journal)| format!("{machine}:\n{journal}")).join("\n")
+    }
+
+    async fn supply(&self, on: &Machine) -> Outcome<BTreeMap<String, String>> {
+        const AUTHORITIES: &str = "/root/authorities.pem";
+        let proxy = env::var("https_proxy").ok().and_then(|proxy| proxy.strip_prefix("http://")?.parse::<SocketAddr>().ok());
+        let Some((proxy, authorities)) = proxy.zip(env::var_os("SSL_CERT_FILE")) else { return Ok(BTreeMap::new()) };
+        on.place(AUTHORITIES, fs_err::read_to_string(authorities)?).await?;
+        let published = on.publish(proxy).await?;
+        let stated = internet().map(|(name, value)| {
+            let value = match name {
+                "https_proxy" => format!("http://{}", published.address),
+                "SSL_CERT_FILE" => AUTHORITIES.to_owned(),
+                _ => value.into_string().map_err(|_| format!("{name} is no text"))?,
+            };
+            Ok::<_, Box<dyn Error>>((name.to_owned(), value))
+        });
+        let stated = stated.collect::<Result<_, _>>()?;
+        self.suppliers.lock().push(published);
+        Ok(stated)
     }
 }

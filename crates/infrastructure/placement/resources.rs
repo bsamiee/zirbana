@@ -61,18 +61,6 @@ pub struct Run<On = Assignment> {
     pub keep: Lifecycle,
 }
 
-impl<On> Run<On> {
-    pub fn address(&self) -> Address { Address::from(&self.process) }
-
-    pub fn command(&self, source: &Source) -> Result<Option<NEVec<String>>, PlanError> {
-        match (source, &self.entry) {
-            (_, Some(entry)) => Ok(Some(entry.clone())),
-            (Source::Files(_) | Source::Dockerfile(_) | Source::Image(_), None) => Ok(None),
-            (Source::Base(base), None) => base.default_entry().map(Some).ok_or_else(|| PlanError::unconnected(Subject::from(&self.process), UnconnectedReason::Entry)),
-        }
-    }
-}
-
 impl Run<()> {
     pub fn of(app: &App, reference: ProcessReference, process: &Process) -> Self {
         let port = app.serving_port(process);
@@ -89,6 +77,18 @@ impl Run<()> {
             timeout: process.timeout,
             on: (),
             keep: process.lifecycle(),
+        }
+    }
+}
+
+impl<On> Run<On> {
+    pub fn address(&self) -> Address { Address::from(&self.process) }
+
+    pub fn command(&self, source: &Source) -> Result<Option<NEVec<String>>, PlanError> {
+        match (source, &self.entry) {
+            (_, Some(entry)) => Ok(Some(entry.clone())),
+            (Source::Files(_) | Source::Dockerfile(_) | Source::Image(_), None) => Ok(None),
+            (Source::Base(base), None) => base.default_entry().map(Some).ok_or_else(|| PlanError::unconnected(Subject::from(&self.process), UnconnectedReason::Entry)),
         }
     }
 }

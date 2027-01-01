@@ -12,10 +12,6 @@ use crate::ledger::Directory;
 use crate::manifest::{Manifest, Summary, VersionId};
 use crate::trees::{Depth, Tree};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const MANIFEST: &str = "manifest";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -46,17 +42,18 @@ impl Publication<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Volume<Dataset> {
+    const MANIFEST: &str = "manifest";
+
     pub fn folder(&self, id: VersionId) -> Result<Uuid, VolumeError> {
         self.contents.versions.get(&id).map(|stored| stored.folder).ok_or_else(|| self.directory.refused(VolumeRefusal::UnknownVersion(id)))
     }
 
     pub fn tree(&self, id: VersionId) -> Result<Tree, VolumeError> { self.folder(id).map(|folder| self.stored(folder)) }
-
     pub async fn renew(&mut self, id: VersionId) -> Result<Uuid, VolumeError> { self.change(|record| record.contents.renew(&id).ok_or(VolumeRefusal::UnknownVersion(id))).await }
 
     fn stored(&self, folder: Uuid) -> Tree {
         let files = self.directory.tree(folder);
-        Tree { manifest: Some(files.path.with_file_name(MANIFEST)), ..files }
+        Tree { manifest: Some(files.path.with_file_name(Self::MANIFEST)), ..files }
     }
 
     async fn compare(&self, id: &VersionId, manifest: &Manifest) -> Result<(Option<Tree>, Manifest, Manifest), VolumeError> {
@@ -96,7 +93,7 @@ impl Volume<Dataset> {
             let (stage, permissions) = (volume.directory.tree(folder), &volume.contents.permissions);
             let manifest = fill(volume, &stage).await?;
             stage.dress(permissions, Depth::Files).await?;
-            stage.machine.place([(stage.path.with_file_name(MANIFEST), Content::file(manifest.encode(), 0o600))]).await?;
+            stage.machine.place([(stage.path.with_file_name(Self::MANIFEST), Content::file(manifest.encode(), 0o600))]).await?;
             let Summary { files, bytes, .. } = manifest.summary();
             Ok(StoredVersion { folder, files, bytes, owner: permissions.owner.clone(), published: now, unused_since: None })
         };

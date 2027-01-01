@@ -14,10 +14,12 @@ use zirbana_compute::hardware::Hardware;
 use zirbana_compute::machines::PowerState::{self, Deleted, Deleting, Paused, Running, ShutDown, Starting, Stopped, Stopping, Suspended, Unknown};
 use zirbana_compute::machines::{Change, DiskDisposition, DiskRetention, Lifecycle, Machine, MachineDisk, NetworkInterface, Power, Recovery, Size};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const LATER: SyncStatus = SyncStatus::Refused(Refusal::State(""));
 const NEVER: SyncStatus = SyncStatus::Refused(Refusal::Unsupported(""));
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) const fn without_reason(refusal: Refusal) -> Refusal {
     match refusal {
@@ -35,15 +37,15 @@ const fn answer(status: SyncStatus) -> SyncStatus {
     }
 }
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 pub(crate) fn powered(power: PowerState) -> Machine {
     let disks = [true, false].map(|boot| MachineDisk { retention: DiskRetention::Delete, boot, .. }).into();
     Machine { state: power.to_string(), power, size: Some("small".to_owned()), hardware: Hardware::default(), disks, .. }
 }
 
 fn web(condition: Condition, machine: Machine) -> Observation<Machine> { Observation::new("web", "web", None, condition, machine) }
-
 fn on(machine: &str) -> Attachment { Attachment { machine: machine.to_owned(), .. } }
-
 fn disk(condition: Condition, attached: Vec<Attachment>) -> Observation<Disk> { Observation::new("data", "data", None, condition, Disk { bytes: None, kind: None, attached, .. }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------

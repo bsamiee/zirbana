@@ -16,6 +16,12 @@ use zirbana_postgres::{DatabaseSpec, Demand, ServerSpec, schema::Desired};
 
 const RESERVED: u32 = 3;
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn divided<'spec>(spec: &ServerSpec<'spec>, max_connections: u32) -> ConnectionLimits<'spec> {
+    ConnectionLimits::divide(spec, Capacity { max_connections, reserved_connections: RESERVED, free_bytes: None }, NonZero::<usize>::MIN)
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn apps(count: usize) -> Vec<RoleNames> { (0..count).map(|index| RoleNames::derived(&format!("app{index}_db"))).collect() }
@@ -23,10 +29,6 @@ fn apps(count: usize) -> Vec<RoleNames> { (0..count).map(|index| RoleNames::deri
 fn demanding(names: &[RoleNames], demands: impl IntoIterator<Item = Demand>) -> ServerSpec<'_> {
     let acquisition = Acquisition::Create(Contents { schema: Some(Desired::Unchanged), .. });
     ServerSpec { databases: iter::zip(names, demands).map(|(roles, demand)| DatabaseSpec { name: &roles.writer, roles, acquisition, demand, .. }).collect(), .. }
-}
-
-fn divided<'spec>(spec: &ServerSpec<'spec>, max_connections: u32) -> ConnectionLimits<'spec> {
-    ConnectionLimits::divide(spec, Capacity { max_connections, reserved_connections: RESERVED, free_bytes: None }, NonZero::<usize>::MIN)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

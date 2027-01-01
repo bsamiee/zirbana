@@ -19,32 +19,9 @@ use crate::provider::Provider;
 use crate::resource::{Location, Lookup, Observation, Owner, Ownership};
 use crate::supplier::Scope;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub const PROVIDER: Provider = Provider::Digitalocean;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [ANSWERS]
-
-fn open(answer: Response) -> Result<Response, ProviderError> {
-    let has_members = |answer: &Response| answer.status == StatusCode::FORBIDDEN && String::from_utf8_lossy(&answer.body).contains("with members");
-    let answer = answer.accepted_or(|answer| if has_members(answer) { Status::Conflict.into() } else { answer.answer() })?;
-    if answer.body.is_empty() {
-        return Ok(answer);
-    }
-    let call = &answer.call;
-    let Frame { links: Links { mut pages, actions }, meta, next_page_token, total_pages } = answer.decode()?;
-    let following = || next_page_token.filter(|token| !token.is_empty()).map(|token| call.with("page_token", &token));
-    let next = pages.remove("next").or_else(following).or_else(|| call.next_page(total_pages?));
-    let members = answer.decode::<BTreeMap<String, &RawValue>>()?;
-    let has_listing = members.values().any(|member| is_listing(member));
-    let content = members.into_iter().filter(|(name, member)| !matches!(name.as_str(), "links" | "meta") && is_listing(member) == has_listing).exactly_one().ok();
-    let body = content.map_or_else(|| answer.body.clone(), |(_, content)| answer.body.slice_ref(content.get().as_bytes()));
-    Ok(Response { body, next, total: meta.get("total").copied(), operation: actions.into_iter().map(Operation::from).collect(), ..answer })
-}
-
-fn is_listing(member: &RawValue) -> bool { member.get().starts_with('[') }
 
 #[derive(Deserialize)]
 struct Frame {
@@ -72,14 +49,6 @@ impl From<Started> for Operation {
     fn from(Started { id }: Started) -> Self { Self::new(format!("actions/{id}")) }
 }
 
-#[derive(Deserialize)]
-struct Action {
-    id: NonZero<u64>,
-    status: ActionStatus,
-    #[serde(default, rename = "type")]
-    kind: String,
-}
-
 #[derive(PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum ActionStatus {
@@ -88,6 +57,14 @@ enum ActionStatus {
     InProgress,
     #[serde(untagged)]
     Other(String),
+}
+
+#[derive(Deserialize)]
+struct Action {
+    id: NonZero<u64>,
+    status: ActionStatus,
+    #[serde(default, rename = "type")]
+    kind: String,
 }
 
 impl From<Action> for Progress {
@@ -114,14 +91,26 @@ struct Reference {
     uuid: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Endpoint {
+    pub collections: &'static [&'static str],
+    pub queries: &'static [&'static [(&'static str, &'static str)]] = &[&[]],
+    pub tagged_as: Option<&'static str> = None,
+}
+
+impl Endpoint {
+    pub fn at(self, id: &str) -> [&str; 2] {
+        let collection = if id.contains(':') { self.collections.last() } else { self.collections.first() };
+        [collection.copied().unwrap_or_default(), id]
+    }
+}
+
+impl natives::Endpoint for Endpoint {}
+
 #[derive(Debug, Clone)]
 pub struct Team {
     pub client: Client,
     pub location: Location,
-}
-
-impl From<Client> for Team {
-    fn from(client: Client) -> Self { Self { client: client.with_protocol(Protocol { open, page_size: Some(("per_page", "200")), .. }), location: Location { .. } } }
 }
 
 impl Team {
@@ -162,10 +151,13 @@ impl Team {
     }
 }
 
+impl From<Client> for Team {
+    fn from(client: Client) -> Self { Self { client: client.with_protocol(Protocol { open, page_size: Some(("per_page", "200")), .. }), location: Location { .. } } }
+}
+
 #[async_trait]
 impl Scope for Team {
     fn provider(&self) -> Provider { PROVIDER }
-
     fn location(&self) -> &Location { &self.location }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> {
@@ -175,24 +167,6 @@ impl Scope for Team {
 
     async fn progress(&self, receipt: &Value) -> Result<Progress, ProviderError> { self.client.progress::<Action>(receipt).await }
 }
-
-#[derive(Debug, Clone, Copy)]
-pub struct Endpoint {
-    pub collections: &'static [&'static str],
-    pub queries: &'static [&'static [(&'static str, &'static str)]] = &[&[]],
-    pub tagged_as: Option<&'static str> = None,
-}
-
-impl natives::Endpoint for Endpoint {}
-
-impl Endpoint {
-    pub fn at(self, id: &str) -> [&str; 2] {
-        let collection = if id.contains(':') { self.collections.last() } else { self.collections.first() };
-        [collection.copied().unwrap_or_default(), id]
-    }
-}
-
-pub const DROPLETS: Endpoint = Endpoint { collections: &["droplets"], queries: &[&[], &[("type", "gpus")]], tagged_as: Some("droplet") };
 
 impl<N: DeserializeOwned + Clone + Send + Sync + 'static> Natives<N> for Team {
     type Endpoint = Endpoint;
@@ -222,14 +196,34 @@ impl<N: DeserializeOwned + Clone + Send + Sync + 'static> Natives<N> for Team {
     async fn erase<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { self.client.delete(endpoint.at(&found.identity.id)).await }
 }
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub const PROVIDER: Provider = Provider::Digitalocean;
+pub const DROPLETS: Endpoint = Endpoint { collections: &["droplets"], queries: &[&[], &[("type", "gpus")]], tagged_as: Some("droplet") };
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn resources<'id>(kind: &str, ids: impl IntoIterator<Item = &'id str>) -> Vec<Value> { ids.into_iter().map(|id| json!({ "resource_id": id, "resource_type": kind })).collect() }
-
 pub fn network_tag(network: &str) -> String { format!("vpc:{network}") }
-
 pub fn owner_tag(owner: Uuid) -> String { format!("{}:{owner}", Owner::KEY) }
-
 pub fn marks<'tag>(tags: impl IntoIterator<Item = &'tag String>) -> impl Iterator<Item = (&'tag str, &'tag str)> { tags.into_iter().filter_map(|tag| tag.split_once(':')) }
-
 pub fn marked<'tag>(tags: impl IntoIterator<Item = &'tag String>) -> Option<Owner> { Owner::among(marks(tags)) }
+
+fn open(answer: Response) -> Result<Response, ProviderError> {
+    let has_members = |answer: &Response| answer.status == StatusCode::FORBIDDEN && String::from_utf8_lossy(&answer.body).contains("with members");
+    let answer = answer.accepted_or(|answer| if has_members(answer) { Status::Conflict.into() } else { answer.answer() })?;
+    if answer.body.is_empty() {
+        return Ok(answer);
+    }
+    let call = &answer.call;
+    let Frame { links: Links { mut pages, actions }, meta, next_page_token, total_pages } = answer.decode()?;
+    let following = || next_page_token.filter(|token| !token.is_empty()).map(|token| call.with("page_token", &token));
+    let next = pages.remove("next").or_else(following).or_else(|| call.next_page(total_pages?));
+    let members = answer.decode::<BTreeMap<String, &RawValue>>()?;
+    let has_listing = members.values().any(|member| is_listing(member));
+    let content = members.into_iter().filter(|(name, member)| !matches!(name.as_str(), "links" | "meta") && is_listing(member) == has_listing).exactly_one().ok();
+    let body = content.map_or_else(|| answer.body.clone(), |(_, content)| answer.body.slice_ref(content.get().as_bytes()));
+    Ok(Response { body, next, total: meta.get("total").copied(), operation: actions.into_iter().map(Operation::from).collect(), ..answer })
+}
+
+fn is_listing(member: &RawValue) -> bool { member.get().starts_with('[') }
+fn resources<'id>(kind: &str, ids: impl IntoIterator<Item = &'id str>) -> Vec<Value> { ids.into_iter().map(|id| json!({ "resource_id": id, "resource_type": kind })).collect() }

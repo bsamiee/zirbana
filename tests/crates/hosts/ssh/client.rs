@@ -9,10 +9,11 @@ use zirbana_ssh::{AlgorithmKind, Client, ClientConfig, SshError, wait_for_login}
 
 use super::client_config;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const DEADLINE: Duration = Duration::from_secs(10);
-const PORT: NonZero<u16> = NonZero::new(22).unwrap();
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn offered(config: ClientConfig) -> Result<[String; 8], Box<dyn Error>> {
     let (stream, peer) = duplex(1 << 16);
@@ -81,6 +82,7 @@ fn a_wait_for_a_login_cuts_a_pending_attempt_and_returns_the_last_refusal() -> R
 
 #[tokio::test]
 async fn preferred_algorithms_take_the_place_of_the_defaults_of_their_kind() -> Result<(), Box<dyn Error>> {
+    const PORT: NonZero<u16> = NonZero::new(22).unwrap();
     let config = || client_config("box.example", PORT);
     let preferences: [(AlgorithmKind, &[&str]); 5] = [
         (AlgorithmKind::Kex, &["curve25519-sha256"]),

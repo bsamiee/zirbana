@@ -19,17 +19,10 @@ use zirbana_postgres::installation::ADMINISTRATOR;
 use zirbana_postgres_tests::{OwnServer, image, login, sqlstate};
 
 use crate::accounts::serving;
-use crate::environments::is_refused;
-use crate::environments::{Checkout, OWNER, runtime};
+use crate::environments::{Checkout, OWNER, is_refused, runtime};
 use crate::rotation::{finish, record_server, rotate};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-async fn encrypted_server() -> Result<OwnServer, Box<dyn Error>> {
-    let issued = generate_simple_self_signed(["postgres".to_owned()])?;
-    let tls = ServerTls { chain: issued.cert.pem(), key: issued.signing_key.serialize_pem().into(), plaintext: ["0.0.0.0/0".parse()?].into() };
-    OwnServer::of(Configuration { image: image("postgres")?, memory: const { NonZero::new(1 << 30) }, tls: Some(tls), .. }).await
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn recorded_password(checkout: &Checkout) -> Outcome<SecretString> {
     let (state, server) = (checkout.state().await?, literal!(Name, "main"));
@@ -40,6 +33,14 @@ async fn recorded_password(checkout: &Checkout) -> Outcome<SecretString> {
 async fn answers(port: NonZero<u16>, passwords: [&SecretString; 2]) -> Outcome<[Option<String>; 2]> {
     let [first, second] = passwords;
     Ok([sqlstate(login(port, ADMINISTRATOR, first, ADMINISTRATOR).await)?, sqlstate(login(port, ADMINISTRATOR, second, ADMINISTRATOR).await)?])
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+async fn encrypted_server() -> Result<OwnServer, Box<dyn Error>> {
+    let issued = generate_simple_self_signed(["postgres".to_owned()])?;
+    let tls = ServerTls { chain: issued.cert.pem(), key: issued.signing_key.serialize_pem().into(), plaintext: ["0.0.0.0/0".parse()?].into() };
+    OwnServer::of(Configuration { image: image("postgres")?, memory: const { NonZero::new(1 << 30) }, tls: Some(tls), .. }).await
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

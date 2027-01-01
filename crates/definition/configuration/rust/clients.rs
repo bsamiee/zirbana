@@ -17,52 +17,7 @@ use crate::errors::RenderError;
 use crate::openapi::{self, Body, Case, Content, Description, Encoding, Field, FormEncoding, Items, Key, Location, Operation, Parameter, RequestContent, Results, Status};
 use crate::reader::Files;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const RELEASES: [(&str, [u64; 2]); 5] = [("prost", [0, 14]), ("prost-types", [0, 14]), ("reqwest", [0, 13]), ("tonic", [0, 14]), ("tonic-prost", [0, 14])];
-
-const LIBRARY: Dependency = Dependency { name: "zirbana-resources", features: &["clients"] };
-
-const WELL_KNOWN_TYPES: Dependency = Dependency { name: "prost-types", features: &[] };
-
-const AUTHORITY: Runtime = Runtime { module: "authority", source: include_str!("clients/authority.rs"), dependencies: &[] };
-
-const GRPC: Runtime = Runtime {
-    module: "grpc",
-    source: include_str!("clients/grpc.rs"),
-    dependencies: &[
-        Dependency { name: "prost", features: &["derive", "default"] },
-        Dependency { name: "tonic", features: &["channel", "transport", "default"] },
-        Dependency { name: "tonic", features: &["codegen", "default"] },
-        Dependency { name: "tonic", features: &["tls-ring", "tls-aws-lc"] },
-        Dependency { name: "tonic", features: &["tls-native-roots", "tls-webpki-roots"] },
-        Dependency { name: "tonic-prost", features: &[] },
-    ],
-};
-
-const HTTP: Runtime = Runtime {
-    module: "http",
-    source: include_str!("clients/http.rs"),
-    dependencies: &[
-        Dependency { name: "reqwest", features: &["rustls", "default", "default-tls", "native-tls", "native-tls-no-alpn", "native-tls-vendored", "native-tls-vendored-no-alpn", "rustls-no-provider"] },
-        Dependency { name: "serde", features: &["derive"] },
-        Dependency { name: "serde_json", features: &[] },
-    ],
-};
-
-const ITEMS: Runtime = Runtime { module: "items", source: include_str!("clients/items.rs"), dependencies: &[Dependency { name: "futures-util", features: &["std", "default", "alloc"] }] };
-
-const UPLOADS: Runtime = Runtime { module: "uploads", source: include_str!("clients/uploads.rs"), dependencies: &[Dependency { name: "reqwest", features: &["multipart"] }] };
-
-const RESERVED: [&str; 11] = ["Box", "Client", "Err", "None", "Ok", "Option", "Result", "Self", "Some", "String", "Vec"];
-
-const SUCCESSES: Statuses = Statuses { others: "200..=299", held: Some(("reqwest::StatusCode", "reply.response.status()")) };
-
-const FAILURES: Statuses = Statuses { others: "300..=599", held: None };
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [DEPENDENCIES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Dependency {
@@ -92,8 +47,6 @@ struct Runtime {
     dependencies: &'static [Dependency],
 }
 
-// --- [MODULES]
-
 struct ClientModule {
     name: String,
     runtimes: BTreeSet<Runtime>,
@@ -102,6 +55,8 @@ struct ClientModule {
 
 impl ClientModule {
     fn new(name: String, client: &Client<'_>, access: &Access<'_>) -> Validated<Self, RenderError> {
+        const LIBRARY: Dependency = Dependency { name: "zirbana-resources", features: &["clients"] };
+        const WELL_KNOWN_TYPES: Dependency = Dependency { name: "prost-types", features: &[] };
         let process = client.process;
         let resource = access.entries.iter().find(|entry| entry.key == client.key).map_or_default(constant);
         let (runtimes, others, text) = match client.calls {
@@ -135,8 +90,6 @@ pub fn connect() -> std::io::Result<tonic::transport::Channel> {{
     }
 }
 
-// --- [CALLS]
-
 struct Argument<'api> {
     name: String,
     annotation: String,
@@ -161,7 +114,12 @@ struct OpenApi {
 }
 
 impl OpenApi {
-    fn new(description: &Description) -> Self { Self { client: openapi::Client::new(description, RESERVED), runtimes: BTreeSet::from([AUTHORITY, HTTP]), types: Vec::new() } }
+    fn new(description: &Description) -> Self {
+        const RESERVED: [&str; 11] = ["Box", "Client", "Err", "None", "Ok", "Option", "Result", "Self", "Some", "String", "Vec"];
+        Self { client: openapi::Client::new(description, RESERVED), runtimes: BTreeSet::from([AUTHORITY, HTTP]), types: Vec::new() }
+    }
+
+    // --- [CALLS]
 
     fn render(mut self, operations: &[Operation], documentation: &str, resource: &str) -> (BTreeSet<Runtime>, String) {
         let names = unique_names(["from_environment", "new", "with_headers", "with_http"], operations.iter().map(|operation| identifier(&operation.name)));
@@ -195,6 +153,7 @@ impl Client {{
     }
 
     fn method(&mut self, operation: &Operation, name: &str) -> String {
+        const FAILURES: Statuses = Statuses { others: "300..=599", held: None };
         let title = pascal(&operation.name);
         let (placed, named): (Vec<_>, Vec<_>) = operation.parameters.iter().partition(|parameter| parameter.location == Location::Path);
         let named = if named.is_empty() { Call::default() } else { self.named(name, &title, &named) };
@@ -335,6 +294,7 @@ impl Client {{
     // --- [ANSWERS]
 
     fn results(&mut self, operation: &str, title: &str, results: &Results) -> (String, Vec<(String, String)>) {
+        const SUCCESSES: Statuses = Statuses { others: "200..=299", held: Some(("reqwest::StatusCode", "reply.response.status()")) };
         let (key, annotation, value) = match results {
             Results::One(Case { key, content: None, .. }) => (key, "()".to_owned(), "Ok(())".to_owned()),
             Results::One(Case { key, content: Some(Content::Bytes), .. }) => (key, "reqwest::Response".to_owned(), "Ok(reply.response)".to_owned()),
@@ -378,7 +338,41 @@ impl Client {{
     fn received(&self, content: &Content) -> String { rust::annotation(&self.client.value(content, "Vec<u8>")) }
 }
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const RELEASES: [(&str, [u64; 2]); 5] = [("prost", [0, 14]), ("prost-types", [0, 14]), ("reqwest", [0, 13]), ("tonic", [0, 14]), ("tonic-prost", [0, 14])];
+
+const AUTHORITY: Runtime = Runtime { module: "authority", source: include_str!("clients/authority.rs"), dependencies: &[] };
+
+const GRPC: Runtime = Runtime {
+    module: "grpc",
+    source: include_str!("clients/grpc.rs"),
+    dependencies: &[
+        Dependency { name: "prost", features: &["derive", "default"] },
+        Dependency { name: "tonic", features: &["channel", "transport", "default"] },
+        Dependency { name: "tonic", features: &["codegen", "default"] },
+        Dependency { name: "tonic", features: &["tls-ring", "tls-aws-lc"] },
+        Dependency { name: "tonic", features: &["tls-native-roots", "tls-webpki-roots"] },
+        Dependency { name: "tonic-prost", features: &[] },
+    ],
+};
+
+const HTTP: Runtime = Runtime {
+    module: "http",
+    source: include_str!("clients/http.rs"),
+    dependencies: &[
+        Dependency { name: "reqwest", features: &["rustls", "default", "default-tls", "native-tls", "native-tls-no-alpn", "native-tls-vendored", "native-tls-vendored-no-alpn", "rustls-no-provider"] },
+        Dependency { name: "serde", features: &["derive"] },
+        Dependency { name: "serde_json", features: &[] },
+    ],
+};
+
+const ITEMS: Runtime = Runtime { module: "items", source: include_str!("clients/items.rs"), dependencies: &[Dependency { name: "futures-util", features: &["std", "default", "alloc"] }] };
+const UPLOADS: Runtime = Runtime { module: "uploads", source: include_str!("clients/uploads.rs"), dependencies: &[Dependency { name: "reqwest", features: &["multipart"] }] };
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [FILES]
 
 pub(super) fn render(path: &Path, access: &Access<'_>, clients: &[Client<'_>]) -> Files {
     let names = unique_names([AUTHORITY, GRPC, HTTP, ITEMS, UPLOADS].map(|runtime| runtime.module), clients.iter().map(|client| identifier(client.key.as_ref())));
@@ -432,7 +426,6 @@ fn values(Field { content, is_required, is_repeated, .. }: &Field, member: &str,
 // --- [DECLARATIONS]
 
 fn parenthesized(parts: &[String]) -> String { if parts.is_empty() { String::new() } else { format!("({})", parts.iter().format(", ")) } }
-
 const fn datum(content: &Content) -> &'static str { if let Content::Json(_) = content { "serde_json::from_str(data)?" } else { "data.to_owned()" } }
 
 fn pattern(key: &Key, statuses: &Statuses) -> String {

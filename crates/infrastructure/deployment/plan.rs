@@ -105,14 +105,16 @@ pub struct Review<'plan> {
     pub(crate) expected: Option<Fingerprint> = None,
 }
 
-impl fmt::Debug for Review<'_> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Review").finish_non_exhaustive() }
-}
-
 impl<'plan> Review<'plan> {
     pub const fn saving() -> Self { Self { extent: Extent::Apps(Purpose::Save), .. } }
 
     pub(crate) const fn machine(self) -> Option<Cut<'plan>> { if let Extent::Machine(cut) = self.extent { Some(cut) } else { None } }
+    pub(crate) const fn saved(self) -> Option<&'plan Executable> { if let Extent::Apps(Purpose::Execute(saved)) = self.extent { Some(saved) } else { None } }
+    pub(crate) const fn restates(self) -> bool { matches!(self.extent, Extent::Apps(_)) }
+    pub(crate) const fn restores(self) -> bool { matches!(self.extent, Extent::Apps(Purpose::Repair(_)) | Extent::Machine(_) | Extent::Recovery(_)) }
+    pub(crate) const fn is_repair(self) -> bool { matches!(self.extent, Extent::Apps(Purpose::Repair(_))) }
+    pub(crate) const fn is_recovery(self) -> bool { matches!(self.extent, Extent::Recovery(_)) }
+    pub(crate) const fn is_drift(self) -> bool { matches!(self.extent, Extent::Apps(Purpose::Drift)) }
 
     pub(crate) const fn workloads(self) -> Option<&'plan BTreeSet<Address>> {
         match self.extent {
@@ -121,19 +123,11 @@ impl<'plan> Review<'plan> {
         }
     }
 
-    pub(crate) const fn saved(self) -> Option<&'plan Executable> { if let Extent::Apps(Purpose::Execute(saved)) = self.extent { Some(saved) } else { None } }
-
-    pub(crate) const fn restates(self) -> bool { matches!(self.extent, Extent::Apps(_)) }
-
-    pub(crate) const fn restores(self) -> bool { matches!(self.extent, Extent::Apps(Purpose::Repair(_)) | Extent::Machine(_) | Extent::Recovery(_)) }
-
-    pub(crate) const fn is_repair(self) -> bool { matches!(self.extent, Extent::Apps(Purpose::Repair(_))) }
-
-    pub(crate) const fn is_recovery(self) -> bool { matches!(self.extent, Extent::Recovery(_)) }
-
-    pub(crate) const fn is_drift(self) -> bool { matches!(self.extent, Extent::Apps(Purpose::Drift)) }
-
     pub(crate) fn after(self, state: &Snapshot) -> Result<Self, StateFailure> { Ok(Self { expected: self.expected.map(|_| state.fingerprint()).transpose()?, ..self }) }
+}
+
+impl fmt::Debug for Review<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Review").finish_non_exhaustive() }
 }
 
 #[derive(Clone, Copy)]
@@ -171,11 +165,11 @@ pub(crate) struct Original<'plan> {
 }
 
 impl Original<'_> {
-    fn is_filled(state: &Snapshot) -> bool { state.awaited.is_empty() && (state.copy.is_some() || state.services.instances.values().any(record::Instance::keeps_data)) }
-
     pub(crate) fn copied(self, archive: Uuid, captured: Timestamp) -> CopiedResource {
         CopiedResource { source: CopySource::Environment { name: self.environment.clone().into(), archive }, captured, cleared: None }
     }
+
+    fn is_filled(state: &Snapshot) -> bool { state.awaited.is_empty() && (state.copy.is_some() || state.services.instances.values().any(record::Instance::keeps_data)) }
 }
 
 // --- [PROPOSALS]
@@ -219,7 +213,7 @@ pub(crate) struct Artifacts<'project> {
     pub archiving: BTreeMap<Name, Archiving> = BTreeMap::new(),
 }
 
-// --- [PLANNER]
+// --- [WORKFLOW]
 
 #[derive(derive_more::Deref)]
 pub(crate) struct Planner<'project> {
@@ -241,21 +235,10 @@ impl<'project> Planner<'project> {
 
     pub(crate) const fn is_whole(&self) -> bool { self.apps.is_empty() && self.review.restates() }
 
-    pub(crate) fn require_reviewed(&self, state: &Snapshot) -> Result<(), DeploymentError> {
-        state.require_unchanged(self.review.expected, self.name())?;
-        self.intended.provenance.delivery().map_or(Ok(()), |_| state.require_delivery(self.name()))
-    }
-
-    // --- [VERSIONS]
-
     pub(crate) fn returned(&self, app: &Name) -> Option<&'project Release> {
         let is_chosen = self.apps.is_empty() || self.apps.iter().any(|chosen| chosen.name() == app);
         self.intended.provenance.restores().and_then(|_| self.intended.releases.get(app)).filter(|_| is_chosen)
     }
-
-    fn returning(&self, database: &Address) -> Option<String> { self.returned(database.root().try_as_app_ref()?)?.contents.schema(database).map(str::to_owned) }
-
-    fn is_recorded(&self, owner: &Address) -> bool { self.intended.is_recorded() || self.intended.release_of(owner).is_some() }
 
     pub(crate) fn released_image(&self, owner: &Address, image: &Reference) -> Option<PinnedImage> {
         let released = || self.intended.release_of(owner)?.running.images.values().next().cloned();
@@ -267,15 +250,6 @@ impl<'project> Planner<'project> {
         let identity = waiting.request.work_of::<Contents>().and_then(|contents| Some(self.intended.releases.get(contents.app.id.name())?.contents.identity == contents.identity));
         identity.unwrap_or_default()
     }
-
-    fn origin(&self, app: &App) -> ImageOrigin<'project> {
-        let app = app.id.name();
-        let released = self.intended.releases.get(app).map(ImageOrigin::Release).or_else(|| self.intended.promoted.get(app).map(ImageOrigin::Promoted));
-        let reviewed = || self.review.saved().map(|saved| ImageOrigin::Reviewed(saved.inputs_of(app)));
-        released.or_else(reviewed).unwrap_or(ImageOrigin::Source)
-    }
-
-    // --- [SELECTION]
 
     pub(crate) fn selecting(&self) -> Change {
         let chosen = match self.review.extent {
@@ -311,23 +285,64 @@ impl<'project> Planner<'project> {
         self.document.apps.iter().filter(move |app| apps.contains(&app.id))
     }
 
-    fn include_dependencies(&mut self, placement: &Placement) -> Result<(), DeploymentError> {
-        if self.apps.is_empty() || self.review.workloads().is_some() {
-            return Ok(());
-        }
-        let additional = self.deployed(placement).map(|app| &app.id).filter(|id| !self.apps.contains(*id)).collect::<Vec<_>>();
-        match (additional.first().copied(), &self.intended.provenance.origin) {
-            (Some(app), _) if self.review.saved().is_some() => Err(DeploymentError::stale(self.name(), format!("{app} now needs to be deployed"))),
-            (Some(app), Origin::History { .. }) => Err(Site::from(app).refuse("must be running before a rollback of its caller can leave it unchanged").into()),
-            (Some(app), Origin::Environment { .. }) => Err(refused(&app.into(), "a promoted app needs it, and it does not run there yet. Name it too, so that its tested release goes along")),
-            (Some(_), Origin::Definition) | (None, _) => {
-                self.apps.extend(additional.into_iter().cloned());
-                Ok(())
-            }
-        }
+    pub(crate) fn unbuildable(&self, placement: &Placement) -> BTreeMap<Address, BTreeMap<RecordedAddress, Absence>> {
+        let missing = self.grants.missing(placement);
+        let built = self.document.apps.iter().filter(|app| !self.intended.releases.contains_key(app.id.name()));
+        let unbuildable = built.filter_map(|app| {
+            let address = Address::from(&app.id);
+            let absent = missing.get(&address)?;
+            let programs = self.document.built_apps(app).into_iter().flat_map(|app| self.values().build(app));
+            let suppliers = programs.flat_map(|program| program.fields().map(|field| field.supplier).collect::<Vec<_>>());
+            let read = suppliers.filter_map(|supplier| if let Supplier::Granted(contract) = supplier { Some(contract) } else { None }).collect::<BTreeSet<_>>();
+            let needed = absent.iter().filter(|(contract, _)| read.contains(contract)).map(|(contract, absence)| (contract.clone(), absence.clone())).collect::<BTreeMap<_, _>>();
+            (!needed.is_empty()).then(|| (address.child(Segment::Artifacts), needed))
+        });
+        unbuildable.collect()
     }
 
-    // --- [STATE]
+    pub(crate) fn require_reviewed(&self, state: &Snapshot) -> Result<(), DeploymentError> {
+        state.require_unchanged(self.review.expected, self.name())?;
+        self.intended.provenance.delivery().map_or(Ok(()), |_| state.require_delivery(self.name()))
+    }
+
+    fn returning(&self, database: &Address) -> Option<String> { self.returned(database.root().try_as_app_ref()?)?.contents.schema(database).map(str::to_owned) }
+    fn is_recorded(&self, owner: &Address) -> bool { self.intended.is_recorded() || self.intended.release_of(owner).is_some() }
+
+    fn origin(&self, app: &App) -> ImageOrigin<'project> {
+        let app = app.id.name();
+        let released = self.intended.releases.get(app).map(ImageOrigin::Release).or_else(|| self.intended.promoted.get(app).map(ImageOrigin::Promoted));
+        let reviewed = || self.review.saved().map(|saved| ImageOrigin::Reviewed(saved.inputs_of(app)));
+        released.or_else(reviewed).unwrap_or(ImageOrigin::Source)
+    }
+
+    fn releasing(&self, placement: &Placement, waiting: &BTreeMap<Address, BTreeSet<Address>>) -> impl Iterator<Item = &'project App> {
+        self.deployed(placement).chain(self.fetched(placement)).filter(move |app| !waiting.contains_key(&Address::from(&app.id)))
+    }
+
+    async fn plan(mut self) -> Result<Proposal<'project>, DeploymentError> {
+        let stored = boxed(|| self.recorded()).await?;
+        let recorded = stored.as_ref().ok();
+        let left_alone = recorded.filter(|_| self.review.restores()).map_or_default(|state| {
+            let refused = state.waiting.iter().filter(|(_, release)| release.refused.is_some() && self.resumes(release)).map(|(app, _)| app.clone());
+            state.rolling_apps().map(|app| Address::from(&app)).chain(refused).collect()
+        });
+        self.left_alone = left_alone;
+        let intent = self.intent(recorded)?;
+        let selection = self.within(intent.dependencies.select(&self.selecting(), &Evidence::default())?);
+        let (secrets, missing) = boxed(|| self.secrets(&intent, &selection, recorded)).await;
+        self.operator = self.operator.with_secrets(secrets);
+        self.grants = boxed(|| self.operator.grants(recorded)).await;
+        let builds = Builds { builders: Builders::new(self.operator.clone()), registry: self.registry()?, sources: None, artifacts: BTreeMap::new() };
+        let artifacts = Artifacts { builds, images: HashMap::new(), schemas: SchemaInputs::default(), .. };
+        let mut inventory = Inventory::from(missing);
+        let state = inventory.settle(&self.environment.id, stored);
+        let mut draft = Draft { planner: self, intent, selection, state, inventory, connections: Connections::default(), artifacts, placement: None };
+        boxed(|| draft.read()).await?;
+        boxed(|| draft.place()).await?;
+        let compared = boxed(|| draft.observe()).await;
+        let external = boxed(|| draft.build()).await?;
+        boxed(|| draft.propose(&compared, external)).await
+    }
 
     async fn recorded(&self) -> Result<Result<Snapshot, DeploymentError>, DeploymentError> {
         let stored = if let Extent::Rotation(_, Some(expected)) = self.review.extent { Ok(expected.clone()) } else { self.state().await };
@@ -343,25 +358,20 @@ impl<'project> Planner<'project> {
         Ok(intent)
     }
 
-    // --- [ARTIFACTS]
-
-    fn releasing(&self, placement: &Placement, waiting: &BTreeMap<Address, BTreeSet<Address>>) -> impl Iterator<Item = &'project App> {
-        self.deployed(placement).chain(self.fetched(placement)).filter(move |app| !waiting.contains_key(&Address::from(&app.id)))
-    }
-
-    pub(crate) fn unbuildable(&self, placement: &Placement) -> BTreeMap<Address, BTreeMap<RecordedAddress, Absence>> {
-        let missing = self.grants.missing(placement);
-        let built = self.document.apps.iter().filter(|app| !self.intended.releases.contains_key(app.id.name()));
-        let unbuildable = built.filter_map(|app| {
-            let address = Address::from(&app.id);
-            let absent = missing.get(&address)?;
-            let programs = self.document.built_apps(app).into_iter().flat_map(|app| self.values().build(app));
-            let suppliers = programs.flat_map(|program| program.fields().map(|field| field.supplier).collect::<Vec<_>>());
-            let read = suppliers.filter_map(|supplier| if let Supplier::Granted(contract) = supplier { Some(contract) } else { None }).collect::<BTreeSet<_>>();
-            let needed = absent.iter().filter(|(contract, _)| read.contains(contract)).map(|(contract, absence)| (contract.clone(), absence.clone())).collect::<BTreeMap<_, _>>();
-            (!needed.is_empty()).then(|| (address.child(Segment::Artifacts), needed))
-        });
-        unbuildable.collect()
+    fn include_dependencies(&mut self, placement: &Placement) -> Result<(), DeploymentError> {
+        if self.apps.is_empty() || self.review.workloads().is_some() {
+            return Ok(());
+        }
+        let additional = self.deployed(placement).map(|app| &app.id).filter(|id| !self.apps.contains(*id)).collect::<Vec<_>>();
+        match (additional.first().copied(), &self.intended.provenance.origin) {
+            (Some(app), _) if self.review.saved().is_some() => Err(DeploymentError::stale(self.name(), format!("{app} now needs to be deployed"))),
+            (Some(app), Origin::History { .. }) => Err(Site::from(app).refuse("must be running before a rollback of its caller can leave it unchanged").into()),
+            (Some(app), Origin::Environment { .. }) => Err(refused(&app.into(), "a promoted app needs it, and it does not run there yet. Name it too, so that its tested release goes along")),
+            (Some(_), Origin::Definition) | (None, _) => {
+                self.apps.extend(additional.into_iter().cloned());
+                Ok(())
+            }
+        }
     }
 
     fn contents(&self, placement: &Placement, artifacts: &Artifacts<'_>, state: &Snapshot, key: &SecretString) -> Result<BTreeMap<Name, Contents>, DeploymentError> {
@@ -379,8 +389,6 @@ impl<'project> Planner<'project> {
     }
 }
 
-// --- [DRAFTS]
-
 #[derive(derive_more::Deref)]
 pub(crate) struct Draft<'project> {
     #[deref]
@@ -395,18 +403,6 @@ pub(crate) struct Draft<'project> {
 }
 
 impl<'project> Draft<'project> {
-    fn known(&self) -> Option<&Snapshot> { self.artifacts.recovered.as_deref().or(self.state.as_ref()) }
-
-    fn baseline(&self) -> Option<&Snapshot> { self.state.as_ref().filter(|_| !self.review.restores()) }
-
-    fn connectivity(&self) -> Option<Connectivity<'_>> { self.connectivity_of(self.placement.as_ref()?) }
-
-    fn connectivity_of<'plan>(&'plan self, placement: &'plan Placement) -> Option<Connectivity<'plan>> { Some(self.operator.connectivity(placement, self.known()?, (&self.inventory).into())) }
-
-    fn addresses(&self) -> MachineAddresses<'_> { MachineAddresses { environment: self.environment, grants: &self.grants, inventory: &self.inventory } }
-
-    fn covers(&self, address: &Address) -> bool { self.placement.as_ref().map_or_else(|| self.concerns(address), |placement| self.reaches(placement, address)) }
-
     pub(crate) fn concerns(&self, address: &Address) -> bool { self.is_about(&self.selection, &self.intent.routes, |_| true, address) }
 
     pub(crate) fn images(&self) -> impl Iterator<Item = (Address, &Reference)> {
@@ -416,6 +412,13 @@ impl<'project> Draft<'project> {
         });
         runs.chain(self.intent.resources.containers.iter().map(|container| (Address::from(&container.id), container.image.as_ref())))
     }
+
+    fn known(&self) -> Option<&Snapshot> { self.artifacts.recovered.as_deref().or(self.state.as_ref()) }
+    fn baseline(&self) -> Option<&Snapshot> { self.state.as_ref().filter(|_| !self.review.restores()) }
+    fn connectivity(&self) -> Option<Connectivity<'_>> { self.connectivity_of(self.placement.as_ref()?) }
+    fn connectivity_of<'plan>(&'plan self, placement: &'plan Placement) -> Option<Connectivity<'plan>> { Some(self.operator.connectivity(placement, self.known()?, (&self.inventory).into())) }
+    fn addresses(&self) -> MachineAddresses<'_> { MachineAddresses { environment: self.environment, grants: &self.grants, inventory: &self.inventory } }
+    fn covers(&self, address: &Address) -> bool { self.placement.as_ref().map_or_else(|| self.concerns(address), |placement| self.reaches(placement, address)) }
 
     fn unavailable(&self) -> Vec<Refusal> {
         let (values, instances) = (self.values(), &self.intent.resources.instances);
@@ -445,8 +448,6 @@ impl<'project> Draft<'project> {
         });
         unstated.chain(instances.iter().filter_map(hosted::unsupported)).chain(declared).chain(programs).chain(displacing).collect()
     }
-
-    // --- [INPUTS]
 
     async fn schemas(&self) -> (SchemaInputs, Vec<(Address, DeploymentError)>) {
         let declared = DeclaredSchema::served(&self.intent.resources.instances).chain(ExternalRequest::declared(&self.view).filter_map(|bound| bound.schema()));
@@ -549,8 +550,6 @@ impl<'project> Draft<'project> {
         Ok((!is_attended && !work.is_empty()).then_some(Note::WithoutController { work }).into_iter().chain(renewals).collect())
     }
 
-    // --- [PLACEMENT]
-
     async fn place(&mut self) -> Result<(), DeploymentError> {
         let (assigned, findings) = boxed(|| self.assign()).await;
         self.inventory.record(findings);
@@ -610,8 +609,6 @@ impl<'project> Draft<'project> {
         self.artifacts.recovered.as_deref_mut().into_iter().chain(&mut self.state).for_each(|state| state.grants.clone_from(&lent));
         Ok(())
     }
-
-    // --- [OBSERVATION]
 
     async fn observe(&mut self) -> Findings {
         let connectivity = self.connectivity();
@@ -717,8 +714,6 @@ impl<'project> Draft<'project> {
         workloads.observations(|machine| self.inventory.is_silent(machine)).into_iter().collect()
     }
 
-    // --- [ARTIFACTS]
-
     async fn build(&mut self) -> Result<Vec<desired::Desired<Infrastructure>>, DeploymentError> {
         let is_open = self.inventory.excluded_operators().next().is_none() && !self.inventory.is_blocked() && !self.review.is_drift();
         if let Some(placement) = self.placement.as_ref().filter(|_| is_open) {
@@ -791,8 +786,6 @@ impl<'project> Draft<'project> {
         (changes, findings)
     }
 
-    // --- [PROPOSAL]
-
     async fn propose(mut self, compared: &Findings, external: Vec<desired::Desired<Infrastructure>>) -> Result<Proposal<'project>, DeploymentError> {
         let basis = self.state.as_ref().map(Snapshot::fingerprint).and_then(|basis| self.inventory.settle(&self.planner.environment.id, basis));
         let drift = OptionFuture::from((!self.review.restores()).then(|| boxed(|| self.report(compared)))).await;
@@ -845,30 +838,44 @@ impl<'project> Draft<'project> {
     }
 }
 
-impl<'project> Planner<'project> {
-    async fn plan(mut self) -> Result<Proposal<'project>, DeploymentError> {
-        let stored = boxed(|| self.recorded()).await?;
-        let recorded = stored.as_ref().ok();
-        let left_alone = recorded.filter(|_| self.review.restores()).map_or_default(|state| {
-            let refused = state.waiting.iter().filter(|(_, release)| release.refused.is_some() && self.resumes(release)).map(|(app, _)| app.clone());
-            state.rolling_apps().map(|app| Address::from(&app)).chain(refused).collect()
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl<'run> Operator<'run> {
+    pub async fn plan<'plan>(&self, intended: &'plan Intended<'plan>, review: Review<'plan>) -> Result<Proposal<'plan>, DeploymentError>
+    where 'run: 'plan {
+        let planner = Planner::new(self.with_document(&intended.document)?, intended, review);
+        let planning = self.run.observing(async || {
+            tokio::select! {
+                biased;
+                proposal = boxed(|| planner.plan()) => proposal,
+                Err(unread) = self.host.engine.release_identity() => Err(unread.into()),
+            }
         });
-        self.left_alone = left_alone;
-        let intent = self.intent(recorded)?;
-        let selection = self.within(intent.dependencies.select(&self.selecting(), &Evidence::default())?);
-        let (secrets, missing) = boxed(|| self.secrets(&intent, &selection, recorded)).await;
-        self.operator = self.operator.with_secrets(secrets);
-        self.grants = boxed(|| self.operator.grants(recorded)).await;
-        let builds = Builds { builders: Builders::new(self.operator.clone()), registry: self.registry()?, sources: None, artifacts: BTreeMap::new() };
-        let artifacts = Artifacts { builds, images: HashMap::new(), schemas: SchemaInputs::default(), .. };
-        let mut inventory = Inventory::from(missing);
-        let state = inventory.settle(&self.environment.id, stored);
-        let mut draft = Draft { planner: self, intent, selection, state, inventory, connections: Connections::default(), artifacts, placement: None };
-        boxed(|| draft.read()).await?;
-        boxed(|| draft.place()).await?;
-        let compared = boxed(|| draft.observe()).await;
-        let external = boxed(|| draft.build()).await?;
-        boxed(|| draft.propose(&compared, external)).await
+        let proposal = planning.await?;
+        Ok(Proposal { plan: Plan { inventory: Box::new(proposal.plan.inventory.located(self)), ..proposal.plan }, ..proposal })
+    }
+}
+
+impl Snapshot {
+    pub(crate) fn former_machines<'state>(&'state self, named: &'state Environment) -> impl Iterator<Item = &'state Machine> {
+        let server = |machine: &'state Machine| match machine.reach() {
+            Reach::Direct(host, login) => Some((host, login.port)),
+            Reach::Created(_) | Reach::Found(_) | Reach::Priced => None,
+        };
+        let recorded = self.declared.iter().flat_map(|declared| &declared.machines);
+        recorded.filter(move |held| server(held).is_some() && self.hosts.contains_key(held.id.name()) && named.machines.iter().all(|stated| stated.id != held.id && server(stated) != server(held)))
+    }
+
+    pub(crate) fn departed(&self, named: &Environment) -> impl Iterator<Item = Address> {
+        let stated = named.machines.iter().map(|machine| &machine.id).chain(named.retire_machines.iter().map(|request| &request.machine)).map(Address::from);
+        let direct = self.declared.iter().flat_map(|held| &held.machines).filter(|machine| matches!(machine.reach(), Reach::Direct(..))).map(|machine| machine.id.name()).collect::<BTreeSet<_>>();
+        let is_kept = |volume: VolumeEntry<'_>| volume.id().is_some() || self.services.server(&volume.owner()).is_some() || self.protection(&volume.owner()).is_some();
+        let storage = self.volumes.iter().filter_map(|volume| Some((volume, volume.host()?)));
+        let storage = storage.filter(|&(volume, on)| !direct.contains(on) || is_kept(volume)).map(|(_, on)| Address::from(StepKind::Machine(on)));
+        let needed = stated.chain(self.former_machines(named).map(|held| Address::from(&held.id))).chain(storage).collect::<BTreeSet<_>>();
+        let recorded = self.records.keys().filter(|address| address.kind() == Kind::Machine && self.is_borrowed(address)).cloned();
+        let known = self.hosts.keys().map(Address::from).chain(recorded).unique();
+        known.filter(move |address| !needed.contains(address) && (self.is_borrowed(address) || self.is_vacant(address)))
     }
 }
 
@@ -926,47 +933,6 @@ impl<'project> Assignment<'project> {
             ..report
         };
         Ok(Proposal { plan, executable, state: Planned::Ready(Box::new(deployment)), .. })
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl<'run> Operator<'run> {
-    pub async fn plan<'plan>(&self, intended: &'plan Intended<'plan>, review: Review<'plan>) -> Result<Proposal<'plan>, DeploymentError>
-    where 'run: 'plan {
-        let planner = Planner::new(self.with_document(&intended.document)?, intended, review);
-        let planning = self.run.observing(async || {
-            tokio::select! {
-                biased;
-                proposal = boxed(|| planner.plan()) => proposal,
-                Err(unread) = self.host.engine.release_identity() => Err(unread.into()),
-            }
-        });
-        let proposal = planning.await?;
-        Ok(Proposal { plan: Plan { inventory: Box::new(proposal.plan.inventory.located(self)), ..proposal.plan }, ..proposal })
-    }
-}
-
-impl Snapshot {
-    pub(crate) fn former_machines<'state>(&'state self, named: &'state Environment) -> impl Iterator<Item = &'state Machine> {
-        let server = |machine: &'state Machine| match machine.reach() {
-            Reach::Direct(host, login) => Some((host, login.port)),
-            Reach::Created(_) | Reach::Found(_) | Reach::Priced => None,
-        };
-        let recorded = self.declared.iter().flat_map(|declared| &declared.machines);
-        recorded.filter(move |held| server(held).is_some() && self.hosts.contains_key(held.id.name()) && named.machines.iter().all(|stated| stated.id != held.id && server(stated) != server(held)))
-    }
-
-    pub(crate) fn departed(&self, named: &Environment) -> impl Iterator<Item = Address> {
-        let stated = named.machines.iter().map(|machine| &machine.id).chain(named.retire_machines.iter().map(|request| &request.machine)).map(Address::from);
-        let direct = self.declared.iter().flat_map(|held| &held.machines).filter(|machine| matches!(machine.reach(), Reach::Direct(..))).map(|machine| machine.id.name()).collect::<BTreeSet<_>>();
-        let is_kept = |volume: VolumeEntry<'_>| volume.id().is_some() || self.services.server(&volume.owner()).is_some() || self.protection(&volume.owner()).is_some();
-        let storage = self.volumes.iter().filter_map(|volume| Some((volume, volume.host()?)));
-        let storage = storage.filter(|&(volume, on)| !direct.contains(on) || is_kept(volume)).map(|(_, on)| Address::from(StepKind::Machine(on)));
-        let needed = stated.chain(self.former_machines(named).map(|held| Address::from(&held.id))).chain(storage).collect::<BTreeSet<_>>();
-        let recorded = self.records.keys().filter(|address| address.kind() == Kind::Machine && self.is_borrowed(address)).cloned();
-        let known = self.hosts.keys().map(Address::from).chain(recorded).unique();
-        known.filter(move |address| !needed.contains(address) && (self.is_borrowed(address) || self.is_vacant(address)))
     }
 }
 

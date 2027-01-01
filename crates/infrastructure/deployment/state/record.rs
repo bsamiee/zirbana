@@ -7,10 +7,11 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, DisplayFromStr, MapPreventDuplicates, SerializeDisplay, serde_as, skip_serializing_none};
 use zirbana::errors::InvalidValue;
+use zirbana::hosting::ServiceKind;
+use zirbana::names::Name;
 use zirbana::quantities::{Cpus, Size};
 use zirbana::reference::{Address, FormerAddress, Id, Kind, RecordedName, Rewrite, Rewriter, Segment};
 use zirbana::values::SettingValue;
-use zirbana::{hosting::ServiceKind, names::Name};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{ServiceEngine, interface};
 use zirbana_placement::services::{Hosting, NativeNames, ServicePlacement, Share};
@@ -39,13 +40,15 @@ pub struct Record {
 impl Record {
     pub const fn is_empty(&self) -> bool { self.instances.is_empty() }
 
+    pub fn ports(&self, machine: Option<&Name>) -> BTreeMap<(Name, ListeningPort), NonZero<u16>> {
+        let servers = self.servers_on(machine).flat_map(|server| server.member.listening().map(move |(listening, native)| ((server.name.clone(), listening), native)));
+        let poolers = self.instances.iter().flat_map(|(name, held)| held.poolers.iter().map(move |(location, pooler)| (name, location.machine().map(Id::name), pooler.port)));
+        servers.chain(poolers.filter(|(_, on, _)| *on == machine).map(|(name, _, native)| ((name.0.clone(), ListeningPort::Pooler), native))).collect()
+    }
+
     pub(crate) fn owners(&self) -> impl Iterator<Item = &Address> { self.instances.values().flat_map(Instance::owners) }
-
     pub(crate) fn server(&self, address: &Address) -> Option<(&Name, &Instance)> { self.instances.iter().find(|(name, held)| held.address(name) == *address).map(|(name, held)| (&name.0, held)) }
-
     pub(crate) fn address(&self, name: &Name) -> Address { self.instances.get(name).map_or_else(|| Segment::Instance(name.clone()).into(), |held| held.address(name)) }
-
-    // --- [MEMBERS]
 
     pub(crate) fn members<'record>(&'record self, name: &Name) -> impl Iterator<Item = MemberRecord<'record>> + use<'record> {
         self.instances.get_key_value(name).into_iter().flat_map(|(name, instance)| {
@@ -73,37 +76,9 @@ impl Record {
     }
 
     pub(crate) fn has_data(&self, name: &Name, on: &Name) -> bool { self.member(name, Some(on)).is_ok_and(|server| server.member.slot.is_some()) }
-
     pub(crate) fn has_certificate(&self, name: &Name) -> bool { self.members(name).any(|server| server.member.has_certificate) }
-
     pub(crate) fn only<'record>(&'record self, name: &Name) -> Result<MemberRecord<'record>, PlanError> { self.members(name).exactly_one().map_err(|_| PlanError::unrecorded(name)) }
-
-    pub(crate) fn leave(&mut self, placed: &zirbana_placement::services::Instance<Hosting>) {
-        let held = self.instances.get_mut(placed.name()).filter(|held| !held.keeps_data());
-        held.into_iter().for_each(|held| held.members.retain(|location, _| location.machine().is_none_or(|machine| placed.hosting.runs_on(machine.name()))));
-    }
-
-    pub fn ports(&self, machine: Option<&Name>) -> BTreeMap<(Name, ListeningPort), NonZero<u16>> {
-        let servers = self.servers_on(machine).flat_map(|server| server.member.listening().map(move |(listening, native)| ((server.name.clone(), listening), native)));
-        let poolers = self.instances.iter().flat_map(|(name, held)| held.poolers.iter().map(move |(location, pooler)| (name, location.machine().map(Id::name), pooler.port)));
-        servers.chain(poolers.filter(|(_, on, _)| *on == machine).map(|(name, _, native)| ((name.0.clone(), ListeningPort::Pooler), native))).collect()
-    }
-
-    pub(crate) fn record_ports(&mut self, machine: Option<&Id<{ Kind::Machine }>>, assigned: BTreeMap<(Name, ListeningPort), NonZero<u16>>) {
-        assigned.into_iter().for_each(|((name, listening), native)| {
-            let Instance { members, poolers, .. } = self.instances.entry(name.into()).or_default();
-            _ = match listening {
-                ListeningPort::Server(port) => members.entry(machine.into()).or_default().ports.insert(port, native),
-                ListeningPort::Front(process) => members.entry(machine.into()).or_default().fronts.insert(process, native),
-                ListeningPort::Pooler => {
-                    let pooler = poolers.entry(machine.into()).or_insert_with(|| Pooler { port: native, .. });
-                    let former = mem::replace(&mut pooler.port, native);
-                    pooler.container = pooler.container.take().filter(|_| former == native);
-                    Some(former)
-                }
-            };
-        });
-    }
+    pub(crate) fn is_replicated(&self) -> bool { self.instances.values().any(|held| held.members.len() > 1) }
 
     pub(crate) fn proxy<'record>(&'record self, machine: &Id<{ Kind::Machine }>) -> Option<MemberRecord<'record>> {
         self.servers_on(Some(machine.name())).find(|server| matches!(server.instance.engine(), Some(Engine::ReverseProxy)))
@@ -112,10 +87,6 @@ impl Record {
     pub(crate) fn fronting(&self, process: &Address) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, NonZero<u16>)> {
         self.instances.values().flat_map(|held| &held.members).filter_map(move |(location, member)| Some((location.machine()?, *member.fronts.get(process)?)))
     }
-
-    pub(crate) fn is_replicated(&self) -> bool { self.instances.values().any(|held| held.members.len() > 1) }
-
-    // --- [INSTANCES]
 
     pub(crate) fn occupants(&self, volume: &str) -> impl Iterator<Item = Address> {
         self.instances.iter().filter(move |(_, held)| held.volumes().any(|held| held == volume)).flat_map(|(name, held)| iter::once(held.address(name)).chain(held.owners().cloned()))
@@ -135,10 +106,6 @@ impl Record {
 
     pub(crate) fn is_passing<P>(&self, instance: &zirbana_placement::services::Instance<P>) -> bool {
         self.instances.get(instance.name()).is_some_and(|held| held.logins.values().any(Login::is_passing) || instance.shares.iter().any(|share| held.passes(share)))
-    }
-
-    fn durable(&self) -> impl Iterator<Item = (&Name, &Ownership)> {
-        self.instances.iter().filter(|(_, held)| held.keeps_data()).filter_map(|(name, held)| Some((&name.0, held.ownership.as_deref()?)))
     }
 
     pub(crate) fn home(&self, owner: &Address) -> Option<(&Name, &str)> {
@@ -169,6 +136,22 @@ impl Record {
 
     pub(crate) fn stored<'record>(&'record self, name: &'record Name) -> Result<InstanceRecord<'record>, PlanError> {
         self.instances.get(name).map(|instance| InstanceRecord { name, instance }).ok_or_else(|| PlanError::unrecorded(name))
+    }
+
+    pub(crate) fn record_ports(&mut self, machine: Option<&Id<{ Kind::Machine }>>, assigned: BTreeMap<(Name, ListeningPort), NonZero<u16>>) {
+        assigned.into_iter().for_each(|((name, listening), native)| {
+            let Instance { members, poolers, .. } = self.instances.entry(name.into()).or_default();
+            _ = match listening {
+                ListeningPort::Server(port) => members.entry(machine.into()).or_default().ports.insert(port, native),
+                ListeningPort::Front(process) => members.entry(machine.into()).or_default().fronts.insert(process, native),
+                ListeningPort::Pooler => {
+                    let pooler = poolers.entry(machine.into()).or_insert_with(|| Pooler { port: native, .. });
+                    let former = mem::replace(&mut pooler.port, native);
+                    pooler.container = pooler.container.take().filter(|_| former == native);
+                    Some(former)
+                }
+            };
+        });
     }
 
     pub(crate) fn place<'part, P: ServicePlacement + 'part>(&mut self, instances: impl IntoIterator<Item = &'part zirbana_placement::services::Instance<P>>) -> Vec<(Address, DeploymentError)> {
@@ -227,6 +210,19 @@ impl Record {
         });
         refused
     }
+
+    pub(crate) fn leave(&mut self, placed: &zirbana_placement::services::Instance<Hosting>) {
+        let held = self.instances.get_mut(placed.name()).filter(|held| !held.keeps_data());
+        held.into_iter().for_each(|held| held.members.retain(|location, _| location.machine().is_none_or(|machine| placed.hosting.runs_on(machine.name()))));
+    }
+
+    fn durable(&self) -> impl Iterator<Item = (&Name, &Ownership)> {
+        self.instances.iter().filter(|(_, held)| held.keeps_data()).filter_map(|(name, held)| Some((&name.0, held.ownership.as_deref()?)))
+    }
+}
+
+impl Disclose for Record {
+    fn disclosed(self) -> Self { Self { instances: self.instances.into_iter().map(|(name, instance)| (name, instance.disclosed())).collect() } }
 }
 
 #[serde_as]
@@ -244,6 +240,17 @@ pub struct Ownership {
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub former: BTreeMap<String, FormerAddress> = BTreeMap::new(),
+}
+
+impl Ownership {
+    pub(crate) fn is_of<P>(&self, instance: &zirbana_placement::services::Instance<P>, engine: Option<ServiceEngine>) -> bool {
+        (Some(ServiceEngine::from(&self.engine)), self.category, self.declared.as_ref()) == (engine, instance.category, instance.declared.as_ref())
+    }
+
+    pub(crate) fn logins(&self) -> impl Iterator<Item = (&String, &Address)> { iter::chain(&self.shares, self.readers.iter().map(|(login, reader)| (login, &reader.owner))) }
+
+    fn keeps_data(&self) -> bool { interface(self.category).keeps_data }
+    fn holder(&self, login: &str) -> Option<&Address> { self.shares.get(login).or_else(|| self.readers.get(login).map(|reader| &reader.owner)) }
 }
 
 impl Rewrite<Infrastructure> for Ownership {
@@ -316,31 +323,11 @@ pub struct Cluster {
     pub system: Option<u64> = None,
 }
 
-impl Ownership {
-    pub(crate) fn is_of<P>(&self, instance: &zirbana_placement::services::Instance<P>, engine: Option<ServiceEngine>) -> bool {
-        (Some(ServiceEngine::from(&self.engine)), self.category, self.declared.as_ref()) == (engine, instance.category, instance.declared.as_ref())
-    }
-
-    fn keeps_data(&self) -> bool { interface(self.category).keeps_data }
-
-    pub(crate) fn logins(&self) -> impl Iterator<Item = (&String, &Address)> { iter::chain(&self.shares, self.readers.iter().map(|(login, reader)| (login, &reader.owner))) }
-
-    fn holder(&self, login: &str) -> Option<&Address> { self.shares.get(login).or_else(|| self.readers.get(login).map(|reader| &reader.owner)) }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Rewrite)]
 #[serde(deny_unknown_fields)]
 pub struct Reader {
     pub owner: Address,
     pub object: String,
-}
-
-impl Disclose for Instance {
-    fn disclosed(self) -> Self { Self { administrator: None, encryption_key: None, member_logins: None, logins: BTreeMap::new(), ..self } }
-}
-
-impl Disclose for Record {
-    fn disclosed(self) -> Self { Self { instances: self.instances.into_iter().map(|(name, instance)| (name, instance.disclosed())).collect() } }
 }
 
 #[serde_as]
@@ -375,30 +362,6 @@ pub struct Instance {
 }
 
 impl Instance {
-    pub(crate) fn address(&self, name: &Name) -> Address { self.ownership.as_ref().and_then(|held| held.declared.as_ref()).map_or_else(|| Segment::Instance(name.clone()).into(), Address::from) }
-
-    pub(crate) fn leads_from(&self, on: &Id<{ Kind::Machine }>) -> bool { self.poolers.get(&Location::from(Some(on))).is_some_and(Pooler::is_ready) }
-
-    pub(crate) fn engine(&self) -> Option<&Engine> { self.ownership.as_deref().map(|held| &held.engine) }
-
-    pub(crate) fn cluster(&self) -> Option<&Cluster> { if let Engine::Postgres(cluster) = self.engine()? { cluster.as_ref() } else { None } }
-
-    pub(crate) fn volumes(&self) -> impl Iterator<Item = &str> { self.members.values().filter_map(|member| Some(member.volume.as_ref()?.volume.as_str())).unique() }
-
-    pub(crate) fn keeps_data(&self) -> bool { self.volumes().next().is_some() || self.ownership.as_ref().is_some_and(|held| held.keeps_data()) }
-
-    pub(crate) fn is_shared(&self) -> bool { self.ownership.as_ref().is_some_and(|held| !held.shares.is_empty()) }
-
-    pub(crate) fn owners(&self) -> impl Iterator<Item = &Address> { self.ownership.iter().flat_map(|held| held.shares.values()) }
-
-    pub(crate) fn data(&self, name: &Name) -> BTreeSet<Address> { self.owners().cloned().pad_using(1, |_| self.address(name).child(Segment::Runtime)).collect() }
-
-    pub(crate) fn passes(&self, share: &Share) -> bool {
-        let Some(ownership) = self.ownership.as_deref().filter(|_| self.logins.contains_key(&share.native_name)) else { return false };
-        let holder = ownership.holder(&share.native_name);
-        ownership.former.contains_key(&share.native_name) || holder.map_or(!share.is_read(), |holder| *holder != share.owner)
-    }
-
     pub fn require_secret(&self, engine: &Engine, volume: Option<&str>) -> Result<(), DeploymentError> {
         let filled = volume.filter(|_| !(self.is_initialized(engine) || matches!(engine, Engine::KeyValue(_))));
         DeploymentError::retained(filled.map(|volume| format!("the store lacks a secret its server reads, and volume `{volume}` may hold data written under it")))
@@ -412,6 +375,16 @@ impl Instance {
         }
     }
 
+    pub(crate) fn address(&self, name: &Name) -> Address { self.ownership.as_ref().and_then(|held| held.declared.as_ref()).map_or_else(|| Segment::Instance(name.clone()).into(), Address::from) }
+    pub(crate) fn leads_from(&self, on: &Id<{ Kind::Machine }>) -> bool { self.poolers.get(&Location::from(Some(on))).is_some_and(Pooler::is_ready) }
+    pub(crate) fn engine(&self) -> Option<&Engine> { self.ownership.as_deref().map(|held| &held.engine) }
+    pub(crate) fn cluster(&self) -> Option<&Cluster> { if let Engine::Postgres(cluster) = self.engine()? { cluster.as_ref() } else { None } }
+    pub(crate) fn volumes(&self) -> impl Iterator<Item = &str> { self.members.values().filter_map(|member| Some(member.volume.as_ref()?.volume.as_str())).unique() }
+    pub(crate) fn keeps_data(&self) -> bool { self.volumes().next().is_some() || self.ownership.as_ref().is_some_and(|held| held.keeps_data()) }
+    pub(crate) fn is_shared(&self) -> bool { self.ownership.as_ref().is_some_and(|held| !held.shares.is_empty()) }
+    pub(crate) fn owners(&self) -> impl Iterator<Item = &Address> { self.ownership.iter().flat_map(|held| held.shares.values()) }
+    pub(crate) fn data(&self, name: &Name) -> BTreeSet<Address> { self.owners().cloned().pad_using(1, |_| self.address(name).child(Segment::Runtime)).collect() }
+
     pub(crate) const fn is_initialized(&self, engine: &Engine) -> bool {
         match engine {
             Engine::Postgres(_) | Engine::KeyValue(_) => self.administrator.is_some(),
@@ -419,6 +392,16 @@ impl Instance {
             Engine::ReverseProxy => true,
         }
     }
+
+    pub(crate) fn passes(&self, share: &Share) -> bool {
+        let Some(ownership) = self.ownership.as_deref().filter(|_| self.logins.contains_key(&share.native_name)) else { return false };
+        let holder = ownership.holder(&share.native_name);
+        ownership.former.contains_key(&share.native_name) || holder.map_or(!share.is_read(), |holder| *holder != share.owner)
+    }
+}
+
+impl Disclose for Instance {
+    fn disclosed(self) -> Self { Self { administrator: None, encryption_key: None, member_logins: None, logins: BTreeMap::new(), ..self } }
 }
 
 // --- [MEMBERS]
@@ -473,12 +456,6 @@ pub struct Member {
     pub has_certificate: bool = false,
 }
 
-#[stored(schemars::JsonSchema)]
-pub struct MemberDuty {
-    pub settings: Fingerprint,
-    pub engine: String,
-}
-
 impl Member {
     pub(crate) fn listening(&self) -> impl Iterator<Item = (ListeningPort, NonZero<u16>)> {
         let servers = self.ports.iter().map(|(&port, &native)| (ListeningPort::Server(port), native));
@@ -486,6 +463,12 @@ impl Member {
     }
 
     pub(crate) fn forget_data(&mut self) { *self = Self { ports: mem::take(&mut self.ports), fronts: mem::take(&mut self.fronts), ..Self::default() }; }
+}
+
+#[stored(schemars::JsonSchema)]
+pub struct MemberDuty {
+    pub settings: Fingerprint,
+    pub engine: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
@@ -508,15 +491,10 @@ pub(crate) struct InstanceRecord<'record> {
 
 impl<'record> InstanceRecord<'record> {
     pub(crate) fn ownership(self) -> Result<&'record Ownership, PlanError> { self.instance.ownership.as_deref().ok_or_else(|| PlanError::unrecorded(self.name)) }
-
     pub(crate) fn administrator(self) -> Result<&'record PasswordLogin, DeploymentError> { self.instance.administrator().ok_or_else(|| self.missing("administrator")) }
-
     pub(crate) fn encryption_key(self) -> Result<&'record Secret, DeploymentError> { self.instance.encryption_key.as_ref().ok_or_else(|| self.missing("encryption key")) }
-
     pub(crate) fn member_logins(self) -> Result<&'record MemberCredentials, DeploymentError> { self.instance.member_logins.as_ref().ok_or_else(|| self.missing("logins of its members")) }
-
     pub(crate) fn login(self, role: &str) -> Result<&'record PasswordLogin, DeploymentError> { self.instance.login(role).ok_or_else(|| self.missing(format_args!("login of `{role}`"))) }
-
     pub(crate) fn missing(self, field: impl fmt::Display) -> DeploymentError { DeploymentError::reported(FailureClass::Refused, format!("the store's record of `{}` holds no {field}", self.name)) }
 }
 
@@ -540,13 +518,9 @@ impl MemberRecord<'_> {
     }
 }
 
-zirbana::Rewrite! { Infrastructure: Installation, zirbana_object_storage::servers::Engine }
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn is_exchanged(owner: &Address) -> bool { matches!(owner.kind(), Kind::Queue | Kind::Stream) }
-
-// --- [PORTS]
+zirbana::Rewrite! { Infrastructure: Installation, zirbana_object_storage::servers::Engine }
 
 pub async fn assign_ports<Slot: Ord + Clone, Reservation, E>(
     recorded: &BTreeMap<Slot, NonZero<u16>>,
@@ -571,3 +545,5 @@ pub async fn assign_ports<Slot: Ord + Clone, Reservation, E>(
     let assigned = kept.into_iter().chain(iter::zip(missing, drawn)).collect();
     Ok((assigned, held.into_iter().flatten().chain(reservations).collect()))
 }
+
+fn is_exchanged(owner: &Address) -> bool { matches!(owner.kind(), Kind::Queue | Kind::Stream) }

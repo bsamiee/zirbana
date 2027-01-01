@@ -30,13 +30,6 @@ pub(super) fn due<M>(state: &Snapshot, volume: &Volume<M>) -> Result<Option<Perm
     Ok((!is_given && declared != Permissions { .. }).then_some(declared))
 }
 
-fn numbered(owner: &FileOwner) -> Option<Owner> {
-    let owner: &str = owner.as_ref();
-    let (user, group) = owner.split_once(':').unwrap_or((owner, "0"));
-    let (user, group) = (user.parse::<u32>().ok()?, group.parse::<u32>().ok()?);
-    format!("{user}:{group}").parse().ok()
-}
-
 pub(super) async fn give(docker: &ProjectClient, volume: String, Permissions { owner, mode }: &Permissions) -> Result<(), DeploymentError> {
     const ROOT: &str = "/volume";
     let changes = [owner.as_ref().map(|owner| ("chown", owner.to_string())), mode.map(|mode| ("chmod", format!("{mode:o}")))];
@@ -46,4 +39,11 @@ pub(super) async fn give(docker: &ProjectClient, volume: String, Permissions { o
         running.await
     });
     Ok(changing.await?)
+}
+
+fn numbered(owner: &FileOwner) -> Option<Owner> {
+    let owner: &str = owner.as_ref();
+    let (user, group) = owner.split_once(':').unwrap_or((owner, "0"));
+    let (user, group) = (user.parse::<u32>().ok()?, group.parse::<u32>().ok()?);
+    format!("{user}:{group}").parse().ok()
 }

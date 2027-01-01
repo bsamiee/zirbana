@@ -17,8 +17,6 @@ use crate::openapi::Omission;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [FILES]
-
 #[derive(Debug)]
 pub(crate) struct Documents {
     entry: PathBuf,
@@ -51,11 +49,8 @@ impl Documents {
     }
 
     pub(super) fn root(&self) -> Node<'_> { Node { documents: self, file: &self.entry, pointer: String::new(), name: "", value: self.files.get(&self.entry).unwrap_or(&Value::Null) } }
-
     pub(super) fn components(&self, kind: &str) -> Vec<Node<'_>> { self.root().child("components").and_then(|components| components.child(kind)).map_or_default(|components| components.children()) }
 }
-
-// --- [PLACES]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Place {
@@ -78,15 +73,9 @@ pub(super) struct Node<'doc> {
 
 impl<'doc> Node<'doc> {
     pub(super) fn is(&self, other: &Self) -> bool { ptr::eq(self.value, other.value) }
-
     pub(super) fn any(&self) -> Self { Self { value: &Value::Bool(true), ..self.clone() } }
-
     pub(super) fn place(&self) -> Place { Place { file: self.file.to_owned(), pointer: self.pointer.clone() } }
-
     pub(super) fn omit(&self, reason: impl fmt::Display) -> Omission { Omission { at: self.place(), operation: None, reason: reason.to_string() } }
-
-    fn circular(&self) -> Omission { self.omit("refers to itself without an object or array in between, so it describes no value") }
-
     pub(super) fn read<T: Deserialize<'doc>>(&self) -> Result<T, Omission> { T::deserialize(self.value).map_err(|error| self.omit(format_args!("is malformed: {error}"))) }
 
     // --- [CHILDREN]
@@ -107,19 +96,14 @@ impl<'doc> Node<'doc> {
         }
     }
 
-    fn below(&self, token: &str, name: &'doc str, value: &'doc Value) -> Self { Self { pointer: format!("{}/{}", self.pointer, token.replace('~', "~0").replace('/', "~1")), name, value, ..*self } }
-
     pub(super) fn get<T: Deserialize<'doc>>(&self, key: &str) -> Result<Option<T>, Omission> { self.child(key).map(|node| node.read()).transpose() }
-
     pub(super) fn require<T: Deserialize<'doc>>(&self, key: &'static str) -> Result<T, Omission> { self.get(key)?.ok_or_else(|| self.omit(format_args!("lacks `{key}`"))) }
-
     pub(super) fn line(&self, key: &str) -> Result<Option<String>, Omission> { Ok(self.get::<&str>(key)?.and_then(line)) }
-
     pub(super) fn schema(&self, key: &str) -> Self { self.child(key).unwrap_or_else(|| self.any()) }
-
     pub(super) fn members(&self, key: &str) -> Result<Vec<Self>, Omission> { self.parts(key, Value::is_object, "expected an object") }
-
     pub(super) fn items(&self, key: &str) -> Result<Vec<Self>, Omission> { self.parts(key, Value::is_array, "expected a list") }
+
+    fn below(&self, token: &str, name: &'doc str, value: &'doc Value) -> Self { Self { pointer: format!("{}/{}", self.pointer, token.replace('~', "~0").replace('/', "~1")), name, value, ..*self } }
 
     fn parts(&self, key: &str, is_whole: fn(&Value) -> bool, expected: &str) -> Result<Vec<Self>, Omission> {
         let Some(node) = self.child(key) else { return Ok(Vec::new()) };
@@ -164,9 +148,13 @@ impl<'doc> Node<'doc> {
         let mut parts = self.items("allOf").unwrap_or_default().into_iter().map(|part| part.target().ok().flatten().unwrap_or(part));
         parts.any(|part| part.is(base) || passed.insert(ptr::from_ref(part.value)) && part.extends(base, passed))
     }
+
+    fn circular(&self) -> Omission { self.omit("refers to itself without an object or array in between, so it describes no value") }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn line(text: &str) -> Option<String> { Some(text.split_whitespace().join(" ")).filter(|line| !line.is_empty()) }
 
 fn parse(path: &Path) -> Result<Option<Value>, ProjectError> {
     let Some(bytes) = existing(fs_err::read(path)).map_err(inaccessible(path))? else { return Ok(None) };
@@ -191,8 +179,6 @@ fn references(document: &Value) -> Vec<&str> {
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Vec::new(),
     }
 }
-
-pub(super) fn line(text: &str) -> Option<String> { Some(text.split_whitespace().join(" ")).filter(|line| !line.is_empty()) }
 
 fn absent(reference: &str) -> String { format!("refers to `{reference}`, which the folder of the app lacks") }
 

@@ -31,14 +31,9 @@ mod neon;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SUPPLIERS]
-
 #[async_trait]
 pub trait DatabaseService: Supplier<Server> {
-    // --- [CONNECTIONS]
-
     async fn trust(&self, _: &Observation<Server>) -> Result<Trust, ProviderError> { Ok(Trust::PublicRoots) }
-
     async fn administrator_password(&self, _: &Observation<Server>) -> Result<Option<SecretString>, ProviderError> { Ok(None) }
 
     async fn identity_login(&self, server: &Observation<Server>, _: &Endpoint, _: &str) -> Result<Login, ProviderError> {
@@ -56,7 +51,6 @@ pub trait DatabaseService: Supplier<Server> {
     fn copying(&self, server: &Observation<Server>, point: &Point) -> Result<Copying, ProviderError>;
 
     async fn backups(&self, _: &str) -> Result<Vec<Backup>, ProviderError> { Ok(Vec::new()) }
-
     async fn latest(&self, _: &Observation<Server>) -> Result<(Point, Timestamp), ProviderError> { Ok((Point::Latest, Timestamp::now())) }
 
     async fn window(&self, server: &Observation<Server>) -> Result<RangeInclusive<Timestamp>, ProviderError> {
@@ -85,8 +79,6 @@ impl dyn DatabaseService + '_ {
         Ok(self.find_offer(terms).await?.ok_or_else(unavailable)?.reviewed(terms))
     }
 }
-
-// --- [LOGINS]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Trust {

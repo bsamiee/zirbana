@@ -29,8 +29,6 @@ use crate::supervision::resolve_daemon;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [INTENTS]
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Intent<On: Stage = Candidates> {
     pub resources: Resources<On>,
@@ -38,57 +36,6 @@ pub struct Intent<On: Stage = Candidates> {
     pub routes: Vec<Addressed>,
     pub entrances: BTreeSet<Id<{ Kind::Machine }>>,
     pub dependencies: Dependencies,
-}
-
-impl<On: Stage> Intent<On> {
-    pub fn run(&self, process: &Address) -> Option<&Run<On>> { self.processes.iter().find(|run| run.address() == *process) }
-
-    pub fn container(&self, container: &Address) -> Option<&Container<On::Program>> { self.resources.containers.find(container) }
-
-    pub fn daemon(&self, daemon: &Address) -> Option<&Daemon<Scope, On::Program>> { self.resources.daemons.find(daemon) }
-
-    pub fn instance(&self, address: &Address) -> Option<&Instance<On::Server>> { self.resources.instances.iter().find(|instance| instance.address().contains(address)) }
-
-    pub fn deferred(&self) -> impl Iterator<Item = Address> {
-        let Resources { containers, daemons, .. } = &self.resources;
-        let processes = self.processes.iter().map(|run| (run.address(), run.trigger.is_deferred()));
-        let containers = containers.iter().map(|container| (Address::from(&container.id), container.run.is_deferred()));
-        let daemons = daemons.iter().map(|daemon| (Address::from(&daemon.id), daemon.trigger().is_deferred()));
-        processes.chain(containers).chain(daemons).filter(|(_, is_deferred)| *is_deferred).map(|(program, _)| program)
-    }
-
-    pub fn is_routed(&self, workload: &Address) -> bool { self.routes_to(workload).next().is_some() }
-
-    pub fn routes_to<'intent>(&'intent self, workload: &Address) -> impl Iterator<Item = &'intent Addressed> + Clone {
-        self.routes.iter().filter(move |routed| routed.route.target.declared() == Some(workload))
-    }
-
-    pub fn places(&self) -> impl Iterator<Item = (Address, Assignment)> {
-        let Resources { containers, daemons, instances, volumes } = &self.resources;
-        let processes = self.processes.iter().map(|run| (run.address(), run.on.places()));
-        let containers = containers.iter().map(|container| (Address::from(&container.id), container.on.places()));
-        let daemons = daemons.iter().map(|daemon| (Address::from(&daemon.id), daemon.on.places()));
-        let instances = instances.iter().map(|instance| (instance.address(), instance.hosting.places()));
-        let volumes = volumes.iter().map(|volume| (Address::from(&volume.id), volume.on.places()));
-        processes.chain(containers).chain(daemons).chain(instances).chain(volumes)
-    }
-
-    pub fn on(&self, workload: &Address) -> Assignment { self.places().filter(|(placed, _)| workload.contains(placed)).flat_map(|(_, on)| on.0).collect() }
-
-    pub fn programs<H>(&self, server: &Instance<H>) -> BTreeSet<Address> {
-        let sources = server.shares.iter().flat_map(Share::sources).collect::<BTreeSet<_>>();
-        self.dependencies.consumers().filter(|(program, resource)| program.kind() != Kind::App && sources.contains(resource)).map(|(program, _)| program.clone()).collect()
-    }
-
-    pub(crate) fn retained(&self, includes: impl Fn(&Address) -> bool) -> Self {
-        Self {
-            resources: self.resources.retained(&includes),
-            processes: self.processes.iter().filter(|run| includes(&run.address())).cloned().collect(),
-            routes: self.routes.iter().filter(|routed| routed.route.target.declared().is_none_or(&includes) || includes(&Segment::Route(routed.hostname.clone()).into())).cloned().collect(),
-            entrances: self.entrances.clone(),
-            dependencies: self.dependencies.clone(),
-        }
-    }
 }
 
 impl Intent<()> {
@@ -202,7 +149,53 @@ impl Intent {
     }
 }
 
-// --- [PLACEMENTS]
+impl<On: Stage> Intent<On> {
+    pub fn run(&self, process: &Address) -> Option<&Run<On>> { self.processes.iter().find(|run| run.address() == *process) }
+    pub fn container(&self, container: &Address) -> Option<&Container<On::Program>> { self.resources.containers.find(container) }
+    pub fn daemon(&self, daemon: &Address) -> Option<&Daemon<Scope, On::Program>> { self.resources.daemons.find(daemon) }
+    pub fn instance(&self, address: &Address) -> Option<&Instance<On::Server>> { self.resources.instances.iter().find(|instance| instance.address().contains(address)) }
+
+    pub fn deferred(&self) -> impl Iterator<Item = Address> {
+        let Resources { containers, daemons, .. } = &self.resources;
+        let processes = self.processes.iter().map(|run| (run.address(), run.trigger.is_deferred()));
+        let containers = containers.iter().map(|container| (Address::from(&container.id), container.run.is_deferred()));
+        let daemons = daemons.iter().map(|daemon| (Address::from(&daemon.id), daemon.trigger().is_deferred()));
+        processes.chain(containers).chain(daemons).filter(|(_, is_deferred)| *is_deferred).map(|(program, _)| program)
+    }
+
+    pub fn is_routed(&self, workload: &Address) -> bool { self.routes_to(workload).next().is_some() }
+
+    pub fn routes_to<'intent>(&'intent self, workload: &Address) -> impl Iterator<Item = &'intent Addressed> + Clone {
+        self.routes.iter().filter(move |routed| routed.route.target.declared() == Some(workload))
+    }
+
+    pub fn places(&self) -> impl Iterator<Item = (Address, Assignment)> {
+        let Resources { containers, daemons, instances, volumes } = &self.resources;
+        let processes = self.processes.iter().map(|run| (run.address(), run.on.places()));
+        let containers = containers.iter().map(|container| (Address::from(&container.id), container.on.places()));
+        let daemons = daemons.iter().map(|daemon| (Address::from(&daemon.id), daemon.on.places()));
+        let instances = instances.iter().map(|instance| (instance.address(), instance.hosting.places()));
+        let volumes = volumes.iter().map(|volume| (Address::from(&volume.id), volume.on.places()));
+        processes.chain(containers).chain(daemons).chain(instances).chain(volumes)
+    }
+
+    pub fn on(&self, workload: &Address) -> Assignment { self.places().filter(|(placed, _)| workload.contains(placed)).flat_map(|(_, on)| on.0).collect() }
+
+    pub fn programs<H>(&self, server: &Instance<H>) -> BTreeSet<Address> {
+        let sources = server.shares.iter().flat_map(Share::sources).collect::<BTreeSet<_>>();
+        self.dependencies.consumers().filter(|(program, resource)| program.kind() != Kind::App && sources.contains(resource)).map(|(program, _)| program.clone()).collect()
+    }
+
+    pub(crate) fn retained(&self, includes: impl Fn(&Address) -> bool) -> Self {
+        Self {
+            resources: self.resources.retained(&includes),
+            processes: self.processes.iter().filter(|run| includes(&run.address())).cloned().collect(),
+            routes: self.routes.iter().filter(|routed| routed.route.target.declared().is_none_or(&includes) || includes(&Segment::Route(routed.hostname.clone()).into())).cloned().collect(),
+            entrances: self.entrances.clone(),
+            dependencies: self.dependencies.clone(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, derive_more::PartialEq, derive_more::Eq, derive_more::Deref, derive_more::DerefMut)]
 pub struct Placement {

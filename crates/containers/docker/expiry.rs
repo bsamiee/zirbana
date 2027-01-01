@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use bollard::models::{ContainerSummary, ContainerSummaryStateEnum};
-use futures::{future, future::OptionFuture};
+use futures::future::{self, OptionFuture};
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -20,8 +20,6 @@ use crate::ownership::{Label, Namespace, Project};
 use crate::projects::Observation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [LIFETIME]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display("{time}{}", if *renews_on_activity { " after activity" } else { "" })]
@@ -47,8 +45,6 @@ impl Lifetime {
         Deadline { at: if is_renewed { next.max(held.at) } else { held.at }, accepted }
     }
 }
-
-// --- [RECORDS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Deadline {
@@ -96,8 +92,6 @@ impl Deadlines {
         spec.expiring(&self.namespace, lifetime, inherited.unwrap_or_else(|| lifetime.after(now)))
     }
 }
-
-// --- [SWEEP]
 
 #[derive(Debug, Clone, Copy)]
 pub struct Sweep<'sweep> {
@@ -194,7 +188,5 @@ fn deadline_label(namespace: &Namespace, labels: Option<&HashMap<String, String>
 // --- [FILES]
 
 fn ended_lifetime(project: &Project, identity: &str, deadlines: &Path) -> PathBuf { deadlines.join("ended").join(file_name(&format!("{}.{project}", project.namespace))).join(file_name(identity)) }
-
 fn file_name(text: &str) -> String { url::form_urlencoded::byte_serialize(text.as_bytes()).collect() }
-
 async fn place(files: impl IntoIterator<Item = (impl Into<PathBuf>, Content)>) -> Result<(), DockerError> { Ok(Machine::LOCAL.place(files).await.map(drop)?) }

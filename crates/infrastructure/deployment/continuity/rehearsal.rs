@@ -47,17 +47,6 @@ pub struct Rehearsal {
     pub trial: zirbana_backup::Rehearsal<Restored>,
 }
 
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-#[schemars(rename = "Rehearsed")]
-pub enum Restored {
-    Postgres { source: backup::Snapshot, restored: VerifiedRestore },
-    Recovered { end: RecoveryEnd },
-    KeyValue { source: Dataset, keys: u64 },
-    Bucket(BucketArchive),
-    Volume(Summary),
-}
-
 impl fmt::Display for Rehearsal {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { data, machine, trial: zirbana_backup::Rehearsal { name, instant, took, checked, .. } } = self;
@@ -87,6 +76,17 @@ impl fmt::Display for Rehearsal {
             }
         }
     }
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[schemars(rename = "Rehearsed")]
+pub enum Restored {
+    Postgres { source: backup::Snapshot, restored: VerifiedRestore },
+    Recovered { end: RecoveryEnd },
+    KeyValue { source: Dataset, keys: u64 },
+    Bucket(BucketArchive),
+    Volume(Summary),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

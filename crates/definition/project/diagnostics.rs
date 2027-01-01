@@ -43,14 +43,6 @@ pub struct Position {
 #[serde(from = "Vec<(Pointer, PathBuf, NonZero<u32>)>")]
 pub struct SourceMap(BTreeMap<Pointer, Position>);
 
-impl From<Vec<(Pointer, PathBuf, NonZero<u32>)>> for SourceMap {
-    fn from(rows: Vec<(Pointer, PathBuf, NonZero<u32>)>) -> Self { Self(rows.into_iter().map(|(path, file, line)| (path, Position { file, line })).collect()) }
-}
-
-impl Serialize for SourceMap {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_seq(self.0.iter().map(|(path, Position { file, line })| (path, file, line))) }
-}
-
 impl SourceMap {
     pub fn position(&self, pointer: &Pointer) -> Option<&Position> {
         iter::successors(Some(pointer.0.as_slice()), |steps| steps.split_last().map(|(_, parent)| parent)).find_map(|prefix| self.0.get(prefix))
@@ -80,6 +72,14 @@ impl SourceMap {
             })
             .collect()
     }
+}
+
+impl From<Vec<(Pointer, PathBuf, NonZero<u32>)>> for SourceMap {
+    fn from(rows: Vec<(Pointer, PathBuf, NonZero<u32>)>) -> Self { Self(rows.into_iter().map(|(path, file, line)| (path, Position { file, line })).collect()) }
+}
+
+impl Serialize for SourceMap {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_seq(self.0.iter().map(|(path, Position { file, line })| (path, file, line))) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

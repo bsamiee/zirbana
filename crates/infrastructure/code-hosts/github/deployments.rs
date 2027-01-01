@@ -124,24 +124,7 @@ impl GitHub {
         self.publish(attempt, settled, &["deployments", &deployment.to_string(), "statuses"], status).await.map(drop)
     }
 
-    async fn latest_status(&self, deployment: NonZero<u64>) -> Result<Option<DeploymentStatus>, ProviderError> {
-        self.api.rows(["deployments", &deployment.to_string(), "statuses"], []).try_next().await
-    }
-
-    // --- [RECORDS]
-
     pub fn deployments<'github>(&'github self, environment: &str) -> impl Stream<Item = Result<DeploymentRecord, GitHubError>> + Send + use<'github> { self.records(&[("environment", environment)]) }
-
-    fn records<'github>(&'github self, filters: &[(&str, &str)]) -> impl Stream<Item = Result<DeploymentRecord, GitHubError>> + Send + use<'github> {
-        let recorded = self.api.rows::<Recorded>(["deployments"], filters.iter().copied());
-        let records = recorded.and_then(async move |Recorded { id, sha, task }| {
-            let status = self.latest_status(id).await?.unwrap_or(DeploymentStatus { state: DeploymentState::Pending, .. });
-            Ok::<_, ProviderError>(DeploymentRecord { id, commit: Commit { repository: self.id(), id: sha }, task, status })
-        });
-        records.map_err(GitHubError::from)
-    }
-
-    // --- [ENDS]
 
     pub async fn deactivate(&self, environment: &str, replacement: Option<NonZero<u64>>, log: Option<&Url>) -> Result<(), GitHubError> {
         let earlier = self.deployments(environment).try_filter(|record| ready(replacement.is_none_or(|replacement| record.id < replacement)));
@@ -158,6 +141,19 @@ impl GitHub {
         let ended = Attempt::Repeated.look_up(async || self.ended_by(run, &filters).await).await?;
         let id = ended.ok_or_else(|| GitHubError::NotEnded { run: run.url.clone(), environment: environment.to_owned() })?;
         self.deployment_status(Attempt::First, id, &reopened).await.map(|()| id)
+    }
+
+    async fn latest_status(&self, deployment: NonZero<u64>) -> Result<Option<DeploymentStatus>, ProviderError> {
+        self.api.rows(["deployments", &deployment.to_string(), "statuses"], []).try_next().await
+    }
+
+    fn records<'github>(&'github self, filters: &[(&str, &str)]) -> impl Stream<Item = Result<DeploymentRecord, GitHubError>> + Send + use<'github> {
+        let recorded = self.api.rows::<Recorded>(["deployments"], filters.iter().copied());
+        let records = recorded.and_then(async move |Recorded { id, sha, task }| {
+            let status = self.latest_status(id).await?.unwrap_or(DeploymentStatus { state: DeploymentState::Pending, .. });
+            Ok::<_, ProviderError>(DeploymentRecord { id, commit: Commit { repository: self.id(), id: sha }, task, status })
+        });
+        records.map_err(GitHubError::from)
     }
 
     async fn ended_by(&self, run: &Run, filters: &[(&str, &str)]) -> Result<Option<NonZero<u64>>, GitHubError> {

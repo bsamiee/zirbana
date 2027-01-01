@@ -38,6 +38,53 @@ pub struct Occurrence {
     pub recipients: BTreeMap<Uuid, Recipient>,
 }
 
+impl Occurrence {
+    pub fn is_open(&self) -> bool { self.state != AlertState::Clear }
+    pub fn deliveries(&self) -> impl Iterator<Item = &Delivery> { self.recipients.values().flat_map(Recipient::deliveries) }
+
+    pub(super) fn transition(&self) -> Uuid {
+        let deliveries = self.deliveries().map(|delivery| (delivery.id, delivery.state, delivery.in_doubt, (delivery.state == DeliveryState::Throttled).then_some(delivery.at)));
+        identifier(&(self.id, self.severity, (!self.is_open()).then_some(self.through), self.acknowledged, deliveries.collect::<Vec<_>>()))
+    }
+
+    pub(super) fn merged(self, other: Self) -> Self {
+        let position = |occurrence: &Self| ((!occurrence.is_open()).then_some(Reverse(occurrence.through)), occurrence.through);
+        let [former, current] = minmax_by_key(self, other, position);
+        let recipients = iter::chain(former.recipients, current.recipients).into_grouping_map().reduce(|one, _, other| one.merged(other));
+        Self { acknowledged: former.acknowledged.into_iter().chain(current.acknowledged).min(), recipients: recipients.into_iter().collect(), ..current }
+    }
+
+    fn silenced(&self, silences: &[Silence]) -> Option<Timestamp> { silences.iter().filter(|silence| silence.covers(self)).map(|silence| silence.until).max() }
+    fn delivery(&self, receiver: Uuid) -> Delivery { Delivery { id: identifier(&(self.id, receiver, self.is_open())), queued: self.through, at: self.through, .. } }
+
+    fn reviewed(&self, silences: &[Silence], elders: &[Self], younger: &[Self]) -> Self {
+        let is_over = !self.is_open();
+        let ends_silenced = is_over && self.silenced(silences) > Some(self.through);
+        let is_accepted = self.recipients.values().any(|recipient| recipient.firing.state == DeliveryState::Accepted);
+        let overlaps = |other: &&Self| match (is_over, other.is_open()) {
+            (true, is_open) => other.opened < self.through && (is_open || other.through > self.opened),
+            (false, is_open) => is_open || other.through >= self.through,
+        };
+        let recipients = self.recipients.iter().map(|(id, Recipient { receiver, firing, recovery })| {
+            let among = |others: &[Self], knows: fn(&Delivery) -> bool| {
+                let known = others.iter().filter(overlaps).find(|other| other.recipients.get(id).is_some_and(|recipient| knows(&recipient.firing)));
+                known.map(|other| Withheld::Repeats(other.id))
+            };
+            let reasons = [
+                self.acknowledged.map(|_| Withheld::Acknowledged),
+                ends_silenced.then_some(Withheld::Silenced),
+                among(elders, Delivery::is_told).or_else(|| among(younger, Delivery::is_heard)).filter(|_| !firing.in_doubt),
+                (is_over && firing.state == DeliveryState::Refused && (is_accepted || firing.in_doubt)).then_some(Withheld::Refused),
+            ];
+            let withheld = reasons.into_iter().flatten().next().filter(|_| !matches!(firing.state, DeliveryState::Sending | DeliveryState::Accepted));
+            let firing = Delivery { withheld, ..firing.clone() };
+            let recovery = (is_over && firing.is_told()).then(|| recovery.clone().unwrap_or_else(|| self.delivery(*id)));
+            (*id, Recipient { receiver: receiver.clone(), firing, recovery })
+        });
+        Self { recipients: recipients.collect(), ..self.clone() }
+    }
+}
+
 impl fmt::Display for Occurrence {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { id, alert, severity, state, opened, through, acknowledged, recipients, .. } = self;
@@ -76,8 +123,6 @@ impl Silence {
     }
 }
 
-fn has_labels(subject: &BTreeMap<String, String>, labels: &BTreeMap<String, String>) -> bool { labels.iter().all(|(label, value)| subject.get(label) == Some(value)) }
-
 impl fmt::Display for Silence {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(out, "silenced until {} · {}", self.until, self.rule.as_deref().unwrap_or("all rules"))?;
@@ -101,11 +146,12 @@ pub(super) fn identifier(parts: &impl Serialize) -> Uuid { Uuid::new_v5(&Uuid::N
 
 impl AlertIdentity {
     fn new(definition: &str, Alert { rule, subject, .. }: &Alert<Value>) -> Self { Self { definition: definition.to_owned(), rule: rule.clone(), subject: subject.clone() } }
-
     fn occurrence(&self, opened: Timestamp) -> Uuid { identifier(&(self, opened.as_nanosecond().to_string())) }
 }
 
-// --- [EVALUATION]
+fn has_labels(subject: &BTreeMap<String, String>, labels: &BTreeMap<String, String>) -> bool { labels.iter().all(|(label, value)| subject.get(label) == Some(value)) }
+
+// --- [EVALUATIONS]
 
 impl<Evidence: Serialize> Evaluation<Evidence> {
     pub fn encode(&self) -> serde_json::Result<Evaluation<Value>> {
@@ -168,61 +214,85 @@ impl Evaluation<Value> {
     }
 }
 
-// --- [TRANSITIONS]
+// --- [STORE]
 
-impl Occurrence {
-    pub fn is_open(&self) -> bool { self.state != AlertState::Clear }
-
-    pub fn deliveries(&self) -> impl Iterator<Item = &Delivery> { self.recipients.values().flat_map(Recipient::deliveries) }
-
-    pub(super) fn transition(&self) -> Uuid {
-        let deliveries = self.deliveries().map(|delivery| (delivery.id, delivery.state, delivery.in_doubt, (delivery.state == DeliveryState::Throttled).then_some(delivery.at)));
-        identifier(&(self.id, self.severity, (!self.is_open()).then_some(self.through), self.acknowledged, deliveries.collect::<Vec<_>>()))
+impl MonitoringStore {
+    pub async fn observe<Evidence: Serialize>(&self, definition: &str, evaluation: &Evaluation<Evidence>, through: Timestamp, receivers: &[Receiver]) -> Result<(), StoreError> {
+        let evaluation = evaluation.encode().map_err(|source| sqlx::Error::Encode(source.into()))?;
+        let mut transaction = self.begin().await?;
+        apply(&mut transaction, definition, &evaluation, through, receivers, Duration::ZERO).await?;
+        Ok(transaction.commit().await?)
     }
 
-    pub(super) fn merged(self, other: Self) -> Self {
-        let position = |occurrence: &Self| ((!occurrence.is_open()).then_some(Reverse(occurrence.through)), occurrence.through);
-        let [former, current] = minmax_by_key(self, other, position);
-        let recipients = iter::chain(former.recipients, current.recipients).into_grouping_map().reduce(|one, _, other| one.merged(other));
-        Self { acknowledged: former.acknowledged.into_iter().chain(current.acknowledged).min(), recipients: recipients.into_iter().collect(), ..current }
+    pub async fn retain_definitions(&self, parent: &str, kept: &BTreeSet<String>, through: Timestamp) -> Result<(), StoreError> {
+        let retired = sqlx::query_scalar::<_, String>(
+            "
+            SELECT definition FROM (SELECT definition FROM monitoring_evaluation WHERE series <> '[]' UNION SELECT definition FROM monitoring_occurrence WHERE open)
+            WHERE substr(definition || '/', 1, length(?1) + 1) = ?1 || '/' AND NOT EXISTS (SELECT 1 FROM json_each(?2) WHERE substr(definition || '/', 1, length(value) + 1) = value || '/')
+            ",
+        );
+        for definition in retired.bind(parent).bind(Json(kept)).fetch_all(&self.database.reader().await?).await? {
+            self.observe(&definition, &Evaluation::<Value>::default(), through, &[]).await?;
+        }
+        Ok(())
     }
 
-    fn reviewed(&self, silences: &[Silence], elders: &[Self], younger: &[Self]) -> Self {
-        let is_over = !self.is_open();
-        let ends_silenced = is_over && self.silenced(silences) > Some(self.through);
-        let is_accepted = self.recipients.values().any(|recipient| recipient.firing.state == DeliveryState::Accepted);
-        let overlaps = |other: &&Self| match (is_over, other.is_open()) {
-            (true, is_open) => other.opened < self.through && (is_open || other.through > self.opened),
-            (false, is_open) => is_open || other.through >= self.through,
-        };
-        let recipients = self.recipients.iter().map(|(id, Recipient { receiver, firing, recovery })| {
-            let among = |others: &[Self], knows: fn(&Delivery) -> bool| {
-                let known = others.iter().filter(overlaps).find(|other| other.recipients.get(id).is_some_and(|recipient| knows(&recipient.firing)));
-                known.map(|other| Withheld::Repeats(other.id))
-            };
-            let reasons = [
-                self.acknowledged.map(|_| Withheld::Acknowledged),
-                ends_silenced.then_some(Withheld::Silenced),
-                among(elders, Delivery::is_told).or_else(|| among(younger, Delivery::is_heard)).filter(|_| !firing.in_doubt),
-                (is_over && firing.state == DeliveryState::Refused && (is_accepted || firing.in_doubt)).then_some(Withheld::Refused),
-            ];
-            let withheld = reasons.into_iter().flatten().next().filter(|_| !matches!(firing.state, DeliveryState::Sending | DeliveryState::Accepted));
-            let firing = Delivery { withheld, ..firing.clone() };
-            let recovery = (is_over && firing.is_told()).then(|| recovery.clone().unwrap_or_else(|| self.delivery(*id)));
-            (*id, Recipient { receiver: receiver.clone(), firing, recovery })
+    pub async fn history(&self, active: bool, since: Option<Timestamp>, limit: NonZero<u32>, now: Timestamp) -> Result<History, StoreError> {
+        let mut snapshot = self.database.reader().await?.begin().await?;
+        let alerts = sqlx::query_scalar("SELECT record FROM monitoring_occurrence WHERE (NOT ?1 OR open) AND (?2 IS NULL OR through >= ?2) ORDER BY through DESC, occurrence LIMIT ?3");
+        let alerts = contents(alerts.bind(active).bind(since.map(UnixNanos::from)).bind(limit.get()).fetch_all(&mut *snapshot).await?);
+        Ok(History { alerts, silences: silences(&mut *snapshot).await?.into_iter().filter(|silence| silence.until > now).collect() })
+    }
+
+    pub async fn acknowledge_alert(&self, occurrence: Uuid, now: Timestamp) -> Result<Option<Occurrence>, StoreError> {
+        let mut transaction = self.begin().await?;
+        let acknowledged = revise(&mut transaction, named(occurrence), Duration::ZERO, |stored| {
+            stored.into_iter().filter(Occurrence::is_open).map(move |open| Occurrence { acknowledged: open.acknowledged.or(Some(now)), ..open })
         });
-        Self { recipients: recipients.collect(), ..self.clone() }
+        let acknowledged = acknowledged.await?.into_iter().find(|alert| alert.id == occurrence);
+        transaction.commit().await?;
+        Ok(acknowledged)
     }
 
-    fn delivery(&self, receiver: Uuid) -> Delivery { Delivery { id: identifier(&(self.id, receiver, self.is_open())), queued: self.through, at: self.through, .. } }
-
-    fn silenced(&self, silences: &[Silence]) -> Option<Timestamp> { silences.iter().filter(|silence| silence.covers(self)).map(|silence| silence.until).max() }
+    pub async fn silence(&self, silence: &Silence) -> Result<(), StoreError> {
+        let mut transaction = self.begin().await?;
+        enforce(&mut transaction, silence).await?;
+        Ok(transaction.commit().await?)
+    }
 }
 
-// --- [REVISIONS]
+pub(super) async fn apply(connection: &mut SqliteConnection, definition: &str, evaluation: &Evaluation<Value>, through: Timestamp, receivers: &[Receiver], wait: Duration) -> Result<(), StoreError> {
+    let (Evaluation { alerts, coverage, .. }, until) = (evaluation, UnixNanos::from(through));
+    let accepted = sqlx::query_scalar::<_, Json<Vec<Series>>>(
+        "
+        INSERT INTO monitoring_evaluation (definition, through, continued) VALUES (?1, ?2, ?3)
+        ON CONFLICT (definition) DO UPDATE SET through = excluded.through, continued = excluded.continued WHERE excluded.through > through OR (excluded.through = through AND continued)
+        RETURNING series
+        ",
+    );
+    let accepted = accepted.bind(definition).bind(until).bind(!matches!(coverage, Coverage::Except(_))).fetch_optional(&mut *connection).await?;
+    let Some(Json(known)) = accepted else { return Ok(()) };
+    let stored = sqlx::query_scalar(
+        "
+        SELECT record FROM monitoring_occurrence
+        WHERE definition = ?1 AND open AND (?3 AND through < ?2 OR (rule, subject) IN (SELECT value ->> 'rule', value -> 'subject' FROM json_each(?4)))
+        UNION ALL SELECT record FROM json_each(?5) AS began CROSS JOIN monitoring_occurrence
+        WHERE (definition, rule, subject) = (?1, began.value ->> '$[0]', began.value -> '$[1]') AND NOT open AND through > began.value ->> '$[2]'
+        ",
+    );
+    let began = alerts.iter().filter_map(|alert| Some((&alert.rule, &alert.subject, UnixNanos::from(alert.since?)))).collect::<Vec<_>>();
+    let stored = stored.bind(definition).bind(until).bind(*coverage != Coverage::Continued).bind(Json(alerts)).bind(Json(began));
+    revise(connection, stored, wait, |stored| evaluation.applied(definition, stored, receivers, through)).await?;
+    let kept = known.into_iter().filter(|series| evaluation.default_state(&series.rule, &series.subject) != Some(AlertState::Clear));
+    remember(&mut *connection, definition, kept.chain(alerts.iter().map(|alert| Series::new(&alert.rule, &alert.subject, &alert.evidence)))).await?;
+    expire(connection, through).await
+}
 
-pub(super) fn named(occurrence: Uuid) -> QueryScalar<'static, Sqlite, Json<Occurrence>, SqliteArguments> {
-    sqlx::query_scalar("SELECT record FROM monitoring_occurrence WHERE occurrence = ?").bind(occurrence.to_string())
+pub(super) async fn enforce(connection: &mut SqliteConnection, silence: &Silence) -> Result<(), StoreError> {
+    let save = sqlx::query("INSERT OR IGNORE INTO monitoring_silence (record, until) VALUES (?, ?)");
+    save.bind(Json(silence)).bind(UnixNanos::from(silence.until)).execute(&mut *connection).await?;
+    let queued = sqlx::query_scalar("SELECT record FROM monitoring_occurrence WHERE occurrence IN (SELECT occurrence FROM monitoring_queue)");
+    revise(connection, queued, Duration::ZERO, |queued| queued.into_iter().filter(move |occurrence| silence.covers(occurrence))).await.map(drop)
 }
 
 pub(super) async fn revise<Revised: IntoIterator<Item = Occurrence>>(
@@ -307,91 +377,8 @@ pub(super) async fn revise<Revised: IntoIterator<Item = Occurrence>>(
     Ok(rows.into_iter().map(|row| row.record).collect())
 }
 
-// --- [OBSERVATIONS]
-
-impl MonitoringStore {
-    pub async fn observe<Evidence: Serialize>(&self, definition: &str, evaluation: &Evaluation<Evidence>, through: Timestamp, receivers: &[Receiver]) -> Result<(), StoreError> {
-        let evaluation = evaluation.encode().map_err(|source| sqlx::Error::Encode(source.into()))?;
-        let mut transaction = self.begin().await?;
-        apply(&mut transaction, definition, &evaluation, through, receivers, Duration::ZERO).await?;
-        Ok(transaction.commit().await?)
-    }
-
-    // --- [DEFINITIONS]
-
-    pub async fn retain_definitions(&self, parent: &str, kept: &BTreeSet<String>, through: Timestamp) -> Result<(), StoreError> {
-        let retired = sqlx::query_scalar::<_, String>(
-            "
-            SELECT definition FROM (SELECT definition FROM monitoring_evaluation WHERE series <> '[]' UNION SELECT definition FROM monitoring_occurrence WHERE open)
-            WHERE substr(definition || '/', 1, length(?1) + 1) = ?1 || '/' AND NOT EXISTS (SELECT 1 FROM json_each(?2) WHERE substr(definition || '/', 1, length(value) + 1) = value || '/')
-            ",
-        );
-        for definition in retired.bind(parent).bind(Json(kept)).fetch_all(&self.database.reader().await?).await? {
-            self.observe(&definition, &Evaluation::<Value>::default(), through, &[]).await?;
-        }
-        Ok(())
-    }
-
-    // --- [HISTORY]
-
-    pub async fn history(&self, active: bool, since: Option<Timestamp>, limit: NonZero<u32>, now: Timestamp) -> Result<History, StoreError> {
-        let mut snapshot = self.database.reader().await?.begin().await?;
-        let alerts = sqlx::query_scalar("SELECT record FROM monitoring_occurrence WHERE (NOT ?1 OR open) AND (?2 IS NULL OR through >= ?2) ORDER BY through DESC, occurrence LIMIT ?3");
-        let alerts = contents(alerts.bind(active).bind(since.map(UnixNanos::from)).bind(limit.get()).fetch_all(&mut *snapshot).await?);
-        Ok(History { alerts, silences: silences(&mut *snapshot).await?.into_iter().filter(|silence| silence.until > now).collect() })
-    }
-
-    // --- [OPERATORS]
-
-    pub async fn acknowledge_alert(&self, occurrence: Uuid, now: Timestamp) -> Result<Option<Occurrence>, StoreError> {
-        let mut transaction = self.begin().await?;
-        let acknowledged = revise(&mut transaction, named(occurrence), Duration::ZERO, |stored| {
-            stored.into_iter().filter(Occurrence::is_open).map(move |open| Occurrence { acknowledged: open.acknowledged.or(Some(now)), ..open })
-        });
-        let acknowledged = acknowledged.await?.into_iter().find(|alert| alert.id == occurrence);
-        transaction.commit().await?;
-        Ok(acknowledged)
-    }
-
-    pub async fn silence(&self, silence: &Silence) -> Result<(), StoreError> {
-        let mut transaction = self.begin().await?;
-        enforce(&mut transaction, silence).await?;
-        Ok(transaction.commit().await?)
-    }
-}
-
-pub(super) async fn apply(connection: &mut SqliteConnection, definition: &str, evaluation: &Evaluation<Value>, through: Timestamp, receivers: &[Receiver], wait: Duration) -> Result<(), StoreError> {
-    let (Evaluation { alerts, coverage, .. }, until) = (evaluation, UnixNanos::from(through));
-    let accepted = sqlx::query_scalar::<_, Json<Vec<Series>>>(
-        "
-        INSERT INTO monitoring_evaluation (definition, through, continued) VALUES (?1, ?2, ?3)
-        ON CONFLICT (definition) DO UPDATE SET through = excluded.through, continued = excluded.continued WHERE excluded.through > through OR (excluded.through = through AND continued)
-        RETURNING series
-        ",
-    );
-    let accepted = accepted.bind(definition).bind(until).bind(!matches!(coverage, Coverage::Except(_))).fetch_optional(&mut *connection).await?;
-    let Some(Json(known)) = accepted else { return Ok(()) };
-    let stored = sqlx::query_scalar(
-        "
-        SELECT record FROM monitoring_occurrence
-        WHERE definition = ?1 AND open AND (?3 AND through < ?2 OR (rule, subject) IN (SELECT value ->> 'rule', value -> 'subject' FROM json_each(?4)))
-        UNION ALL SELECT record FROM json_each(?5) AS began CROSS JOIN monitoring_occurrence
-        WHERE (definition, rule, subject) = (?1, began.value ->> '$[0]', began.value -> '$[1]') AND NOT open AND through > began.value ->> '$[2]'
-        ",
-    );
-    let began = alerts.iter().filter_map(|alert| Some((&alert.rule, &alert.subject, UnixNanos::from(alert.since?)))).collect::<Vec<_>>();
-    let stored = stored.bind(definition).bind(until).bind(*coverage != Coverage::Continued).bind(Json(alerts)).bind(Json(began));
-    revise(connection, stored, wait, |stored| evaluation.applied(definition, stored, receivers, through)).await?;
-    let kept = known.into_iter().filter(|series| evaluation.default_state(&series.rule, &series.subject) != Some(AlertState::Clear));
-    remember(&mut *connection, definition, kept.chain(alerts.iter().map(|alert| Series::new(&alert.rule, &alert.subject, &alert.evidence)))).await?;
-    expire(connection, through).await
-}
-
-pub(super) async fn enforce(connection: &mut SqliteConnection, silence: &Silence) -> Result<(), StoreError> {
-    let save = sqlx::query("INSERT OR IGNORE INTO monitoring_silence (record, until) VALUES (?, ?)");
-    save.bind(Json(silence)).bind(UnixNanos::from(silence.until)).execute(&mut *connection).await?;
-    let queued = sqlx::query_scalar("SELECT record FROM monitoring_occurrence WHERE occurrence IN (SELECT occurrence FROM monitoring_queue)");
-    revise(connection, queued, Duration::ZERO, |queued| queued.into_iter().filter(move |occurrence| silence.covers(occurrence))).await.map(drop)
+pub(super) fn named(occurrence: Uuid) -> QueryScalar<'static, Sqlite, Json<Occurrence>, SqliteArguments> {
+    sqlx::query_scalar("SELECT record FROM monitoring_occurrence WHERE occurrence = ?").bind(occurrence.to_string())
 }
 
 async fn silences(connection: impl SqliteExecutor<'_>) -> Result<Vec<Silence>, StoreError> {

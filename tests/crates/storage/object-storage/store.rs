@@ -15,11 +15,6 @@ use zirbana_object_storage::{Endpoint, ObjectStorage, REGION};
 
 use crate::{BUCKET, KEY, STORE, asked, client};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const ABSENT: Fault = (StatusCode::NOT_FOUND, "NoSuchKey");
-const DENIED: Fault = (StatusCode::FORBIDDEN, "AccessDenied");
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 type Fault = (StatusCode, &'static str);
@@ -41,51 +36,18 @@ pub(crate) struct Contents {
     pub(crate) writes_left: Option<usize>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Store(Arc<Mutex<Contents>>);
-
-impl From<Contents> for Store {
-    fn from(contents: Contents) -> Self { Self(Arc::new(Mutex::new(contents))) }
-}
-
-impl Store {
-    pub(crate) fn change<T>(&self, change: impl FnOnce(&mut Contents) -> T) -> T { change(&mut self.0.lock()) }
-
-    pub(crate) fn settings(&self) -> BTreeMap<String, String> { self.change(|contents| contents.settings.clone()) }
-
-    pub(crate) fn objects(&self) -> BTreeMap<String, &'static str> { self.change(|contents| contents.objects.clone()) }
-
-    fn config(&self, url: &str) -> SdkConfig {
-        let store = self.clone();
-        KEY.config(url, REGION).http_client(client(move |request| Some(store.respond(request)))).retry_config(RetryConfig::disabled()).build()
-    }
-
-    pub(crate) fn open(&self, url: &str) -> ObjectStorage { ObjectStorage::open(Endpoint::new(url, REGION).provider(), &self.config(url)) }
-
-    pub(crate) fn server(&self) -> Server { Server::new(Engine::Rustfs, &self.config(STORE)) }
-
-    fn respond(&self, request: &Request<Bytes>) -> Reply {
-        self.change(|contents| contents.answer(request)).unwrap_or_else(|(status, code)| {
-            let body = if *request.method() == Method::HEAD { String::new() } else { format!("<Error><Code>{code}</Code></Error>") };
-            reply(status, body)
-        })
-    }
-}
-
-#[async_trait]
-impl Cloud for Store {
-    async fn answer(&self, request: Request<Bytes>) -> Reply { self.respond(&request) }
-}
-
 impl Contents {
+    const ABSENT: Fault = (StatusCode::NOT_FOUND, "NoSuchKey");
+    const DENIED: Fault = (StatusCode::FORBIDDEN, "AccessDenied");
+
     fn answer(&mut self, request: &Request<Bytes>) -> Result<Reply, Fault> {
         let (is_write, path) = (!request.method().is_safe(), request.uri().path().trim_start_matches('/'));
-        (!is_write || self.writes_left != Some(0)).ok_or(DENIED)?;
+        (!is_write || self.writes_left != Some(0)).ok_or(Self::DENIED)?;
         self.writes_left = self.writes_left.map(|left| left - usize::from(is_write));
         let is_hosted = request.uri().host().is_some_and(|host| host.starts_with(BUCKET));
         match if is_hosted { (BUCKET, path) } else { path.split_once('/').unwrap_or((path, "")) } {
             ("", _) => Ok(found(format!("<ListAllMyBucketsResult><Buckets><Bucket><Name>{BUCKET}</Name></Bucket></Buckets></ListAllMyBucketsResult>"))),
-            ("rustfs", _) if !is_write => Err(ABSENT),
+            ("rustfs", _) if !is_write => Err(Self::ABSENT),
             ("rustfs", _) => {
                 self.settings.insert(path.to_owned(), text(request).to_owned());
                 Ok(found(""))
@@ -99,7 +61,7 @@ impl Contents {
 
     fn answer_for_bucket(&mut self, request: &Request<Bytes>) -> Result<Reply, Fault> {
         let name = request.uri().query().unwrap_or_default().split(['&', '=']).next().unwrap_or_default();
-        (*request.method() != Method::GET || !self.unread.contains(name)).ok_or(DENIED)?;
+        (*request.method() != Method::GET || !self.unread.contains(name)).ok_or(Self::DENIED)?;
         match name {
             "" => Ok(found("")),
             "list-type" | "versions" => Ok(found(self.list(name, asked(request, "continuation-token")))),
@@ -153,7 +115,7 @@ impl Contents {
         match name {
             "versioning" if setting.contains("Suspended") && self.settings.contains_key("object-lock") => Some((StatusCode::CONFLICT, "InvalidBucketState")),
             "object-lock" if !has("versioning", "Enabled") => Some((StatusCode::CONFLICT, "InvalidBucketState")),
-            "policy" if setting.contains(r#""Principal":"*""#) && has("publicAccessBlock", "<BlockPublicPolicy>true") => Some(DENIED),
+            "policy" if setting.contains(r#""Principal":"*""#) && has("publicAccessBlock", "<BlockPublicPolicy>true") => Some(Self::DENIED),
             "lifecycle" | "cors" | "tagging" if !["<Rule>", "<CORSRule>", "<Tag>"].iter().any(|item| setting.contains(item)) => Some((StatusCode::BAD_REQUEST, "MalformedXML")),
             _ => None,
         }
@@ -194,7 +156,7 @@ impl Contents {
             (_, None) if asked(request, "tagging").is_some() => Ok(found("<Tagging><TagSet/></Tagging>")),
             (method, None) => {
                 self.objects.extend((method == "PUT").then(|| (key.to_owned(), "uploaded")));
-                let etag = self.objects.get(key).ok_or(ABSENT)?;
+                let etag = self.objects.get(key).ok_or(Self::ABSENT)?;
                 let answer = Response::builder().header(CONTENT_LENGTH, 0).header(ETAG, format!("\"{etag}\"")).header(LAST_MODIFIED, "Sun, 06 Nov 1994 08:49:37 GMT").header("x-amz-version-id", "v1");
                 answer.body(Bytes::new()).map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "InternalError"))
             }
@@ -202,10 +164,41 @@ impl Contents {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Store(Arc<Mutex<Contents>>);
+
+impl Store {
+    pub(crate) fn settings(&self) -> BTreeMap<String, String> { self.change(|contents| contents.settings.clone()) }
+    pub(crate) fn objects(&self) -> BTreeMap<String, &'static str> { self.change(|contents| contents.objects.clone()) }
+
+    pub(crate) fn change<T>(&self, change: impl FnOnce(&mut Contents) -> T) -> T { change(&mut self.0.lock()) }
+    pub(crate) fn open(&self, url: &str) -> ObjectStorage { ObjectStorage::open(Endpoint::new(url, REGION).provider(), &self.config(url)) }
+    pub(crate) fn server(&self) -> Server { Server::new(Engine::Rustfs, &self.config(STORE)) }
+
+    fn config(&self, url: &str) -> SdkConfig {
+        let store = self.clone();
+        KEY.config(url, REGION).http_client(client(move |request| Some(store.respond(request)))).retry_config(RetryConfig::disabled()).build()
+    }
+
+    fn respond(&self, request: &Request<Bytes>) -> Reply {
+        self.change(|contents| contents.answer(request)).unwrap_or_else(|(status, code)| {
+            let body = if *request.method() == Method::HEAD { String::new() } else { format!("<Error><Code>{code}</Code></Error>") };
+            reply(status, body)
+        })
+    }
+}
+
+impl From<Contents> for Store {
+    fn from(contents: Contents) -> Self { Self(Arc::new(Mutex::new(contents))) }
+}
+
+#[async_trait]
+impl Cloud for Store {
+    async fn answer(&self, request: Request<Bytes>) -> Reply { self.respond(&request) }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn found(body: impl Into<Bytes>) -> Reply { reply(StatusCode::OK, body) }
-
 fn text(request: &Request<Bytes>) -> &str { str::from_utf8(request.body()).unwrap_or_default() }
-
 fn element<'xml>(xml: &'xml str, name: &str) -> Option<&'xml str> { xml.split_once(&format!("<{name}>")).and_then(|(_, rest)| rest.split_once("</")).map(|(text, _)| text) }

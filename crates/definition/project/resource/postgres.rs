@@ -20,7 +20,6 @@ use crate::values::SettingValue;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const EXTENSION: &str = r"[^-/\x00]+(?:-[^-/\x00]+)*";
-
 const TABLE: &str = r"[^.\x00]+\.[^.\x00]+";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -83,8 +82,6 @@ text! {
     TableName(named "a table with its schema, such as `public.events`", TABLE);
     ExtensionVersion(named "the version of an extension such as `0.8.1`: any text with no `/` and single hyphens between other characters", EXTENSION);
 }
-
-crate::Rewrite! { Fraction, Partitioning, Renames }
 
 #[record(PartialOrd, Ord, derive_more::Display, derive_more::From)]
 #[schemars(description = "An extension name from the server catalog, optionally pinned to one of its versions.")]
@@ -171,3 +168,5 @@ pub(crate) fn check_settings(at: Site, settings: &BTreeMap<String, SettingValue>
         names.into_iter().filter_map(|name| Some(at.key(name).refuse(reason.clone()?))).collect_vec()
     })
 }
+
+crate::Rewrite! { Fraction, Partitioning, Renames }

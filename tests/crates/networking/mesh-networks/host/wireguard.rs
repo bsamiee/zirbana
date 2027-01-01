@@ -14,22 +14,11 @@ use zirbana_reachability::networks::Host;
 
 use super::machines::Computer;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
-fn member(computer: &Computer, memberships: &[Membership]) -> Outcome<Member> {
-    let address = computer.system.address.into();
-    let host = Host { id: computer.hostname().to_owned(), addresses: [address].into(), egress: Some([address.into()].into()), .. };
-    let recorded = memberships.iter().find(|membership| membership.name == computer.hostname());
-    let key = recorded.map(PublicKey::try_from).transpose()?;
-    Ok(Member { host, public: [address].into(), key, machine: Some(computer.machine.clone()), .. })
-}
-
-fn network(members: impl IntoIterator<Item = Outcome<Member>>) -> Outcome<Network> {
-    let members = members.into_iter().collect::<Result<Vec<_>, _>>()?;
-    Ok(Network::new(Settings { id: Uuid::from_u128(1), ranges: nebts!["10.77.0.0/24".parse()?], .. }, members, &BTreeMap::new())?)
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn join(network: &Network, computers: &[&Computer]) -> Outcome<Vec<Membership>> {
     let mesh = Mesh::from(network.clone());
@@ -50,10 +39,23 @@ async fn leave(network: Network, membership: &Membership) -> Outcome<Vec<String>
 }
 
 fn address(network: &Network, name: &str) -> Outcome<Ipv4Addr> { Ok(network.addresses().get(name).ok_or("a member without an address")?.iter().next().copied().ok_or("no address")?) }
-
 fn keys<'joined>(memberships: impl IntoIterator<Item = &'joined Membership>) -> Outcome<BTreeSet<PublicKey>> { Ok(memberships.into_iter().map(PublicKey::try_from).collect::<Result<_, _>>()?) }
-
 async fn admitted(network: &Network, computer: &Computer) -> Outcome<BTreeSet<PublicKey>> { Ok(network.contacts(computer.hostname()).await?.into_keys().collect()) }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn member(computer: &Computer, memberships: &[Membership]) -> Outcome<Member> {
+    let address = computer.system.address.into();
+    let host = Host { id: computer.hostname().to_owned(), addresses: [address].into(), egress: Some([address.into()].into()), .. };
+    let recorded = memberships.iter().find(|membership| membership.name == computer.hostname());
+    let key = recorded.map(PublicKey::try_from).transpose()?;
+    Ok(Member { host, public: [address].into(), key, machine: Some(computer.machine.clone()), .. })
+}
+
+fn network(members: impl IntoIterator<Item = Outcome<Member>>) -> Outcome<Network> {
+    let members = members.into_iter().collect::<Result<Vec<_>, _>>()?;
+    Ok(Network::new(Settings { id: Uuid::from_u128(1), ranges: nebts!["10.77.0.0/24".parse()?], .. }, members, &BTreeMap::new())?)
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

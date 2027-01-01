@@ -30,7 +30,7 @@ use crate::state::work::workloads::{Exclusive, Process};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ROLLOUTS]
+// --- [SCHEDULE]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -173,7 +173,7 @@ impl SchemaConflict {
     }
 }
 
-// --- [PROGRAMS]
+// --- [FORECASTING]
 
 struct Program<'plan> {
     name: &'plan Name,
@@ -182,8 +182,6 @@ struct Program<'plan> {
     contentions: BTreeSet<Contention>,
     workload: Workload<ComputeTarget, ()>,
 }
-
-// --- [FORECASTS]
 
 struct Forecast<'plan> {
     assignment: &'plan Assignment<'plan>,
@@ -289,8 +287,6 @@ impl<'plan> Forecast<'plan> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [COPIES]
-
 pub(super) async fn forecast(assignment: &Assignment<'_>, inventory: &Inventory, state: &Snapshot) -> Result<(BTreeMap<Name, Rollout>, Findings), DeploymentError> {
     let forecast = Forecast { assignment, inventory, state };
     let forecasts = each(&assignment.contents, assignment.run.parallel, async |(name, contents)| {
@@ -308,8 +304,6 @@ fn processes<'plan>(works: impl Iterator<Item = (&'plan Address, &'plan Work)>, 
     });
     processes.collect()
 }
-
-// --- [REPORTS]
 
 fn watched(bake: &Bake<Duration>) -> impl fmt::Display {
     fmt::from_fn(move |out| {

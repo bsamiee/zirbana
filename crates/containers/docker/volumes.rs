@@ -25,12 +25,6 @@ const MOUNT: &str = "/volume";
 
 // --- [REQUESTS]
 
-pub fn directory(path: &Path) -> Result<MountVolumeOptionsDriverConfig, DockerError> {
-    let device = core::str::from_utf8(path.as_os_str().as_encoded_bytes()).map_err(|source| DockerError::malformed(format!("`{}` as UTF-8 for a volume", path.display()), source))?;
-    let options = [("type", "none"), ("o", "bind"), ("device", device)].map(|(option, value)| (option.to_owned(), value.to_owned()));
-    Ok(MountVolumeOptionsDriverConfig { name: Some(LOCAL_DRIVER.to_owned()), options: Some(options.into()) })
-}
-
 impl Project {
     pub fn volume(&self, name: String, identity: &str, driver: Option<MountVolumeOptionsDriverConfig>) -> VolumeCreateRequest {
         let MountVolumeOptionsDriverConfig { name: driver, options: driver_opts } = driver.unwrap_or_default();
@@ -41,6 +35,12 @@ impl Project {
         let driver = driver.cloned().unwrap_or_else(|| MountVolumeOptionsDriverConfig { name: Some(LOCAL_DRIVER.to_owned()), options: None });
         self.matches(Some(&volume.labels)) && difference(&self.volume(volume.name.clone(), "", Some(driver)), volume).is_none()
     }
+}
+
+pub fn directory(path: &Path) -> Result<MountVolumeOptionsDriverConfig, DockerError> {
+    let device = core::str::from_utf8(path.as_os_str().as_encoded_bytes()).map_err(|source| DockerError::malformed(format!("`{}` as UTF-8 for a volume", path.display()), source))?;
+    let options = [("type", "none"), ("o", "bind"), ("device", device)].map(|(option, value)| (option.to_owned(), value.to_owned()));
+    Ok(MountVolumeOptionsDriverConfig { name: Some(LOCAL_DRIVER.to_owned()), options: Some(options.into()) })
 }
 
 pub(crate) fn stated(project: &Project, spec: &ContainerSpec) -> impl Iterator<Item = VolumeCreateRequest> {
@@ -62,21 +62,15 @@ pub(crate) fn difference(request: &VolumeCreateRequest, volume: &Volume) -> Opti
 
 // --- [LIFECYCLE]
 
-impl temporary::Container {
-    async fn find_volume_entries(&self, action: &[&str]) -> Result<Vec<u8>, DockerError> { self.commands().exec(["find", MOUNT, "-mindepth", "1", "-maxdepth", "1"].iter().chain(action)).await }
-}
-
 impl Docker {
     pub async fn volume(&self, name: &str) -> Result<Option<Volume>, DockerError> { allow_missing(self.api().inspect_volume(name).await) }
 
-    pub async fn remove_volume(&self, name: &str) -> Result<(), DockerError> { allow_missing(self.api().remove_volume(name, None::<RemoveVolumeOptions>).await).map(drop) }
-
-    pub async fn remove_observed_volume(&self, observed: &Volume) -> Result<(), DockerError> {
-        match self.volume(&observed.name).await? {
-            None => Ok(()),
-            Some(held) if identity(observed) == identity(&held) => self.remove_volume(&observed.name).await,
-            Some(_) => Err(DockerError::InputChanged { resource: Resource::Volume(observed.name.clone()) }),
-        }
+    pub async fn volume_inventory(&self, filters: HashMap<String, Vec<String>>) -> Result<(Vec<Volume>, bool), DockerError> {
+        let listed = self.api().list_volumes(Some(ListVolumesOptions { filters: Some(filters) })).await?;
+        let warnings = listed.warnings.unwrap_or_default();
+        let is_complete = warnings.iter().all(String::is_empty);
+        warn("volumes", warnings);
+        Ok((listed.volumes.unwrap_or_default(), is_complete))
     }
 
     pub async fn volume_consumers(&self, name: &str) -> Result<Vec<(String, bool)>, DockerError> {
@@ -91,6 +85,18 @@ impl Docker {
             .await
     }
 
+    pub async fn remove_volume(&self, name: &str) -> Result<(), DockerError> { allow_missing(self.api().remove_volume(name, None::<RemoveVolumeOptions>).await).map(drop) }
+
+    pub async fn remove_observed_volume(&self, observed: &Volume) -> Result<(), DockerError> {
+        match self.volume(&observed.name).await? {
+            None => Ok(()),
+            Some(held) if identity(observed) == identity(&held) => self.remove_volume(&observed.name).await,
+            Some(_) => Err(DockerError::InputChanged { resource: Resource::Volume(observed.name.clone()) }),
+        }
+    }
+
+    pub(crate) async fn volumes(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Volume>, DockerError> { Ok(self.volume_inventory(filters).await?.0) }
+
     pub(crate) async fn require_idle_volumes(&self, spec: &ContainerSpec) -> Result<(), DockerError> {
         for name in spec.volumes() {
             let active = self.volume_consumers(name).await?.into_iter().find(|(_, is_active)| *is_active);
@@ -101,16 +107,6 @@ impl Docker {
 
     pub(crate) async fn require_volume(&self, observed: &Volume) -> Result<(), DockerError> {
         self.volume(&observed.name).await?.is_some_and(|held| identity(observed) == identity(&held)).ok_or_else(|| DockerError::InputChanged { resource: Resource::Volume(observed.name.clone()) })
-    }
-
-    pub(crate) async fn volumes(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Volume>, DockerError> { Ok(self.volume_inventory(filters).await?.0) }
-
-    pub async fn volume_inventory(&self, filters: HashMap<String, Vec<String>>) -> Result<(Vec<Volume>, bool), DockerError> {
-        let listed = self.api().list_volumes(Some(ListVolumesOptions { filters: Some(filters) })).await?;
-        let warnings = listed.warnings.unwrap_or_default();
-        let is_complete = warnings.iter().all(String::is_empty);
-        warn("volumes", warnings);
-        Ok((listed.volumes.unwrap_or_default(), is_complete))
     }
 }
 
@@ -212,6 +208,10 @@ impl ProjectClient {
     }
 }
 
-fn holding(volume: Mount) -> HostConfig { HostConfig { mounts: Some(vec![volume]), network_mode: Some("none".to_owned()), ..HostConfig::default() } }
+impl temporary::Container {
+    async fn find_volume_entries(&self, action: &[&str]) -> Result<Vec<u8>, DockerError> { self.commands().exec(["find", MOUNT, "-mindepth", "1", "-maxdepth", "1"].iter().chain(action)).await }
+}
 
 pub fn identity(volume: &Volume) -> impl Serialize + PartialEq + '_ { (&volume.name, &volume.created_at, &volume.driver, &volume.mountpoint, &volume.labels, &volume.options, &volume.scope) }
+
+fn holding(volume: Mount) -> HostConfig { HostConfig { mounts: Some(vec![volume]), network_mode: Some("none".to_owned()), ..HostConfig::default() } }

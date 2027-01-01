@@ -22,10 +22,6 @@ pub mod login;
 pub mod toolchain;
 pub mod workflow;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const BRANCHES: &str = "refs/heads/";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [EVENTS]
@@ -127,6 +123,7 @@ impl Context {
     pub const SUMMARY_LIMIT: usize = 1024 * 1024;
 
     pub async fn current() -> Result<Option<Self>, GitHubError> {
+        const BRANCHES: &str = "refs/heads/";
         let Some(_) = env::var_os("GITHUB_ACTIONS") else { return Ok(None) };
         let [server, name, id] = ["GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID"].try_map(variable::<String>)?;
         let run = Run {
@@ -164,15 +161,9 @@ impl Context {
         Ok(Some(Self { run, event, commit: Commit { repository, id } }))
     }
 
-    // --- [STEP_FILES]
-
     pub async fn set_output(&self, name: &str, value: &str) -> Result<(), GitHubError> { append("GITHUB_OUTPUT", assignment(name, value)).await }
-
     pub async fn export(&self, name: &str, value: &str) -> Result<(), GitHubError> { append("GITHUB_ENV", assignment(name, value)).await }
-
     pub async fn summarize(&self, markdown: &str) -> Result<(), GitHubError> { append("GITHUB_STEP_SUMMARY", markdown.trim_end()).await }
-
-    // --- [LOG]
 
     pub fn mask(secret: &SecretString) -> Result<(), GitHubError> {
         let data = secret.expose_secret().replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");

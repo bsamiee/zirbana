@@ -124,16 +124,6 @@ pub enum GitHubError {
     Io(#[from] io::Error),
 }
 
-impl From<ProviderError> for GitHubError {
-    fn from(source: ProviderError) -> Self {
-        let pause = source.retry_after().filter(|_| source.status() == Status::Throttled);
-        match pause.and_then(|pause| Timestamp::now().checked_add(pause).ok()) {
-            Some(until) => Self::Limited { until, source: Box::new(source) },
-            None => Self::GitHub(source),
-        }
-    }
-}
-
 impl GitHubError {
     pub fn kind(&self) -> ErrorKind {
         match self {
@@ -143,6 +133,16 @@ impl GitHubError {
             Self::Io(source) => source.kind(),
             Self::Git(_) => ErrorKind::Other,
             Self::Address | Self::OtherRepository { .. } | Self::Variable(_) | Self::Event(_) => ErrorKind::InvalidInput,
+        }
+    }
+}
+
+impl From<ProviderError> for GitHubError {
+    fn from(source: ProviderError) -> Self {
+        let pause = source.retry_after().filter(|_| source.status() == Status::Throttled);
+        match pause.and_then(|pause| Timestamp::now().checked_add(pause).ok()) {
+            Some(until) => Self::Limited { until, source: Box::new(source) },
+            None => Self::GitHub(source),
         }
     }
 }
@@ -166,14 +166,7 @@ impl GitHub {
     }
 
     pub async fn open(client: Client, name: &RepositoryName) -> Result<Self, GitHubError> { Self::lookup(client, ["repos", &name.owner, &name.name]).await }
-
     pub async fn by_id(client: Client, id: NonZero<u64>) -> Result<Self, GitHubError> { Self::lookup(client, ["repositories", &id.to_string()]).await }
-
-    async fn lookup<'path>(client: Client, path: impl IntoIterator<Item = &'path str>) -> Result<Self, GitHubError> {
-        let api = api::connect(client);
-        let repository = api.get::<Repository>(path, &[]).await?;
-        Ok(Self { api: api.at(["repositories", &repository.id.to_string()])?, repository })
-    }
 
     pub fn fenced<F>(self, fence: impl Fn() -> F + Send + Sync + 'static) -> Self
     where F: Future<Output = io::Result<()>> + Send + 'static {
@@ -181,15 +174,7 @@ impl GitHub {
     }
 
     pub const fn id(&self) -> NonZero<u64> { self.repository.id }
-
     pub fn default_branch(&self) -> &str { &self.repository.default_branch }
-
-    // --- [COMMITS]
-
-    fn own(&self, Commit { repository: commit, id }: Commit) -> Result<ObjectId, GitHubError> {
-        let selected = self.id();
-        (commit == selected).then_some(id).ok_or(GitHubError::OtherRepository { commit, selected })
-    }
 
     pub async fn checkout(&self, commit: Commit, token: Option<&SecretString>, scratch: &Path) -> Result<TempDir, GitHubError> {
         let id = self.own(commit)?;
@@ -210,8 +195,6 @@ impl GitHub {
         Ok(Commit { repository: self.id(), id: sha })
     }
 
-    // --- [PULL_REQUESTS]
-
     pub async fn pull(&self, number: NonZero<u64>) -> Result<PullRequest, GitHubError> { Ok(self.api.get(["pulls", &number.to_string()], &[]).await?) }
 
     pub async fn merged_pulls(&self, commits: impl IntoIterator<Item = Commit>, branch: &str) -> Result<BTreeSet<NonZero<u64>>, GitHubError> {
@@ -231,8 +214,6 @@ impl GitHub {
         Ok(pulls)
     }
 
-    // --- [WORKFLOW_RUNS]
-
     pub async fn has_ended(&self, run: &actions::Run) -> Result<bool, GitHubError> {
         #[derive(Deserialize)]
         struct Reported {
@@ -240,6 +221,17 @@ impl GitHub {
         }
         let reported = self.api.find::<Reported>(["actions", "runs", &run.id.to_string(), "attempts", &run.attempt.to_string()]).await?;
         Ok(reported.is_none_or(|reported| reported.conclusion.is_some()))
+    }
+
+    async fn lookup<'path>(client: Client, path: impl IntoIterator<Item = &'path str>) -> Result<Self, GitHubError> {
+        let api = api::connect(client);
+        let repository = api.get::<Repository>(path, &[]).await?;
+        Ok(Self { api: api.at(["repositories", &repository.id.to_string()])?, repository })
+    }
+
+    fn own(&self, Commit { repository: commit, id }: Commit) -> Result<ObjectId, GitHubError> {
+        let selected = self.id();
+        (commit == selected).then_some(id).ok_or(GitHubError::OtherRepository { commit, selected })
     }
 }
 

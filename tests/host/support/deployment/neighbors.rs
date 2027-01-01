@@ -24,35 +24,9 @@ pub(crate) struct Neighbor<'case> {
     pub(crate) docker: Containers,
 }
 
-impl<const MACHINES: usize> Deployment<MACHINES> {
-    pub(crate) fn beside<'case>(&self, machine: &'case Machine, purpose: &str) -> Outcome<Neighbor<'case>> {
-        let name = Name::try_new(unique(purpose))?;
-        let workspace = Workspace {
-            project: project(&name, &self.author.environment),
-            credentials: self.credentials.clone(),
-            base: self.stored(backend(name.to_string())),
-            environment: self.author.environment.clone(),
-            settings: self.settings.clone(),
-            inherits: self.inherits,
-            resolver: self.resolver.clone(),
-            ..Workspace::local(Arc::clone(&self.home), name)?
-        };
-        let docker = Containers::of(&machine.docker, &workspace.project);
-        Ok(Neighbor { workspace, machine, docker })
-    }
-}
-
-impl Workspace {
-    pub(crate) fn environment(&self) -> String { format!("{}/{}", self.backend, self.environment) }
-
-    pub(crate) fn lends(&self, object: impl Display) -> String { format!("{}/{object}", self.environment()) }
-}
-
 impl Neighbor<'_> {
     pub(crate) fn production(&self) -> Environment { environment("production").machines(self.machine) }
-
     pub(crate) async fn apply(&self) -> Outcome<Report> { self.engine(&["apply", "production"]).report().await }
-
     pub(crate) async fn converge(&self) -> Outcome { self.apply().await?.whole().map_err(|failure| format!("{}: {failure}", self.environment()).into()) }
 
     pub(crate) async fn deploy(&self, backend: &Backend) -> Outcome {
@@ -82,4 +56,29 @@ impl Neighbor<'_> {
         lender.converge().await?;
         self.converge().await
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl<const MACHINES: usize> Deployment<MACHINES> {
+    pub(crate) fn beside<'case>(&self, machine: &'case Machine, purpose: &str) -> Outcome<Neighbor<'case>> {
+        let name = Name::try_new(unique(purpose))?;
+        let workspace = Workspace {
+            project: project(&name, &self.author.environment),
+            credentials: self.credentials.clone(),
+            base: self.stored(backend(name.to_string())),
+            environment: self.author.environment.clone(),
+            settings: self.settings.clone(),
+            inherits: self.inherits,
+            resolver: self.resolver.clone(),
+            ..Workspace::local(Arc::clone(&self.home), name)?
+        };
+        let docker = Containers::of(&machine.docker, &workspace.project);
+        Ok(Neighbor { workspace, machine, docker })
+    }
+}
+
+impl Workspace {
+    pub(crate) fn environment(&self) -> String { format!("{}/{}", self.backend, self.environment) }
+    pub(crate) fn lends(&self, object: impl Display) -> String { format!("{}/{object}", self.environment()) }
 }

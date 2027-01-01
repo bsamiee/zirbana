@@ -21,7 +21,7 @@ use crate::{Classified, DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SUBJECTS]
+// --- [PLAN]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, derive_more::From, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -41,7 +41,6 @@ pub enum Target {
 
 impl Target {
     pub(super) const fn resource(&self) -> Option<&Address> { if let Self::Resource(address) = self { Some(address) } else { None } }
-
     pub(super) fn id(&self) -> Option<&str> { if let Self::Container { id, .. } | Self::Network { id, .. } = self { Some(id) } else { None } }
 
     pub(super) fn place(&self) -> Option<Address> {
@@ -62,8 +61,6 @@ impl Target {
         }
     }
 }
-
-// --- [REMOVALS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -122,105 +119,14 @@ pub enum Effect {
     Forgotten(Forgotten),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-#[schemars(rename = "ClusterProgram")]
-pub enum Program {
-    #[display("end it and its {copies} copies")]
-    Version { copies: u32 },
-    #[display("remove it ({progress})")]
-    Task { uid: String, progress: String },
-}
-
-impl Program {
-    fn uid(&self) -> Option<&str> { if let Self::Task { uid, .. } = self { Some(uid) } else { None } }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum Forgotten {
-    #[display("as {_0} left the definition. What is on that server stays there")]
-    Machine(Address),
-    #[display("and leave its namespace to whoever made that")]
-    Namespace,
-    #[display("as it does not answer{}", if _0.is_empty() { String::new() } else { format!(". What is there stays, and nothing removes it later: {}", _0.iter().format(", ")) })]
-    Cluster(BTreeSet<Address>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum HostSetting {
-    #[display("mounts of shared filesystems")]
-    Mounts,
-    #[display("NFS exports")]
-    Exports,
-    #[display("firewall rules")]
-    Firewall,
-    #[display("kernel settings at boot")]
-    Sysctls,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ServerRemoval {
-    pub provider: Provider,
-    pub id: String,
-    pub immutable_id: String,
-    pub storage: StorageDisposition,
-    pub volumes: BTreeSet<Address>,
-    pub allocation: Option<Allocation>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Allocation {
-    pub power: PowerState,
-    pub lifecycle: Lifecycle,
-    pub disks: Vec<MachineDisk>,
-}
-
-impl Allocation {
-    fn disks_to(&self, retention: DiskRetention) -> impl Iterator<Item = &MachineDisk> { self.disks.iter().filter(move |disk| disk.retention == retention) }
-}
-
-impl ServerRemoval {
-    fn is_confirmed(&self, current: &Self) -> bool {
-        let is_named = |held: &Allocation| self.allocation.as_ref().is_some_and(|named| held.disks_to(DiskRetention::Delete).all(|disk| named.disks.contains(disk)));
-        (self.provider, &self.id, &self.immutable_id, self.storage) == (current.provider, &current.id, &current.immutable_id, current.storage)
-            && current.allocation.as_ref().is_none_or(is_named)
-            && current.volumes.is_subset(&self.volumes)
-    }
-}
-
-impl fmt::Display for ServerRemoval {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { provider, id, allocation, .. } = self;
-        match allocation {
-            None => write!(out, "forget {provider} server {id}, which its provider no longer holds"),
-            Some(Allocation { lifecycle: Lifecycle::Prepaid, .. }) => write!(out, "turn off the renewal of {provider} server {id}. It runs until its paid term ends, and its disk goes with it"),
-            Some(held) => {
-                let removal = if held.lifecycle == Lifecycle::Ephemeral || held.power == PowerState::Stopped { "delete" } else { "stop and delete" };
-                write!(out, "{removal} {provider} server {id} ({})", held.power)?;
-                held.disks_to(DiskRetention::Delete).try_for_each(|disk| match &disk.id {
-                    Some(disk) => write!(out, ", and erase its boot disk {disk}"),
-                    None => out.write_str(", and erase its boot disk"),
-                })?;
-                match held.disks_to(DiskRetention::Retain).filter_map(|disk| disk.id.as_deref()).collect::<Vec<_>>().as_slice() {
-                    [] => Ok(()),
-                    kept => write!(out, ". It leaves {}, which can cost money", kept.iter().format(", ")),
-                }
-            }
-        }
-    }
-}
-
 impl Effect {
     pub(super) const fn owner(&self) -> Option<&Address> { if let Self::Container { owner, .. } | Self::Program { owner, .. } = self { owner.as_ref() } else { None } }
+    pub(super) fn is_service(&self) -> bool { self.owner().is_some_and(|owner| owner.kind() == Kind::Instance) }
 
     pub(super) fn users(&self) -> impl Iterator<Item = &str> {
         let users = if let Self::Container { before, .. } | Self::Network(before) = self { Some(before) } else { None };
         users.into_iter().flatten().map(String::as_str)
     }
-
-    pub(super) fn is_service(&self) -> bool { self.owner().is_some_and(|owner| owner.kind() == Kind::Instance) }
 
     pub(super) fn is_recorded(&self, step: &Address) -> bool {
         let is_observed = matches!(self, Self::Container { .. } | Self::Network(_) | Self::Volume | Self::Program { .. } | Self::Units | Self::Host { .. });
@@ -304,6 +210,96 @@ impl fmt::Display for Effect {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(rename = "ClusterProgram")]
+pub enum Program {
+    #[display("end it and its {copies} copies")]
+    Version { copies: u32 },
+    #[display("remove it ({progress})")]
+    Task { uid: String, progress: String },
+}
+
+impl Program {
+    fn uid(&self) -> Option<&str> { if let Self::Task { uid, .. } = self { Some(uid) } else { None } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Forgotten {
+    #[display("as {_0} left the definition. What is on that server stays there")]
+    Machine(Address),
+    #[display("and leave its namespace to whoever made that")]
+    Namespace,
+    #[display("as it does not answer{}", if _0.is_empty() { String::new() } else { format!(". What is there stays, and nothing removes it later: {}", _0.iter().format(", ")) })]
+    Cluster(BTreeSet<Address>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostSetting {
+    #[display("mounts of shared filesystems")]
+    Mounts,
+    #[display("NFS exports")]
+    Exports,
+    #[display("firewall rules")]
+    Firewall,
+    #[display("kernel settings at boot")]
+    Sysctls,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ServerRemoval {
+    pub provider: Provider,
+    pub id: String,
+    pub immutable_id: String,
+    pub storage: StorageDisposition,
+    pub volumes: BTreeSet<Address>,
+    pub allocation: Option<Allocation>,
+}
+
+impl ServerRemoval {
+    fn is_confirmed(&self, current: &Self) -> bool {
+        let is_named = |held: &Allocation| self.allocation.as_ref().is_some_and(|named| held.disks_to(DiskRetention::Delete).all(|disk| named.disks.contains(disk)));
+        (self.provider, &self.id, &self.immutable_id, self.storage) == (current.provider, &current.id, &current.immutable_id, current.storage)
+            && current.allocation.as_ref().is_none_or(is_named)
+            && current.volumes.is_subset(&self.volumes)
+    }
+}
+
+impl fmt::Display for ServerRemoval {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { provider, id, allocation, .. } = self;
+        match allocation {
+            None => write!(out, "forget {provider} server {id}, which its provider no longer holds"),
+            Some(Allocation { lifecycle: Lifecycle::Prepaid, .. }) => write!(out, "turn off the renewal of {provider} server {id}. It runs until its paid term ends, and its disk goes with it"),
+            Some(held) => {
+                let removal = if held.lifecycle == Lifecycle::Ephemeral || held.power == PowerState::Stopped { "delete" } else { "stop and delete" };
+                write!(out, "{removal} {provider} server {id} ({})", held.power)?;
+                held.disks_to(DiskRetention::Delete).try_for_each(|disk| match &disk.id {
+                    Some(disk) => write!(out, ", and erase its boot disk {disk}"),
+                    None => out.write_str(", and erase its boot disk"),
+                })?;
+                match held.disks_to(DiskRetention::Retain).filter_map(|disk| disk.id.as_deref()).collect::<Vec<_>>().as_slice() {
+                    [] => Ok(()),
+                    kept => write!(out, ". It leaves {}, which can cost money", kept.iter().format(", ")),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Allocation {
+    pub power: PowerState,
+    pub lifecycle: Lifecycle,
+    pub disks: Vec<MachineDisk>,
+}
+
+impl Allocation {
+    fn disks_to(&self, retention: DiskRetention) -> impl Iterator<Item = &MachineDisk> { self.disks.iter().filter(move |disk| disk.retention == retention) }
+}
+
 // --- [OUTCOMES]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
@@ -379,7 +375,6 @@ impl Outcome {
     pub(super) fn kept(target: impl Into<Target>, reason: Reason) -> Self { Self { target: target.into(), settlement: Settlement::Kept(reason) } }
 
     pub(super) const fn blocks_retirement(&self) -> bool { matches!(self.settlement, Settlement::Unavailable(_) | Settlement::Kept(Reason::Blocked(_) | Reason::Attached(_) | Reason::Moving(_))) }
-
     pub(super) const fn is_unresolved(&self) -> bool { matches!(self.settlement, Settlement::Unavailable(_) | Settlement::Kept(Reason::Blocked(_) | Reason::Attached(_) | Reason::Unnamed(_))) }
 
     pub(super) fn blocks_provider(&self, retiring: &BTreeMap<Address, &Retirement>) -> bool {

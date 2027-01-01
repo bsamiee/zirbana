@@ -48,7 +48,7 @@ impl From<Outcome> for RequirementState {
     }
 }
 
-// --- [EVENTS]
+// --- [STATUS]
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]

@@ -24,21 +24,6 @@ pub struct InstanceSnapshot {
     pub stateful: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct SnapshotRequest<'input> {
-    pub machine: &'input Observation<Machine>,
-    pub stateful: bool,
-    pub expires_at: Option<Timestamp>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Restore {
-    Disk,
-    Instance,
-    Running,
-}
-
 impl Resource for InstanceSnapshot {
     type Request<'input> = SnapshotRequest<'input>;
     type Change<'input> = Restore;
@@ -53,17 +38,6 @@ impl Resource for InstanceSnapshot {
         Comparison::of(status, Difference::new("restored", change, ()))
     }
 }
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct Snapshot {
-    created_at: Timestamp,
-    expires_at: Option<Timestamp>,
-    #[serde(default)]
-    stateful: bool,
-    config: Option<Properties>,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Kind<Project> for InstanceSnapshot {
     type Native = Row<Snapshot>;
@@ -117,4 +91,28 @@ impl Kind<Project> for InstanceSnapshot {
             .ok_or_else(|| PROVIDER.refuse(id, Refusal::State("its configuration names an earlier owner of the instance. Restore the disk alone")))?;
         project.update::<Machine>(Method::PUT, name, etag, &json!({ "restore": id, "disk_only": *change == Restore::Disk, "stateful": *change == Restore::Running })).await
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotRequest<'input> {
+    pub machine: &'input Observation<Machine>,
+    pub stateful: bool,
+    pub expires_at: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Restore {
+    Disk,
+    Instance,
+    Running,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Snapshot {
+    created_at: Timestamp,
+    expires_at: Option<Timestamp>,
+    #[serde(default)]
+    stateful: bool,
+    config: Option<Properties>,
 }

@@ -34,11 +34,8 @@ const NAME: &str = "network";
 #[async_trait]
 pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + Supplier<NatGateway> + Supplier<Peering> + Supplier<RouteTable> + Supplier<IpForwarding> {
     async fn occupants(&self, network: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError>;
-
     async fn check_gateway_zone(&self, _: Option<&str>) -> Result<(), ProviderError> { Ok(()) }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl dyn Networks + '_ {
     pub fn discover(&self) -> Discovery<'_, Resource> {
@@ -69,6 +66,8 @@ impl dyn Networks + '_ {
         Ok(parts.chain(peerings).chain(inside).collect())
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn listed<T: zirbana_accounts::Resource>(supplier: &dyn Supplier<T>) -> Discovery<'_, Resource>
 where Resource: From<T> {

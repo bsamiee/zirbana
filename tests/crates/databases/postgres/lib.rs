@@ -36,53 +36,14 @@ use zirbana_registry::PinnedImage;
 
 pub const PASSWORD: &str = "zirbana-trial";
 
-static SECRET: LazyLock<SecretString> = LazyLock::new(|| PASSWORD.into());
-
-static HELD: LazyLock<Arc<()>> = LazyLock::new(Arc::default);
-
-static REMOVALS: Mutex<Vec<JoinHandle<Result<(), sqlx::Error>>>> = Mutex::new(Vec::new());
-
 const NAMESPACE: Namespace = Namespace::new("zirbana-tests");
-
 const NAME: &str = "postgres";
 
-const CUTS: &str = "
-CREATE SCHEMA observed;
-CREATE TABLE observed.cut (at text);
-CREATE TABLE observed.standing AS SELECT oid, nspname FROM pg_namespace;
-CREATE FUNCTION observed.spring() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
-DECLARE reached text;
-BEGIN
-    IF EXISTS (SELECT FROM observed.standing former JOIN pg_namespace held USING (oid) WHERE held.nspname <> former.nspname) THEN RETURN; END IF;
-    PERFORM set_config('observed.met', (coalesce(nullif(current_setting('observed.met', true), ''), '0')::int + 1)::text, true);
-    reached := concat_ws(' ', tg_event, current_setting('observed.met'), current_query());
-    IF reached NOT IN (SELECT at FROM observed.cut) THEN RAISE EXCEPTION '%', reached; END IF;
-END $$;
-REVOKE EXECUTE ON FUNCTION observed.spring() FROM PUBLIC;
-CREATE EVENT TRIGGER cut_before ON ddl_command_start EXECUTE FUNCTION observed.spring();
-CREATE EVENT TRIGGER cut_after ON ddl_command_end EXECUTE FUNCTION observed.spring();
-";
-
-const REPLICATION: &str = r#"
-exec 2>&1
-install --directory --owner=postgres --group=postgres --mode=0700 /var/lib/postgresql "$PGDATA" /run/postgresql
-exec gosu postgres sh -ec '
-serve() {
-    pg_ctl --silent --pgdata="$1" --log="/tmp/$2.log" \
-        --options="-c port=$3 -c primary_slot_name=$2 -c listen_addresses=0.0.0.0 -c archive_mode=on -c archive_command=\"test ! -e /tmp/unreachable\"" start
-}
-initdb --username=postgres --auth=trust --no-sync >/dev/null
-echo "host all all all trust" >>"$PGDATA/pg_hba.conf"
-serve "$PGDATA" main 5432
-pg_basebackup --dbname="application_name=standby" --pgdata=/var/lib/postgresql/standby --write-recovery-conf --create-slot --slot=standby --checkpoint=fast --no-sync
-serve /var/lib/postgresql/standby standby 5433
-touch /tmp/ready
-exec sleep infinity'
-"#;
+static SECRET: LazyLock<SecretString> = LazyLock::new(|| PASSWORD.into());
+static HELD: LazyLock<Arc<()>> = LazyLock::new(Arc::default);
+static REMOVALS: Mutex<Vec<JoinHandle<Result<(), sqlx::Error>>>> = Mutex::new(Vec::new());
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [SHARED_SERVER]
 
 #[derive(Debug, Clone)]
 pub struct SharedServer {
@@ -95,18 +56,11 @@ pub struct SharedServer {
 
 impl SharedServer {
     pub fn of_this_run() -> Result<Self, Box<dyn Error>> { Self::prepared(NAME) }
-
     pub fn of_the_oldest_version() -> Result<Self, Box<dyn Error>> { Self::prepared("postgres_18") }
 
-    fn prepared(name: &'static str) -> Result<Self, Box<dyn Error>> {
-        let (project, image) = (Project::new(NAMESPACE, run_id()?), image(name)?);
-        let address = prepare(name, include_str!("server.sh"), [PASSWORD, &image.to_string(), name])?.parse::<SocketAddr>()?;
-        Ok(Self { name, port: address.port().try_into()?, password: &SECRET, docker: engine(&project)?, image })
-    }
-
     pub fn container(&self) -> String { self.docker.project.container_name(self.name) }
-
     pub fn login(&self, database: &str) -> PgConnectOptions { options(self.port, ADMINISTRATOR, self.password, database) }
+    pub fn connect(&self, database: &str) -> PgPool { PgPoolOptions::new().max_connections(8).connect_lazy_with(self.login(database)) }
 
     pub const fn server<'server>(&'server self, owner: &'server str) -> Instance<'server> {
         let administrator = zirbana_postgres::Connection { port: self.port, password: self.password, .. };
@@ -122,8 +76,6 @@ impl SharedServer {
         administrator.close().await
     }
 
-    // --- [DATABASES]
-
     pub fn reserve(&self, purpose: &str) -> Database {
         let name = unique(purpose).replace('-', "_");
         let pool = self.connect(&name);
@@ -135,18 +87,18 @@ impl SharedServer {
         self.administer(format!("CREATE DATABASE {}", database.name)).await.map(|()| database)
     }
 
-    pub fn connect(&self, database: &str) -> PgPool { PgPoolOptions::new().max_connections(8).connect_lazy_with(self.login(database)) }
-
-    // --- [PROGRAMS]
-
     pub async fn output(&self, database: &str, command: &[&str]) -> Result<String, Box<dyn Error>> {
         let environment = [("PGUSER", ADMINISTRATOR), ("PGPASSWORD", PASSWORD), ("PGDATABASE", database)].map(|(name, value)| format!("{name}={value}"));
         let environment = ExecConfig { env: Some(environment.into()), ..ExecConfig::default() };
         Ok(String::from_utf8(self.docker.commands(&self.container()).with(environment).exec(command).await?)?)
     }
-}
 
-// --- [DATABASE]
+    fn prepared(name: &'static str) -> Result<Self, Box<dyn Error>> {
+        let (project, image) = (Project::new(NAMESPACE, run_id()?), image(name)?);
+        let address = prepare(name, include_str!("server.sh"), [PASSWORD, &image.to_string(), name])?.parse::<SocketAddr>()?;
+        Ok(Self { name, port: address.port().try_into()?, password: &SECRET, docker: engine(&project)?, image })
+    }
+}
 
 #[derive(Debug)]
 pub struct Database {
@@ -158,15 +110,12 @@ pub struct Database {
 
 impl Database {
     pub async fn login(&self, role: &str) -> Result<PgConnection, sqlx::Error> { login(self.server.port, role, self.server.password, &self.name).await }
-
     pub async fn execute(&self, statements: impl Into<String>) -> Result<(), sqlx::Error> { sqlx::raw_sql(AssertSqlSafe(statements.into())).execute(&self.pool).await.map(drop) }
 
     pub async fn value<T>(&self, query: impl Into<String>) -> Result<T, sqlx::Error>
     where T: for<'row> Decode<'row, Postgres> + Type<Postgres> + Send + Unpin {
         sqlx::query_scalar(AssertSqlSafe(query.into())).fetch_one(&self.pool).await
     }
-
-    // --- [SCHEMA]
 
     pub async fn catalog(&self) -> Result<Catalog, sqlx::Error> { Catalog::read(&mut *self.pool.acquire().await?, &Scope { .. }).await }
 
@@ -190,6 +139,22 @@ impl Database {
     }
 
     pub async fn cut_at_each_statement<T>(&self, change: impl AsyncFn() -> Result<T, PostgresError>, stands: impl AsyncFn(&str) -> Result<(), Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
+        const CUTS: &str = "
+CREATE SCHEMA observed;
+CREATE TABLE observed.cut (at text);
+CREATE TABLE observed.standing AS SELECT oid, nspname FROM pg_namespace;
+CREATE FUNCTION observed.spring() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+DECLARE reached text;
+BEGIN
+    IF EXISTS (SELECT FROM observed.standing former JOIN pg_namespace held USING (oid) WHERE held.nspname <> former.nspname) THEN RETURN; END IF;
+    PERFORM set_config('observed.met', (coalesce(nullif(current_setting('observed.met', true), ''), '0')::int + 1)::text, true);
+    reached := concat_ws(' ', tg_event, current_setting('observed.met'), current_query());
+    IF reached NOT IN (SELECT at FROM observed.cut) THEN RAISE EXCEPTION '%', reached; END IF;
+END $$;
+REVOKE EXECUTE ON FUNCTION observed.spring() FROM PUBLIC;
+CREATE EVENT TRIGGER cut_before ON ddl_command_start EXECUTE FUNCTION observed.spring();
+CREATE EVENT TRIGGER cut_after ON ddl_command_end EXECUTE FUNCTION observed.spring();
+";
         self.execute(CUTS).await?;
         let mut cuts = 0;
         loop {
@@ -208,8 +173,6 @@ impl Database {
             cuts += 1;
         }
     }
-
-    // --- [REMOVAL]
 
     async fn remove(options: &PgConnectOptions, name: &str) -> Result<(), sqlx::Error> {
         const REMOVALS: &str = "SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE)', datname) FROM pg_database WHERE starts_with(datname::text, $1)";
@@ -231,8 +194,6 @@ impl Drop for Database {
         assert!(ended.iter().all(|ended| matches!(ended, Ok(Ok(())))) || thread::panicking(), "databases of the case are still there: {ended:?}");
     }
 }
-
-// --- [OWN_SERVER]
 
 #[derive(Debug)]
 pub struct OwnServer {
@@ -263,6 +224,7 @@ impl OwnServer {
     }
 
     pub fn container(&self) -> String { self.docker.project.container_name(NAME) }
+    pub fn configured(&self, settings: &BTreeMap<String, String>) -> Configuration { Configuration { settings: settings.clone(), ..self.configuration.clone() } }
 
     pub const fn server(&self) -> Instance<'_> {
         let administrator = zirbana_postgres::Connection { port: self.port, password: &self.password, .. };
@@ -279,8 +241,6 @@ impl OwnServer {
         pooler.run(&configuration, pooler.spec(self.configuration.image.clone())?, const { Duration::from_mins(1) }).await?;
         Ok(())
     }
-
-    pub fn configured(&self, settings: &BTreeMap<String, String>) -> Configuration { Configuration { settings: settings.clone(), ..self.configuration.clone() } }
 
     pub async fn login(&self, port: NonZero<u16>, role: &str, database: &str) -> Result<PgConnection, sqlx::Error> { login(port, role, &self.password, database).await }
 
@@ -306,12 +266,10 @@ impl OwnServer {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [SERVERS]
+
 pub fn image(name: &str) -> Result<PinnedImage, Box<dyn Error>> { Ok(zirbana_docker_tests::image(name)?.parse()?) }
-
 pub fn stated(settings: &[(&str, &str)]) -> BTreeMap<String, String> { settings.iter().map(|&(name, value)| (name.to_owned(), value.to_owned())).collect() }
-
-fn engine(project: &Project) -> Result<ProjectClient, DockerError> { Ok(Docker::connect(Host::socket(Path::new(SYSTEM_SOCKET)))?.project(project, const { NonZero::new(4).unwrap() })) }
-
 pub fn unique(purpose: &str) -> String { format!("{purpose}-{:012x}", Uuid::new_v4().as_u128() >> 80) }
 
 pub fn unused_ports<const COUNT: usize>() -> io::Result<[NonZero<u16>; COUNT]> {
@@ -320,6 +278,22 @@ pub fn unused_ports<const COUNT: usize>() -> io::Result<[NonZero<u16>; COUNT]> {
 }
 
 pub fn replicated_server() -> Result<[NonZero<u16>; 2], Box<dyn Error>> {
+    const REPLICATION: &str = r#"
+exec 2>&1
+install --directory --owner=postgres --group=postgres --mode=0700 /var/lib/postgresql "$PGDATA" /run/postgresql
+exec gosu postgres sh -ec '
+serve() {
+    pg_ctl --silent --pgdata="$1" --log="/tmp/$2.log" \
+        --options="-c port=$3 -c primary_slot_name=$2 -c listen_addresses=0.0.0.0 -c archive_mode=on -c archive_command=\"test ! -e /tmp/unreachable\"" start
+}
+initdb --username=postgres --auth=trust --no-sync >/dev/null
+echo "host all all all trust" >>"$PGDATA/pg_hba.conf"
+serve "$PGDATA" main 5432
+pg_basebackup --dbname="application_name=standby" --pgdata=/var/lib/postgresql/standby --write-recovery-conf --create-slot --slot=standby --checkpoint=fast --no-sync
+serve /var/lib/postgresql/standby standby 5433
+touch /tmp/ready
+exec sleep infinity'
+"#;
     let (name, image) = (unique_name("zirbana-postgres")?, zirbana_docker_tests::image("postgres")?);
     let run =
         ["run", "--detach", "--init", "--name", &name, "--publish=127.0.0.1::5432", "--publish=127.0.0.1::5433", "--tmpfs=/var/lib/postgresql:size=2g", "--entrypoint=sh", &image, "-ec", REPLICATION];
@@ -329,6 +303,8 @@ pub fn replicated_server() -> Result<[NonZero<u16>; 2], Box<dyn Error>> {
     let port = |inner: &str| Ok::<_, Box<dyn Error>>(NonZero::try_from(docker(&["port", &name, inner], "")?.parse::<SocketAddr>()?.port())?);
     Ok([port("5432/tcp")?, port("5433/tcp")?])
 }
+
+fn engine(project: &Project) -> Result<ProjectClient, DockerError> { Ok(Docker::connect(Host::socket(Path::new(SYSTEM_SOCKET)))?.project(project, const { NonZero::new(4).unwrap() })) }
 
 // --- [SESSIONS]
 
@@ -369,7 +345,7 @@ pub async fn until(pool: &PgPool, condition: impl AsRef<str>) -> Result<(), Box<
     eventually(async || Ok(sqlx::query_scalar::<_, bool>(AssertSqlSafe(format!("SELECT {condition}"))).fetch_one(pool).await?.ok_or(condition))).await
 }
 
-// --- [INTERRUPTION]
+// --- [FUTURES]
 
 pub async fn both<One, Other, E>(one: impl Future<Output = Result<One, E>>, other: impl Future<Output = Result<Other, E>>) -> Result<(One, Other), E> {
     let (one, other) = tokio::join!(one, other);

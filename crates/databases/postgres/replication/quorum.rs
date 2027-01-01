@@ -12,10 +12,6 @@ use super::{Lsn, MemberName};
 use crate::errors::PostgresError;
 use crate::server::{execute, identifier, poll};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-static LOCK: LazyLock<PgAdvisoryLock> = LazyLock::new(|| PgAdvisoryLock::new("synchronous_standby_names"));
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,9 +29,7 @@ impl Policy {
     }
 
     pub const fn voters(&self) -> &BTreeSet<MemberName> { &self.voters }
-
     pub const fn synchronous(&self) -> usize { self.synchronous }
-
     pub fn relies_on(&self, member: &MemberName) -> bool { self.synchronous > 0 && self.voters.contains(member) }
 
     pub fn synchronous_standby_names(&self) -> String {
@@ -45,66 +39,6 @@ impl Policy {
         }
     }
 
-    fn of_setting(synchronous_standby_names: &str) -> Option<Self> {
-        let (synchronous, voters) = synchronous_standby_names.strip_prefix("ANY ")?.strip_suffix(')')?.split_once(" (")?;
-        let voters = voters.split(", ").map(|name| name.trim_matches('"').parse::<MemberName>()).collect::<Result<BTreeSet<_>, _>>().ok()?;
-        Self::new(voters, synchronous.parse().ok()?).ok()
-    }
-
-    fn follows_from(&self, other: &Self) -> bool { self.synchronous + other.voters.difference(&self.voters).count() <= other.synchronous }
-
-    fn weakest(&self, other: &Self) -> Self { Self { voters: &self.voters | &other.voters, synchronous: self.synchronous.min(other.synchronous) } }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct Quorum {
-    timeline: u32,
-    #[serde(flatten)]
-    policy: Policy,
-}
-
-impl Quorum {
-    pub const fn new(timeline: u32, policy: Policy) -> Self { Self { timeline, policy } }
-
-    pub const fn timeline(&self) -> u32 { self.timeline }
-
-    pub const fn policy(&self) -> &Policy { &self.policy }
-
-    pub fn knows_every_commit(&self, has_answered: impl Fn(&MemberName) -> bool) -> bool {
-        let Policy { voters, synchronous } = &self.policy;
-        voters.iter().filter(|name| has_answered(name)).count() + synchronous > voters.len()
-    }
-
-    pub fn without(&self, member: &MemberName) -> Self {
-        let Self { timeline, policy: Policy { voters, synchronous } } = self;
-        let others = voters.iter().filter(|name| *name != member).cloned().collect::<BTreeSet<_>>();
-        let synchronous = synchronous.saturating_sub(voters.len() - others.len());
-        Self { timeline: *timeline, policy: Policy { voters: others, synchronous } }
-    }
-
-    fn is_kept(&self, timeline: u32, synchronous_standby_names: &str) -> bool {
-        let is_implied = || Policy::of_setting(synchronous_standby_names).is_some_and(|running| self.policy.follows_from(&running));
-        self.timeline == timeline && (self.policy.synchronous == 0 || is_implied())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Nonvoter(MemberName);
-
-impl Nonvoter {
-    pub fn new(member: MemberName, recorded: Option<&Quorum>) -> Result<Self, PostgresError> {
-        const REASON: &str = "still votes, so it can be the only one with an acknowledged commit. Record the quorum without it before its data is replaced";
-        let is_voting = recorded.is_some_and(|quorum| quorum.policy.relies_on(&member));
-        (!is_voting).ok_or_else(|| PostgresError::refused(format_args!("member `{member}`"), REASON)).map(|()| Self(member))
-    }
-
-    pub const fn member(&self) -> &MemberName { &self.0 }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Policy {
     pub async fn enforce<E: From<PostgresError>>(
         self,
         recorded: Option<&Quorum>,
@@ -113,6 +47,7 @@ impl Policy {
         configure: impl AsyncFnOnce(&str) -> Result<(), E>,
         record: impl AsyncFnMut(&Quorum) -> Result<(), E>,
     ) -> Result<Quorum, E> {
+        static LOCK: LazyLock<PgAdvisoryLock> = LazyLock::new(|| PgAdvisoryLock::new("synchronous_standby_names"));
         let Either::Left(mut session) = LOCK.try_acquire(connection).await.map_err(PostgresError::from)? else {
             return Err(PostgresError::refused("quorum", "is being changed by another caller. Repeat the change once that one has ended").into());
         };
@@ -120,6 +55,16 @@ impl Policy {
         drop(session.release_now().await);
         changed
     }
+
+    fn of_setting(synchronous_standby_names: &str) -> Option<Self> {
+        let (synchronous, voters) = synchronous_standby_names.strip_prefix("ANY ")?.strip_suffix(')')?.split_once(" (")?;
+        let voters = voters.split(", ").map(|name| name.trim_matches('"').parse::<MemberName>()).collect::<Result<BTreeSet<_>, _>>().ok()?;
+        Self::new(voters, synchronous.parse().ok()?).ok()
+    }
+
+    fn names(&self) -> Vec<&str> { self.voters.iter().map(|name| name.0.as_str()).collect() }
+    fn follows_from(&self, other: &Self) -> bool { self.synchronous + other.voters.difference(&self.voters).count() <= other.synchronous }
+    fn weakest(&self, other: &Self) -> Self { Self { voters: &self.voters | &other.voters, synchronous: self.synchronous.min(other.synchronous) } }
 
     async fn change<E: From<PostgresError>>(
         self,
@@ -180,8 +125,53 @@ impl Policy {
         });
         flushing.await?.map_err(overdue)
     }
-
-    fn names(&self) -> Vec<&str> { self.voters.iter().map(|name| name.0.as_str()).collect() }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Quorum {
+    timeline: u32,
+    #[serde(flatten)]
+    policy: Policy,
+}
+
+impl Quorum {
+    pub const fn new(timeline: u32, policy: Policy) -> Self { Self { timeline, policy } }
+
+    pub const fn timeline(&self) -> u32 { self.timeline }
+    pub const fn policy(&self) -> &Policy { &self.policy }
+
+    pub fn knows_every_commit(&self, has_answered: impl Fn(&MemberName) -> bool) -> bool {
+        let Policy { voters, synchronous } = &self.policy;
+        voters.iter().filter(|name| has_answered(name)).count() + synchronous > voters.len()
+    }
+
+    pub fn without(&self, member: &MemberName) -> Self {
+        let Self { timeline, policy: Policy { voters, synchronous } } = self;
+        let others = voters.iter().filter(|name| *name != member).cloned().collect::<BTreeSet<_>>();
+        let synchronous = synchronous.saturating_sub(voters.len() - others.len());
+        Self { timeline: *timeline, policy: Policy { voters: others, synchronous } }
+    }
+
+    fn is_kept(&self, timeline: u32, synchronous_standby_names: &str) -> bool {
+        let is_implied = || Policy::of_setting(synchronous_standby_names).is_some_and(|running| self.policy.follows_from(&running));
+        self.timeline == timeline && (self.policy.synchronous == 0 || is_implied())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nonvoter(MemberName);
+
+impl Nonvoter {
+    pub fn new(member: MemberName, recorded: Option<&Quorum>) -> Result<Self, PostgresError> {
+        const REASON: &str = "still votes, so it can be the only one with an acknowledged commit. Record the quorum without it before its data is replaced";
+        let is_voting = recorded.is_some_and(|quorum| quorum.policy.relies_on(&member));
+        (!is_voting).ok_or_else(|| PostgresError::refused(format_args!("member `{member}`"), REASON)).map(|()| Self(member))
+    }
+
+    pub const fn member(&self) -> &MemberName { &self.0 }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn overdue(reason: Option<String>) -> PostgresError { PostgresError::refused("quorum", format_args!("does not hold yet, as {}", reason.unwrap_or_else(|| "the writer does not answer".to_owned()))) }

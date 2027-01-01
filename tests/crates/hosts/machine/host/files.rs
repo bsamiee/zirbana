@@ -19,28 +19,7 @@ use zirbana_ssh::{Client, ClientConfig};
 
 use super::start;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn batches() -> impl Strategy<Value = Vec<(&'static str, Content)>> {
-    const PATHS: [&str; 8] = ["unit", "link", "box", "box/other", "box/new", "new/er/file", "unit/under", r"-it's $HOME \ x"];
-    let copy = select(vec!["kept", "kept/file", "never"]).prop_map(|source| Content::Copy(source.into()));
-    let written = (vec(any::<u8>(), 0..40), select(vec![0o600, 0o755, 0o4711])).prop_map(|(bytes, mode)| Content::file(bytes, mode));
-    vec((select(PATHS.to_vec()), prop_oneof![Just(Content::Absent), written, Just(Content::Link("else where".into())), copy]), 1..5)
-}
-
-fn rooted(root: &Path, batch: &[(&str, Content)]) -> Vec<(PathBuf, Content)> {
-    let within = |content: &Content| if let Content::Copy(source) = content { Content::Copy(root.join(source)) } else { content.clone() };
-    batch.iter().map(|(path, content)| (root.join(path), within(content))).collect()
-}
-
-async fn plant(machine: &Machine, roots: &[PathBuf]) -> Result<(), MachineError> {
-    const TREE: &str = r#"set -e; umask 022; PATH=${PATH#*/usr/local/bin:}
-        for root do
-            mkdir -p "$root/box" "$root/kept/deep"; cd "$root"; ln -s 'else where' link
-            ln -s circle circle; mkfifo pipe; printf earlier >unit; chmod 640 unit; printf out >box/other; printf in >kept/file
-        done"#;
-    machine.exec(shell(TREE).args(roots)).await.map(drop)
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn listed(machine: &Machine, roots: &[PathBuf]) -> Result<Vec<String>, MachineError> {
     const LISTED: &str = r#"PATH=${PATH#*/usr/local/bin:}
@@ -64,6 +43,29 @@ fn unowned(node: Node<[u8; 32]>) -> Node<[u8; 32]> {
         Node::Link { target, node } => Node::Link { target, node: node.map(|node| Box::new(unowned(*node))) },
         kind @ (Node::Folder | Node::Other) => kind,
     }
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn batches() -> impl Strategy<Value = Vec<(&'static str, Content)>> {
+    const PATHS: [&str; 8] = ["unit", "link", "box", "box/other", "box/new", "new/er/file", "unit/under", r"-it's $HOME \ x"];
+    let copy = select(vec!["kept", "kept/file", "never"]).prop_map(|source| Content::Copy(source.into()));
+    let written = (vec(any::<u8>(), 0..40), select(vec![0o600, 0o755, 0o4711])).prop_map(|(bytes, mode)| Content::file(bytes, mode));
+    vec((select(PATHS.to_vec()), prop_oneof![Just(Content::Absent), written, Just(Content::Link("else where".into())), copy]), 1..5)
+}
+
+fn rooted(root: &Path, batch: &[(&str, Content)]) -> Vec<(PathBuf, Content)> {
+    let within = |content: &Content| if let Content::Copy(source) = content { Content::Copy(root.join(source)) } else { content.clone() };
+    batch.iter().map(|(path, content)| (root.join(path), within(content))).collect()
+}
+
+async fn plant(machine: &Machine, roots: &[PathBuf]) -> Result<(), MachineError> {
+    const TREE: &str = r#"set -e; umask 022; PATH=${PATH#*/usr/local/bin:}
+        for root do
+            mkdir -p "$root/box" "$root/kept/deep"; cd "$root"; ln -s 'else where' link
+            ln -s circle circle; mkfifo pipe; printf earlier >unit; chmod 640 unit; printf out >box/other; printf in >kept/file
+        done"#;
+    machine.exec(shell(TREE).args(roots)).await.map(drop)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

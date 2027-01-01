@@ -14,28 +14,25 @@ use crate::commands::shell;
 use crate::errors::MachineError;
 use crate::machine::Machine;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PROBES: [&str; 12] = [
-    "uname -srm",
-    "test -e /etc/os-release || exec cat /usr/lib/os-release; exec cat /etc/os-release",
-    "cat /proc/sys/kernel/random/boot_id",
-    "cat /proc/stat",
-    "cat /proc/meminfo",
-    "cat /proc/loadavg",
-    "cat /proc/pressure/cpu",
-    "cat /proc/pressure/memory",
-    "cat /proc/pressure/io",
-    "cat /proc/uptime",
-    r#"while read -r major minor name counts; do
-        read -r hidden 2>/dev/null </sys/class/block/"$name"/hidden && [ "$hidden" = 1 ] || echo "$major $minor $name $counts"
-    done </proc/diskstats"#,
-    "cat /proc/net/dev",
-];
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
+    const PROBES: [&str; 12] = [
+        "uname -srm",
+        "test -e /etc/os-release || exec cat /usr/lib/os-release; exec cat /etc/os-release",
+        "cat /proc/sys/kernel/random/boot_id",
+        "cat /proc/stat",
+        "cat /proc/meminfo",
+        "cat /proc/loadavg",
+        "cat /proc/pressure/cpu",
+        "cat /proc/pressure/memory",
+        "cat /proc/pressure/io",
+        "cat /proc/uptime",
+        r#"while read -r major minor name counts; do
+        read -r hidden 2>/dev/null </sys/class/block/"$name"/hidden && [ "$hidden" = 1 ] || echo "$major $minor $name $counts"
+    done </proc/diskstats"#,
+        "cat /proc/net/dev",
+    ];
     let (probed, filesystems) = tokio::join!(machine.batch(PROBES), Filesystem::local(machine));
     let [names, release, boot, stat, meminfo, loadavg, cpu, memory, io, uptime, disks, interfaces] = probed?;
     let platform = Platform::parse(machine, &names?)?;
@@ -81,31 +78,6 @@ pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
     })
 }
 
-fn read<T>(machine: &Machine, subject: &str, printed: Result<Vec<u8>, MachineError>, decode: impl FnOnce(&str) -> Result<T, Box<dyn core::error::Error + Send + Sync>>) -> Fact<T> {
-    printed.and_then(|printed| decode(&String::from_utf8_lossy(&printed)).map_err(|source| machine.malformed(subject, Some(source)))).into()
-}
-
-const fn system(architecture: &Arch) -> ExplicitSystemInfo {
-    let is_little_endian = !matches!(architecture, Arch::PowerPC64 | Arch::s390x);
-    ExplicitSystemInfo { boot_time_secs: 0, ticks_per_second: 100, page_size: 4096, is_little_endian }
-}
-
-fn modes(time: &CpuTime) -> BTreeMap<&'static str, f64> {
-    let modes = [
-        ("user", Some(time.user_duration())),
-        ("nice", Some(time.nice_duration())),
-        ("system", Some(time.system_duration())),
-        ("idle", Some(time.idle_duration())),
-        ("iowait", time.iowait_duration()),
-        ("interrupt", time.irq_duration()),
-        ("softirq", time.softirq_duration()),
-        ("steal", time.steal_duration()),
-    ];
-    modes.into_iter().filter_map(|(mode, spent)| Some((mode, spent?.as_secs_f64()))).collect()
-}
-
-// --- [SOCKETS]
-
 pub(super) async fn sockets(machine: &Machine) -> Result<Vec<Socket>, MachineError> {
     const TABLES: &str = r"uname -m
 cat /proc/net/tcp
@@ -128,6 +100,24 @@ find /proc/[0-9]*/exe /proc/[0-9]*/fd \( -name exe -o -lname 'socket:*' \) -prin
     Ok(sockets.collect())
 }
 
+fn read<T>(machine: &Machine, subject: &str, printed: Result<Vec<u8>, MachineError>, decode: impl FnOnce(&str) -> Result<T, Box<dyn core::error::Error + Send + Sync>>) -> Fact<T> {
+    printed.and_then(|printed| decode(&String::from_utf8_lossy(&printed)).map_err(|source| machine.malformed(subject, Some(source)))).into()
+}
+
+fn modes(time: &CpuTime) -> BTreeMap<&'static str, f64> {
+    let modes = [
+        ("user", Some(time.user_duration())),
+        ("nice", Some(time.nice_duration())),
+        ("system", Some(time.system_duration())),
+        ("idle", Some(time.idle_duration())),
+        ("iowait", time.iowait_duration()),
+        ("interrupt", time.irq_duration()),
+        ("softirq", time.softirq_duration()),
+        ("steal", time.steal_duration()),
+    ];
+    modes.into_iter().filter_map(|(mode, spent)| Some((mode, spent?.as_secs_f64()))).collect()
+}
+
 fn programs(links: &str) -> BTreeMap<u64, Program> {
     let links = links.lines().filter_map(|line| {
         let (path, target) = line.strip_prefix("/proc/")?.split_once(' ')?;
@@ -141,4 +131,9 @@ fn programs(links: &str) -> BTreeMap<u64, Program> {
         Some((inode, Program { pid, name: (*names.get(&pid)?).to_owned() }))
     });
     sockets.collect()
+}
+
+const fn system(architecture: &Arch) -> ExplicitSystemInfo {
+    let is_little_endian = !matches!(architecture, Arch::PowerPC64 | Arch::s390x);
+    ExplicitSystemInfo { boot_time_secs: 0, ticks_per_second: 100, page_size: 4096, is_little_endian }
 }

@@ -7,31 +7,14 @@ use zirbana_maintenance::Answer::{self, Unreachable, Working};
 use zirbana_maintenance::{Boot, Maintenance, Next, Stop, System, Updates};
 use zirbana_service_manager::{Execution, UnitResult};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const FIRST: Boot = Boot { host: Uuid::from_u128(1), id: Uuid::from_u128(2) };
-
 const SECOND: Boot = Boot { host: FIRST.host, id: Uuid::from_u128(3) };
-
 const THIRD: Boot = Boot { host: FIRST.host, id: Uuid::from_u128(4) };
-
 const ELSEWHERE: Boot = Boot { host: Uuid::from_u128(7), id: FIRST.id };
 
-fn at(seconds: i64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(seconds) }
-
-fn system(boot: Boot, pending: &[&str]) -> System { System { boot, kernel: "6.1".to_owned(), missed_kernel: None, pending: pending.iter().copied().map(str::to_owned).collect() } }
-
-fn passed_over(boot: Boot) -> System { System { missed_kernel: Some("6.2".to_owned()), ..system(boot, &[]) } }
-
-fn kernel() -> Stop { Stop::Kernel { booted: "6.1".to_owned(), selected: "6.2".to_owned() } }
-
-const fn settled(system: System) -> Answer { Answer::Settled { system, updates: None } }
-
-const fn finished(system: System) -> Answer { Answer::Settled { system, updates: Some(Execution { is_running: false, result: UnitResult::Success, commands: Vec::new() }) } }
-
-fn updating(boot: Boot) -> Maintenance { Maintenance::new(boot, Updates::default(), Duration::from_mins(30)) }
-
-fn retrying(boot: Boot) -> Maintenance { Maintenance::new(boot, Updates { retries_kernel: true, ..Updates::default() }, Duration::from_mins(30)) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn follow(maintenance: Maintenance, answers: impl IntoIterator<Item = (i64, Answer)>) -> Result<Maintenance, (i64, Result<bool, Stop>)> {
     answers.into_iter().try_fold(maintenance, |maintenance, (seconds, answer)| match maintenance.next(answer, at(seconds)) {
@@ -40,6 +23,17 @@ fn follow(maintenance: Maintenance, answers: impl IntoIterator<Item = (i64, Answ
         Next::Stopped(stop) => Err((seconds, Err(stop))),
     })
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn at(seconds: i64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(seconds) }
+fn system(boot: Boot, pending: &[&str]) -> System { System { boot, kernel: "6.1".to_owned(), missed_kernel: None, pending: pending.iter().copied().map(str::to_owned).collect() } }
+fn passed_over(boot: Boot) -> System { System { missed_kernel: Some("6.2".to_owned()), ..system(boot, &[]) } }
+fn kernel() -> Stop { Stop::Kernel { booted: "6.1".to_owned(), selected: "6.2".to_owned() } }
+const fn settled(system: System) -> Answer { Answer::Settled { system, updates: None } }
+const fn finished(system: System) -> Answer { Answer::Settled { system, updates: Some(Execution { is_running: false, result: UnitResult::Success, commands: Vec::new() }) } }
+fn updating(boot: Boot) -> Maintenance { Maintenance::new(boot, Updates::default(), Duration::from_mins(30)) }
+fn retrying(boot: Boot) -> Maintenance { Maintenance::new(boot, Updates { retries_kernel: true, ..Updates::default() }, Duration::from_mins(30)) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

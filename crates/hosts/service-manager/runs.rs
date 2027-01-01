@@ -47,7 +47,6 @@ pub struct Exit {
 
 impl Exit {
     pub const fn is_success(&self) -> bool { matches!(self, Self { status: 0, cause: None }) }
-
     pub fn signal(&self) -> Option<i32> { self.status.checked_sub(128).filter(|signal| (1..=64).contains(signal)).map(u32::cast_signed) }
 }
 

@@ -21,10 +21,6 @@ pub trait Failure: core::error::Error {
     fn next_command(&self) -> Option<String> { None }
 }
 
-impl Failure for TerminalError {
-    fn exit_code(&self) -> process::ExitCode { ExitCode::from(self.kind()).into() }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub enum Runtime {
     Current,
@@ -60,12 +56,16 @@ pub fn run<Arguments: Parser, Success: Termination, Error: Failure>(operation: i
     }
 }
 
+pub fn log(filter: EnvFilter, writer: impl for<'event> MakeWriter<'event> + Send + Sync + 'static) {
+    tracing_subscriber::fmt().with_env_filter(filter).with_writer(writer).with_ansi(false).log_internal_errors(false).init();
+}
+
 fn report(failure: &impl Failure) -> process::ExitCode {
     let next = failure.next_command().map_or_else(String::new, |command| format!("next: {command}\n"));
     drop(io::stderr().write_all(format!("error: {}\n{next}", Report::new(failure)).as_bytes()));
     failure.exit_code()
 }
 
-pub fn log(filter: EnvFilter, writer: impl for<'event> MakeWriter<'event> + Send + Sync + 'static) {
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(writer).with_ansi(false).log_internal_errors(false).init();
+impl Failure for TerminalError {
+    fn exit_code(&self) -> process::ExitCode { ExitCode::from(self.kind()).into() }
 }

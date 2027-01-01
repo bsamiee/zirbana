@@ -41,6 +41,8 @@ use crate::state::{Snapshot, sealed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [RELEASES]
+
 #[stored]
 pub struct Contents {
     pub app: App,
@@ -85,15 +87,12 @@ impl Contents {
         Ok(repeated.unwrap_or(Self { app, repository, place, overrides, routes, schemas, identity, credentials, imports }))
     }
 
-    pub(crate) fn supplied(&self, credentials: BTreeSet<Generation>, imports: BTreeMap<RecordedAddress, Receipt>) -> Self { Self { credentials, imports, ..self.clone() } }
-
     pub(crate) fn schema(&self, database: &Address) -> Option<&str> { self.schemas.get(database).map(String::as_str) }
+    pub(crate) fn strategy(&self) -> Option<&Strategy<Duration>> { self.overrides.iter().find_map(|stated| stated.rollout.as_ref()) }
 
     pub(crate) fn addressed(&self, environment: &Environment) -> impl Iterator<Item = Addressed> {
         self.routes.iter().filter_map(move |route| Some(Addressed { hostname: environment.hostname(route).ok()??, zone: environment.route_zone(route)?.clone(), route: route.clone() }))
     }
-
-    pub(crate) fn strategy(&self) -> Option<&Strategy<Duration>> { self.overrides.iter().find_map(|stated| stated.rollout.as_ref()) }
 
     pub(crate) fn registry_images<'images>(&self, digests: impl IntoIterator<Item = &'images Digest>) -> impl Iterator<Item = Reference> {
         match &self.app.source {
@@ -102,6 +101,8 @@ impl Contents {
                 Either::Right(digests.into_iter().filter_map(|digest| self.repository.as_deref().map(|repository| repository.as_ref().clone_with_digest(digest.to_string())))),
         }
     }
+
+    pub(crate) fn supplied(&self, credentials: BTreeSet<Generation>, imports: BTreeMap<RecordedAddress, Receipt>) -> Self { Self { credentials, imports, ..self.clone() } }
 }
 
 #[stored(PartialOrd, Ord, schemars::JsonSchema)]
@@ -232,9 +233,7 @@ impl RolloutStage {
             },
         }
     }
-}
 
-impl RolloutStage {
     pub(super) const fn stage(&self) -> &'static str {
         match &self.rollout {
             _ if self.is_replaced => "replaced",
@@ -259,9 +258,9 @@ impl<'state> ReleaseVersion<'state> {
     }
 }
 
-zirbana::Rewrite! { Infrastructure: Rollout, Sources }
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+zirbana::Rewrite! { Infrastructure: Rollout, Sources }
 
 impl Snapshot {
     pub(crate) fn versions(&self, app: &Id<{ Kind::App }>) -> (Split, Versions<Option<ReleaseVersion<'_>>>) {
@@ -283,11 +282,6 @@ impl Snapshot {
 
 pub(crate) fn release_id(request: &Request<Infrastructure>) -> Uuid { request.release.unwrap_or(request.id) }
 
-fn sizes(rule: &Place) -> Option<Place> {
-    let sized = Place { on: None, replicas: Replicas::default(), ..rule.clone() };
-    (sized != Place { workload: rule.workload.clone(), .. }).then_some(sized)
-}
-
 pub(crate) fn without_apps(named: &Environment, omit: impl Fn(&Name) -> bool) -> Environment {
     let is_app = |address: &Address| address.root().try_as_app_ref().is_some_and(&omit);
     let mut retained = Environment { apps: None, ..named.clone() };
@@ -295,4 +289,9 @@ pub(crate) fn without_apps(named: &Environment, omit: impl Fn(&Name) -> bool) ->
     retained.routes.retain(|route| !matches!(&route.target, Target::Declared(address) if is_app(address)));
     retained.overrides.retain(|stated| !omit(stated.app.name()));
     retained
+}
+
+fn sizes(rule: &Place) -> Option<Place> {
+    let sized = Place { on: None, replicas: Replicas::default(), ..rule.clone() };
+    (sized != Place { workload: rule.workload.clone(), .. }).then_some(sized)
 }

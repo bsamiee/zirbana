@@ -9,11 +9,6 @@ use zirbana_reverse_proxy::traefik::{Backend, Http, Revision, Route, Routes};
 
 use super::fixtures::{DIRECTORY, WITHIN, connect, create_network, exchange, start_container, start_proxy};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const VISITOR: &str = "203.0.113.9";
-const ECHO: &str = r#"read -r _; printf "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n"; while read -r line && [ ${#line} -gt 1 ]; do printf "%s\n" "$line"; done"#;
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
@@ -21,6 +16,8 @@ const ECHO: &str = r#"read -r _; printf "HTTP/1.1 200 OK\r\nconnection: close\r\
 #[case::anybody_else("$(hostname -i)", false)]
 #[tokio::test]
 async fn a_backend_believes_the_visitor_that_a_declared_proxy_names_and_nobody_else(#[case] peer: &str, #[case] is_trusted: bool) -> Result<(), Box<dyn Error>> {
+    const VISITOR: &str = "203.0.113.9";
+    const ECHO: &str = r#"read -r _; printf "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n"; while read -r line && [ ${#line} -gt 1 ]; do printf "%s\n" "$line"; done"#;
     let (engine, network) = (connect()?, create_network()?);
     let (_, address) = start_container(&network, &["--env", &format!("ECHO={ECHO}"), "--entrypoint", "sh", &image("traefik")?, "-c", r#"exec nc -lk -p 8080 -e sh -c "$ECHO""#])?;
     let ranges = ["127.0.0.0/8".parse::<IpNet>()?];

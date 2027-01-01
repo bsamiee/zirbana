@@ -36,7 +36,7 @@ pub enum Driver {
     Other(String),
 }
 
-// --- [SETTINGS]
+// --- [CONFIGURATION]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Containerd {
@@ -77,8 +77,6 @@ pub enum Provision {
     Data { path: String, content: String, overwrite: bool, owner: Option<String>, permissions: Option<String> },
     Yq { path: String, expression: String, format: Option<String>, owner: Option<String>, permissions: Option<String> },
 }
-
-// --- [TEMPLATES]
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

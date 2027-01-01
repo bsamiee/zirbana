@@ -70,23 +70,21 @@ pub(crate) struct SharedBranch {
 
 // --- [ADDRESSES]
 
-pub(super) fn root() -> Address { Address::from(Segment::Services).child(Segment::Backup) }
-
-fn newest(state: &Snapshot) -> BTreeMap<&Name, ArchiveBranch<'_>> { state.archive_branches().map(|branch| (&branch.copy.instance.0, branch)).collect() }
-
-fn new_branch() -> Result<Address, DeploymentError> { Ok(root().child(Segment::Snapshot(Name::try_new(format!("archive-{}", Uuid::now_v7()))?))) }
-
 pub(crate) fn shares_storage(offering: &HostedService, archives: &HostedService) -> bool {
     let (HostedService::NeonPostgres(own), HostedService::NeonPostgres(archives)) = (offering, archives) else { return false };
     own.region == archives.region && own.organization.as_ref().zip(archives.organization.as_ref()).is_none_or(|(own, archives)| own == archives)
 }
 
-fn entry(instance: &Name) -> Subject { Subject { service: Address::from(Segment::Instance(instance.clone())).to_string(), name: ENTRY.to_owned() } }
+pub(super) fn root() -> Address { Address::from(Segment::Services).child(Segment::Backup) }
 
 pub(super) fn entries<'placed, P: 'placed>(named: &Environment, instances: impl IntoIterator<Item = &'placed Instance<P>>) -> impl Iterator<Item = Subject> {
     let shared = named.backup.as_ref().is_some_and(|policy| policy.branches.is_some()).then_some(instances);
     shared.into_iter().flatten().map(|instance| entry(instance.name()))
 }
+
+fn newest(state: &Snapshot) -> BTreeMap<&Name, ArchiveBranch<'_>> { state.archive_branches().map(|branch| (&branch.copy.instance.0, branch)).collect() }
+fn new_branch() -> Result<Address, DeploymentError> { Ok(root().child(Segment::Snapshot(Name::try_new(format!("archive-{}", Uuid::now_v7()))?))) }
+fn entry(instance: &Name) -> Subject { Subject { service: Address::from(Segment::Instance(instance.clone())).to_string(), name: ENTRY.to_owned() } }
 
 // --- [PREVIEWS]
 
@@ -219,19 +217,6 @@ impl Claimed<'_, Context<'_>> {
 
 // --- [ARCHIVES]
 
-async fn latest(context: &Context<'_>, repository: &Repository, owners: &[&Address]) -> Result<BTreeMap<Address, Archive>, DeploymentError> {
-    let selecting = context.run.bounded(async || {
-        let selecting = stream::iter(owners).then(async |owner| Ok::<_, DeploymentError>(repository.find(&subject(owner), &Selection::Latest).await?.map(|archive| ((*owner).clone(), archive))));
-        selecting.try_filter_map(async |found| Ok(found)).try_collect().await
-    });
-    selecting.await
-}
-
-fn branched(archives: &BTreeMap<Address, Archive>) -> BTreeMap<Address, BranchedArchive> {
-    let named = |owner| resource_name(owner, ServiceKind::Resource(ResourceKind::Postgres));
-    archives.iter().map(|(owner, Archive { id, captured, .. })| (owner.clone(), BranchedArchive { archive: id.uuid, captured: *captured, database: named(owner) })).collect()
-}
-
 impl Archives<'_> {
     pub(super) async fn are_branches_behind<P>(&self, repository: &Repository, state: &Snapshot, instances: &[Instance<P>], every: Interval) -> Result<bool, DeploymentError> {
         let current = newest(state);
@@ -357,8 +342,6 @@ impl Copier<'_> {
         DeploymentError::collected(removing.collect::<Vec<_>>().await)
     }
 
-    // --- [ROOT]
-
     async fn converge_root(&self, offering: &HostedService, major: NonZero<u16>) -> Result<(ObjectReference, NonZero<u16>), DeploymentError> {
         let (state, address) = (self.claimed.state(), root());
         let recorded = state.record(&address).and_then(|record| record.live().find_map(|request| request.work_of::<ArchiveServer>()));
@@ -390,6 +373,19 @@ impl Copier<'_> {
         };
         Executor { claimed: self.claimed, .. }.perform(change, async |step| Box::pin(ordering(step)).await).await.map(drop)
     }
+}
+
+async fn latest(context: &Context<'_>, repository: &Repository, owners: &[&Address]) -> Result<BTreeMap<Address, Archive>, DeploymentError> {
+    let selecting = context.run.bounded(async || {
+        let selecting = stream::iter(owners).then(async |owner| Ok::<_, DeploymentError>(repository.find(&subject(owner), &Selection::Latest).await?.map(|archive| ((*owner).clone(), archive))));
+        selecting.try_filter_map(async |found| Ok(found)).try_collect().await
+    });
+    selecting.await
+}
+
+fn branched(archives: &BTreeMap<Address, Archive>) -> BTreeMap<Address, BranchedArchive> {
+    let named = |owner| resource_name(owner, ServiceKind::Resource(ResourceKind::Postgres));
+    archives.iter().map(|(owner, Archive { id, captured, .. })| (owner.clone(), BranchedArchive { archive: id.uuid, captured: *captured, database: named(owner) })).collect()
 }
 
 async fn sources(offering: &HostedService) -> Result<Option<BTreeSet<Source>>, DeploymentError> {

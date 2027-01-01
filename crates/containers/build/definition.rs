@@ -24,9 +24,6 @@ pub(crate) const BUILD_CONTEXT: &str = "context";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, derive_more::Display, derive_more::FromStr, DeserializeFromStr, SerializeDisplay)]
-pub(crate) struct Tree(pub(crate) ObjectId);
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capture<Files = Snapshot> {
@@ -47,11 +44,10 @@ impl Capture {
         Self { definition, context, contexts: BTreeMap::new() }
     }
 
-    pub(crate) fn recorded(annotations: &BTreeMap<String, String>) -> Option<Digest> { annotations.get(Self::KEY)?.parse().ok() }
-
-    pub(crate) fn record(&self) -> (String, String) { (Self::KEY.to_owned(), self.digest().to_string()) }
-
     pub const fn context(&self) -> &Snapshot { &self.context }
+
+    pub(crate) fn recorded(annotations: &BTreeMap<String, String>) -> Option<Digest> { annotations.get(Self::KEY)?.parse().ok() }
+    pub(crate) fn record(&self) -> (String, String) { (Self::KEY.to_owned(), self.digest().to_string()) }
 
     pub(crate) fn folders(&self) -> Vec<(String, &Snapshot)> {
         iter::chain([(BUILD_CONTEXT.to_owned(), &self.context)], self.contexts.iter().map(|(name, files)| (nested(BUILD_CONTEXT, name), files))).collect()
@@ -96,9 +92,12 @@ pub(crate) enum Context {
     Image(PinnedImage),
 }
 
+#[derive(Debug, Clone, Copy, derive_more::Display, derive_more::FromStr, DeserializeFromStr, SerializeDisplay)]
+pub(crate) struct Tree(pub(crate) ObjectId);
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [WORKING_TREE]
+// --- [CAPTURES]
 
 impl WorkingTree {
     pub async fn capture<E>(&self, image: &Image, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Capture, E>
@@ -123,6 +122,28 @@ impl WorkingTree {
             Content::Dockerfile(dockerfile) => return self.declared(image, dockerfile, generated, run).await,
         };
         Ok(Capture::generated(image, dockerfile, native, variables, context))
+    }
+
+    pub(crate) async fn recipe<E>(&self, application: &Application, purpose: Purpose, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Arc<Recipe>, E>
+    where E: From<EcosystemError> + From<SourceError> {
+        let manifests = self.manifests().await?;
+        let is_known = |known: &&Reading| (&known.application, known.purpose, &known.manifests) == (application, purpose, manifests);
+        let known = self.readings.lock().iter().find(is_known).map(|known| Arc::clone(&known.recipe));
+        if let Some(recipe) = known {
+            return Ok(recipe);
+        }
+        let recipe = Arc::new(application.recipe(purpose, manifests, run).await?);
+        let mut readings = self.readings.lock();
+        readings.retain(|known| known.manifests == *manifests);
+        readings.push(Reading { application: application.clone(), purpose, manifests: Arc::clone(manifests), recipe: Arc::clone(&recipe) });
+        Ok(recipe)
+    }
+
+    pub(crate) async fn select(&self, inputs: &Inputs) -> Result<Snapshot, SourceError> { self.scope(inputs.select(self.paths())).await?.with_files(inputs.texts.clone()).await }
+
+    pub(crate) async fn inputs(&self, recipe: &Recipe, generated: BTreeMap<String, Vec<u8>>) -> Result<[Snapshot; 2], SourceError> {
+        let dependencies = self.select(&recipe.dependencies.inputs).await?;
+        Ok([dependencies, self.select(&recipe.build.inputs).await?.with_files(generated).await?])
     }
 
     async fn declared<E>(&self, image: &Image, dockerfile: &Dockerfile, generated: BTreeMap<String, Vec<u8>>, run: &impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Capture, E>
@@ -154,28 +175,6 @@ impl WorkingTree {
         let origin = Origin::Declared { filename: path.rsplit('/').next().unwrap_or(&path).to_owned(), context: folder };
         let definition = Definition { dockerfile: text, origin, target: dockerfile.target.clone(), contexts, variables: dockerfile.variables.clone(), labels: image.labels.clone() };
         Ok(Capture { definition, context, contexts: folders.into_iter().flatten().collect() })
-    }
-
-    pub(crate) async fn recipe<E>(&self, application: &Application, purpose: Purpose, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Arc<Recipe>, E>
-    where E: From<EcosystemError> + From<SourceError> {
-        let manifests = self.manifests().await?;
-        let is_known = |known: &&Reading| (&known.application, known.purpose, &known.manifests) == (application, purpose, manifests);
-        let known = self.readings.lock().iter().find(is_known).map(|known| Arc::clone(&known.recipe));
-        if let Some(recipe) = known {
-            return Ok(recipe);
-        }
-        let recipe = Arc::new(application.recipe(purpose, manifests, run).await?);
-        let mut readings = self.readings.lock();
-        readings.retain(|known| known.manifests == *manifests);
-        readings.push(Reading { application: application.clone(), purpose, manifests: Arc::clone(manifests), recipe: Arc::clone(&recipe) });
-        Ok(recipe)
-    }
-
-    pub(crate) async fn select(&self, inputs: &Inputs) -> Result<Snapshot, SourceError> { self.scope(inputs.select(self.paths())).await?.with_files(inputs.texts.clone()).await }
-
-    pub(crate) async fn inputs(&self, recipe: &Recipe, generated: BTreeMap<String, Vec<u8>>) -> Result<[Snapshot; 2], SourceError> {
-        let dependencies = self.select(&recipe.dependencies.inputs).await?;
-        Ok([dependencies, self.select(&recipe.build.inputs).await?.with_files(generated).await?])
     }
 }
 

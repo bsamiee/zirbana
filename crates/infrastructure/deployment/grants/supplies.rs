@@ -75,6 +75,11 @@ pub(super) fn homes(connectivity: &Connectivity<'_>, objects: BTreeSet<&Address>
     homes.collect()
 }
 
+pub(super) fn recorded(state: &Snapshot, object: &Address) -> Option<ServedObject> {
+    let (instance, _) = state.services.home(object)?;
+    ServedObject::new(instance, &state.work_of::<Share>(object)?.declared, state)
+}
+
 fn published(connectivity: &Connectivity<'_>, object: &Address) -> Option<Supply> {
     connectivity.placement.routes.iter().find(|routed| routed.publishes(object))?;
     connectivity.public_url(object).ok()?.parse().ok().map(Supply::PublicUrl)
@@ -107,11 +112,6 @@ fn served(Connectivity { placement, state, .. }: &Connectivity<'_>, object: &Add
     let instances = placement.resources.instances.iter().filter(|instance| home.is_none_or(|home| home == instance.name()));
     let placed = instances.flat_map(|instance| instance.shares.iter().map(move |share| (instance, share))).find(|(_, share)| share.owner == *object);
     placed.map_or_else(|| recorded(state, object), |(instance, share)| ServedObject::new(instance.name(), share, state))
-}
-
-pub(super) fn recorded(state: &Snapshot, object: &Address) -> Option<ServedObject> {
-    let (instance, _) = state.services.home(object)?;
-    ServedObject::new(instance, &state.work_of::<Share>(object)?.declared, state)
 }
 
 fn supplied(connectivity: &Connectivity<'_>, ServedObject { instance, share, content, has_certificate, .. }: &ServedObject) -> Option<Supply> {

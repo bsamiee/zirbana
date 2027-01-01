@@ -57,11 +57,10 @@ impl Sockets {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const fn canonical(address: SocketAddr) -> SocketAddr { SocketAddr::new(address.ip().to_canonical(), address.port()) }
-
 pub(super) fn dial(server: SocketAddr, limit: Duration) -> Vec<String> { ["nc", "-vvz", "-w", &seconds(limit), &server.ip().to_string(), &server.port().to_string()].map(str::to_owned).into() }
-
 pub(super) fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Duration::from_secs(1).as_nanos()).to_string() }
+
+const fn canonical(address: SocketAddr) -> SocketAddr { SocketAddr::new(address.ip().to_canonical(), address.port()) }
 
 // --- [REACHABILITY]
 
@@ -101,28 +100,8 @@ impl ProjectClient {
 
 // --- [ESTABLISHED]
 
-impl Docker {
-    async fn unless_stopped<T>(&self, container: &str, work: impl Future<Output = Result<T, DockerError>>) -> Result<Option<T>, DockerError> {
-        match work.await {
-            Ok(done) => Ok(Some(done)),
-            Err(failure) => match self.container(container).await {
-                Ok(current) if !current.as_ref().is_some_and(Container::is_running) => Ok(None),
-                Ok(_) | Err(_) => Err(failure),
-            },
-        }
-    }
-}
-
 impl ProjectClient {
     pub async fn tcp_peers(&self, container: &str) -> Result<BTreeSet<SocketAddr>, DockerError> { self.sockets(container).await.map(|sockets| sockets.peers()) }
-
-    async fn sockets(&self, container: &str) -> Result<Sockets, DockerError> {
-        const COMMAND: [&str; 3] = ["cat", "/proc/net/tcp", "/proc/net/tcp6"];
-        let printed = self.commands(container).run(COMMAND).await?;
-        let tables = if printed.stdout.is_empty() { printed.success(COMMAND.join(" ")).map_err(DockerError::exited(container))? } else { printed.stdout };
-        Sockets::read(container, &tables)
-    }
-
     pub async fn connections(&self, container: &str) -> Result<BTreeSet<Connection>, DockerError> { self.drain(container, Duration::ZERO).await }
 
     pub async fn drain(&self, container: &str, within: Duration) -> Result<BTreeSet<Connection>, DockerError> {
@@ -131,19 +110,6 @@ impl ProjectClient {
         let idle = || self.unless_stopped(container, self.until_idle(container, deadline, (within / 16).min(LONGEST_PAUSE)).boxed());
         let lost = |failure: &DockerError| failure.is_disconnected() && Instant::now() < deadline;
         Ok(idle.retry(repeats(LONGEST_PAUSE)).when(lost).await?.unwrap_or_default())
-    }
-
-    async fn until_idle(&self, container: &str, deadline: Instant, longest_pause: Duration) -> Result<BTreeSet<Connection>, DockerError> {
-        let watching = async |helper: &temporary::Container| {
-            let mut pauses = pin!(pauses(longest_pause));
-            loop {
-                let left = self.sockets(helper.id()).await?.incoming();
-                if left.is_empty() || timeout_at(deadline, pauses.next()).await.is_err() {
-                    break Ok(left);
-                }
-            }
-        };
-        temporary::Container::beside(self, container).await?.scoped(watching).await
     }
 
     pub async fn drain_as_recorded(&self, leaving: &Container, limit: Duration) {
@@ -174,6 +140,38 @@ impl ProjectClient {
             }
         }
         self.stop(container).await
+    }
+
+    async fn sockets(&self, container: &str) -> Result<Sockets, DockerError> {
+        const COMMAND: [&str; 3] = ["cat", "/proc/net/tcp", "/proc/net/tcp6"];
+        let printed = self.commands(container).run(COMMAND).await?;
+        let tables = if printed.stdout.is_empty() { printed.success(COMMAND.join(" ")).map_err(DockerError::exited(container))? } else { printed.stdout };
+        Sockets::read(container, &tables)
+    }
+
+    async fn until_idle(&self, container: &str, deadline: Instant, longest_pause: Duration) -> Result<BTreeSet<Connection>, DockerError> {
+        let watching = async |helper: &temporary::Container| {
+            let mut pauses = pin!(pauses(longest_pause));
+            loop {
+                let left = self.sockets(helper.id()).await?.incoming();
+                if left.is_empty() || timeout_at(deadline, pauses.next()).await.is_err() {
+                    break Ok(left);
+                }
+            }
+        };
+        temporary::Container::beside(self, container).await?.scoped(watching).await
+    }
+}
+
+impl Docker {
+    async fn unless_stopped<T>(&self, container: &str, work: impl Future<Output = Result<T, DockerError>>) -> Result<Option<T>, DockerError> {
+        match work.await {
+            Ok(done) => Ok(Some(done)),
+            Err(failure) => match self.container(container).await {
+                Ok(current) if !current.as_ref().is_some_and(Container::is_running) => Ok(None),
+                Ok(_) | Err(_) => Err(failure),
+            },
+        }
     }
 }
 

@@ -18,6 +18,12 @@ use zirbana_filesystem::{Artifact, Download, DownloadError, fetch};
 use crate::folder_in_memory;
 use crate::replacement::{entries, opened};
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn install(folder: &Path, program: &str, body: &[u8], responses: &[Vec<u8>]) -> Result<(), DownloadError> {
+    answering(responses, body, async |download| download.install(artifact(folder, program)).await).await
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn archive(content: Content) -> io::Result<Vec<u8>> {
@@ -31,11 +37,9 @@ fn archive(content: Content) -> io::Result<Vec<u8>> {
 
 fn response(status: u16, body: &[u8]) -> Vec<u8> { [format!("HTTP/1.0 {status}\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes(), body].concat() }
 
-async fn pacing() -> ! {
-    loop {
-        drop(spawn_blocking(|| thread::sleep(Duration::from_millis(2))).await);
-        sleep(Duration::from_secs(1)).await;
-    }
+fn artifact(folder: &Path, program: &str) -> Artifact {
+    let root = folder.join("tool");
+    if program == "tool" { Artifact::Executable(root) } else { Artifact::Archive { root, executable: "bin/tool".into() } }
 }
 
 fn paced_runtime() -> io::Result<Runtime> {
@@ -44,9 +48,11 @@ fn paced_runtime() -> io::Result<Runtime> {
     Ok(runtime)
 }
 
-fn artifact(folder: &Path, program: &str) -> Artifact {
-    let root = folder.join("tool");
-    if program == "tool" { Artifact::Executable(root) } else { Artifact::Archive { root, executable: "bin/tool".into() } }
+async fn pacing() -> ! {
+    loop {
+        drop(spawn_blocking(|| thread::sleep(Duration::from_millis(2))).await);
+        sleep(Duration::from_secs(1)).await;
+    }
 }
 
 async fn answering<T>(responses: &[Vec<u8>], body: &[u8], work: impl AsyncFnOnce(Download<'_>) -> Result<T, DownloadError>) -> Result<T, DownloadError> {
@@ -69,10 +75,6 @@ async fn answering<T>(responses: &[Vec<u8>], body: &[u8], work: impl AsyncFnOnce
         done = work(download) => done,
         () = sleep(Duration::from_hours(1)) => Err(io::Error::from(ErrorKind::TimedOut).into()),
     }
-}
-
-async fn install(folder: &Path, program: &str, body: &[u8], responses: &[Vec<u8>]) -> Result<(), DownloadError> {
-    answering(responses, body, async |download| download.install(artifact(folder, program)).await).await
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

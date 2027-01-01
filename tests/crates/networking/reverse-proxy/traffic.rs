@@ -18,9 +18,27 @@ const READ: i64 = 1_700_000_600;
 
 const STARTED: &str = "# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds 1.7e+09\n";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 type Labels<'text> = [(&'text str, &'text str); 3];
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn totals(metrics: &[Metric]) -> HashMap<(String, u64), f64> {
+    let readings = metrics.iter().flat_map(points).flat_map(Point::readings);
+    readings.map(|reading| ((reading.name.into_owned(), reading.point.start_time_unix_nano), reading.value.unwrap_or_default())).into_grouping_map().sum()
+}
+
+fn attributes(metric: &Metric) -> Vec<BTreeMap<&str, String>> {
+    let shown = |value: Option<&AnyValue>| match value.and_then(|value| value.value.as_ref()) {
+        Some(Value::StringValue(text)) => text.clone(),
+        Some(Value::IntValue(number)) => number.to_string(),
+        other => format!("{other:?}"),
+    };
+    points(metric).map(|point| point.attributes.iter().map(|attribute| (attribute.key.as_str(), shown(attribute.value.as_ref()))).collect()).collect()
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 const fn labels<'text>(code: &'text str, method: &'text str, protocol: &'text str) -> Labels<'text> { [("code", code), ("method", method), ("protocol", protocol)] }
 
@@ -36,22 +54,8 @@ fn family(side: &str, rows: &[(&str, Labels<'_>, u64, f64)]) -> String {
 
 fn traffic(families: &[String]) -> Result<Traffic, jiff::Error> { Ok(Traffic::read([STARTED, &families.concat()].concat().as_bytes(), Timestamp::from_second(READ)?)) }
 
-fn totals(metrics: &[Metric]) -> HashMap<(String, u64), f64> {
-    let readings = metrics.iter().flat_map(points).flat_map(Point::readings);
-    readings.map(|reading| ((reading.name.into_owned(), reading.point.start_time_unix_nano), reading.value.unwrap_or_default())).into_grouping_map().sum()
-}
-
 fn counted<const NAMES: usize>(start: i64, values: [(&str, f64); NAMES]) -> HashMap<(String, u64), f64> {
     values.map(|(name, value)| ((name.to_owned(), start.unsigned_abs() * 1_000_000_000), value)).into()
-}
-
-fn attributes(metric: &Metric) -> Vec<BTreeMap<&str, String>> {
-    let shown = |value: Option<&AnyValue>| match value.and_then(|value| value.value.as_ref()) {
-        Some(Value::StringValue(text)) => text.clone(),
-        Some(Value::IntValue(number)) => number.to_string(),
-        other => format!("{other:?}"),
-    };
-    points(metric).map(|point| point.attributes.iter().map(|attribute| (attribute.key.as_str(), shown(attribute.value.as_ref()))).collect()).collect()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

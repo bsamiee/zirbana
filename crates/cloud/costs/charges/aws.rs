@@ -17,14 +17,10 @@ use super::{Billing, Charge, ChargeCategory};
 const COST: &str = "UnblendedCost";
 const QUANTITY: &str = "UsageQuantity";
 
-const USAGE: [&str; 4] = ["DiscountedUsage", "SavingsPlanCoveredUsage", "SavingsPlanNegation", "Usage"];
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Billing for Account {
-    async fn billing_account_id(&self) -> Result<Option<String>, ProviderError> { self.account_id().await.map(Some) }
-
     fn charges(&self, Range { start, end }: Range<Date>, at: Timestamp) -> BoxStream<'_, Result<Charge, ProviderError>> {
         const UNNAMED: Refusal = Refusal::Unsupported("the charges name their region in its place, and no amount is missing");
         let recent = TimeZone::UTC.to_datetime(at).date().saturating_sub(13.days()).max(start).min(end);
@@ -41,6 +37,8 @@ impl Billing for Account {
         let read = join3(earlier, by_resource, others).map(<[_; 3]>::from).map(|charges| stream::iter(charges.into_iter().flatten()));
         read.flatten_stream().boxed()
     }
+
+    async fn billing_account_id(&self) -> Result<Option<String>, ProviderError> { self.account_id().await.map(Some) }
 }
 
 fn rows(account: &Account, dimension: Dimension, period: Range<Date>) -> impl Stream<Item = Result<Charge, ProviderError>> + Send + '_ {
@@ -52,6 +50,7 @@ fn rows(account: &Account, dimension: Dimension, period: Range<Date>) -> impl St
 }
 
 async fn page(account: &Account, dimension: Dimension, Range { start, end }: Range<Date>, token: Option<String>) -> Result<(Vec<Result<Charge, ProviderError>>, Option<String>), ProviderError> {
+    const USAGE: [&str; 4] = ["DiscountedUsage", "SavingsPlanCoveredUsage", "SavingsPlanNegation", "Usage"];
     let (client, own) = (Client::new(account.config()), account.account_id().await?);
     let interval = DateInterval::builder().start(start.to_string()).end(end.to_string()).build().map_err(ProviderError::sdk(PROVIDER, "form the Cost Explorer date range"))?;
     let among = |key: Dimension, values: Vec<String>| Expression::builder().dimensions(DimensionValues::builder().key(key).set_values(Some(values)).build()).build();

@@ -13,10 +13,6 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::source::{Baseline, WorkingTree};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const IS_RECURSIVE: bool = cfg!(target_os = "macos");
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(derive_more::Debug)]
@@ -33,6 +29,8 @@ pub struct Watcher {
 }
 
 impl Watcher {
+    const IS_RECURSIVE: bool = cfg!(target_os = "macos");
+
     pub fn open(root: &Path) -> notify::Result<Self> {
         let (sender, events) = unbounded_channel();
         let config = Config::default().with_event_kinds(EventKindMask::CORE).with_follow_symlinks(false);
@@ -45,73 +43,12 @@ impl Watcher {
         Ok(watcher)
     }
 
+    // --- [WATCHES]
+
     pub fn watch(&mut self, tree: &WorkingTree, names: impl IntoIterator<Item = PathBuf>) {
         self.baseline = Some(Arc::clone(tree.baseline()));
         self.names = names.into_iter().map(|name| self.root.join(name)).collect();
         self.register();
-    }
-
-    pub async fn edited(&mut self) {
-        const SILENCE: Duration = Duration::from_millis(50);
-        const LONGEST: Duration = Duration::from_millis(500);
-        loop {
-            let event = match &self.burst {
-                Some(burst) => timeout_at((burst.end + SILENCE).min(burst.start + LONGEST), self.events.recv()).await.ok().flatten(),
-                None => match self.events.recv().await {
-                    None => pending().await,
-                    event => event,
-                },
-            };
-            match event {
-                Some(event) if self.concerns(&event) => self.extend_burst(),
-                Some(_) => (),
-                None => break,
-            }
-        }
-        self.register();
-        self.burst = None;
-    }
-
-    fn extend_burst(&mut self) {
-        let now = Instant::now();
-        self.burst = Some(self.burst.take().map_or(now, |burst| burst.start)..now);
-    }
-
-    // --- [EVENTS]
-
-    fn concerns(&mut self, event: &notify::Result<Event>) -> bool {
-        match event {
-            Ok(event) if event.need_rescan() => {
-                self.watched.clear();
-                true
-            }
-            Ok(Event { kind: EventKind::Access(_) | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_)), paths, .. }) => paths.iter().any(|path| self.reads(path)),
-            Ok(Event { paths, .. }) => {
-                paths.iter().for_each(|path| self.forget(path));
-                paths.iter().any(|path| self.reads(path))
-            }
-            Err(failure) if failure.paths.is_empty() => {
-                self.watched.clear();
-                true
-            }
-            Err(failure) => {
-                failure.paths.iter().for_each(|path| {
-                    self.forget(path);
-                    drop(notify::Watcher::unwatch(&mut self.polling, path));
-                });
-                true
-            }
-        }
-    }
-
-    fn reads(&self, path: &Path) -> bool { self.names.iter().any(|name| path.starts_with(name) || name.starts_with(path)) || self.baseline.as_ref().is_some_and(|baseline| baseline.reads(path)) }
-
-    // --- [WATCHES]
-
-    fn forget(&mut self, folder: &Path) {
-        if self.watched.contains(folder) {
-            self.watched.retain(|watched| !watched.starts_with(folder));
-        }
     }
 
     fn register(&mut self) {
@@ -119,7 +56,7 @@ impl Watcher {
         if !folders.is_subset(&self.watched) {
             self.extend_burst();
         }
-        let watch = |folder: &PathBuf| if IS_RECURSIVE && *folder == self.root { PathOp::watch_recursive(folder) } else { PathOp::watch_non_recursive(folder) };
+        let watch = |folder: &PathBuf| if Self::IS_RECURSIVE && *folder == self.root { PathOp::watch_recursive(folder) } else { PathOp::watch_non_recursive(folder) };
         let left = self.watched.difference(&folders).filter(|folder| notify::Watcher::unwatch(&mut self.polling, folder).is_err()).map(PathOp::unwatch);
         let mut operations = Some(left.chain(folders.difference(&self.watched).map(watch)).collect());
         let refusals = iter::from_fn(|| {
@@ -150,10 +87,71 @@ impl Watcher {
         self.watched = folders;
     }
 
+    fn forget(&mut self, folder: &Path) {
+        if self.watched.contains(folder) {
+            self.watched.retain(|watched| !watched.starts_with(folder));
+        }
+    }
+
     fn folders(&self) -> BTreeSet<PathBuf> {
         let is_folder = |place: &&Path| fs_err::metadata(place).is_ok_and(|metadata| metadata.is_dir());
         let around = self.names.iter().filter_map(|name| name.ancestors().find(is_folder));
         let read = self.baseline.iter().flat_map(|baseline| baseline.folders());
-        around.chain(read).filter(|folder| !IS_RECURSIVE || *folder == self.root || !folder.starts_with(&self.root)).map(Path::to_owned).collect()
+        around.chain(read).filter(|folder| !Self::IS_RECURSIVE || *folder == self.root || !folder.starts_with(&self.root)).map(Path::to_owned).collect()
     }
+
+    // --- [EVENTS]
+
+    pub async fn edited(&mut self) {
+        const SILENCE: Duration = Duration::from_millis(50);
+        const LONGEST: Duration = Duration::from_millis(500);
+        loop {
+            let event = match &self.burst {
+                Some(burst) => timeout_at((burst.end + SILENCE).min(burst.start + LONGEST), self.events.recv()).await.ok().flatten(),
+                None => match self.events.recv().await {
+                    None => pending().await,
+                    event => event,
+                },
+            };
+            match event {
+                Some(event) if self.concerns(&event) => self.extend_burst(),
+                Some(_) => (),
+                None => break,
+            }
+        }
+        self.register();
+        self.burst = None;
+    }
+
+    fn extend_burst(&mut self) {
+        let now = Instant::now();
+        self.burst = Some(self.burst.take().map_or(now, |burst| burst.start)..now);
+    }
+
+    fn concerns(&mut self, event: &notify::Result<Event>) -> bool {
+        match event {
+            Ok(event) if event.need_rescan() => {
+                self.watched.clear();
+                true
+            }
+            Ok(Event { kind: EventKind::Access(_) | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_)), paths, .. }) => paths.iter().any(|path| self.reads(path)),
+            Ok(Event { paths, .. }) => {
+                paths.iter().for_each(|path| self.forget(path));
+                paths.iter().any(|path| self.reads(path))
+            }
+            Err(failure) if failure.paths.is_empty() => {
+                self.watched.clear();
+                true
+            }
+            Err(failure) => {
+                failure.paths.iter().for_each(|path| {
+                    self.forget(path);
+                    drop(notify::Watcher::unwatch(&mut self.polling, path));
+                });
+                true
+            }
+        }
+    }
+
+    fn reads(&self, path: &Path) -> bool { self.names.iter().any(|name| path.starts_with(name) || name.starts_with(path)) || self.baseline.as_ref().is_some_and(|baseline| baseline.reads(path)) }
 }

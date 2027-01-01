@@ -20,8 +20,6 @@ impl Computer {
     }
 
     pub(super) fn hostname(&self) -> &str { &self.system.hostname }
-
-    pub(super) fn sh(&self, script: &str) -> io::Result<String> { self.system.exec(&["bash", "-ec", script], "") }
-
     pub(super) fn reaches(&self, address: Ipv4Addr) -> bool { self.sh(&format!("timeout 8 bash -c 'read -r banner </dev/tcp/{address}/22'")).is_ok() }
+    pub(super) fn sh(&self, script: &str) -> io::Result<String> { self.system.exec(&["bash", "-ec", script], "") }
 }

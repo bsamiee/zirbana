@@ -11,8 +11,6 @@ cfg_select! {
     feature = "checks" => {
         mod checks;
         pub mod liveness;
-
-        pub use checks::{CheckError, HealthError, grpc_health};
     }
     _ => {}
 }
@@ -36,7 +34,21 @@ cfg_select! {
         mod supervisor;
         mod systemd;
         pub mod units;
+    }
+    _ => {}
+}
 
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+cfg_select! {
+    feature = "checks" => {
+        pub use checks::{CheckError, HealthError, grpc_health};
+    }
+    _ => {}
+}
+
+cfg_select! {
+    feature = "manager" => {
         pub use errors::ServiceError;
         pub use files::FileChange;
         pub use logs::{LogEntry, LogItem, LogQuery, LogSource, LogStart, Severity};

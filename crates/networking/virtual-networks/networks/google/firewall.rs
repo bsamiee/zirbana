@@ -45,46 +45,7 @@ impl Supplier<Firewall> for Project {
     }
 }
 
-async fn write(project: &Project, natives: &[model::Firewall], stated: BTreeMap<String, model::Firewall>, owner: Uuid, closes: bool) -> Result<Operation, ProviderError> {
-    let own = natives
-        .iter()
-        .filter_map(|native| {
-            let name = native.name.as_deref()?;
-            match ingress_owner(native) {
-                Some(mark) if mark == owner => Some(Ok((name, (native.priority, admitted(native))))),
-                _ if stated.contains_key(name) => Some(Err(PROVIDER.refuse(name, Refusal::Foreign))),
-                _ => None,
-            }
-        })
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-    let changed = stated.iter().filter(|(name, native)| own.get(name.as_str()).map(|(_, rules)| rules) != Some(&admitted(native))).collect_vec();
-    let is_settled = changed.is_empty();
-    let dropped = own.keys().filter(|name| closes && is_settled && !stated.contains_key(**name));
-    let written = changed.into_iter().map(async |(name, native)| match own.get(name.as_str()) {
-        Some((priority, _)) => {
-            let body = native.clone().set_name(name).set_priority(priority.unwrap_or(DEFAULT_PRIORITY));
-            UpdateRequest::new().set_firewall(name).set_body(body).submit(project).await
-        }
-        None => insert(project, name, native.clone()).await,
-    });
-    Mutations::new().then(written).then(dropped.map(|name| remove::<model::Firewall>(project, name))).await
-}
-
-fn ingress_owner(native: &model::Firewall) -> Option<Uuid> { mark(native.description.as_deref()).filter(|_| native.direction != Some(Direction::Egress)) }
-
-fn rule_name(owner: Uuid, protocol: Protocol, is_ipv4: bool) -> String { part_name(owner, format_args!("{protocol} over {}", if is_ipv4 { "IPv4" } else { "IPv6" })) }
-
-fn parts(network: &str, owner: Uuid, rules: BTreeSet<IngressRule>) -> BTreeMap<String, model::Firewall> {
-    let grouped = rules.into_iter().chunk_by(|rule| (rule.protocol, rule.source.addr().is_ipv4()));
-    let described = grouped.into_iter().map(|((protocol, is_ipv4), alike)| {
-        let (name, ports) = protocol.wire();
-        let name = if protocol == Protocol::Icmp && !is_ipv4 { "58" } else { name.unwrap_or("all") };
-        let allowed = Allowed::new().set_ip_protocol(name).set_ports(ports.map(|ports| ports.to_string()));
-        let native = model::Firewall::new().set_description(owner).set_network(network).set_source_ranges(alike.map(|rule| rule.source.to_string())).set_allowed([allowed]);
-        (rule_name(owner, protocol, is_ipv4), native)
-    });
-    described.collect()
-}
+// --- [OBSERVATIONS]
 
 fn firewall(network: &str, effective: &[EffectiveFirewall], asked: Option<Uuid>, wanted: &BTreeSet<IngressRule>) -> Observation<Firewall> {
     let natives = effective.first().map_or_default(|effective| effective.rules.as_slice());
@@ -132,4 +93,46 @@ fn summary(native: &model::Firewall) -> String {
     let sources = native.source_ranges.iter().chain(&native.source_tags).chain(&native.source_service_accounts).format(", ");
     let targets = native.target_tags.iter().chain(&native.target_service_accounts).chain(&native.destination_ranges).format(", ");
     format!("{action} {} in {} from [{sources}] to [{targets}]", traffic.format(", "), native.name.as_deref().unwrap_or_default())
+}
+
+// --- [RULES]
+
+async fn write(project: &Project, natives: &[model::Firewall], stated: BTreeMap<String, model::Firewall>, owner: Uuid, closes: bool) -> Result<Operation, ProviderError> {
+    let own = natives
+        .iter()
+        .filter_map(|native| {
+            let name = native.name.as_deref()?;
+            match ingress_owner(native) {
+                Some(mark) if mark == owner => Some(Ok((name, (native.priority, admitted(native))))),
+                _ if stated.contains_key(name) => Some(Err(PROVIDER.refuse(name, Refusal::Foreign))),
+                _ => None,
+            }
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let changed = stated.iter().filter(|(name, native)| own.get(name.as_str()).map(|(_, rules)| rules) != Some(&admitted(native))).collect_vec();
+    let is_settled = changed.is_empty();
+    let dropped = own.keys().filter(|name| closes && is_settled && !stated.contains_key(**name));
+    let written = changed.into_iter().map(async |(name, native)| match own.get(name.as_str()) {
+        Some((priority, _)) => {
+            let body = native.clone().set_name(name).set_priority(priority.unwrap_or(DEFAULT_PRIORITY));
+            UpdateRequest::new().set_firewall(name).set_body(body).submit(project).await
+        }
+        None => insert(project, name, native.clone()).await,
+    });
+    Mutations::new().then(written).then(dropped.map(|name| remove::<model::Firewall>(project, name))).await
+}
+
+fn ingress_owner(native: &model::Firewall) -> Option<Uuid> { mark(native.description.as_deref()).filter(|_| native.direction != Some(Direction::Egress)) }
+fn rule_name(owner: Uuid, protocol: Protocol, is_ipv4: bool) -> String { part_name(owner, format_args!("{protocol} over {}", if is_ipv4 { "IPv4" } else { "IPv6" })) }
+
+fn parts(network: &str, owner: Uuid, rules: BTreeSet<IngressRule>) -> BTreeMap<String, model::Firewall> {
+    let grouped = rules.into_iter().chunk_by(|rule| (rule.protocol, rule.source.addr().is_ipv4()));
+    let described = grouped.into_iter().map(|((protocol, is_ipv4), alike)| {
+        let (name, ports) = protocol.wire();
+        let name = if protocol == Protocol::Icmp && !is_ipv4 { "58" } else { name.unwrap_or("all") };
+        let allowed = Allowed::new().set_ip_protocol(name).set_ports(ports.map(|ports| ports.to_string()));
+        let native = model::Firewall::new().set_description(owner).set_network(network).set_source_ranges(alike.map(|rule| rule.source.to_string())).set_allowed([allowed]);
+        (rule_name(owner, protocol, is_ipv4), native)
+    });
+    described.collect()
 }

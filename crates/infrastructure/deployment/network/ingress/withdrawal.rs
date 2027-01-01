@@ -36,7 +36,6 @@ impl Claimed<'_> {
     }
 
     pub(crate) async fn entrance_readiness(&self, machine: &Machine) -> Result<(), DeploymentError> { self.run.bounded(async || Entrances::new(self).readiness(&machine.id).await).await }
-
     pub(crate) async fn readmit_entrance(&self, machine: &Machine) -> Result<(), DeploymentError> { self.run.bounded(async || Entrances::new(self).readmit(&machine.id).await).await }
 }
 
@@ -136,9 +135,11 @@ impl Entrances<'_> {
         let count = traffic.map_or(0, |traffic| entries.filter_map(|entry| traffic.connections.get(entry)).sum());
         Ok(OpenConnections { count, at: Timestamp::now() })
     }
+}
 
-    // --- [SERVICE]
+// --- [SERVICE]
 
+impl Entrances<'_> {
     pub(super) async fn in_service<'subjects, T>(
         &self,
         workloads: impl Iterator<Item = &'subjects Address> + Clone,
@@ -230,9 +231,11 @@ impl Entrances<'_> {
         let address = Address::from(machine).child(Segment::Ingress).operation();
         self.briefly([&address], async |claimed| Ok(claimed.claim.record_entrance(machine, |known| known.map(revision)).await?)).await
     }
+}
 
-    // --- [RETURN]
+// --- [RETURN]
 
+impl Entrances<'_> {
     pub(super) async fn resume(&self, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
         let state = self.claim.current().await?;
         if let Some(entrance) = state.entrance(machine).filter(|_| self.is_declared(machine) && state.may_return(machine)) {
@@ -242,16 +245,6 @@ impl Entrances<'_> {
             }
         }
         self.depart(machine).await
-    }
-
-    async fn readiness(&self, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
-        let state = self.claim.current().await?;
-        let Some(entrance) = state.entrance(machine).filter(|_| self.is_declared(machine)) else { return Ok(()) };
-        let (lacking, returnable) = (state.lacking(machine), self.returnable_entrances(&state).await?);
-        let closed = entrance.withdrawal.as_ref().filter(|_| returnable.contains(machine));
-        let closed = closed.map(|withdrawal| format!("the entrance of {machine} has not opened again yet. It was taken out as {}", withdrawal.cause));
-        let unrouted = (!lacking.is_empty()).then(|| format!("the entrance of {machine} does not carry the routes of {} yet", lacking.iter().format(", ")));
-        DeploymentError::all(closed.into_iter().chain(unrouted).map(DeploymentError::waiting))
     }
 
     pub(super) async fn readmit(&self, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
@@ -278,6 +271,16 @@ impl Entrances<'_> {
         DeploymentError::all(unready.into_iter().chain(awaited.into_iter().map(DeploymentError::waiting)))
     }
 
+    async fn readiness(&self, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
+        let state = self.claim.current().await?;
+        let Some(entrance) = state.entrance(machine).filter(|_| self.is_declared(machine)) else { return Ok(()) };
+        let (lacking, returnable) = (state.lacking(machine), self.returnable_entrances(&state).await?);
+        let closed = entrance.withdrawal.as_ref().filter(|_| returnable.contains(machine));
+        let closed = closed.map(|withdrawal| format!("the entrance of {machine} has not opened again yet. It was taken out as {}", withdrawal.cause));
+        let unrouted = (!lacking.is_empty()).then(|| format!("the entrance of {machine} does not carry the routes of {} yet", lacking.iter().format(", ")));
+        DeploymentError::all(closed.into_iter().chain(unrouted).map(DeploymentError::waiting))
+    }
+
     async fn certify_again(&self, machine: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
         let (state, carrier) = (self.claim.current().await?, Carrier::Entrance(machine.clone()));
         let ordered = self.routed().filter(|routed| state.name(&routed.hostname).is_some() && self.is_ordered(routed, &state)).filter_map(|routed| routed.hostname.as_ref().parse::<Domain>().ok());
@@ -292,8 +295,6 @@ impl Entrances<'_> {
 
 // --- [EVIDENCE]
 
-fn departing(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> WithdrawalCause { if state.target(machine.name()).is_lost() { WithdrawalCause::Lost } else { WithdrawalCause::Leaving } }
-
 pub(super) async fn look(located: Result<Option<Proxy<Container>>, DeploymentError>) -> Result<(Proxy<Container>, LoadedConfiguration), Unserved> {
     let proxy = located.map_err(Unserved::Unreached)?.ok_or(Unserved::Absent)?;
     match proxy.answering(LOADS_WITHIN).await {
@@ -301,6 +302,8 @@ pub(super) async fn look(located: Result<Option<Proxy<Container>>, DeploymentErr
         Err(failure) => Err(proxy.outage(&failure).await.into()),
     }
 }
+
+fn departing(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> WithdrawalCause { if state.target(machine.name()).is_lost() { WithdrawalCause::Lost } else { WithdrawalCause::Leaving } }
 
 fn unserving(state: &Snapshot, carriers: &BTreeMap<Carrier, Unserved>) -> Option<BTreeMap<Id<{ Kind::Machine }>, WithdrawalCause>> {
     let causes = carriers.iter().map(|(carrier, unserved)| match (carrier, unserved) {

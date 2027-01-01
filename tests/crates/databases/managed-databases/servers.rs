@@ -21,14 +21,13 @@ use crate::scenarios::{
     supplied,
 };
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const ORDERS: &str = "DBInstances/orders";
 const PROTECTED: &str = "far-hill-8/br-far-hill-8";
 const REPORTS: &str = "old-sea-7/br-old-sea-7";
 
 static LOGIN: LazyLock<Login> = LazyLock::new(|| Login { user: "deploy".to_owned(), password: SecretString::from("secret") });
-static SMALL: LazyLock<Capacity> = LazyLock::new(|| capacity("0.25-2", None, None));
 static LARGER: LazyLock<Capacity> = LazyLock::new(|| capacity("large", None, Some(200)));
 static SUSPENDED: LazyLock<Capacity> = LazyLock::new(|| Capacity { suspend_timeout: Some(SuspendTimeout::Never), ..capacity("large", None, None) });
 static PUBLIC: LazyLock<Network> = LazyLock::new(|| Network { id: "vpc-1".to_owned(), dns_zone: None, public: true });
@@ -37,6 +36,8 @@ static ZONED: LazyLock<Network> = LazyLock::new(|| Network { dns_zone: Some("int
 static OFFICE: LazyLock<BTreeSet<Source>> = LazyLock::new(|| [range("203.0.113.0/24")].into());
 static VISITOR: LazyLock<BTreeSet<Source>> = LazyLock::new(|| [range("198.51.100.7")].into());
 static SNAPSHOT: LazyLock<Point> = LazyLock::new(|| Point::Backup("snap-1".to_owned()));
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn administered() -> Origin<'static> { Origin::Empty { engine: Engine::Postgres, version: Some("18"), administrator: Some(&LOGIN) } }
 
@@ -165,6 +166,7 @@ fn an_order_no_supplier_can_fill_is_refused_before_it_is_sent(
     #[case] edit: fn(Request<'static>) -> Request<'static>,
     #[case(default(true))] is_known_offline: bool,
 ) -> Outcome {
+    static SMALL: LazyLock<Capacity> = LazyLock::new(|| capacity("0.25-2", None, None));
     supplied(provider, async |internet, service| {
         let (servers, request): (&dyn Supplier<Server>, _) = (&*service, edit(Request { sources: Some(&EVERYONE), ..order("orders", EMPTY, &SMALL) }));
         let stated = servers.review(&request).err().and_then(|error| error.refusal());

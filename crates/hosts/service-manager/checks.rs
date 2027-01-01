@@ -49,22 +49,17 @@ pub enum CheckError<E> {
     Health(#[from] HealthError),
 }
 
-impl<E> From<Elapsed> for CheckError<E> {
-    fn from(_: Elapsed) -> Self { Self::Stalled }
-}
-
 impl<E> CheckError<E> {
     pub(crate) const fn is_answer(&self) -> bool { matches!(self, Self::Answered { .. } | Self::Health(HealthError::NotServing(_) | HealthError::Refused(_))) }
 }
 
-impl Check {
-    pub(crate) const fn address(&self) -> Option<IpAddr> {
-        match self {
-            Self::Tcp(_) | Self::Http { .. } | Self::Grpc { .. } => None,
-            Self::Command(_) => Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        }
-    }
+impl<E> From<Elapsed> for CheckError<E> {
+    fn from(_: Elapsed) -> Self { Self::Stalled }
+}
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Check {
     pub async fn ask<Stream, E>(
         &self,
         until: Instant,
@@ -88,9 +83,39 @@ impl Check {
             Self::Command(words) => timeout_at(until, run(words)).await?.map_err(CheckError::Reach),
         }
     }
+
+    pub(crate) const fn address(&self) -> Option<IpAddr> {
+        match self {
+            Self::Tcp(_) | Self::Http { .. } | Self::Grpc { .. } => None,
+            Self::Command(_) => Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        }
+    }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+pub async fn grpc_health(stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, service: Option<&str>) -> Result<(), HealthError> {
+    let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await?;
+    let server = service_fn(move |request: Request<Body>| {
+        let mut sender = sender.clone();
+        async move {
+            let answer = sender.send_request(request).await?;
+            match answer.status() {
+                StatusCode::OK => Ok(answer),
+                status => Err(Box::<dyn Error + Send + Sync>::from(format!("HTTP {status} is no answer of a gRPC server"))),
+            }
+        }
+    });
+    let mut client = HealthClient::with_origin(server, Uri::from_static("http://localhost"));
+    let answer = tokio::select! {
+        answer = check(&mut client, service.unwrap_or_default().to_owned()) => answer,
+        never = async { drop(connection.await); pending().await } => never,
+    };
+    match answer.map(|answer| answer.into_inner().status()) {
+        Ok(ServingStatus::Serving) => Ok(()),
+        Ok(status) => Err(HealthError::NotServing(status)),
+        Err(refused) if service.is_none() && refused.code() == Code::Unimplemented => Ok(()),
+        Err(refused) => Err(HealthError::Refused(refused.into())),
+    }
+}
 
 pub(crate) async fn first_good_answer<E>(address: Option<IpAddr>, ask: impl AsyncFn(IpAddr) -> Result<(), CheckError<E>>) -> Result<(), CheckError<E>> {
     let Some(address) = address else {
@@ -121,31 +146,6 @@ async fn fetch<E>(stream: impl AsyncRead + AsyncWrite + Unpin, address: SocketAd
     tokio::select! {
         answered = exchange => answered,
         never = async { drop(connection.await); pending().await } => never,
-    }
-}
-
-pub async fn grpc_health(stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, service: Option<&str>) -> Result<(), HealthError> {
-    let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await?;
-    let server = service_fn(move |request: Request<Body>| {
-        let mut sender = sender.clone();
-        async move {
-            let answer = sender.send_request(request).await?;
-            match answer.status() {
-                StatusCode::OK => Ok(answer),
-                status => Err(Box::<dyn Error + Send + Sync>::from(format!("HTTP {status} is no answer of a gRPC server"))),
-            }
-        }
-    });
-    let mut client = HealthClient::with_origin(server, Uri::from_static("http://localhost"));
-    let answer = tokio::select! {
-        answer = check(&mut client, service.unwrap_or_default().to_owned()) => answer,
-        never = async { drop(connection.await); pending().await } => never,
-    };
-    match answer.map(|answer| answer.into_inner().status()) {
-        Ok(ServingStatus::Serving) => Ok(()),
-        Ok(status) => Err(HealthError::NotServing(status)),
-        Err(refused) if service.is_none() && refused.code() == Code::Unimplemented => Ok(()),
-        Err(refused) => Err(HealthError::Refused(refused.into())),
     }
 }
 

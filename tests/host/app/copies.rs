@@ -40,19 +40,57 @@ use crate::support::{BUSYBOX, Invocation};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+const KEYS: &str = "shop_carts";
 const ROWS: &str = "shop_db";
 
-const KEYS: &str = "shop_carts";
+// --- [TYPES] ---------------------------------------------------------------------------
 
-const CART: &str = "shop_carts:7";
+struct Shop {
+    rows: PgPool,
+    carts: MultiplexedConnection,
+}
 
-const CHARGES: &str = "shop_charges";
+impl Shop {
+    const CART: &str = "shop_carts:7";
+    const CHARGES: &str = "shop_charges";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+    async fn of(checkout: &Checkout) -> Outcome<Self> {
+        let (held, keys) = (server(checkout, ROWS).await?, server(checkout, KEYS).await?);
+        let rows = options(recorded_port(&held, PORT)?, ROWS, credential(&held, ROWS)?, ROWS);
+        let carts = login(recorded_port(&keys, zirbana_valkey::PORT)?, KEYS, credential(&keys, KEYS)?).await?;
+        Ok(Self { rows: PgPoolOptions::new().max_connections(2).connect_lazy_with(rows), carts })
+    }
 
-fn shop(page: &str) -> App { site("shop", page).resources("db", postgres()).resources("carts", kv()).resources("charges", queue(Unnamed)) }
+    async fn filled(checkout: &Checkout, word: &str) -> Outcome<Self> {
+        let shop = Self::of(checkout).await?;
+        sqlx::raw_sql("CREATE TABLE invoice AS SELECT '' AS state").execute(&shop.rows).await?;
+        shop.write(word).await.map(|()| shop)
+    }
+
+    async fn read(&self) -> Outcome<[Option<String>; 2]> { Ok([sqlx::query_scalar("SELECT state FROM invoice").fetch_optional(&self.rows).await?, call(&self.carts, &["GET", Self::CART]).await?]) }
+
+    async fn write(&self, word: &str) -> Outcome {
+        sqlx::query("UPDATE invoice SET state = $1").bind(word).execute(&self.rows).await?;
+        Ok(call(&self.carts, &["SET", Self::CART, word]).await?)
+    }
+
+    async fn charge(&self, payer: &str) -> Outcome { Ok(Schema::default().queue(Self::CHARGES).typed().send(&self.rows, &NewJob::new(&payer)?).await.map(drop)?) }
+
+    async fn charged(&self) -> Outcome<String> {
+        let worker = Postgres::new(self.rows.clone(), Schema::default()).queue(Self::CHARGES.to_owned(), WorkerConfig::default());
+        let due = work(&worker).await?;
+        let payer = due.envelope().decode()?;
+        due.complete(zirbana_jobs::Outcome::Completed).await?;
+        worker.close().await?;
+        Ok(payer)
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn source(original: &Checkout) -> Outcome<&str> { Ok(original.root.path().to_str().ok_or("the folder of the original is no text")?) }
+
+// --- [SHOP]
 
 async fn visited(up: &Up, app: &App) -> Outcome<(String, String)> {
     let published = serving(&up.session, app)?.ports.first().ok_or("the process serves no port")?;
@@ -67,44 +105,6 @@ async fn server(checkout: &Checkout, share: &str) -> Outcome<Instance> {
     servers.into_values().find(|held| held.logins.contains_key(share)).ok_or_else(|| format!("no server of the checkout holds {share}").into())
 }
 
-struct Shop {
-    rows: PgPool,
-    carts: MultiplexedConnection,
-}
-
-impl Shop {
-    async fn of(checkout: &Checkout) -> Outcome<Self> {
-        let (held, keys) = (server(checkout, ROWS).await?, server(checkout, KEYS).await?);
-        let rows = options(recorded_port(&held, PORT)?, ROWS, credential(&held, ROWS)?, ROWS);
-        let carts = login(recorded_port(&keys, zirbana_valkey::PORT)?, KEYS, credential(&keys, KEYS)?).await?;
-        Ok(Self { rows: PgPoolOptions::new().max_connections(2).connect_lazy_with(rows), carts })
-    }
-
-    async fn filled(checkout: &Checkout, word: &str) -> Outcome<Self> {
-        let shop = Self::of(checkout).await?;
-        sqlx::raw_sql("CREATE TABLE invoice AS SELECT '' AS state").execute(&shop.rows).await?;
-        shop.write(word).await.map(|()| shop)
-    }
-
-    async fn write(&self, word: &str) -> Outcome {
-        sqlx::query("UPDATE invoice SET state = $1").bind(word).execute(&self.rows).await?;
-        Ok(call(&self.carts, &["SET", CART, word]).await?)
-    }
-
-    async fn read(&self) -> Outcome<[Option<String>; 2]> { Ok([sqlx::query_scalar("SELECT state FROM invoice").fetch_optional(&self.rows).await?, call(&self.carts, &["GET", CART]).await?]) }
-
-    async fn charge(&self, payer: &str) -> Outcome { Ok(Schema::default().queue(CHARGES).typed().send(&self.rows, &NewJob::new(&payer)?).await.map(drop)?) }
-
-    async fn charged(&self) -> Outcome<String> {
-        let worker = Postgres::new(self.rows.clone(), Schema::default()).queue(CHARGES.to_owned(), WorkerConfig::default());
-        let due = work(&worker).await?;
-        let payer = due.envelope().decode()?;
-        due.complete(zirbana_jobs::Outcome::Completed).await?;
-        worker.close().await?;
-        Ok(payer)
-    }
-}
-
 async fn superuser(checkout: &Checkout) -> Outcome<PgConnection> {
     let held = server(checkout, ROWS).await?;
     Ok(zirbana_postgres_tests::login(recorded_port(&held, PORT)?, "postgres", administrator(&held)?, ROWS).await?)
@@ -113,12 +113,6 @@ async fn superuser(checkout: &Checkout) -> Outcome<PgConnection> {
 async fn load(checkout: &Checkout) -> Outcome<Option<LoadStage>> { Ok(checkout.state().await?.records.values().find_map(Record::stage)) }
 
 // --- [SCHEDULES]
-
-fn journal(serve: &str, pages: &Volume) -> App {
-    app("journal", image(BUSYBOX))
-        .processes("web", Process::new().entry(["sh", "-c", serve]).port(8080).mounts("/srv", pages).keep(kill_on_stop()))
-        .processes("tick", Process::new().entry(["true"]).run(ProcessRun::schedule(Schedule::new("* * * * *"))))
-}
 
 fn register(state: &mut Snapshot, tick: &str, at: Timestamp) -> Outcome {
     let outputs = state.records.get_mut(&tick.parse::<Address>()?).and_then(Record::outputs_mut).ok_or("no record of the scheduled process")?;
@@ -132,6 +126,16 @@ async fn ticks(checkout: &Checkout, tick: &str) -> Outcome<Vec<WorkloadRun>> { O
 async fn ticked(checkout: &Checkout, tick: &str) -> Outcome {
     let has_ticked = async || -> Outcome<_> { Ok(ticks(checkout, tick).await?.iter().any(|run| run.due.is_some() && !run.status.is_pending())) };
     settles(has_ticked, true, &format!("whether scheduled work of {} has run", checkout.project)).await
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn shop(page: &str) -> App { site("shop", page).resources("db", postgres()).resources("carts", kv()).resources("charges", queue(Unnamed)) }
+
+fn journal(serve: &str, pages: &Volume) -> App {
+    app("journal", image(BUSYBOX))
+        .processes("web", Process::new().entry(["sh", "-c", serve]).port(8080).mounts("/srv", pages).keep(kill_on_stop()))
+        .processes("tick", Process::new().entry(["true"]).run(ProcessRun::schedule(Schedule::new("* * * * *"))))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

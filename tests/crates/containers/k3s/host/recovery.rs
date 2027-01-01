@@ -19,10 +19,9 @@ use crate::host::{read_marks, stop_before, voters, write_mark};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const WITHIN: Duration = Duration::from_mins(5);
-
 const INVOCATION: &str = "systemctl show --property=InvocationID --value k3s";
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn create_bucket(network: &Network) -> Result<(ObjectStorage, Endpoint), Box<dyn Error + Send + Sync>> {
     const KEY: AccessKey<'static> = AccessKey { id: "admin", secret: "admin-trial", session_token: None };

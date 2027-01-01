@@ -30,7 +30,6 @@ pub struct Partial<T> {
 
 impl<T> Partial<T> {
     pub fn whole(&self) -> Result<&[T], Incomplete> { self.gaps.is_empty().ok_or_else(|| Incomplete(self.gaps.clone())).map(|()| self.items.as_slice()) }
-
     pub fn is_read(&self) -> bool { !self.gaps.iter().any(Gap::is_unread) }
 
     pub fn omit(self, parts: impl IntoIterator<Item = String>) -> Self { Self { gaps: self.gaps.into_iter().chain(parts.into_iter().map(Gap::Omitted)).collect(), ..self } }

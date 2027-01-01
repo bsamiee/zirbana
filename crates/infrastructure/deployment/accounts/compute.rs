@@ -78,11 +78,6 @@ pub(crate) fn terms<'stated>(machine: &'stated Machine, environment: &Environmen
     (&machine.capacity, machine.boot.as_ref(), machine.connection.private, assigned(machine, environment))
 }
 
-fn assigned(machine: &Machine, environment: &Environment) -> Option<bool> {
-    let (_, subnet) = environment.subnets_for(machine).find(|(network, _)| network.origin == Origin::Create)?;
-    machine.server().filter(|login| login.private == Some(true)).map(|_| subnet.nat.is_none())
-}
-
 pub(crate) fn machine_order(machine: &Machine, attachment: SubnetAttachment) -> Option<MachineOrder> {
     let boot = machine.boot.as_ref().map_or_default(|boot| machines::BootDisk { bytes: Some(boot.size.0), kind: boot.kind.as_ref().map(kind) });
     Some(MachineOrder { size: size(&machine.capacity)?, boot, launch: machine.server().and_then(|login| launch(&machine.capacity, &login, attachment)) })
@@ -177,4 +172,9 @@ pub(crate) const fn retention(storage: StorageDisposition) -> DiskDisposition {
         StorageDisposition::Delete => DiskRetention::Delete,
     };
     DiskDisposition { boot, .. }
+}
+
+fn assigned(machine: &Machine, environment: &Environment) -> Option<bool> {
+    let (_, subnet) = environment.subnets_for(machine).find(|(network, _)| network.origin == Origin::Create)?;
+    machine.server().filter(|login| login.private == Some(true)).map(|_| subnet.nat.is_none())
 }

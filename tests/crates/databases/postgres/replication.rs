@@ -117,14 +117,11 @@ impl Failover {
 
 // --- [MEMBERS]
 
-const fn at(timeline: u32, lsn: u64) -> Position { Position { system: SYSTEM, timeline, lsn: Lsn(lsn) } }
-
 pub(super) fn names<const N: usize>(names: [&str; N]) -> Result<[MemberName; N], InvalidMemberName> { names.try_map(str::parse) }
 
+const fn at(timeline: u32, lsn: u64) -> Position { Position { system: SYSTEM, timeline, lsn: Lsn(lsn) } }
 fn named<T, const N: usize>(entries: [(&str, T); N]) -> Result<BTreeMap<MemberName, T>, InvalidMemberName> { entries.into_iter().map(|(name, entry)| Ok((name.parse()?, entry))).collect() }
-
 fn numbered(count: usize) -> Result<Vec<MemberName>, InvalidMemberName> { (0..count).map(|index| format!("server_{index}").parse()).collect() }
-
 fn forks(positions: &[(u32, u64)]) -> BTreeMap<u32, Lsn> { positions.iter().map(|&(timeline, lsn)| (timeline, Lsn(lsn))).collect() }
 
 fn standby(position: Position, ancestors: &[(u32, u64)]) -> Member {
@@ -142,9 +139,7 @@ fn changed(member: Member, change: impl FnOnce(&Standby) -> Standby) -> Member {
 }
 
 const fn reading(standby: &Standby) -> Standby { Standby { received: None, awaits_wal: false, ..*standby } }
-
 const fn receiving(standby: &Standby) -> Standby { Standby { receiver: Some(WalReceiverStatus::Streaming), ..*standby } }
-
 fn directory(position: Position, ancestors: &[(u32, u64)], mode: Mode, is_running: bool) -> DataDirectory { DataDirectory { position, ancestors: forks(ancestors), mode, is_running } }
 
 // --- [ELECTIONS]
@@ -157,7 +152,6 @@ fn ended(state: &str, timeline: u32, lsn: u64) -> Result<LastPosition, PostgresE
 }
 
 fn stopped(timeline: u32, lsn: u64) -> Result<LastPosition, PostgresError> { ended("shut down", timeline, lsn) }
-
 const fn at_least(bytes: u64, until: Position) -> Loss { Loss::AtLeast { bytes, until, at: Timestamp::UNIX_EPOCH } }
 
 fn quorum(timeline: u32, voters: &[MemberName], synchronous: usize) -> Result<Quorum, PostgresError> {
@@ -169,7 +163,6 @@ fn one_of_two(timeline: u32) -> Result<Option<Quorum>, Box<dyn Error>> { Ok(Some
 // --- [ROUTES]
 
 pub(super) const fn timeline(id: u32) -> Timeline { Timeline { system: SYSTEM, id } }
-
 pub(super) const fn instant(count: u64) -> BootTime { BootTime(Duration::from_secs(count)) }
 
 pub(super) fn readings(answers: &[(&MemberName, u32, u64, Activity)], asked: u64) -> BTreeMap<MemberName, Reading> {

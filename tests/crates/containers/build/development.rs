@@ -22,7 +22,7 @@ use zirbana_registry::{Client, platforms};
 
 use crate::{shell, unasked};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const SOURCE: &str = r#"echo '{"packageManager":"pnpm@12.23.0"}' > package.json
 echo "{lockfileVersion: '9.0', importers: {.: {}}}" > pnpm-lock.yaml
@@ -47,6 +47,26 @@ requires = ["hatchling"]
 cache-keys = [{ file = "messages/*.proto" }, { file = "src/shop/version.py" }]' > pyproject.toml
 echo 'package = [{ name = "shop", source = { editable = "." } }]' > uv.lock"#;
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn packed(development: &Development, archives: &Path) -> Result<LockedRevision, BuildError> {
+    development.revision(&Archives::new(archives.to_owned()), &Build { builders: &[], registry: &Client::default(), .. }).await
+}
+
+async fn archived(development: &Development, archives: &Path) -> Result<BTreeMap<String, (String, u64)>, BuildError> {
+    let locked = packed(development, archives).await?;
+    let mut files = tar::Archive::new(fs_err::File::open(&locked.revision.archive)?);
+    let read = |entry: io::Result<tar::Entry<'_, _>>| {
+        let mut entry = entry?;
+        let (path, time, mut text) = (entry.path()?.display().to_string(), entry.header().mtime()?, String::new());
+        entry.read_to_string(&mut text)?;
+        Ok((path, (text, time)))
+    };
+    Ok(files.entries()?.map(read).collect::<io::Result<_>>()?)
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 async fn followed(folder: &Path, content: Content, reaction: Reaction, read: &[&str]) -> Result<Development, BuildError> {
     let platform = platforms::new(Os::Linux, Arch::Amd64, None);
     let paths = async |_: &Capture| Ok(read.iter().map(|&path| path.to_owned()).collect());
@@ -69,22 +89,6 @@ async fn installed(folder: &Path, command: Option<&NEVec<String>>) -> Result<[Di
     let development = followed(folder, Content::Application(application), Reaction::Restart, &[]).await?;
     let installation = development.archives().nth(1).cloned().ok_or("an archive of the installation")?;
     Ok([development.image().digest(), installation, development.digest().clone()])
-}
-
-async fn packed(development: &Development, archives: &Path) -> Result<LockedRevision, BuildError> {
-    development.revision(&Archives::new(archives.to_owned()), &Build { builders: &[], registry: &Client::default(), .. }).await
-}
-
-async fn archived(development: &Development, archives: &Path) -> Result<BTreeMap<String, (String, u64)>, BuildError> {
-    let locked = packed(development, archives).await?;
-    let mut files = tar::Archive::new(fs_err::File::open(&locked.revision.archive)?);
-    let read = |entry: io::Result<tar::Entry<'_, _>>| {
-        let mut entry = entry?;
-        let (path, time, mut text) = (entry.path()?.display().to_string(), entry.header().mtime()?, String::new());
-        entry.read_to_string(&mut text)?;
-        Ok((path, (text, time)))
-    };
-    Ok(files.entries()?.map(read).collect::<io::Result<_>>()?)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

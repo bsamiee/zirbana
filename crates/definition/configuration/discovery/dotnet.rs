@@ -20,12 +20,6 @@ use crate::errors::{ProjectError, blocking, inaccessible, refused};
 use crate::protobuf::Protos;
 use crate::reader::{Language, Reader};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const LIBRARIES: [&str; 2] = [LAYOUT.library, "Zirbana.Engine"];
-const ASSEMBLY: &str = "Zirbana.dll";
-const GRPC_PACKAGES: [&str; 3] = ["Google.Protobuf", "Grpc.Net.Client", "Grpc.Tools"];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -75,6 +69,7 @@ impl Items {
     }
 
     fn has_library(&self, project: &Path, framework: &str, restored: &Restoration) -> bool {
+        const ASSEMBLY: &str = "Zirbana.dll";
         let mut own = self.references.iter().filter(|reference| reference.is_dependency() && reference.holder == project && reference.framework == framework);
         match restored.targets.get(framework) {
             Some(libraries) => own.any(Reference::is_library) || libraries.values().flat_map(|library| library.compile.keys()).any(|file| Path::new(file).ends_with(ASSEMBLY)),
@@ -113,10 +108,10 @@ struct Reference {
 
 impl Reference {
     fn is_dependency(&self) -> bool { self.holder != self.project && !self.framework.is_empty() }
-
     fn brings_library(&self, bringing: &BTreeSet<&Path>) -> bool { self.is_library() || bringing.contains(self.project.as_path()) }
 
     fn is_library(&self) -> bool {
+        const LIBRARIES: [&str; 2] = [LAYOUT.library, "Zirbana.Engine"];
         let name = self.project.file_stem().and_then(OsStr::to_str).unwrap_or(&self.id);
         LIBRARIES.iter().any(|library| name.eq_ignore_ascii_case(library))
     }
@@ -173,6 +168,8 @@ impl CompileGlob {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [PROJECTS]
+
 pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path, environment: &[(&str, &str)], app: &App) -> Result<Reader, ProjectError> {
     let is_project = fs_err::tokio::metadata(project).await.map_err(inaccessible(project))?.is_file() && project.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csproj"));
     is_project.then_some(()).ok_or_else(|| refused(project, "is no C# project file. Name the `.csproj` itself"))?;
@@ -207,6 +204,7 @@ fn msbuild(project: &Path, framework: Option<&str>) -> Command {
 // --- [GRPC]
 
 pub(crate) async fn compile_protos(workspace: &Workspace<'_>, project: &Path, protos: &Protos, environment: &[(&str, &str)]) -> Result<Vec<(PathBuf, String)>, ProjectError> {
+    const GRPC_PACKAGES: [&str; 3] = ["Google.Protobuf", "Grpc.Net.Client", "Grpc.Tools"];
     const OPTIONS: [&str; 5] =
         ["--descriptor_set_in=/dev/stdin", "--csharp_out=.", "--csharp_opt=base_namespace=,file_extension=.g.cs", "--grpc_out=.", "--grpc_opt=no_server,base_namespace=,file_suffix=Grpc.g.cs"];
     let mut restoring = msbuild(project, None);

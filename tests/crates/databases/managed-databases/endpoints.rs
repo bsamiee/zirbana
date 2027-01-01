@@ -17,19 +17,23 @@ use zirbana_managed_databases::servers::{self, Change, Endpoint, Engine, Origin,
 
 use crate::scenarios::{EMPTY, EVERYONE, LIMIT, OWNER, REMOVAL, capacity, clusters, opened, order, range, service, supplied};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const OWN: &str = "203.0.113.25";
 const OFFICE: &str = "198.51.100.0/24";
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 fn replaces_rules(request: &Request<Bytes>) -> bool { request.method() == Method::PUT && request.uri().path().ends_with("/firewall") }
+
+async fn sources_of(servers: &dyn Supplier<Server>, server: &ObjectReference) -> Result<BTreeSet<Source>, ProviderError> { Ok(servers.require(server).await?.observed.sources.unwrap_or_default()) }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn admitting(servers: &dyn Supplier<Server>, source: Source) -> Outcome<Observation<Server>> {
     let (size, sources) = (capacity("db-s-1vcpu-1gb", None, None), [source].into());
     bought(servers, servers::Request { sources: Some(&sources), ..order("orders", EMPTY, &size) }, OWNER).await
 }
-
-async fn sources_of(servers: &dyn Supplier<Server>, server: &ObjectReference) -> Result<BTreeSet<Source>, ProviderError> { Ok(servers.require(server).await?.observed.sources.unwrap_or_default()) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

@@ -15,27 +15,23 @@ use crate::provider::Provider;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const PROVIDER: Provider = Provider::Hostinger;
-const SUBSCRIPTIONS: [&str; 3] = ["billing", "v1", "subscriptions"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Deref)]
 pub struct Client(http::Client);
 
-impl From<http::Client> for Client {
-    fn from(api: http::Client) -> Self { Self(api.with_protocol(Protocol { open, .. })) }
-}
-
 impl Client {
+    const SUBSCRIPTIONS: [&str; 3] = ["billing", "v1", "subscriptions"];
+
     pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(PROVIDER, "https://developers.hostinger.com/api/")?.authorized("Bearer", token).map(Self::from) }
 
-    pub async fn subscriptions(&self) -> Result<Vec<Subscription>, ProviderError> { self.get(SUBSCRIPTIONS, &[]).await }
-
+    pub async fn subscriptions(&self) -> Result<Vec<Subscription>, ProviderError> { self.get(Self::SUBSCRIPTIONS, &[]).await }
     pub async fn subscription(&self, id: &str) -> Result<Option<Subscription>, ProviderError> { Ok(self.subscriptions().await?.into_iter().find(|subscription| subscription.id == id)) }
 
     pub async fn set_renewal(&self, subscription: &str, renews: bool) -> Result<Subscription, ProviderError> {
         let (method, state) = if renews { (Method::PATCH, "enable") } else { (Method::DELETE, "disable") };
-        let changed = self.send(self.request(method, SUBSCRIPTIONS.into_iter().chain([subscription, "auto-renewal", state]))?).await;
+        let changed = self.send(self.request(method, Self::SUBSCRIPTIONS.into_iter().chain([subscription, "auto-renewal", state]))?).await;
         match changed.and_then(|answer| answer.decode().map_err(ProviderError::mutation)) {
             Err(error) => self.subscription(subscription).await.ok().flatten().filter(|current| current.is_auto_renewed == Some(renews)).ok_or(error),
             renewal => renewal,
@@ -43,25 +39,9 @@ impl Client {
     }
 }
 
-fn open(answer: Response) -> Result<Response, ProviderError> {
-    #[derive(Deserialize)]
-    struct Page<'body> {
-        #[serde(borrow)]
-        data: &'body RawValue,
-        meta: Pagination,
-    }
-    #[derive(Deserialize)]
-    struct Pagination {
-        per_page: NonZero<u64>,
-        total: u64,
-    }
-    let answer = answer.accepted()?;
-    let Ok(Page { data, meta: Pagination { per_page, total } }) = answer.decode() else { return Ok(answer) };
-    let next = answer.call.next_page(total.div_ceil(per_page.get()));
-    Ok(Response { body: answer.body.slice_ref(data.get().as_bytes()), next, total: Some(total), ..answer })
+impl From<http::Client> for Client {
+    fn from(api: http::Client) -> Self { Self(api.with_protocol(Protocol { open, .. })) }
 }
-
-// --- [SUBSCRIPTIONS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
@@ -116,4 +96,24 @@ pub enum SubscriptionStatus {
 pub struct UpgradePrice {
     pub item_price_id: Option<String>,
     pub price: Option<MinorUnits>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn open(answer: Response) -> Result<Response, ProviderError> {
+    #[derive(Deserialize)]
+    struct Page<'body> {
+        #[serde(borrow)]
+        data: &'body RawValue,
+        meta: Pagination,
+    }
+    #[derive(Deserialize)]
+    struct Pagination {
+        per_page: NonZero<u64>,
+        total: u64,
+    }
+    let answer = answer.accepted()?;
+    let Ok(Page { data, meta: Pagination { per_page, total } }) = answer.decode() else { return Ok(answer) };
+    let next = answer.call.next_page(total.div_ceil(per_page.get()));
+    Ok(Response { body: answer.body.slice_ref(data.get().as_bytes()), next, total: Some(total), ..answer })
 }

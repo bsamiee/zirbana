@@ -11,8 +11,6 @@ use crate::schema::versions::{ColumnRename, Conversion, RenamedColumns};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [NAMES]
-
 #[derive(Clone)]
 pub(super) struct Name<'schema> {
     pub(super) columns: EitherOrBoth<&'schema Column>,
@@ -21,17 +19,12 @@ pub(super) struct Name<'schema> {
 
 impl<'schema> Name<'schema> {
     pub(super) fn column(&self) -> &'schema Column { self.columns.into_left() }
-
     pub(super) fn settled(&self) -> &'schema Column { self.columns.into_right() }
-
     pub(super) fn as_str(&self) -> &'schema str { self.column().name.as_str() }
-
     pub(super) fn is_declared(&self) -> bool { self.columns.has_right() }
 
     fn is_used(&self) -> bool { self.is_declared() || !self.users.is_empty() }
 }
-
-// --- [LINKS]
 
 #[derive(Clone)]
 pub(super) struct Link<'schema> {
@@ -43,11 +36,8 @@ pub(super) struct Link<'schema> {
 
 impl<'schema> Link<'schema> {
     pub(super) const fn ends(&self) -> [&Name<'schema>; 2] { [&self.former, &self.current] }
-
     pub(super) fn up(&self) -> Option<&str> { self.conversion.as_ref().map(|conversion| conversion.up.as_str()) }
-
     pub(super) fn down(&self) -> Option<&str> { self.conversion.as_ref().map(|conversion| conversion.down.as_str()) }
-
     pub(super) fn is_computed(&self) -> bool { self.current.column().is_computed() }
 
     pub(super) fn rename(&self) -> ColumnRename {
@@ -60,21 +50,6 @@ impl<'schema> Link<'schema> {
         [(former, current), (current, former)].into_iter().find_map(|(end, other)| (end == name).then_some(other))
     }
 }
-
-pub(super) fn depth<'name>(links: &'name [Link<'name>], name: &'name str) -> usize {
-    iter::successors(Some(name), |name| links.iter().find(|link| link.current.as_str() == *name).map(|link| link.former.as_str())).count()
-}
-
-pub(super) fn joined<'name>(links: &'name [Link<'name>], name: &'name str, beyond: Option<&'name str>) -> BTreeSet<&'name str> {
-    reach([name], |name| links.iter().filter_map(move |link| link.opposite(name)).filter(move |other| Some(*other) != beyond))
-}
-
-pub(super) fn side<'name, 'schema>(links: &'name [Link<'schema>], name: &'name str, beyond: Option<&'name str>) -> impl Iterator<Item = &'name Name<'schema>> {
-    let names = joined(links, name, beyond);
-    links.iter().flat_map(Link::ends).filter(move |name| names.contains(name.as_str()))
-}
-
-// --- [TABLES]
 
 pub(super) struct Table<'schema> {
     pub(super) id: &'schema Id,
@@ -107,24 +82,26 @@ impl<'schema> Table<'schema> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Column {
-    const fn is_identity(&self) -> bool { matches!(self.value, ColumnValue::IdentityAlways | ColumnValue::IdentityByDefault) }
+pub(super) fn depth<'name>(links: &'name [Link<'name>], name: &'name str) -> usize {
+    iter::successors(Some(name), |name| links.iter().find(|link| link.current.as_str() == *name).map(|link| link.former.as_str())).count()
+}
+
+pub(super) fn joined<'name>(links: &'name [Link<'name>], name: &'name str, beyond: Option<&'name str>) -> BTreeSet<&'name str> {
+    reach([name], |name| links.iter().filter_map(move |link| link.opposite(name)).filter(move |other| Some(*other) != beyond))
+}
+
+pub(super) fn side<'name, 'schema>(links: &'name [Link<'schema>], name: &'name str, beyond: Option<&'name str>) -> impl Iterator<Item = &'name Name<'schema>> {
+    let names = joined(links, name, beyond);
+    links.iter().flat_map(Link::ends).filter(move |name| names.contains(name.as_str()))
 }
 
 fn unless(entry: &Entry<'_>, reason: Option<String>) -> Result<(), PostgresError> { reason.map_or(Ok(()), |reason| Err(refusal(entry.path, reason))) }
 
+impl Column {
+    const fn is_identity(&self) -> bool { matches!(self.value, ColumnValue::IdentityAlways | ColumnValue::IdentityByDefault) }
+}
+
 impl<'schema> Transition<'schema> {
-    fn ids(&self, table: &Id, name: &str) -> Vec<Id> {
-        let views = self.undeclared_views().filter(|(.., view)| view.base.as_ref() == Some(table) && view.columns.iter().any(|column| column.base.as_deref() == Some(name)));
-        views.map(|(id, ..)| id.clone()).chain([column_id(&table.path, name)]).collect()
-    }
-
-    fn name(&self, table: &Id, path: &str, name: &str) -> Option<Name<'schema>> {
-        let (_, column) = self.live.held_column(&table.path, name)?;
-        let columns = self.declared.held_column(path, name).map_or(EitherOrBoth::Left(column), |(_, declared)| EitherOrBoth::Both(column, declared));
-        Some(Name { columns, users: self.versions_naming(&self.ids(table, name)) })
-    }
-
     pub(super) fn table(&self, id: &'schema Id, path: &'schema str, led: &[(&'schema Id, &[Entry<'schema>])]) -> Result<Table<'schema>, PostgresError> {
         let recorded = self.records.renames.get(&id.path).cloned().unwrap_or_default();
         let links = recorded.columns.iter().filter_map(|rename| {
@@ -146,7 +123,16 @@ impl<'schema> Transition<'schema> {
         Ok(table)
     }
 
-    // --- [OPENING]
+    fn ids(&self, table: &Id, name: &str) -> Vec<Id> {
+        let views = self.undeclared_views().filter(|(.., view)| view.base.as_ref() == Some(table) && view.columns.iter().any(|column| column.base.as_deref() == Some(name)));
+        views.map(|(id, ..)| id.clone()).chain([column_id(&table.path, name)]).collect()
+    }
+
+    fn name(&self, table: &Id, path: &str, name: &str) -> Option<Name<'schema>> {
+        let (_, column) = self.live.held_column(&table.path, name)?;
+        let columns = self.declared.held_column(path, name).map_or(EitherOrBoth::Left(column), |(_, declared)| EitherOrBoth::Both(column, declared));
+        Some(Name { columns, users: self.versions_naming(&self.ids(table, name)) })
+    }
 
     fn opened(
         &self,

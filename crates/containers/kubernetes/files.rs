@@ -27,18 +27,12 @@ use crate::tasks::{Progress, Task, gated};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const CLAIM: &str = concat!(env!("CARGO_PKG_NAME"), "/claim");
-
 const OPENING: &str = concat!(env!("CARGO_PKG_NAME"), "/opening-until");
 
 const ROOT: &str = "/claim";
-
 const LOST_AND_FOUND: &str = "lost+found";
 
 const PAUSE: Duration = Duration::from_secs(1);
-
-const BEAT: Duration = Duration::from_secs(10);
-
-const SILENCE: Duration = Duration::from_mins(2);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -53,7 +47,6 @@ impl Folder {
     }
 
     fn object(&self) -> ObjectName { ObjectName { kind: "Folder".to_owned(), name: self.to_string() } }
-
     fn staged(&self) -> Self { Self(format!(".incomplete-{self}")) }
 
     fn is_reached_by(&self, pod: &Pod, claim: &str) -> bool {
@@ -62,6 +55,119 @@ impl Folder {
         let containers = pod.spec.iter().flat_map(|spec| spec.containers.iter().chain(spec.init_containers.iter().flatten()));
         let mut mounts = containers.flat_map(|container| container.volume_mounts.iter().flatten());
         mounts.any(|mount| volumes.contains(mount.name.as_str()) && mount.sub_path.as_deref().is_none_or(|path| Path::new(path).starts_with(&self.0)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    pub bytes: u64,
+    pub free: u64,
+}
+
+#[derive(Debug)]
+pub struct OpenClaim {
+    namespace: Namespace,
+    claim: String,
+    holder: Task,
+    lease: AbortOnDropHandle<()>,
+    changing: Mutex<()>,
+}
+
+impl OpenClaim {
+    pub async fn folders(&self) -> Result<BTreeSet<Folder>, KubernetesError> {
+        let listed = self.run(Step::List, None).await?;
+        Ok(String::from_utf8_lossy(&listed).split_terminator('\0').filter_map(|name| Folder::new(name).ok()).collect())
+    }
+
+    pub async fn read(&self, folder: Option<&Folder>) -> Result<impl AsyncRead + Send + Unpin + use<>, KubernetesError> {
+        let words = match folder {
+            Some(folder) => vec![folder.to_string()],
+            None => vec![".".to_owned(), "--exclude=./.incomplete*".to_owned(), format!("--exclude=./{LOST_AND_FOUND}")],
+        };
+        self.namespace.commands(self.pod()).open(Step::Archive.command(self.uid(), words)).await
+    }
+
+    pub async fn write(&self, folder: &Folder, archive: impl AsyncRead + Send) -> Result<String, KubernetesError> {
+        let _changing = self.changing.lock().await;
+        let occupied = self.run(Step::Probe, Some(folder)).await?;
+        occupied.is_empty().ok_or_else(|| KubernetesError::Exists { object: folder.object(), reason: "it has contents".to_owned() })?;
+        self.fill(folder, archive).await
+    }
+
+    pub async fn remove(&self, folder: &Folder) -> Result<(), KubernetesError> {
+        let _changing = self.changing.lock().await;
+        let (Self { namespace, claim, .. }, own) = (self, self.pod());
+        namespace.require_unused(claim, |pod| !pod.is_ended && pod.object.name_any() != own && folder.is_reached_by(pod.object, claim)).await?;
+        self.run(Step::Remove, Some(folder)).await.map(drop)
+    }
+
+    pub async fn room(&self) -> Result<Room, KubernetesError> {
+        let measured = self.run(Step::Measure, None).await?;
+        let measured = String::from_utf8_lossy(&measured);
+        let numbers = measured.lines().nth(1).into_iter().flat_map(str::split_ascii_whitespace).filter_map(|number| number.parse::<u64>().ok()).collect::<Vec<_>>();
+        match numbers[..] {
+            [bytes, free] => Ok(Room { bytes, free }),
+            _ => Err(KubernetesError::Refused { object: ObjectName::of::<PersistentVolumeClaim>(&self.claim), reason: format!("its size and free room read `{}`", measured.trim()) }),
+        }
+    }
+
+    pub async fn stage(&self, name: &Folder, needed: u64, archive: impl AsyncRead + Send) -> Result<(), KubernetesError> {
+        let _changing = self.changing.lock().await;
+        let staged = name.staged();
+        if !self.run(Step::Probe, Some(&staged)).await?.is_empty() {
+            return Ok(());
+        }
+        let Room { free, .. } = self.room().await?;
+        (needed <= free).ok_or_else(|| KubernetesError::Room { claim: self.claim.clone(), needed, free })?;
+        self.fill(&staged, archive).await.map(drop)
+    }
+
+    pub async fn exchange(&self, name: &Folder, deadline: Instant) -> Result<(), KubernetesError> {
+        let _changing = self.changing.lock().await;
+        let (Self { namespace, claim, .. }, own) = (self, self.pod());
+        let require_unused = || namespace.require_unused(claim, |pod| !pod.is_ended && pod.object.name_any() != own);
+        while let Err(failure) = require_unused().await {
+            (matches!(failure, KubernetesError::InUse { .. }) && Instant::now() < deadline).ok_or(failure)?;
+            sleep(PAUSE).await;
+        }
+        self.run(Step::Exchange, Some(&name.staged())).await.map(drop)
+    }
+
+    pub async fn discard(&self, name: &Folder) -> Result<bool, KubernetesError> {
+        let _changing = self.changing.lock().await;
+        Ok(self.run(Step::Discard, Some(&name.staged())).await?.is_empty())
+    }
+
+    pub async fn close(self, deadline: Instant) -> Result<(), KubernetesError> {
+        let Self { namespace, claim, holder, lease, .. } = self;
+        drop(lease);
+        namespace.finish(&claim, &holder, deadline).await
+    }
+
+    fn pod(&self) -> &str { &self.holder.attempt.name }
+    fn uid(&self) -> &str { &self.holder.attempt.uid }
+
+    async fn fill(&self, folder: &Folder, archive: impl AsyncRead + Send) -> Result<String, KubernetesError> {
+        let filling = async {
+            let mut archive = pin!(archive);
+            let filled = self.namespace.commands(self.pod()).open(Step::Fill.command(self.uid(), [])).await?.output(&mut archive).await?;
+            let remarks = String::from_utf8_lossy(&filled.stderr).trim_end().to_owned();
+            filled.success("tar").map_err(|source| KubernetesError::Failed { pod: self.pod().to_owned(), source })?;
+            copy(&mut archive, &mut sink()).await?;
+            self.run(Step::Settle, Some(folder)).await.map(|_| remarks)
+        };
+        match filling.await {
+            Err(failure) => {
+                let cleared = self.run(Step::Clear, None).await;
+                cleared.map_or_else(|error| tracing::debug!(error = %Report::new(error), pod = self.pod(), "could not remove a folder that was filled halfway"), drop);
+                Err(failure)
+            }
+            filled => filled,
+        }
+    }
+
+    async fn run(&self, step: Step, folder: Option<&Folder>) -> Result<Vec<u8>, KubernetesError> {
+        self.namespace.commands(self.pod()).within(Duration::MAX).exec(step.command(self.uid(), folder.map(ToString::to_string))).await
     }
 }
 
@@ -87,24 +193,7 @@ impl Step {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Room {
-    pub bytes: u64,
-    pub free: u64,
-}
-
-#[derive(Debug)]
-pub struct OpenClaim {
-    namespace: Namespace,
-    claim: String,
-    holder: Task,
-    lease: AbortOnDropHandle<()>,
-    changing: Mutex<()>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [LEASE]
 
 impl Namespace {
     pub async fn open_claim(&self, name: &str, uid: &str, tools: &Program, deadline: Instant) -> Result<OpenClaim, KubernetesError> {
@@ -137,6 +226,20 @@ impl Namespace {
                 Err(failure)
             }
         }
+    }
+
+    pub(crate) async fn release(&self, claim: &str, deadline: Instant) -> Result<(), KubernetesError> {
+        let pod = self.objects::<Pod>().get_opt(&pod_name(claim)).await?;
+        let Some(pod) = pod.filter(|pod| self.owner.owns(Some(pod.labels())) && is_holder(pod, claim)) else { return Ok(()) };
+        let opening = pod.annotations().get(OPENING).and_then(|until| until.parse::<Timestamp>().ok());
+        let left = opening.and_then(|until| Duration::try_from(until.duration_since(self.cluster.server_time(Timestamp::now()))).ok()).unwrap_or_default();
+        let earlier = self.task((&pod).into());
+        match earlier.reach(deadline.min(Instant::now() + left), |progress| !progress.is_waiting()).await {
+            Err(KubernetesError::Pending { .. }) if Instant::now() < deadline => earlier.withdraw().await?,
+            Err(KubernetesError::Pending { .. }) => (),
+            opened => drop(opened?),
+        }
+        self.finish(claim, &earlier, deadline).await
     }
 
     async fn create_holder(&self, name: &str, access: AccessMode, tools: &Program, deadline: Instant) -> Result<(Pod, Vec<Secret>), KubernetesError> {
@@ -180,20 +283,6 @@ impl Namespace {
         Ok((created, secrets))
     }
 
-    pub(crate) async fn release(&self, claim: &str, deadline: Instant) -> Result<(), KubernetesError> {
-        let pod = self.objects::<Pod>().get_opt(&pod_name(claim)).await?;
-        let Some(pod) = pod.filter(|pod| self.owner.owns(Some(pod.labels())) && is_holder(pod, claim)) else { return Ok(()) };
-        let opening = pod.annotations().get(OPENING).and_then(|until| until.parse::<Timestamp>().ok());
-        let left = opening.and_then(|until| Duration::try_from(until.duration_since(self.cluster.server_time(Timestamp::now()))).ok()).unwrap_or_default();
-        let earlier = self.task((&pod).into());
-        match earlier.reach(deadline.min(Instant::now() + left), |progress| !progress.is_waiting()).await {
-            Err(KubernetesError::Pending { .. }) if Instant::now() < deadline => earlier.withdraw().await?,
-            Err(KubernetesError::Pending { .. }) => (),
-            opened => drop(opened?),
-        }
-        self.finish(claim, &earlier, deadline).await
-    }
-
     async fn finish(&self, claim: &str, holder: &Task, deadline: Instant) -> Result<(), KubernetesError> {
         let pod = &holder.attempt.name;
         match holder.reach(deadline, |progress| matches!(progress, Progress::Ended(_))).await {
@@ -205,19 +294,8 @@ impl Namespace {
     }
 }
 
-impl OpenClaim {
-    pub async fn close(self, deadline: Instant) -> Result<(), KubernetesError> {
-        let Self { namespace, claim, holder, lease, .. } = self;
-        drop(lease);
-        namespace.finish(&claim, &holder, deadline).await
-    }
-
-    fn pod(&self) -> &str { &self.holder.attempt.name }
-
-    fn uid(&self) -> &str { &self.holder.attempt.uid }
-}
-
 async fn hold(mut attached: AttachedProcess) {
+    const BEAT: Duration = Duration::from_secs(10);
     let Some(mut input) = attached.stdin() else { return };
     while input.write_all(b".").await.is_ok() {
         sleep(BEAT).await;
@@ -225,10 +303,10 @@ async fn hold(mut attached: AttachedProcess) {
 }
 
 fn pod_name(claim: &str) -> String { format!("{claim}-files") }
-
 fn is_holder(pod: &Pod, claim: &str) -> bool { pod.annotations().get(CLAIM).is_some_and(|held| held == claim) }
 
 fn holder(claim: &str, access: AccessMode, tools: &Program) -> Program {
+    const SILENCE: Duration = Duration::from_mins(2);
     let mount = Mount { claim: claim.to_owned(), read_only: access == AccessMode::ReadOnlyMany, .. };
     Program {
         command: NEVec::try_from_vec(Step::Hold.command("sh", [SILENCE.as_secs().to_string()]).collect()),
@@ -248,97 +326,4 @@ fn holder(claim: &str, access: AccessMode, tools: &Program) -> Program {
 fn on_node(node: String) -> Affinity {
     let requirement = NodeSelectorRequirement { key: "metadata.name".to_owned(), operator: "In".to_owned(), values: Some(vec![node]) };
     required(NodeSelectorTerm { match_expressions: None, match_fields: Some(vec![requirement]) })
-}
-
-// --- [FOLDERS]
-
-impl OpenClaim {
-    pub async fn folders(&self) -> Result<BTreeSet<Folder>, KubernetesError> {
-        let listed = self.run(Step::List, None).await?;
-        Ok(String::from_utf8_lossy(&listed).split_terminator('\0').filter_map(|name| Folder::new(name).ok()).collect())
-    }
-
-    pub async fn read(&self, folder: Option<&Folder>) -> Result<impl AsyncRead + Send + Unpin + use<>, KubernetesError> {
-        let words = match folder {
-            Some(folder) => vec![folder.to_string()],
-            None => vec![".".to_owned(), "--exclude=./.incomplete*".to_owned(), format!("--exclude=./{LOST_AND_FOUND}")],
-        };
-        self.namespace.commands(self.pod()).open(Step::Archive.command(self.uid(), words)).await
-    }
-
-    pub async fn write(&self, folder: &Folder, archive: impl AsyncRead + Send) -> Result<String, KubernetesError> {
-        let _changing = self.changing.lock().await;
-        let occupied = self.run(Step::Probe, Some(folder)).await?;
-        occupied.is_empty().ok_or_else(|| KubernetesError::Exists { object: folder.object(), reason: "it has contents".to_owned() })?;
-        self.fill(folder, archive).await
-    }
-
-    async fn fill(&self, folder: &Folder, archive: impl AsyncRead + Send) -> Result<String, KubernetesError> {
-        let filling = async {
-            let mut archive = pin!(archive);
-            let filled = self.namespace.commands(self.pod()).open(Step::Fill.command(self.uid(), [])).await?.output(&mut archive).await?;
-            let remarks = String::from_utf8_lossy(&filled.stderr).trim_end().to_owned();
-            filled.success("tar").map_err(|source| KubernetesError::Failed { pod: self.pod().to_owned(), source })?;
-            copy(&mut archive, &mut sink()).await?;
-            self.run(Step::Settle, Some(folder)).await.map(|_| remarks)
-        };
-        match filling.await {
-            Err(failure) => {
-                let cleared = self.run(Step::Clear, None).await;
-                cleared.map_or_else(|error| tracing::debug!(error = %Report::new(error), pod = self.pod(), "could not remove a folder that was filled halfway"), drop);
-                Err(failure)
-            }
-            filled => filled,
-        }
-    }
-
-    pub async fn remove(&self, folder: &Folder) -> Result<(), KubernetesError> {
-        let _changing = self.changing.lock().await;
-        let (Self { namespace, claim, .. }, own) = (self, self.pod());
-        namespace.require_unused(claim, |pod| !pod.is_ended && pod.object.name_any() != own && folder.is_reached_by(pod.object, claim)).await?;
-        self.run(Step::Remove, Some(folder)).await.map(drop)
-    }
-
-    pub async fn room(&self) -> Result<Room, KubernetesError> {
-        let measured = self.run(Step::Measure, None).await?;
-        let measured = String::from_utf8_lossy(&measured);
-        let numbers = measured.lines().nth(1).into_iter().flat_map(str::split_ascii_whitespace).filter_map(|number| number.parse::<u64>().ok()).collect::<Vec<_>>();
-        match numbers[..] {
-            [bytes, free] => Ok(Room { bytes, free }),
-            _ => Err(KubernetesError::Refused { object: ObjectName::of::<PersistentVolumeClaim>(&self.claim), reason: format!("its size and free room read `{}`", measured.trim()) }),
-        }
-    }
-
-    // --- [CONTENTS]
-
-    pub async fn stage(&self, name: &Folder, needed: u64, archive: impl AsyncRead + Send) -> Result<(), KubernetesError> {
-        let _changing = self.changing.lock().await;
-        let staged = name.staged();
-        if !self.run(Step::Probe, Some(&staged)).await?.is_empty() {
-            return Ok(());
-        }
-        let Room { free, .. } = self.room().await?;
-        (needed <= free).ok_or_else(|| KubernetesError::Room { claim: self.claim.clone(), needed, free })?;
-        self.fill(&staged, archive).await.map(drop)
-    }
-
-    pub async fn exchange(&self, name: &Folder, deadline: Instant) -> Result<(), KubernetesError> {
-        let _changing = self.changing.lock().await;
-        let (Self { namespace, claim, .. }, own) = (self, self.pod());
-        let require_unused = || namespace.require_unused(claim, |pod| !pod.is_ended && pod.object.name_any() != own);
-        while let Err(failure) = require_unused().await {
-            (matches!(failure, KubernetesError::InUse { .. }) && Instant::now() < deadline).ok_or(failure)?;
-            sleep(PAUSE).await;
-        }
-        self.run(Step::Exchange, Some(&name.staged())).await.map(drop)
-    }
-
-    pub async fn discard(&self, name: &Folder) -> Result<bool, KubernetesError> {
-        let _changing = self.changing.lock().await;
-        Ok(self.run(Step::Discard, Some(&name.staged())).await?.is_empty())
-    }
-
-    async fn run(&self, step: Step, folder: Option<&Folder>) -> Result<Vec<u8>, KubernetesError> {
-        self.namespace.commands(self.pod()).within(Duration::MAX).exec(step.command(self.uid(), folder.map(ToString::to_string))).await
-    }
 }

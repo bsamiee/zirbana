@@ -54,8 +54,6 @@ static HERE: LazyLock<Name> = LazyLock::new(|| literal!(Name, LOCAL));
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [STEPS]
-
 pub(super) fn here(kind: fn(&'static Name) -> StepKind<'static>) -> Address { kind(&HERE).into() }
 
 pub(super) fn remover(address: &Address, is_declared: impl Fn(&Address) -> bool) -> Option<Address> {
@@ -68,8 +66,6 @@ pub(super) fn remover(address: &Address, is_declared: impl Fn(&Address) -> bool)
 }
 
 impl LocalEnvironment<'_> {
-    // --- [CHANGES]
-
     pub(super) fn desired(&self, state: &Snapshot, is_docker_used: bool, inputs: &Inputs) -> Result<Vec<Desired<Infrastructure>>, DeploymentError> {
         let (record, instances, selected) = (&state.services, self.instances(), &self.selection.selected);
         let (Resources { volumes, .. }, dependencies) = (&selected.resources, &selected.dependencies);
@@ -98,50 +94,6 @@ impl LocalEnvironment<'_> {
             None => change,
         });
         Ok(desired.collect())
-    }
-
-    fn works(&self, state: &Snapshot, inputs: &Inputs) -> Result<BTreeMap<Address, Work>, DeploymentError> {
-        DeploymentError::all(resources::unstartable(&self.selection.selected.processes, self.document))?;
-        let key = state.key().unwrap_or_else(Snapshot::fresh_key);
-        let works = resources::declared(&self.selection.selected, self.values(), &key, &inputs.files.schemas)?.into_iter().map(|(address, work)| match work {
-            Work::Process(process) => {
-                let image = self.image(inputs, &process.run.process).filter(|_| process.run.trigger != Trigger::Release);
-                let artifacts = image.and_then(|(build, _)| Some(Artifacts::Captured(BuildInputs { capture: build.source.digest.clone()?, sources: zirbana_build::Sources::default() })));
-                let inputs = inputs.task(&address).cloned();
-                (address, Process { artifacts, inputs, ..process }.into())
-            }
-            work => (address, work),
-        });
-        Ok(works.collect())
-    }
-
-    fn app_changes(&self, inputs: &Inputs, workloads: Workloads<'_>) -> Vec<Desired<Infrastructure>> {
-        let shares = self.instances().iter().flat_map(|instance| &instance.shares).map(|share| share.owner.clone()).chain(self.external().map(|bound| bound.address)).collect_vec();
-        let changes = self.document.apps.iter().flat_map(|app| {
-            let (address, release) = (Address::from(&app.id), Address::from(StepKind::Release(app.id.name())));
-            let needed = shares.iter().filter(|share| address.contains(share)).cloned().chain([here(StepKind::Runtime)]).collect_vec();
-            let processes = workloads.processes(app, &self.selection.selected.processes, |_| true).map(|change| change.needing(needed.iter().cloned())).collect_vec();
-            let released = inputs.builds.iter().any(|(artifact, build)| artifact.app == app.id && build.image().is_some()).then(|| {
-                let lasting = app.processes().filter(|(_, process)| matches!(process.run, Trigger::Continuous)).map(|(name, _)| StepKind::Process(app.id.name(), name).into());
-                let release = Desired::<Infrastructure>::step(release, Action::Remove).needing(processes.iter().map(|change| change.address.clone()));
-                Desired { work: Parts(lasting.collect()).into(), ..release }
-            });
-            processes.into_iter().chain(released)
-        });
-        changes.collect()
-    }
-
-    // --- [REPORTS]
-
-    fn inputs(&self, state: &Snapshot) -> BTreeMap<Address, values::Inputs> {
-        values::inputs(self.values(), |program| {
-            let suppliers = match program.owner().root() {
-                Segment::App(name) if let Some(app) = self.document.apps.find(name) => self.app_values(app, state),
-                Segment::Daemon(name) if let Some(daemon) = self.selection.declared.resources.daemons.find(name) => self.daemon_values(daemon, state),
-                _ => self.suppliers(Reader::Container, state),
-            };
-            nev![Box::new(suppliers) as Box<dyn Suppliers + '_>]
-        })
     }
 
     pub(super) async fn planned(&self, records: RecordSource<'_>) -> Result<(Plan, Arc<Files>), DeploymentError> {
@@ -218,8 +170,6 @@ impl LocalEnvironment<'_> {
         let mut findings = failures.into_iter().collect::<Findings>();
         findings.extend(is_silent.then_some(Note::SilentDocker));
 
-        // --- [CHANGES]
-
         let left = leaving.into_iter().filter(|address| !self.selection.declared.dependencies.declares(address));
         let left = left.map(|address| Desired::withdrawn(address).within(&here(StepKind::Daemons)));
         let desired = self.desired(state, is_silent || engine.is_some(), &inputs)?.into_iter().chain(left).map(|change| {
@@ -242,6 +192,48 @@ impl LocalEnvironment<'_> {
             ..Plan::new(&self.view, &Intent { processes: self.selection.declared.processes.clone(), ..selected.clone() })
         };
         Ok((plan, inputs.files))
+    }
+
+    fn works(&self, state: &Snapshot, inputs: &Inputs) -> Result<BTreeMap<Address, Work>, DeploymentError> {
+        DeploymentError::all(resources::unstartable(&self.selection.selected.processes, self.document))?;
+        let key = state.key().unwrap_or_else(Snapshot::fresh_key);
+        let works = resources::declared(&self.selection.selected, self.values(), &key, &inputs.files.schemas)?.into_iter().map(|(address, work)| match work {
+            Work::Process(process) => {
+                let image = self.image(inputs, &process.run.process).filter(|_| process.run.trigger != Trigger::Release);
+                let artifacts = image.and_then(|(build, _)| Some(Artifacts::Captured(BuildInputs { capture: build.source.digest.clone()?, sources: zirbana_build::Sources::default() })));
+                let inputs = inputs.task(&address).cloned();
+                (address, Process { artifacts, inputs, ..process }.into())
+            }
+            work => (address, work),
+        });
+        Ok(works.collect())
+    }
+
+    fn app_changes(&self, inputs: &Inputs, workloads: Workloads<'_>) -> Vec<Desired<Infrastructure>> {
+        let shares = self.instances().iter().flat_map(|instance| &instance.shares).map(|share| share.owner.clone()).chain(self.external().map(|bound| bound.address)).collect_vec();
+        let changes = self.document.apps.iter().flat_map(|app| {
+            let (address, release) = (Address::from(&app.id), Address::from(StepKind::Release(app.id.name())));
+            let needed = shares.iter().filter(|share| address.contains(share)).cloned().chain([here(StepKind::Runtime)]).collect_vec();
+            let processes = workloads.processes(app, &self.selection.selected.processes, |_| true).map(|change| change.needing(needed.iter().cloned())).collect_vec();
+            let released = inputs.builds.iter().any(|(artifact, build)| artifact.app == app.id && build.image().is_some()).then(|| {
+                let lasting = app.processes().filter(|(_, process)| matches!(process.run, Trigger::Continuous)).map(|(name, _)| StepKind::Process(app.id.name(), name).into());
+                let release = Desired::<Infrastructure>::step(release, Action::Remove).needing(processes.iter().map(|change| change.address.clone()));
+                Desired { work: Parts(lasting.collect()).into(), ..release }
+            });
+            processes.into_iter().chain(released)
+        });
+        changes.collect()
+    }
+
+    fn inputs(&self, state: &Snapshot) -> BTreeMap<Address, values::Inputs> {
+        values::inputs(self.values(), |program| {
+            let suppliers = match program.owner().root() {
+                Segment::App(name) if let Some(app) = self.document.apps.find(name) => self.app_values(app, state),
+                Segment::Daemon(name) if let Some(daemon) = self.selection.declared.resources.daemons.find(name) => self.daemon_values(daemon, state),
+                _ => self.suppliers(Reader::Container, state),
+            };
+            nev![Box::new(suppliers) as Box<dyn Suppliers + '_>]
+        })
     }
 
     async fn databases(&self, state: &Snapshot, exchange: &MessageExchange, inputs: &SchemaInputs, reached: Option<&(&ProjectClient, &Observation, Operations)>) -> Findings {

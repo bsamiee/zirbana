@@ -25,8 +25,6 @@ use crate::services::postgres::schemas::SchemaInputs;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ARTIFACTS]
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Artifact {
     pub app: Id<{ Kind::App }>,
@@ -41,8 +39,6 @@ impl Artifact {
 
     pub(super) fn address(&self) -> Address { Address::from(&self.app).child(Segment::Artifacts) }
 }
-
-// --- [FILES]
 
 #[derive(Default)]
 pub(super) struct Files {
@@ -63,13 +59,6 @@ impl PartialEq for Source {
     fn eq(&self, other: &Self) -> bool { (&self.digest, &self.tasks) == (&other.digest, &other.tasks) }
 }
 
-enum Work {
-    Image(ImageDigest),
-    Build { development: Box<Development>, secrets: BTreeMap<VariableName, SecretSlice<u8>> },
-}
-
-// --- [BUILDS]
-
 pub(super) struct Prepared {
     image: Runnable,
     _archives: Option<Lock>,
@@ -82,18 +71,20 @@ pub(super) struct Build {
     pub(super) superseded: CancellationToken,
 }
 
+impl Build {
+    pub(super) fn new(source: &Arc<Source>) -> Self { Self { source: Arc::clone(source), outcome: source.work.as_ref().err().cloned().map(Err), superseded: CancellationToken::new() } }
+    pub(super) fn image(&self) -> Option<&Runnable> { Some(&self.outcome.as_ref()?.as_ref().ok()?.image) }
+    pub(super) fn refusal(&self) -> Option<&DeploymentError> { self.outcome.as_ref()?.as_ref().err() }
+    pub(super) fn holds_for(&self, source: &Source) -> bool { source.digest.is_some() && source.digest == self.source.digest && !self.refusal().is_some_and(|failure| failure.class().is_transient()) }
+}
+
 impl PartialEq for Build {
     fn eq(&self, other: &Self) -> bool { self.source == other.source && self.outcome.as_ref().map(Result::is_ok) == other.outcome.as_ref().map(Result::is_ok) }
 }
 
-impl Build {
-    pub(super) fn new(source: &Arc<Source>) -> Self { Self { source: Arc::clone(source), outcome: source.work.as_ref().err().cloned().map(Err), superseded: CancellationToken::new() } }
-
-    pub(super) fn image(&self) -> Option<&Runnable> { Some(&self.outcome.as_ref()?.as_ref().ok()?.image) }
-
-    pub(super) fn refusal(&self) -> Option<&DeploymentError> { self.outcome.as_ref()?.as_ref().err() }
-
-    pub(super) fn holds_for(&self, source: &Source) -> bool { source.digest.is_some() && source.digest == self.source.digest && !self.refusal().is_some_and(|failure| failure.class().is_transient()) }
+enum Work {
+    Image(ImageDigest),
+    Build { development: Box<Development>, secrets: BTreeMap<VariableName, SecretSlice<u8>> },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -106,8 +97,6 @@ impl LocalEnvironment<'_> {
         Some((build, build.image()?))
     }
 
-    // --- [READING]
-
     pub(super) async fn files(&self, tree: impl Future<Output = Result<WorkingTree, DeploymentError>>) -> Result<Files, DeploymentError> {
         let files = self.schemas().await;
         let reading = (!self.selection.selected.processes.is_empty()).then(async || {
@@ -117,6 +106,25 @@ impl LocalEnvironment<'_> {
         let (revision, sources) = OptionFuture::from(reading).await.transpose()?.unzip();
         Ok(Files { revision, sources: sources.unwrap_or_default(), ..files })
     }
+
+    pub(super) async fn build(&self, artifact: &Artifact, source: &Source) -> Result<Arc<Prepared>, DeploymentError> {
+        let (Lease { docker, daemon, .. }, work) = (self.leased()?, source.work.as_ref().map_err(DeploymentError::clone)?);
+        let docker = docker.clone().with(|docker| docker.observed(self.run.observer(&artifact.address())));
+        let building = self.run.bounded(async || match work {
+            Work::Image(image) => {
+                let image = pinned(image);
+                let held = docker.acquire(&image, Some(&daemon.platform)).await?;
+                Ok((Runnable::new(image, held), None))
+            }
+            Work::Build { development, secrets } => {
+                let built = self.develop_image(&docker, &daemon.platform, self.require::<App>(&artifact.app)?, development, secrets).await;
+                built.map(|(image, archives)| (image, Some(archives)))
+            }
+        });
+        building.await.map(|(image, archives)| Arc::new(Prepared { image, _archives: archives })).map_err(|failure| self.located(failure))
+    }
+
+    pub(super) async fn discard(&self) -> Result<(), DeploymentError> { discard_builds(&self.leased()?.docker, self.home()).await }
 
     async fn sources(&self, tree: WorkingTree) -> Result<BTreeMap<Artifact, Arc<Source>>, DeploymentError> {
         let Lease { docker, daemon, .. } = self.leased()?;
@@ -162,25 +170,4 @@ impl LocalEnvironment<'_> {
         });
         Ok(join_all(reading).await.into_iter().flatten().collect())
     }
-
-    // --- [BUILDING]
-
-    pub(super) async fn build(&self, artifact: &Artifact, source: &Source) -> Result<Arc<Prepared>, DeploymentError> {
-        let (Lease { docker, daemon, .. }, work) = (self.leased()?, source.work.as_ref().map_err(DeploymentError::clone)?);
-        let docker = docker.clone().with(|docker| docker.observed(self.run.observer(&artifact.address())));
-        let building = self.run.bounded(async || match work {
-            Work::Image(image) => {
-                let image = pinned(image);
-                let held = docker.acquire(&image, Some(&daemon.platform)).await?;
-                Ok((Runnable::new(image, held), None))
-            }
-            Work::Build { development, secrets } => {
-                let built = self.develop_image(&docker, &daemon.platform, self.require::<App>(&artifact.app)?, development, secrets).await;
-                built.map(|(image, archives)| (image, Some(archives)))
-            }
-        });
-        building.await.map(|(image, archives)| Arc::new(Prepared { image, _archives: archives })).map_err(|failure| self.located(failure))
-    }
-
-    pub(super) async fn discard(&self) -> Result<(), DeploymentError> { discard_builds(&self.leased()?.docker, self.home()).await }
 }

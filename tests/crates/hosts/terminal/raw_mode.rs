@@ -17,13 +17,15 @@ use zirbana_terminal::raw_mode::Terminal;
 
 use crate::{open_terminal, resize};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn opened(peer: &OwnedFd) -> Result<Terminal, Box<dyn Error>> { Ok(Terminal::open(peer.as_fd(), peer.as_fd())?.ok_or("the peer is a terminal")?) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn modes(peer: &OwnedFd) -> rustix::io::Result<(InputModes, OutputModes, LocalModes)> {
     tcgetattr(peer).map(|held| (held.input_modes, held.output_modes, held.local_modes.difference(LocalModes::PENDIN)))
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn opened(peer: &OwnedFd) -> Result<Terminal, Box<dyn Error>> { Ok(Terminal::open(peer.as_fd(), peer.as_fd())?.ok_or("the peer is a terminal")?) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

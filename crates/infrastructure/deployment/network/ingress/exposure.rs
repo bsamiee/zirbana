@@ -37,8 +37,6 @@ pub(crate) enum Entry {
 }
 
 impl Entry {
-    const SHUTDOWN: Shutdown = Shutdown { finishes_within: Duration::from_hours(24 * 365), .. };
-
     pub(super) const VISITORS: [Self; 3] = [Self::Edge, Self::Public, Self::Tls];
 
     pub(crate) const fn port(self) -> u16 {
@@ -52,7 +50,8 @@ impl Entry {
     }
 
     pub(crate) const fn point(self) -> EntryPoint<'static> {
-        let entry_point = EntryPoint { name: self.into_str(), port: self.port(), removed_headers: &["CF-Connecting-IP", "Forwarded"], shutdown: Self::SHUTDOWN, .. };
+        const SHUTDOWN: Shutdown = Shutdown { finishes_within: Duration::from_hours(24 * 365), .. };
+        let entry_point = EntryPoint { name: self.into_str(), port: self.port(), removed_headers: &["CF-Connecting-IP", "Forwarded"], shutdown: SHUTDOWN, .. };
         match self {
             Self::Private | Self::Public => entry_point,
             Self::Edge => EntryPoint { appends_peer: false, requires_proxy: true, removed_headers: &["Forwarded"], ..entry_point },
@@ -95,13 +94,6 @@ impl Operator<'_> {
 }
 
 impl Exposure {
-    pub(super) fn ports(&self, open: &[Entry]) -> impl Iterator<Item = PublishedPort> {
-        let families = [Some(Ipv4Addr::UNSPECIFIED.into()), self.public.iter().any(IpAddr::is_ipv6).then_some(Ipv6Addr::UNSPECIFIED.into())];
-        let public = open.iter().copied().cartesian_product(families.into_iter().flatten());
-        let private = [Entry::Private, Entry::PrivateTls].into_iter().cartesian_product(self.private.iter().copied());
-        private.chain(public).filter_map(|(entry, address)| entry.publish(address))
-    }
-
     pub(crate) fn refusal(&self, LedRoute { hostname, route, edge }: LedRoute<'_>) -> Option<DeploymentError> {
         let reason = match (route.visibility, edge) {
             (Visibility::Private, _) if self.private.is_empty() => "is private, and no entrance holds an address in a declared subnet or in the mesh, so nobody could reach it",
@@ -113,6 +105,13 @@ impl Exposure {
 
     pub(crate) fn refusals<'routes>(&self, routes: impl Iterator<Item = &'routes Addressed>) -> impl Iterator<Item = (Subject, DeploymentError)> {
         routes.filter_map(|routed| Some((claimed(routed.route.target.declared()?).into(), self.refusal(routed.into())?)))
+    }
+
+    pub(super) fn ports(&self, open: &[Entry]) -> impl Iterator<Item = PublishedPort> {
+        let families = [Some(Ipv4Addr::UNSPECIFIED.into()), self.public.iter().any(IpAddr::is_ipv6).then_some(Ipv6Addr::UNSPECIFIED.into())];
+        let public = open.iter().copied().cartesian_product(families.into_iter().flatten());
+        let private = [Entry::Private, Entry::PrivateTls].into_iter().cartesian_product(self.private.iter().copied());
+        private.chain(public).filter_map(|(entry, address)| entry.publish(address))
     }
 }
 

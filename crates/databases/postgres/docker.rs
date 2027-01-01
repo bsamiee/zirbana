@@ -39,10 +39,6 @@ mod schema;
 mod standbys;
 mod tls;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const RECONNECT: &[u8] = b"# Pooled sessions have yet to take these settings\n";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
@@ -52,71 +48,12 @@ pub struct Container<'server> {
     pub data_directory: &'server str = DATA_DIRECTORY,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Instance<'server> {
-    server: Server<'server>,
-    container: Container<'server>,
-}
-
-impl<'server> Instance<'server> {
-    pub const fn container(&self) -> Container<'server> { self.container }
-}
-
-impl<'server> Deref for Instance<'server> {
-    type Target = Server<'server>;
-
-    fn deref(&self) -> &Self::Target { &self.server }
-}
-
-#[derive(Debug, Clone)]
-pub struct Configuration {
-    pub image: PinnedImage,
-    pub settings: BTreeMap<String, String> = BTreeMap::new(),
-    pub memory: Option<NonZero<u64>> = None,
-    pub storage: Storage = Storage::Durable,
-    pub archiving: Option<Archiving> = None,
-    pub tls: Option<ServerTls> = None,
-    pub membership: Option<Membership> = None,
-    pub former_administrator: Option<(String, SecretString)> = None,
-}
-
-impl Configuration {
-    fn rounded_memory_bytes(&self) -> Option<u64> { self.memory.map(rounded) }
-
-    pub fn parameters(&self) -> Result<BTreeMap<String, String>, PostgresError> {
-        let sized = self.rounded_memory_bytes().map(|bytes| {
-            let kibibytes = bytes >> 10;
-            let quarter = kibibytes / 4;
-            [("shared_buffers", quarter), ("effective_cache_size", quarter * 3), ("maintenance_work_mem", (kibibytes / 16).clamp(64 << 10, 2 << 20))]
-        });
-        let sized = sized.into_iter().flatten().map(|(name, kibibytes)| (name.to_owned(), format!("{kibibytes}kB")));
-        let silence = self.membership.as_ref().map_or(SILENCE, |membership| membership.silence);
-        let peers = liveness(["tcp_keepalives_idle", "tcp_keepalives_interval", "tcp_keepalives_count", "tcp_user_timeout"], silence).map(|(name, value)| (name.to_owned(), value));
-        let stored = self.storage.settings().iter().map(|&(name, value)| (name.to_owned(), value.to_owned()));
-        let stated = self.settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone()));
-        let compressed = iter::once(("wal_compression".to_owned(), "zstd".to_owned()));
-        let parameters = compressed.chain(sized).chain(peers).chain(stored).chain(stated).collect::<BTreeMap<_, _>>();
-        match parameters.keys().find(|name| is_reserved(name)) {
-            Some(name) => Err(PostgresError::refused(format_args!("setting `{name}`"), "belongs to the service")),
-            None => Ok(parameters.into_iter().chain(self.archiving.iter().flat_map(Archiving::settings).map(|(name, value)| (name.to_owned(), value))).collect()),
-        }
-    }
-
-    fn file(&self, data_directory: &str) -> Result<Vec<u8>, PostgresError> { Ok(settings(data_directory, &self.parameters()?)) }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-pub struct Identity {
-    pub system: u64,
-    pub oid: u32,
-}
-
 impl<'server> Container<'server> {
     pub const fn server(self, server: Server<'server>) -> Instance<'server> { Instance { server: Server { container: Some(self), ..server }, container: self } }
-}
 
-impl Container<'_> {
     pub(crate) fn primary_name(&self) -> String { self.docker.project.container_name(self.name) }
+
+    pub(crate) async fn free_bytes(&self) -> Result<Option<u64>, PostgresError> { free_bytes(self.docker, &self.primary_name(), [self.data_directory]).await.map(|[free]| free) }
 
     async fn write_configuration(&self, file: &[u8]) -> Result<(), PostgresError> { Ok(self.docker.update_files(&self.primary_name(), &FileUpdate { uploads: vec![upload(CONFIG, file)], .. }).await?) }
 
@@ -125,8 +62,6 @@ impl Container<'_> {
         let file = self.docker.read_file(&unit, CONFIG).await?;
         Ok(file.ok_or_else(|| DockerError::Missing { subject: format!("{CONFIG} of container {unit}") })?)
     }
-
-    pub(crate) async fn free_bytes(&self) -> Result<Option<u64>, PostgresError> { free_bytes(self.docker, &self.primary_name(), [self.data_directory]).await.map(|[free]| free) }
 
     async fn validate_configuration(&self, settings: &[u8], computed: &str) -> Result<(), PostgresError> {
         const CHECK: &str = r#"
@@ -140,16 +75,17 @@ postgres -C "$0" -D "$staged" --config-file="$staged/checked.conf"
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-const fn rounded(bytes: NonZero<u64>) -> u64 {
-    let step = bytes.ilog2().saturating_sub(3);
-    bytes.get() >> step << step
+#[derive(Debug, Clone, Copy)]
+pub struct Instance<'server> {
+    server: Server<'server>,
+    container: Container<'server>,
 }
 
-// --- [CONTAINERS]
+impl<'server> Instance<'server> {
+    const RECONNECT: &[u8] = b"# Pooled sessions have yet to take these settings\n";
 
-impl Instance<'_> {
+    pub const fn container(&self) -> Container<'server> { self.container }
+
     pub async fn run(&self, configuration: &Configuration) -> Result<Option<Turn>, PostgresError> {
         let docker = self.container.docker;
         let member = configuration.membership.as_ref().map(|membership| ReplicatedServer::new(&self.container, membership.clone()));
@@ -179,7 +115,7 @@ impl Instance<'_> {
         let wanted = configuration.file(container.data_directory)?;
         if !held.is_running() {
             let stated = container.docker.read_file(&id, CONFIG).await?;
-            let settled = stated.as_deref().map(|stated| stated.strip_prefix(RECONNECT).unwrap_or(stated));
+            let settled = stated.as_deref().map(|stated| stated.strip_prefix(Self::RECONNECT).unwrap_or(stated));
             return Ok((settled != Some(wanted.as_slice())).then_some(id));
         }
         let differences = spec.compare(&container.docker.project, held)?.differences;
@@ -206,7 +142,7 @@ impl Instance<'_> {
             [] => None,
             [_, ..] => self.container.docker.read_file(&self.container.primary_name(), CONFIG).await?,
         };
-        let Some(settled) = file.as_deref().and_then(|file| file.strip_prefix(RECONNECT)) else { return Ok(()) };
+        let Some(settled) = file.as_deref().and_then(|file| file.strip_prefix(Self::RECONNECT)) else { return Ok(()) };
         let outdated = self.with_cluster(self.administrator.database, configuration::outdated).await?;
         let retiring = join_all(self.poolers.iter().map(|pooler| pooler.retire_sessions(&outdated, self.drain))).await;
         let are_retired = retiring.into_iter().process_results(|mut retired| retired.all(|is_retired| is_retired))?;
@@ -218,8 +154,8 @@ impl Instance<'_> {
         let (checked, previous) = tokio::join!(container.validate_configuration(wanted, "shared_memory_size"), container.read_configuration());
         checked?;
         let previous = previous?;
-        let is_due = !changes.reconnect.is_empty() || previous.starts_with(RECONNECT);
-        let file = [if is_due { RECONNECT } else { b"" }, wanted].concat();
+        let is_due = !changes.reconnect.is_empty() || previous.starts_with(Self::RECONNECT);
+        let file = [if is_due { Self::RECONNECT } else { b"" }, wanted].concat();
         let load = async |content: &[u8]| {
             self.with_cluster(self.administrator.database, async |connection| {
                 container.write_configuration(content).await?;
@@ -234,7 +170,67 @@ impl Instance<'_> {
     }
 }
 
-// --- [OBSERVATION]
+impl<'server> Deref for Instance<'server> {
+    type Target = Server<'server>;
+
+    fn deref(&self) -> &Self::Target { &self.server }
+}
+
+#[derive(Debug, Clone)]
+pub struct Configuration {
+    pub image: PinnedImage,
+    pub settings: BTreeMap<String, String> = BTreeMap::new(),
+    pub memory: Option<NonZero<u64>> = None,
+    pub storage: Storage = Storage::Durable,
+    pub archiving: Option<Archiving> = None,
+    pub tls: Option<ServerTls> = None,
+    pub membership: Option<Membership> = None,
+    pub former_administrator: Option<(String, SecretString)> = None,
+}
+
+impl Configuration {
+    pub fn parameters(&self) -> Result<BTreeMap<String, String>, PostgresError> {
+        let sized = self.rounded_memory_bytes().map(|bytes| {
+            let kibibytes = bytes >> 10;
+            let quarter = kibibytes / 4;
+            [("shared_buffers", quarter), ("effective_cache_size", quarter * 3), ("maintenance_work_mem", (kibibytes / 16).clamp(64 << 10, 2 << 20))]
+        });
+        let sized = sized.into_iter().flatten().map(|(name, kibibytes)| (name.to_owned(), format!("{kibibytes}kB")));
+        let silence = self.membership.as_ref().map_or(SILENCE, |membership| membership.silence);
+        let peers = liveness(["tcp_keepalives_idle", "tcp_keepalives_interval", "tcp_keepalives_count", "tcp_user_timeout"], silence).map(|(name, value)| (name.to_owned(), value));
+        let stored = self.storage.settings().iter().map(|&(name, value)| (name.to_owned(), value.to_owned()));
+        let stated = self.settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone()));
+        let compressed = iter::once(("wal_compression".to_owned(), "zstd".to_owned()));
+        let parameters = compressed.chain(sized).chain(peers).chain(stored).chain(stated).collect::<BTreeMap<_, _>>();
+        match parameters.keys().find(|name| is_reserved(name)) {
+            Some(name) => Err(PostgresError::refused(format_args!("setting `{name}`"), "belongs to the service")),
+            None => Ok(parameters.into_iter().chain(self.archiving.iter().flat_map(Archiving::settings).map(|(name, value)| (name.to_owned(), value))).collect()),
+        }
+    }
+
+    fn rounded_memory_bytes(&self) -> Option<u64> { self.memory.map(rounded) }
+    fn file(&self, data_directory: &str) -> Result<Vec<u8>, PostgresError> { Ok(settings(data_directory, &self.parameters()?)) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub struct Identity {
+    pub system: u64,
+    pub oid: u32,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub async fn sample<T: Sample>(docker: &ProjectClient, container: &str) -> Result<T, PostgresError> { Session { commands: &docker.commands(container), .. }.read(T::QUERY.as_bytes()).await }
+
+pub async fn identity(docker: &ProjectClient, container: &str, database: &str) -> Result<Identity, PostgresError> {
+    let query = b"SELECT json_build_object('system', (pg_control_system()).system_identifier, 'oid', oid::bigint) FROM pg_database WHERE datname = current_database()";
+    Session { commands: &docker.commands(container), database, .. }.read(query).await
+}
+
+const fn rounded(bytes: NonZero<u64>) -> u64 {
+    let step = bytes.ilog2().saturating_sub(3);
+    bytes.get() >> step << step
+}
 
 async fn answering<T>(ask: impl AsyncFn() -> Result<T, PostgresError>) -> Result<T, PostgresError> {
     let asking = poll(READY, async || match ask().await {
@@ -247,13 +243,6 @@ async fn answering<T>(ask: impl AsyncFn() -> Result<T, PostgresError>) -> Result
 async fn free_bytes<const PATHS: usize>(docker: &ProjectClient, container: &str, paths: [&str; PATHS]) -> Result<[Option<u64>; PATHS], PostgresError> {
     let answer = docker.commands(container).exec(["df", "--output=avail", "--block-size=1"].into_iter().chain(paths)).await?;
     Ok(String::from_utf8_lossy(&answer).lines().skip(1).map(|bytes| bytes.trim().parse().ok()).collect_array().unwrap_or([None; PATHS]))
-}
-
-pub async fn sample<T: Sample>(docker: &ProjectClient, container: &str) -> Result<T, PostgresError> { Session { commands: &docker.commands(container), .. }.read(T::QUERY.as_bytes()).await }
-
-pub async fn identity(docker: &ProjectClient, container: &str, database: &str) -> Result<Identity, PostgresError> {
-    let query = b"SELECT json_build_object('system', (pg_control_system()).system_identifier, 'oid', oid::bigint) FROM pg_database WHERE datname = current_database()";
-    Session { commands: &docker.commands(container), database, .. }.read(query).await
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

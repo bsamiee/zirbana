@@ -100,8 +100,6 @@ pub enum Omitted {
     Before(i64),
 }
 
-// --- [KINDS]
-
 macro_rules! queries {
     ($($(#[$first:ident])? $kind:ident: $filter:ident => $record:ident),+ $(,)?) => {
         #[derive(Debug, Clone, Serialize, strum::EnumDiscriminants)]
@@ -179,8 +177,6 @@ queries! {
     Traces: TraceFilter => Trace,
 }
 
-// --- [SELECTIONS]
-
 #[derive(Serialize)]
 struct Selection<'query, F> {
     since: UnixNanos,
@@ -213,8 +209,6 @@ impl<F> Selection<'_, F> {
     }
 }
 
-// --- [LINES]
-
 struct Line<'line, 'out>(&'line mut fmt::Formatter<'out>, Result<&'static str, fmt::Error>);
 
 impl<'line, 'out> Line<'line, 'out> {
@@ -233,10 +227,6 @@ impl<'line, 'out> Line<'line, 'out> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl ServiceIdentity {
-    fn program(self) -> Self { Self { session: None, container: None, instance: None, host: None, version: None, ..self } }
-}
 
 impl TelemetryStore {
     pub async fn read<F: Filter>(&self, query: &Query<F>, now: Timestamp) -> Result<Page<F::Record>, StoreError> { F::read(query, self, now).await }
@@ -281,6 +271,10 @@ impl TelemetryStore {
         let (filter, route, deployment) = (&query.filter, query.route.as_deref(), query.origin.deployment.as_deref());
         Ok((snapshot, Selection { since, until, after: after.unwrap_or_default(), limit: query.limit.unwrap_or(NonZero::<u32>::MAX), route, deployment, resources, filter, latest, now }))
     }
+}
+
+impl ServiceIdentity {
+    fn program(self) -> Self { Self { session: None, container: None, instance: None, host: None, version: None, ..self } }
 }
 
 async fn latest_sequence(database: impl SqliteExecutor<'_>) -> sqlx::Result<i64> {

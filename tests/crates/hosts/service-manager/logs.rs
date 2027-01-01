@@ -15,9 +15,11 @@ use zirbana_ssh_tests::with_host;
 
 use super::fixtures::{PREFIX, first, services, sync, unit};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const FULL: u64 = 1 << 20;
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 const fn keeping(archives: u32) -> Logs { Logs { max_size: const { NonZero::new(FULL).unwrap() }, max_files: NonZero::<u32>::MIN.saturating_add(archives) } }
 

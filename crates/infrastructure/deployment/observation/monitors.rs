@@ -34,6 +34,11 @@ pub(crate) struct Monitors<'run> {
 }
 
 impl<'run> Monitors<'run> {
+    pub(super) fn judges(&self) -> Vec<&'run Id<{ Kind::Machine }>> {
+        let stores = self.stores();
+        if stores.is_empty() { self.installed().filter(|(_, settings)| settings.alerting.is_some()).map(|(id, _)| id).min().into_iter().collect() } else { stores }
+    }
+
     fn installed(&self) -> impl Iterator<Item = (&'run Id<{ Kind::Machine }>, &'run MonitorSettings)> + use<'run> {
         let state = self.state;
         self.operator.environment.hosts().filter_map(move |machine| {
@@ -51,14 +56,21 @@ impl<'run> Monitors<'run> {
         stores.sorted().map(|(_, id)| id).collect()
     }
 
-    pub(super) fn judges(&self) -> Vec<&'run Id<{ Kind::Machine }>> {
-        let stores = self.stores();
-        if stores.is_empty() { self.installed().filter(|(_, settings)| settings.alerting.is_some()).map(|(id, _)| id).min().into_iter().collect() } else { stores }
-    }
-
     // --- [ALERTS]
 
-    async fn connect(&self, machine: &Id<{ Kind::Machine }>) -> Result<Machine, DeploymentError> { Ok(self.operator.client(self.operator.require(machine)?, self.state).await?.into()) }
+    pub(crate) async fn tell_leadership(&self, session: Option<Session>, current: impl AsyncFn() -> Result<(), StateFailure>) -> Vec<DeploymentError> {
+        let Self { operator, state } = self;
+        let is_awaited = state.declared.is_some() && !state.is_stopped() && operator.environment.monitoring.as_ref().is_some_and(|monitor| monitor.heartbeat.is_some());
+        let told = each(self.judges().into_iter().filter(|id| is_awaited && !state.target(id.name()).is_down()), operator.run.parallel, async |id| {
+            let telling = async {
+                let machine = self.connect(id).await?;
+                current().await?;
+                send::<()>(&machine, &operator.project, &Message::Leadership(session)).await
+            };
+            telling.await.map_err(|error: DeploymentError| error.during(format!("tell the monitor on {id} who leads")))
+        });
+        told.await.into_iter().filter_map(Result::err).collect()
+    }
 
     pub(super) async fn ask<Answer: DeserializeOwned>(&self, machine: &Id<{ Kind::Machine }>, message: &Message) -> Result<Answer, DeploymentError> {
         send(&self.connect(machine).await?, &self.operator.project, message).await
@@ -77,19 +89,7 @@ impl<'run> Monitors<'run> {
         Ok((answers.into_iter().flatten().collect(), unread))
     }
 
-    pub(crate) async fn tell_leadership(&self, session: Option<Session>, current: impl AsyncFn() -> Result<(), StateFailure>) -> Vec<DeploymentError> {
-        let Self { operator, state } = self;
-        let is_awaited = state.declared.is_some() && !state.is_stopped() && operator.environment.monitoring.as_ref().is_some_and(|monitor| monitor.heartbeat.is_some());
-        let told = each(self.judges().into_iter().filter(|id| is_awaited && !state.target(id.name()).is_down()), operator.run.parallel, async |id| {
-            let telling = async {
-                let machine = self.connect(id).await?;
-                current().await?;
-                send::<()>(&machine, &operator.project, &Message::Leadership(session)).await
-            };
-            telling.await.map_err(|error: DeploymentError| error.during(format!("tell the monitor on {id} who leads")))
-        });
-        told.await.into_iter().filter_map(Result::err).collect()
-    }
+    async fn connect(&self, machine: &Id<{ Kind::Machine }>) -> Result<Machine, DeploymentError> { Ok(self.operator.client(self.operator.require(machine)?, self.state).await?.into()) }
 
     // --- [OBSERVATIONS]
 

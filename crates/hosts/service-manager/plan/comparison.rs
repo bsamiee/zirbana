@@ -62,17 +62,17 @@ pub struct Settings {
     pub variables: BTreeMap<String, [u8; 32]>,
 }
 
+impl Settings {
+    fn differences<'units>(&'units self, other: &'units Self) -> impl Iterator<Item = Difference> {
+        iter::chain(unequal(&self.fields, &other.fields).map(Difference::Setting), unequal(&self.variables, &other.variables).map(Difference::Variable))
+    }
+}
+
 impl FromIterator<Decoded> for Settings {
     fn from_iter<Files: IntoIterator<Item = Decoded>>(files: Files) -> Self {
         let (fields, variables): (Vec<_>, Vec<_>) = files.into_iter().map(|Decoded { fields, variables }| (fields, variables)).unzip();
         let listed = |settings: Vec<Vec<(String, String)>>| grouped::<_, _, Vec<_>>(settings.into_iter().flatten().map(|(name, value)| (name, [value])));
         Self { fields: listed(fields), variables: listed(variables).into_iter().map(|(name, values)| (name, digest(values))).collect() }
-    }
-}
-
-impl Settings {
-    fn differences<'units>(&'units self, other: &'units Self) -> impl Iterator<Item = Difference> {
-        iter::chain(unequal(&self.fields, &other.fields).map(Difference::Setting), unequal(&self.variables, &other.variables).map(Difference::Variable))
     }
 }
 
@@ -152,8 +152,6 @@ fn enablement(manager: &ServiceManager, Service { id, start, .. }: &Service, own
         }
     }
 }
-
-// --- [READING]
 
 fn read<'units>(owned: &'units BTreeMap<PathBuf, FileKind>, files: &'units BTreeMap<PathBuf, Content>) -> impl Iterator<Item = (&'units PathBuf, Result<Decoded, ServiceError>)> {
     owned.iter().filter_map(|(path, kind)| Some((path, decode(*kind, files.get(path)?.bytes()?))))

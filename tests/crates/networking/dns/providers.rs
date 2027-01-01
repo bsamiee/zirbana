@@ -12,37 +12,23 @@ use zirbana_dns::{DnsError, Publication, RecordChange, ZoneClient, ZoneProvider}
 
 use crate::publications::SHOP;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const DOMAIN: &str = "example.com";
 const OTHER: &str = "example.org";
 const TTL: Ttl = Ttl::Seconds(600);
 
-const FORMS: [(&str, &str, &str, &[Provider]); 23] = [
-    ("www", "A", "192.0.2.1", &[]),
-    ("www", "AAAA", "2001:db8::1", &[]),
-    ("www", "CAA", r#"0 issue "ca.example""#, &[]),
-    ("www", "CAA", r#"0 issue ";""#, &[Provider::Digitalocean]),
-    ("www", "CAA", r#"0 issue "ca.example; policy=ev""#, &[Provider::Digitalocean]),
-    ("www", "CAA", r#"128 iodef "mailto:team@example.net""#, &[]),
-    ("shop", "CNAME", "example.com.", &[]),
-    ("team", "DS", "60485 13 2 d4b7d520e7bb5f0f67674a0cceb1e3e0614b93c4f9e99b8383f6a1e4469da50a", &[Provider::Digitalocean]),
-    ("www", "HTTPS", "1 . alpn=h2,h3 port=8443", &[Provider::Azure, Provider::Digitalocean]),
-    ("mail", "MX", "10 mx.example.net.", &[]),
-    ("sip", "NAPTR", r#"100 10 "S" "SIP+D2U" "" _sip._udp.example.net."#, &[Provider::Digitalocean]),
-    ("sip", "NAPTR", r#"100 20 "U" "E2U+sip" "!^(.*) (.*)$!sip:\\1@example.net!" ."#, &[Provider::Digitalocean]),
-    ("team", "NS", "ns1.example.net.", &[]),
-    ("7", "PTR", "host.example.net.", &[Provider::Digitalocean]),
-    ("_sip._tcp", "SRV", "10 60 5060 sip.example.net.", &[]),
-    ("host", "SSHFP", "4 2 a87f1b687ac0e57d2a081a2f282672334d90ed316d2b818ca9580ea384d92401", &[Provider::Azure, Provider::Digitalocean]),
-    ("_svc", "SVCB", "7 svc.example.net. ipv4hint=192.0.2.1,192.0.2.2 key667=hello", &[Provider::Azure, Provider::Digitalocean]),
-    ("_443._tcp.www", "TLSA", "3 1 1 0c72ac70b745ac19998811b131d662c9ac69dbdbe7cb23e5b514b56664c5d3d6", &[Provider::Digitalocean]),
-    ("www", "TXT", "\"grün und gut\"", &[]),
-    ("www", "TXT", r#""v=DKIM1; k=rsa" "p=MIIB""#, &[]),
-    ("www", "TXT", r#""""#, &[]),
-    ("www", "TXT", r#""a\\b""#, &[Provider::Digitalocean]),
-    ("www", "TXT", r#""\255""#, &[Provider::Azure, Provider::Digitalocean]),
-];
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn write_records(zone: &ZoneClient, sets: &[RecordSet]) -> Result<(), DnsError> { zone.send(&created(sets), Some(SHOP)).await.map(drop) }
+
+async fn beside(zone: &ZoneClient, known: &BTreeSet<RecordKey>) -> Result<BTreeSet<RecordKey>, DnsError> {
+    Ok(zone.contents().await?.into_iter().map(|row| row.observed.key).filter(|key| !known.contains(key)).collect())
+}
+
+async fn held(zone: &ZoneClient) -> Result<BTreeSet<RecordSet>, DnsError> { zone.contents().await?.iter().map(|row| row.observed.set().cloned()).collect() }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn with_provider(provider: Provider, run: impl AsyncFnOnce(&Internet, &Arc<dyn ZoneProvider>) -> Outcome) -> Outcome {
     let (shelf, connect): (Shelf, fn() -> Outcome<Arc<dyn ZoneProvider>>) = match provider {
@@ -109,15 +95,6 @@ async fn open_zone(zones: &Arc<dyn ZoneProvider>) -> Outcome<ZoneClient> {
 }
 
 fn created(sets: &[RecordSet]) -> Vec<RecordChange> { sets.iter().map(|set| RecordChange { key: set.key().clone(), previous: Vec::new(), desired: Some(set.clone()) }).collect() }
-
-async fn write_records(zone: &ZoneClient, sets: &[RecordSet]) -> Result<(), DnsError> { zone.send(&created(sets), Some(SHOP)).await.map(drop) }
-
-async fn beside(zone: &ZoneClient, known: &BTreeSet<RecordKey>) -> Result<BTreeSet<RecordKey>, DnsError> {
-    Ok(zone.contents().await?.into_iter().map(|row| row.observed.key).filter(|key| !known.contains(key)).collect())
-}
-
-async fn held(zone: &ZoneClient) -> Result<BTreeSet<RecordSet>, DnsError> { zone.contents().await?.iter().map(|row| row.observed.set().cloned()).collect() }
-
 fn address(name: &str, ttl: Ttl, value: &str) -> Result<RecordSet, DnsError> { RecordSet::parse(name, "A", ttl, [value]) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -255,6 +232,31 @@ fn a_record_only_its_supplier_can_answer_says_what_it_is(#[case] provider: Provi
 
 #[rstest]
 fn a_value_is_kept_in_the_form_of_its_supplier_or_refused(#[values(Provider::Azure, Provider::Cloudflare, Provider::Digitalocean, Provider::Google)] provider: Provider) -> Outcome {
+    const FORMS: [(&str, &str, &str, &[Provider]); 23] = [
+        ("www", "A", "192.0.2.1", &[]),
+        ("www", "AAAA", "2001:db8::1", &[]),
+        ("www", "CAA", r#"0 issue "ca.example""#, &[]),
+        ("www", "CAA", r#"0 issue ";""#, &[Provider::Digitalocean]),
+        ("www", "CAA", r#"0 issue "ca.example; policy=ev""#, &[Provider::Digitalocean]),
+        ("www", "CAA", r#"128 iodef "mailto:team@example.net""#, &[]),
+        ("shop", "CNAME", "example.com.", &[]),
+        ("team", "DS", "60485 13 2 d4b7d520e7bb5f0f67674a0cceb1e3e0614b93c4f9e99b8383f6a1e4469da50a", &[Provider::Digitalocean]),
+        ("www", "HTTPS", "1 . alpn=h2,h3 port=8443", &[Provider::Azure, Provider::Digitalocean]),
+        ("mail", "MX", "10 mx.example.net.", &[]),
+        ("sip", "NAPTR", r#"100 10 "S" "SIP+D2U" "" _sip._udp.example.net."#, &[Provider::Digitalocean]),
+        ("sip", "NAPTR", r#"100 20 "U" "E2U+sip" "!^(.*) (.*)$!sip:\\1@example.net!" ."#, &[Provider::Digitalocean]),
+        ("team", "NS", "ns1.example.net.", &[]),
+        ("7", "PTR", "host.example.net.", &[Provider::Digitalocean]),
+        ("_sip._tcp", "SRV", "10 60 5060 sip.example.net.", &[]),
+        ("host", "SSHFP", "4 2 a87f1b687ac0e57d2a081a2f282672334d90ed316d2b818ca9580ea384d92401", &[Provider::Azure, Provider::Digitalocean]),
+        ("_svc", "SVCB", "7 svc.example.net. ipv4hint=192.0.2.1,192.0.2.2 key667=hello", &[Provider::Azure, Provider::Digitalocean]),
+        ("_443._tcp.www", "TLSA", "3 1 1 0c72ac70b745ac19998811b131d662c9ac69dbdbe7cb23e5b514b56664c5d3d6", &[Provider::Digitalocean]),
+        ("www", "TXT", "\"grün und gut\"", &[]),
+        ("www", "TXT", r#""v=DKIM1; k=rsa" "p=MIIB""#, &[]),
+        ("www", "TXT", r#""""#, &[]),
+        ("www", "TXT", r#""a\\b""#, &[Provider::Digitalocean]),
+        ("www", "TXT", r#""\255""#, &[Provider::Azure, Provider::Digitalocean]),
+    ];
     with_provider(provider, async |internet, zones| {
         for (name, kind, value, refusing) in FORMS {
             internet.reset().await?;
@@ -293,7 +295,11 @@ fn a_name_that_is_refused_keeps_every_part_of_its_change_from_the_zone(
     with_provider(provider, async |internet, zones| {
         let (zone, accepted) = (open_zone(zones).await?, sets(accepted)?);
         let answer = write_records(&zone, &sets(refused)?).await;
-        assert_matches!(answer, Err(DnsError::Unsupported { key, source, .. }) if (key.name.to_string().as_str(), source.is_some()) == ("z.example.com.", is_told), "refused by its supplier: {is_told}");
+        assert_matches!(
+            answer,
+            Err(DnsError::Unsupported { key, source, .. }) if (key.name.to_string().as_str(), source.is_some()) == ("z.example.com.", is_told),
+            "refused by its supplier: {is_told}"
+        );
         assert_eq!(held(&zone).await?, BTreeSet::new(), "a part went before the refused one");
         internet.written();
         write_records(&zone, &accepted).await?;

@@ -41,44 +41,9 @@ pub(crate) struct Grants {
     hosts: BTreeMap<ComputeTarget, Host<String>>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct Declaration {
-    hosts: BTreeMap<ComputeTarget, Option<Host<String>>>,
-    lending: Lending<Backends>,
-    borrowing: Borrowing<Backends>,
-}
-
-impl Declaration {
-    pub(crate) fn without(self, is_leaving: impl Fn(&Address) -> bool) -> Self {
-        let offers = self.lending.offers.into_iter().filter(|offer| !is_leaving(&offer.object)).collect();
-        Self { lending: Lending { offers, ..self.lending }, ..self }
-    }
-
-    pub(crate) fn stranded(&self, grants: &BTreeMap<Address, Grant<Backends>>) -> BTreeMap<Address, BTreeSet<EnvironmentAddress>> {
-        let is_reached = |object: &Address| self.lending.homes.get(object).is_some_and(|home| home.supply.is_some());
-        borrowers(grants).into_iter().filter(|(object, _)| ends_with_its_program(object) && !is_reached(object)).collect()
-    }
-}
-
 impl Grants {
-    // --- [OBSERVATION]
-
     pub(crate) fn failure(&self) -> Option<&DeploymentError> { self.exchange.as_ref().err() }
-
     pub(crate) const fn is_used(&self) -> bool { !matches!(self.exchange, Ok(None)) }
-
-    fn reading(&self) -> Result<&Reading<Backends>, Absence> {
-        match &self.exchange {
-            Ok(reading) => reading.as_ref().ok_or(Absence::Ungranted),
-            Err(failure) => Err(Absence::Unread { reason: failure.to_string() }),
-        }
-    }
-
-    fn producers(&self, state: &Snapshot) -> BTreeSet<EnvironmentAddress> {
-        let waiting = state.waiting.values().map(|release| &release.imports);
-        let demanded = self.demands.values().chain(waiting).flat_map(BTreeMap::keys).chain(state.imports().into_values().flat_map(BTreeMap::keys));
-        demanded.map(|contract| contract.producer.clone()).collect()
-    }
 
     pub(crate) fn located(self, connectivity: &Connectivity<'_>) -> Self { Self { hosts: self.hosts.into_iter().chain(connectivity.located()).collect(), ..self } }
 
@@ -96,9 +61,20 @@ impl Grants {
         Ok(state.yielding.iter().filter(|(_, objects)| !objects.iter().any(|object| used.contains_key(object))).map(|(owner, _)| owner.clone()).collect())
     }
 
-    // --- [DECLARATION]
+    fn reading(&self) -> Result<&Reading<Backends>, Absence> {
+        match &self.exchange {
+            Ok(reading) => reading.as_ref().ok_or(Absence::Ungranted),
+            Err(failure) => Err(Absence::Unread { reason: failure.to_string() }),
+        }
+    }
 
-    fn lent<'held>(&'held self, state: &'held Snapshot) -> BTreeSet<&'held Address> { self.offers.iter().map(|offer| &offer.object).chain(state.grants.keys()).collect() }
+    fn producers(&self, state: &Snapshot) -> BTreeSet<EnvironmentAddress> {
+        let waiting = state.waiting.values().map(|release| &release.imports);
+        let demanded = self.demands.values().chain(waiting).flat_map(BTreeMap::keys).chain(state.imports().into_values().flat_map(BTreeMap::keys));
+        demanded.map(|contract| contract.producer.clone()).collect()
+    }
+
+    // --- [DECLARATION]
 
     pub(crate) fn declaration(&self, connectivity: &Connectivity<'_>, scope: Scope) -> Declaration {
         let Connectivity { placement, state, .. } = connectivity;
@@ -139,6 +115,8 @@ impl Grants {
         Declaration { hosts, lending: Lending { offers: state.ledger().offers(), ..lending }, borrowing }
     }
 
+    fn lent<'held>(&'held self, state: &'held Snapshot) -> BTreeSet<&'held Address> { self.offers.iter().map(|offer| &offer.object).chain(state.grants.keys()).collect() }
+
     // --- [DEPLOYMENT]
 
     pub(crate) async fn observe(&self, claim: &Claim, declaration: &Declaration) -> Result<(), StateFailure> { claim.record_grants(&self.observed(&claim.state(), declaration).await?).await }
@@ -152,10 +130,6 @@ impl Grants {
     pub(crate) async fn announced(&self, state: &Snapshot) -> Self {
         let Ok(reading) = self.reading() else { return self.clone() };
         self.announcing(&reading.participant, &Borrowing { scope: Scope::default(), uses: state.announced([]) }).await
-    }
-
-    async fn announcing(&self, participant: &Participant<Backends>, borrowing: &Borrowing<Backends>) -> Self {
-        Self { exchange: participant.begin(borrowing).await.map(Some).map_err(DeploymentError::from), ..self.clone() }
     }
 
     pub(crate) fn require_receipts(&self, program: &Address, planned: &BTreeMap<RecordedAddress, Receipt>, environment: &Name) -> Result<(), DeploymentError> {
@@ -174,6 +148,10 @@ impl Grants {
         both(published, settled.and_then(|(_, failures)| DeploymentError::all(failures))).map(drop)
     }
 
+    async fn announcing(&self, participant: &Participant<Backends>, borrowing: &Borrowing<Backends>) -> Self {
+        Self { exchange: participant.begin(borrowing).await.map(Some).map_err(DeploymentError::from), ..self.clone() }
+    }
+
     fn participant(&self, Declaration { hosts, .. }: &Declaration) -> Result<Option<Participant<Backends>>, DeploymentError> {
         match &self.exchange {
             Ok(reading) => Ok(reading.as_ref().map(|reading| Participant { hosts: hosts.clone(), ..reading.participant.clone() })),
@@ -182,11 +160,28 @@ impl Grants {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct Declaration {
+    hosts: BTreeMap<ComputeTarget, Option<Host<String>>>,
+    lending: Lending<Backends>,
+    borrowing: Borrowing<Backends>,
+}
+
+impl Declaration {
+    pub(crate) fn without(self, is_leaving: impl Fn(&Address) -> bool) -> Self {
+        let offers = self.lending.offers.into_iter().filter(|offer| !is_leaving(&offer.object)).collect();
+        Self { lending: Lending { offers, ..self.lending }, ..self }
+    }
+
+    pub(crate) fn stranded(&self, grants: &BTreeMap<Address, Grant<Backends>>) -> BTreeMap<Address, BTreeSet<EnvironmentAddress>> {
+        let is_reached = |object: &Address| self.lending.homes.get(object).is_some_and(|home| home.supply.is_some());
+        borrowers(grants).into_iter().filter(|(object, _)| ends_with_its_program(object) && !is_reached(object)).collect()
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [CONSUMERS]
-
-fn is_holding(object: &Address, lease: &Lease<Backends>) -> bool { lease.uses.values().any(|used| !(used.yields && ends_with_its_program(object))) }
 
 pub(crate) fn borrowers(grants: &BTreeMap<Address, Grant<Backends>>) -> BTreeMap<Address, BTreeSet<EnvironmentAddress>> { consumers(grants, is_holding) }
 
@@ -204,6 +199,8 @@ pub(crate) fn pool_users(grants: &BTreeMap<Address, Grant<Backends>>) -> BTreeMa
 pub(crate) fn consumers(grants: &BTreeMap<Address, Grant<Backends>>, concerns: impl Fn(&Address, &Lease<Backends>) -> bool) -> BTreeMap<Address, BTreeSet<EnvironmentAddress>> {
     grouped(leases(grants).filter(|(object, _, lease)| concerns(object, lease)).map(|(object, consumer, _)| (object.clone(), [consumer.clone()])))
 }
+
+fn is_holding(object: &Address, lease: &Lease<Backends>) -> bool { lease.uses.values().any(|used| !(used.yields && ends_with_its_program(object))) }
 
 // --- [CHANGES]
 
@@ -251,8 +248,6 @@ impl Operator<'_> {
         }
     }
 
-    // --- [CONTROLLERS]
-
     pub(crate) async fn settle_grants(&self) -> Result<(), DeploymentError> {
         let looking = async || {
             let grants = self.grants(Some(&self.state().await?)).await;
@@ -286,8 +281,6 @@ impl Operator<'_> {
         };
         self.run.bounded(following).await
     }
-
-    // --- [EXCHANGE]
 
     async fn participant(&self) -> Result<Participant<Backends>, DeploymentError> {
         const ROOT: &str = ".exchange";

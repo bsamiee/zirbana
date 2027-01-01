@@ -30,11 +30,6 @@ impl Subject {
 }
 
 impl Sampler<'_> {
-    fn server(&self, identity: ServiceIdentity, id: Option<&str>, engine: Option<&Engine>) -> Subject {
-        let container = id.map(|id| KeyValue::new(CONTAINER_ID, id.to_owned()));
-        Subject::new(identity, chain!(container, [KeyValue::new("zirbana.project", self.project.to_string())], engine.and_then(system)))
-    }
-
     pub(super) async fn containers(&self, docker: &ProjectClient, servers: &Record) -> Vec<Reading> {
         let listed = match self.within(Source::Docker, docker.summaries()).await {
             Ok(containers) => containers.into_iter().filter(|container| self.project.runs_currently(container)).collect::<Vec<_>>(),
@@ -89,13 +84,11 @@ impl Sampler<'_> {
         let used = Reading { failure: unread, ..subject.measured(Source::Container, usage) };
         chain!([used], online.flatten().map(|is_online| subject.online(is_online)), served.into_iter().map(|(source, answer)| subject.reading(source, answer))).collect()
     }
-}
 
-async fn pools(docker: &ProjectClient, component: Option<&Component>) -> Result<Option<PoolerSample>, PostgresError> {
-    let Some(Component::Service { instance, role: ServiceRole::Pooler }) = component else { return Ok(None) };
-    let container = zirbana_postgres::docker::Container { docker, name: instance.as_ref(), .. };
-    let sampling = container.console().await?.map(async |(port, password)| container.pooler(port, &password).sample().await);
-    OptionFuture::from(sampling).await.transpose()
+    fn server(&self, identity: ServiceIdentity, id: Option<&str>, engine: Option<&Engine>) -> Subject {
+        let container = id.map(|id| KeyValue::new(CONTAINER_ID, id.to_owned()));
+        Subject::new(identity, chain!(container, [KeyValue::new("zirbana.project", self.project.to_string())], engine.and_then(system)))
+    }
 }
 
 pub(super) fn system(engine: &Engine) -> Option<KeyValue> {
@@ -105,6 +98,13 @@ pub(super) fn system(engine: &Engine) -> Option<KeyValue> {
         Engine::ObjectStorage(_) | Engine::ReverseProxy => return None,
     };
     Some(KeyValue::new(DB_SYSTEM_NAME, system))
+}
+
+async fn pools(docker: &ProjectClient, component: Option<&Component>) -> Result<Option<PoolerSample>, PostgresError> {
+    let Some(Component::Service { instance, role: ServiceRole::Pooler }) = component else { return Ok(None) };
+    let container = zirbana_postgres::docker::Container { docker, name: instance.as_ref(), .. };
+    let sampling = container.console().await?.map(async |(port, password)| container.pooler(port, &password).sample().await);
+    OptionFuture::from(sampling).await.transpose()
 }
 
 fn is_refused(error: &DeploymentError) -> bool {

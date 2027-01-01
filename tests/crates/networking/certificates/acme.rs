@@ -21,9 +21,11 @@ use zirbana_certificates::acme::{Account, AccountCredentials, AccountKey, Basis,
 use zirbana_certificates::{Authority, Certificate, Domain, ExternalAccountKey, PrivateKey, Scope};
 use zirbana_faults::wire::served;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const DAY: Duration = Duration::from_hours(24);
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn issue(issued: Timestamp) -> Result<Certificate, Box<dyn Error>> {
     let (name, validity) = ("example.com".parse::<Domain>()?, issued..=issued + 90 * DAY);

@@ -24,27 +24,6 @@ pub struct ContainerEvent {
     pub action: Action,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Action {
-    Created,
-    Started,
-    Exited { exit: Exit, restarts: bool },
-    OutOfMemory,
-    Healthy,
-    Unhealthy,
-    Paused,
-    Resumed,
-    Updated,
-    Signalled,
-    Removed,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Followed {
-    Listed(Vec<ContainerSummary>),
-    Changed(ContainerEvent),
-}
-
 impl ContainerEvent {
     fn read(EventMessage { action, actor, time_nano, .. }: EventMessage, out_of_memory: &mut BTreeSet<String>) -> Result<Option<Self>, DockerError> {
         let Some((action, EventActor { id: Some(id), attributes })) = action.zip(actor) else { return Ok(None) };
@@ -81,6 +60,27 @@ impl ContainerEvent {
         labels.retain(|key, _| !matches!(key.as_str(), "execDuration" | "image" | "signal"));
         Ok(Some(Self { at, id, name, labels, action }))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Created,
+    Started,
+    Exited { exit: Exit, restarts: bool },
+    OutOfMemory,
+    Healthy,
+    Unhealthy,
+    Paused,
+    Resumed,
+    Updated,
+    Signalled,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Followed {
+    Listed(Vec<ContainerSummary>),
+    Changed(ContainerEvent),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

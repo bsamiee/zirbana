@@ -54,8 +54,6 @@ impl World<'_> {
         Ok(Topology::new(networks.map(|(name, spec)| (name.to_owned(), Arc::clone(&self.networks), spec)), self.machines.clone())?)
     }
 
-    fn capabilities(&self) -> NetworkCapabilities { Supplier::<Network>::capabilities(&*self.networks) }
-
     pub(crate) async fn reaches(&self, [former, next]: [Option<NetworkSpec>; 2], by_hand: impl Fn(&mut Objects, &str)) -> Outcome {
         let ssh = rule(22, "203.0.113.7/32")?;
         let admits = |rules: Option<&BTreeSet<IngressRule>>| rules.is_some_and(|rules| rules.iter().any(|rule| rule.covers(&ssh)));
@@ -99,8 +97,6 @@ impl World<'_> {
         }
         assert_eq!(declared.removals(former, &observed).await?, Observed::default(), "nothing is left that nobody declares");
 
-        // --- [INGRESS]
-
         let subnets = || shop.into_iter().flat_map(|shop| &shop.subnets);
         let is_numbered = subnets().any(|(_, subnet)| subnet.ipv6 == Some(Ipv6Access::Internal));
         let inside = [("10.20.0.0/16", capabilities.admits < Reach::Network), ("10.30.0.0/16", capabilities.admits < Reach::Peers), ("fd20::/20", is_numbered)];
@@ -112,16 +108,12 @@ impl World<'_> {
         let beyond = firewall.into_iter().flat_map(|firewall| &firewall.ingress).filter(|rule| !rules.contains(*rule) && !inside.contains(*rule)).collect_vec();
         assert_eq!((closed, beyond), (Vec::new(), Vec::new()), "the firewall opens what is declared, and the machines inside reach each other: {firewall:?}");
 
-        // --- [EGRESS]
-
         let gateways = |counts: &HashMap<String, usize>| ["natgateways", "routers", "vpc_nat_gateways"].iter().filter_map(|kind| counts.get(*kind)).sum::<usize>();
         let translated = subnets().filter(|(_, subnet)| subnet.nat.is_some()).map(|(prefix, _)| *prefix).collect_vec();
         assert_eq!(gateways(&counts) - gateways(&self.before), translated.len(), "each declared gateway is ordered once: {counts:?}");
         for prefix in translated.into_iter().filter(|_| capabilities.explicit_routes >= ExplicitRoutes::NatGateways) {
             assert_eq!(ways_out(&observed, prefix), [("0.0.0.0/0".to_owned(), true)], "{prefix} leads out through its gateway");
         }
-
-        // --- [ROUTES]
 
         let led = subnets().flat_map(|(prefix, subnet)| subnet.routes.iter().map(move |(destination, machine)| (*prefix, *destination, machine.as_deref().unwrap_or_default())));
         let led = led.filter(|(.., machine)| self.machines.contains_key(*machine)).collect_vec();
@@ -144,18 +136,16 @@ impl World<'_> {
         assert_eq!(self.internet.written(), 0, "nothing is written before the refusal");
         Ok(())
     }
+
+    fn capabilities(&self) -> NetworkCapabilities { Supplier::<Network>::capabilities(&*self.networks) }
 }
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const WITHIN: Duration = Duration::from_mins(5);
-
 pub(crate) const MICROSOFT_NETWORK: &str = "subscriptions/prod/resourcegroups/shop/providers/microsoft.network";
-
 pub(crate) const GOOGLE_MACHINES: &str = "compute/v1/projects/prod/zones/europe-west1-b/instances";
-
 pub(crate) const MACHINE_OWNER: Uuid = Uuid::from_u128(9);
-
 pub(crate) const MACHINE_NUMBER: &str = "7006";
 
 pub(crate) const AZURE: Account = Account {
@@ -190,14 +180,12 @@ pub(crate) const GOOGLE: Account = Account {
     },
 };
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [ACCOUNTS]
 
 pub(crate) fn azure() -> Outcome<Arc<dyn Networks>> { Ok(Arc::new(accounts::azure(Some("shop"), Some("westus"))?)) }
-
 pub(crate) fn digitalocean() -> Outcome<Arc<dyn Networks>> { Ok(Arc::new(accounts::digitalocean(Some("fra1"))?)) }
-
 pub(crate) fn google() -> Outcome<Arc<dyn Networks>> { Ok(Arc::new(accounts::google("prod", Location { region: Some("europe-west1".to_owned()), zone: None })?)) }
 
 fn machines(place: impl Fn(&str) -> (String, Option<String>)) -> BTreeMap<String, Machine> {
@@ -211,7 +199,6 @@ fn machines(place: impl Fn(&str) -> (String, Option<String>)) -> BTreeMap<String
 // --- [DECLARATIONS]
 
 pub(crate) fn rule(port: u16, source: &str) -> Outcome<IngressRule> { Ok(IngressRule { protocol: Protocol::Tcp(port.into()), source: source.parse()? }) }
-
 pub(crate) fn outward(networks: &dyn Networks) -> NatSpec { NatSpec { size: (Scope::provider(networks) == Provider::Digitalocean).then_some(NonZero::<u64>::MIN), ..NatSpec::default() } }
 
 pub(crate) fn spec(range: &str, subnets: &[&str]) -> Outcome<NetworkSpec> {

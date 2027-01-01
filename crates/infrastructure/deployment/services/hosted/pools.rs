@@ -49,20 +49,20 @@ impl<'run> Pools<'run> {
         Ok(self.hosted.pooler(Route::Public).resize(&allotments.collect::<Vec<_>>(), self.total).await?)
     }
 
-    fn allotted(&self, role: &str) -> Result<Option<NonZero<u32>>, DeploymentError> {
-        let exhausted = "has no connection left for another pool, as the pools of its other apps hold them all. An `apply` of the whole environment divides them again";
-        Ok(self.allotted.as_ref().ok_or_else(|| refused(&self.runtime(), exhausted))?.get(role).copied())
+    pub(crate) async fn lend(&self, server: &Server<'_>, &IssuedLogin { user, password, database, .. }: &IssuedLogin<'_>) -> Result<Option<NamedPool>, DeploymentError> {
+        match self.allotted(user)? {
+            Some(size) => self.serve(server, user, Login { user, password }, database, size).await,
+            None => Ok(None),
+        }
     }
 
-    fn allotments<'role>(&'role self, sizes: impl Iterator<Item = (&'role str, u64)>) -> impl Iterator<Item = (&'role str, Allotment<'role>)> {
-        sizes.filter_map(move |(role, size)| Some((role, self.allotment(role, NonZero::new(u32::try_from(size).ok()?)?))))
+    pub(crate) async fn close(&self, claim: &Claim, users: &BTreeSet<&str>) -> Result<(), DeploymentError> {
+        if users.is_empty() {
+            return Ok(());
+        }
+        self.hosted.close_pools(users).await?;
+        self.record(claim, BTreeMap::new(), users).await
     }
-
-    fn allotment<'role>(&'role self, role: &'role str, size: NonZero<u32>) -> Allotment<'role> { Allotment { users: self.stored.instance.users(role).collect(), size } }
-
-    fn runtime(&self) -> Address { self.stored.instance.address(self.stored.name).child(Segment::Runtime) }
-
-    // --- [LOGINS]
 
     pub(in crate::services) async fn open(&self, claim: &Claim, server: &Server<'_>, request: &DatabaseRequest<'_>) -> Result<(), DeploymentError> {
         let (database, writer) = (request.share.object(), request.roles.writer.as_str());
@@ -77,20 +77,17 @@ impl<'run> Pools<'run> {
         self.record(claim, opened, &BTreeSet::new()).await
     }
 
-    pub(crate) async fn close(&self, claim: &Claim, users: &BTreeSet<&str>) -> Result<(), DeploymentError> {
-        if users.is_empty() {
-            return Ok(());
-        }
-        self.hosted.close_pools(users).await?;
-        self.record(claim, BTreeMap::new(), users).await
+    fn allotted(&self, role: &str) -> Result<Option<NonZero<u32>>, DeploymentError> {
+        let exhausted = "has no connection left for another pool, as the pools of its other apps hold them all. An `apply` of the whole environment divides them again";
+        Ok(self.allotted.as_ref().ok_or_else(|| refused(&self.runtime(), exhausted))?.get(role).copied())
     }
 
-    pub(crate) async fn lend(&self, server: &Server<'_>, &IssuedLogin { user, password, database, .. }: &IssuedLogin<'_>) -> Result<Option<NamedPool>, DeploymentError> {
-        match self.allotted(user)? {
-            Some(size) => self.serve(server, user, Login { user, password }, database, size).await,
-            None => Ok(None),
-        }
+    fn allotments<'role>(&'role self, sizes: impl Iterator<Item = (&'role str, u64)>) -> impl Iterator<Item = (&'role str, Allotment<'role>)> {
+        sizes.filter_map(move |(role, size)| Some((role, self.allotment(role, NonZero::new(u32::try_from(size).ok()?)?))))
     }
+
+    fn allotment<'role>(&'role self, role: &'role str, size: NonZero<u32>) -> Allotment<'role> { Allotment { users: self.stored.instance.users(role).collect(), size } }
+    fn runtime(&self) -> Address { self.stored.instance.address(self.stored.name).child(Segment::Runtime) }
 
     async fn serve(&self, server: &Server<'_>, role: &str, Login { user, password }: Login<'_>, database: &str, size: NonZero<u32>) -> Result<Option<NamedPool>, DeploymentError> {
         let pooled = self.hosted.pooler(Route::Public).serve(user, database, &self.allotment(role, size)).await?;
@@ -99,8 +96,6 @@ impl<'run> Pools<'run> {
         login.with_session(async |_| Ok(())).await?;
         Ok(Some(NamedPool { host, port, database }))
     }
-
-    // --- [RECORDS]
 
     async fn record(&self, claim: &Claim, opened: BTreeMap<String, NamedPool>, closed: &BTreeSet<&str>) -> Result<(), DeploymentError> {
         let (runtime, reference) = (self.runtime(), &self.hosted.reference);

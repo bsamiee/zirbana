@@ -22,50 +22,6 @@ pub struct Backfill<'step> {
     written: Option<Lsn>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Batch {
-    Filled { table: String, read_bytes: u64, total_bytes: u64, rows: u64 },
-    Waiting(Obstruction),
-}
-
-#[derive(Debug, Clone, PartialEq, derive_more::Display)]
-pub enum Obstruction {
-    #[display("another session holds rows of {table}{}", oldest.as_ref().map_or_default(|oldest| format!(". The oldest transaction there is {oldest}")))]
-    Rows { table: String, oldest: Option<Box<Session>> },
-    #[display("another session locks {table}{}", oldest.as_ref().map_or_default(|oldest| format!(". The oldest lock there has {oldest}")))]
-    Table { table: String, oldest: Option<Box<Session>> },
-    #[display("a standby or the archive has not followed to {_0}")]
-    Replication(Lsn),
-    #[display("a batch of {_0} took longer than the lock timeout")]
-    Time(String),
-}
-
-impl Obstruction {
-    fn holder(&self) -> Option<u32> { if let Self::Rows { oldest, .. } | Self::Table { oldest, .. } = self { oldest.as_ref().map(|session| session.pid) } else { None } }
-}
-
-#[derive(FromRow)]
-struct Pending {
-    table: Option<String>,
-    fills: Option<Json<[String; 2]>>,
-    read_blocks: i64,
-    total_blocks: i64,
-}
-
-#[derive(FromRow)]
-struct Progress {
-    read: i64,
-    blocks: i64,
-    position: i64,
-    block_size: i64,
-    differing: i64,
-    filled: i64,
-    unstable: i64,
-    written: Text<Lsn>,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl<'step> Backfill<'step> {
     pub const fn new(relation: &'step str, columns: &'step [Fill], lock_timeout: Duration) -> Self { Self { relation, columns, lock_timeout, blocks: NonZero::<u32>::MIN, written: None } }
 
@@ -182,4 +138,46 @@ impl<'step> Backfill<'step> {
                 pg_current_wal_insert_lsn()::text AS written FROM batch, counted, recorded"
         )
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Batch {
+    Filled { table: String, read_bytes: u64, total_bytes: u64, rows: u64 },
+    Waiting(Obstruction),
+}
+
+#[derive(Debug, Clone, PartialEq, derive_more::Display)]
+pub enum Obstruction {
+    #[display("another session holds rows of {table}{}", oldest.as_ref().map_or_default(|oldest| format!(". The oldest transaction there is {oldest}")))]
+    Rows { table: String, oldest: Option<Box<Session>> },
+    #[display("another session locks {table}{}", oldest.as_ref().map_or_default(|oldest| format!(". The oldest lock there has {oldest}")))]
+    Table { table: String, oldest: Option<Box<Session>> },
+    #[display("a standby or the archive has not followed to {_0}")]
+    Replication(Lsn),
+    #[display("a batch of {_0} took longer than the lock timeout")]
+    Time(String),
+}
+
+impl Obstruction {
+    fn holder(&self) -> Option<u32> { if let Self::Rows { oldest, .. } | Self::Table { oldest, .. } = self { oldest.as_ref().map(|session| session.pid) } else { None } }
+}
+
+#[derive(FromRow)]
+struct Pending {
+    table: Option<String>,
+    fills: Option<Json<[String; 2]>>,
+    read_blocks: i64,
+    total_blocks: i64,
+}
+
+#[derive(FromRow)]
+struct Progress {
+    read: i64,
+    blocks: i64,
+    position: i64,
+    block_size: i64,
+    differing: i64,
+    filled: i64,
+    unstable: i64,
+    written: Text<Lsn>,
 }

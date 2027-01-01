@@ -41,6 +41,21 @@ pub(crate) struct ClusterCatalog {
     pub(crate) roles: BTreeMap<String, RoleEntry>,
 }
 
+impl ClusterCatalog {
+    pub(crate) fn owns_role(&self, role: &str) -> bool { self.roles.get(role).is_some_and(|entry| entry.claim == Claim::Own) }
+
+    pub(crate) fn own_role(&mut self, role: &str) -> Result<Option<RoleEntry>, PostgresError> {
+        let entry = self.roles.remove(role);
+        entry.as_ref().is_none_or(|entry| entry.claim == Claim::Own).then_some(entry).ok_or_else(|| unowned("role", role))
+    }
+
+    pub(super) fn claim(&self, database: &str, roles: &RoleNames) -> Option<Claim> {
+        let Database { claim, owner, .. } = self.databases.get(database)?;
+        let is_unmarked = *claim == Claim::Nobody && self.owns_role(owner) && roles.iter().any(|role| role == owner);
+        Some(if is_unmarked { Claim::Own } else { *claim })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display)]
 pub enum Subject {
     #[display("database `{_0}`")]
@@ -105,8 +120,6 @@ impl SchemaState {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Server<'_> {
-    // --- [SERVER]
-
     pub async fn observe(&self, spec: &ServerSpec<'_>) -> Result<LiveState, PostgresError> {
         let tenancy = Tenancy::new(spec);
         let issued = spec.issued_logins().map(|login| (login.user, login)).collect::<BTreeMap<_, _>>();
@@ -163,7 +176,22 @@ impl Server<'_> {
         Ok(LiveState { administrator: Some(self.administrator.user.to_owned()), capacity, library_paths: cluster.library_paths, roles, databases, extension_changes, unread })
     }
 
-    // --- [CATALOG]
+    pub async fn other_databases(&self, known: &BTreeSet<&str>) -> Result<BTreeSet<String>, PostgresError> {
+        const OTHERS: &str = "
+            SELECT datname::text FROM pg_catalog.pg_database JOIN pg_catalog.pg_roles owner ON owner.oid = datdba JOIN pg_catalog.pg_roles administrator ON administrator.rolname = current_user
+            WHERE datname NOT IN ('template0', 'template1', current_database()) AND datname::text <> ALL($1) AND (administrator.rolsuper OR NOT owner.rolsuper)
+            UNION ALL
+            SELECT current_database()::text WHERE EXISTS (
+                SELECT FROM pg_catalog.pg_class relation JOIN pg_catalog.pg_namespace space ON space.oid = relation.relnamespace
+                WHERE relation.relkind IN ('r', 'p', 'm', 'f') AND relation.relpersistence <> 't'
+                  AND NOT starts_with(space.nspname, 'pg_') AND space.nspname <> 'information_schema' AND space.nspname::text <> ALL($2)
+                  AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend WHERE classid = 'pg_catalog.pg_class'::regclass AND objid = relation.oid AND deptype = 'e'))";
+        let listing = self.with_cluster(self.administrator.database, async |connection| {
+            let others = sqlx::query_scalar(OTHERS).bind(known.iter().copied().collect::<Vec<_>>()).bind(self.reserved());
+            Ok(others.fetch_all(connection).await?.into_iter().collect())
+        });
+        listing.await
+    }
 
     pub(crate) async fn catalog(&self, connection: &mut PgConnection, databases: &[&str], roles: &[&str], requests: &[RoleRequest<'_>]) -> Result<ClusterCatalog, sqlx::Error> {
         let accounts = if self.hosting.is_superuser() { "pg_authid" } else { "pg_roles" };
@@ -173,7 +201,7 @@ impl Server<'_> {
 
     pub(crate) async fn own_role(&self, connection: &mut PgConnection, role: &str) -> Result<Option<RoleEntry>, PostgresError> { self.catalog(connection, &[], &[role], &[]).await?.own_role(role) }
 
-    // --- [DATABASES]
+    fn reserved(&self) -> Vec<&str> { [self.reserved_schemas, &schema::SCHEMAS].concat() }
 
     async fn extension_changes(&self, extended: &[(&str, &Contents<'_>)], live: &BTreeMap<String, Database>) -> Result<BTreeMap<String, Result<Vec<ExtensionChange>, PostgresError>>, PostgresError> {
         let initial = (!self.hosting.is_superuser()).then_some(const { &BTreeMap::new() });
@@ -192,25 +220,6 @@ impl Server<'_> {
         });
         resolving.try_concat().await
     }
-
-    pub async fn other_databases(&self, known: &BTreeSet<&str>) -> Result<BTreeSet<String>, PostgresError> {
-        const OTHERS: &str = "
-            SELECT datname::text FROM pg_catalog.pg_database JOIN pg_catalog.pg_roles owner ON owner.oid = datdba JOIN pg_catalog.pg_roles administrator ON administrator.rolname = current_user
-            WHERE datname NOT IN ('template0', 'template1', current_database()) AND datname::text <> ALL($1) AND (administrator.rolsuper OR NOT owner.rolsuper)
-            UNION ALL
-            SELECT current_database()::text WHERE EXISTS (
-                SELECT FROM pg_catalog.pg_class relation JOIN pg_catalog.pg_namespace space ON space.oid = relation.relnamespace
-                WHERE relation.relkind IN ('r', 'p', 'm', 'f') AND relation.relpersistence <> 't'
-                  AND NOT starts_with(space.nspname, 'pg_') AND space.nspname <> 'information_schema' AND space.nspname::text <> ALL($2)
-                  AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend WHERE classid = 'pg_catalog.pg_class'::regclass AND objid = relation.oid AND deptype = 'e'))";
-        let listing = self.with_cluster(self.administrator.database, async |connection| {
-            let others = sqlx::query_scalar(OTHERS).bind(known.iter().copied().collect::<Vec<_>>()).bind(self.reserved());
-            Ok(others.fetch_all(connection).await?.into_iter().collect())
-        });
-        listing.await
-    }
-
-    fn reserved(&self) -> Vec<&str> { [self.reserved_schemas, &schema::SCHEMAS].concat() }
 
     async fn observe_database(&self, name: &str, tenants: &Tenants<'_>, cluster: &ClusterCatalog, entry: &Database, ours: &BTreeSet<&str>) -> Result<Database, PostgresError> {
         let manager = tenants.manager;
@@ -244,21 +253,6 @@ impl Server<'_> {
             Ok(Database { owner, claim, adopted_from, settings_drifted, setting_changes, schema, granted_writers, lacks_wal_positions, ..live })
         });
         inspecting.await
-    }
-}
-
-impl ClusterCatalog {
-    pub(crate) fn own_role(&mut self, role: &str) -> Result<Option<RoleEntry>, PostgresError> {
-        let entry = self.roles.remove(role);
-        entry.as_ref().is_none_or(|entry| entry.claim == Claim::Own).then_some(entry).ok_or_else(|| unowned("role", role))
-    }
-
-    pub(crate) fn owns_role(&self, role: &str) -> bool { self.roles.get(role).is_some_and(|entry| entry.claim == Claim::Own) }
-
-    pub(super) fn claim(&self, database: &str, roles: &RoleNames) -> Option<Claim> {
-        let Database { claim, owner, .. } = self.databases.get(database)?;
-        let is_unmarked = *claim == Claim::Nobody && self.owns_role(owner) && roles.iter().any(|role| role == owner);
-        Some(if is_unmarked { Claim::Own } else { *claim })
     }
 }
 

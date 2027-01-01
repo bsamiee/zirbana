@@ -57,20 +57,6 @@ impl Networks for Account {
     }
 }
 
-fn is_block(range: &IpNet) -> bool {
-    let is_sized = match range {
-        IpNet::V4(_) => (16..=28).contains(&range.prefix_len()),
-        IpNet::V6(_) => (44..=64).contains(&range.prefix_len()) && range.prefix_len().is_multiple_of(4),
-    };
-    is_sized && *range == range.trunc()
-}
-
-fn octets(range: &IpNet) -> Option<[u8; 4]> { if let IpAddr::V4(address) = range.addr() { Some(address.octets()) } else { None } }
-
-fn exclusive_block(range: &IpNet) -> Option<u8> { octets(range).filter(|held| matches!(held, [10, ..] | [172, 16..=31, ..] | [192, 168, ..] | [198, 19, ..])).map(|[first, ..]| first) }
-
-fn primary(ranges: &BTreeSet<IpNet>) -> Option<&IpNet> { ranges.iter().min_by_key(|range| exclusive_block(range).is_none()) }
-
 fn held_ranges(subnet: &types::Subnet) -> impl Iterator<Item = IpNet> {
     let held = subnet.ipv6_cidr_block_association_set().iter().filter(|held| {
         let code = held.ipv6_cidr_block_state().and_then(|state| state.state());
@@ -91,6 +77,18 @@ impl Kind<Account> for Network {
         NetworkCapabilities { ipv6: Some(Ipv6Ranges::External), explicit_routes: ExplicitRoutes::All, admits: Reach::Network, egress, .. }
     }
 
+    fn observe(_: &Account, native: Regional<types::Vpc>, (): &()) -> Result<Observation<Self>, ProviderError> {
+        let ipv4 = native.cidr_block_association_set().iter().map(|held| (held.cidr_block(), held.cidr_block_state()));
+        let ipv6 = native.ipv6_cidr_block_association_set().iter().map(|held| (held.ipv6_cidr_block(), held.ipv6_cidr_block_state()));
+        let ranges = ipv4.chain(ipv6).filter_map(|(range, state)| Some((range?.parse::<IpNet>().ok()?, state?.state()?, state?))).collect_vec();
+        let associated = ranges.iter().filter(|(_, code, _)| **code == VpcCidrBlockStateCode::Associated).map(|(range, ..)| *range).collect::<BTreeSet<_>>();
+        let is_changing = ranges.iter().any(|(_, code, _)| matches!(code, VpcCidrBlockStateCode::Associating | VpcCidrBlockStateCode::Disassociating | VpcCidrBlockStateCode::Failing));
+        let failed = ranges.iter().find(|(range, code, _)| **code == VpcCidrBlockStateCode::Failed && !associated.contains(range));
+        let failure = failed.map(|(range, code, state)| format!("{range}: {}", state.status_message().unwrap_or(code.as_str())));
+        let condition = failure.map_or_else(|| (native.state() == Some(&VpcState::Available) && !is_changing).into(), Condition::Failed);
+        native.observation(condition, Self { prefixes: associated, account: native.owner_id().map(str::to_owned), region: Some(native.region.clone()), default: false })
+    }
+
     fn check(_: &Account, spec: &&NetworkSpec) -> Result<(), ProviderError> {
         let ranges = &spec.prefixes;
         let is_unassigned = |range: &IpNet| matches!(octets(range), Some([0 | 127 | 224..=239, ..] | [169, 254, ..]));
@@ -107,18 +105,6 @@ impl Kind<Account> for Network {
             Origin::Existing(_) | Origin::Adopt { .. } | Origin::Create => return Ok(()),
         };
         Err(PROVIDER.refuse(format_args!("a VPC of {}", ranges.iter().format(", ")), refusal))
-    }
-
-    fn observe(_: &Account, native: Regional<types::Vpc>, (): &()) -> Result<Observation<Self>, ProviderError> {
-        let ipv4 = native.cidr_block_association_set().iter().map(|held| (held.cidr_block(), held.cidr_block_state()));
-        let ipv6 = native.ipv6_cidr_block_association_set().iter().map(|held| (held.ipv6_cidr_block(), held.ipv6_cidr_block_state()));
-        let ranges = ipv4.chain(ipv6).filter_map(|(range, state)| Some((range?.parse::<IpNet>().ok()?, state?.state()?, state?))).collect_vec();
-        let associated = ranges.iter().filter(|(_, code, _)| **code == VpcCidrBlockStateCode::Associated).map(|(range, ..)| *range).collect::<BTreeSet<_>>();
-        let is_changing = ranges.iter().any(|(_, code, _)| matches!(code, VpcCidrBlockStateCode::Associating | VpcCidrBlockStateCode::Disassociating | VpcCidrBlockStateCode::Failing));
-        let failed = ranges.iter().find(|(range, code, _)| **code == VpcCidrBlockStateCode::Failed && !associated.contains(range));
-        let failure = failed.map(|(range, code, state)| format!("{range}: {}", state.status_message().unwrap_or(code.as_str())));
-        let condition = failure.map_or_else(|| (native.state() == Some(&VpcState::Available) && !is_changing).into(), Condition::Failed);
-        native.observation(condition, Self { prefixes: associated, account: native.owner_id().map(str::to_owned), region: Some(native.region.clone()), default: false })
     }
 
     async fn create(account: &Account, spec: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -144,11 +130,6 @@ impl Kind<Account> for Subnet {
 
     fn capabilities() -> SubnetCapabilities { SubnetCapabilities { withdraws_ipv6: true } }
 
-    fn check(_: &Account, wanted: &SubnetRequest<'_>) -> Result<(), ProviderError> {
-        let shape = Refusal::Invalid("a subnet is a /16 to a /28 that starts at its first address, or an IPv6 /44 to /64 in steps of four");
-        is_block(&wanted.prefix).ok_or_else(|| PROVIDER.refuse(wanted.prefix, shape))
-    }
-
     fn observe(_: &Account, native: Regional<types::Subnet>, (): &()) -> Result<Observation<Self>, ProviderError> {
         let mut associations = native.ipv6_cidr_block_association_set().iter().filter_map(|held| held.ipv6_cidr_block_state()?.state());
         let condition = match native.state() {
@@ -163,6 +144,11 @@ impl Kind<Account> for Subnet {
             default: false,
         };
         native.observation(condition, subnet)
+    }
+
+    fn check(_: &Account, wanted: &SubnetRequest<'_>) -> Result<(), ProviderError> {
+        let shape = Refusal::Invalid("a subnet is a /16 to a /28 that starts at its first address, or an IPv6 /44 to /64 in steps of four");
+        is_block(&wanted.prefix).ok_or_else(|| PROVIDER.refuse(wanted.prefix, shape))
     }
 
     async fn create(account: &Account, SubnetRequest { network, prefix, location, .. }: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -194,6 +180,18 @@ impl Kind<Account> for Subnet {
         Err(PROVIDER.refuse(id, Refusal::State("its network has no free IPv6 range for a subnet")))
     }
 }
+
+fn is_block(range: &IpNet) -> bool {
+    let is_sized = match range {
+        IpNet::V4(_) => (16..=28).contains(&range.prefix_len()),
+        IpNet::V6(_) => (44..=64).contains(&range.prefix_len()) && range.prefix_len().is_multiple_of(4),
+    };
+    is_sized && *range == range.trunc()
+}
+
+fn octets(range: &IpNet) -> Option<[u8; 4]> { if let IpAddr::V4(address) = range.addr() { Some(address.octets()) } else { None } }
+fn exclusive_block(range: &IpNet) -> Option<u8> { octets(range).filter(|held| matches!(held, [10, ..] | [172, 16..=31, ..] | [192, 168, ..] | [198, 19, ..])).map(|[first, ..]| first) }
+fn primary(ranges: &BTreeSet<IpNet>) -> Option<&IpNet> { ranges.iter().min_by_key(|range| exclusive_block(range).is_none()) }
 
 fn free_ranges(network: &Network, beside: IpNet, taken: &BTreeSet<IpNet>) -> Vec<IpNet> {
     let assigned = network.prefixes.iter().find_map(|range| if let IpNet::V6(range) = range { range.subnets(64).ok() } else { None });

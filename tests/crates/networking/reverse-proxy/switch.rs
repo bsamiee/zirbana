@@ -21,6 +21,7 @@ use zirbana_reverse_proxy::traefik::{Backend, Check, Expected, Failure, HealthRe
 const DIRECTORY: &str = "/routes";
 const FILE: &str = "orders";
 const HOST: &str = "orders.example.com";
+
 const WITHIN: Duration = Duration::from_secs(10);
 const INTERVAL: Duration = Duration::from_secs(5);
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -45,8 +46,6 @@ struct Traefik {
 
 impl Traefik {
     fn entries(&self, layer: &str, section: &str) -> impl Iterator<Item = (&String, &Value)> { self.files.values().filter_map(move |file| file.get(layer)?.get(section)?.as_object()).flatten() }
-
-    // --- [API]
 
     fn report(&self) -> Value {
         let http = [("http", "routers", "routers"), ("http", "middlewares", "middlewares"), ("http", "services", "services")];
@@ -73,8 +72,6 @@ impl Traefik {
         found.is_some_and(|(_, service)| ["/loadBalancer/healthCheck", "/weighted/healthCheck"].iter().any(|health| states(service, health)))
     }
 
-    // --- [VISITORS]
-
     fn shares(&self, entry_point: EntryPoint<'_>) -> BTreeMap<String, f64> {
         let layers = ["http", "tcp"].into_iter();
         let routers = layers.flat_map(|layer| self.entries(layer, "routers").map(move |(_, router)| (layer, router)));
@@ -97,29 +94,6 @@ impl Traefik {
         }
     }
 }
-
-fn document(contents: &SecretSlice<u8>) -> Result<Value, RouteError> {
-    let quoted = contents.expose_secret().split(|byte| *byte == b'`').nth(1).unwrap_or_default();
-    Ok(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(quoted))?)
-}
-
-fn marked(document: &Value) -> impl Iterator<Item = (String, Value)> {
-    let digest = hex::encode(Sha256::digest(document.to_string().replace('`', r"\u0060")));
-    let services = document.pointer("/udp/services").and_then(Value::as_object).into_iter().flatten();
-    services.map(move |(name, service)| {
-        let marker = service.pointer("/loadBalancer/servers/0").cloned().unwrap_or_default();
-        (format!("{name}@file"), json!({ "loadBalancer": { "servers": [marker, { "address": digest }] } }))
-    })
-}
-
-fn servers(service: &Value) -> impl Iterator<Item = &str> {
-    let servers = service.pointer("/loadBalancer/servers").and_then(Value::as_array).into_iter().flatten();
-    servers.filter_map(|server| server.get("url").or_else(|| server.get("address"))?.as_str())
-}
-
-fn states(entry: &Value, pointer: &str) -> bool { entry.pointer(pointer).is_some_and(|stated| !stated.is_null()) }
-
-fn is_among(server: &str, backends: &BTreeSet<SocketAddr>) -> bool { backends.iter().any(|backend| server.ends_with(&backend.to_string())) }
 
 #[derive(Debug)]
 struct Connected {
@@ -174,8 +148,6 @@ impl Host for Connected {
     async fn log(&self) -> Result<Vec<u8>, RouteError> { Ok(Vec::new()) }
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
 struct Entrances {
     traefiks: BTreeMap<String, Arc<Mutex<Traefik>>>,
     states: RefCell<BTreeMap<String, RouteState<String>>>,
@@ -196,7 +168,6 @@ impl Entrances {
     }
 
     fn change(&self, change: impl Fn(&mut Traefik)) { self.traefiks.values().for_each(|traefik| change(&mut traefik.lock())); }
-
     fn shares(&self, entry_point: EntryPoint<'_>) -> Vec<BTreeMap<String, f64>> { self.traefiks.values().map(|traefik| traefik.lock().shares(entry_point)).collect() }
 
     fn unrecorded(&self) -> serde_json::Result<BTreeSet<(String, String)>> {
@@ -225,6 +196,32 @@ impl Entrances {
         self.proxies(point).switch(|_| BTreeMap::from([(FILE.to_owned(), routes.clone())]), &earlier, async |states| self.save(states, point).await).await
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn document(contents: &SecretSlice<u8>) -> Result<Value, RouteError> {
+    let quoted = contents.expose_secret().split(|byte| *byte == b'`').nth(1).unwrap_or_default();
+    Ok(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(quoted))?)
+}
+
+fn marked(document: &Value) -> impl Iterator<Item = (String, Value)> {
+    let digest = hex::encode(Sha256::digest(document.to_string().replace('`', r"\u0060")));
+    let services = document.pointer("/udp/services").and_then(Value::as_object).into_iter().flatten();
+    services.map(move |(name, service)| {
+        let marker = service.pointer("/loadBalancer/servers/0").cloned().unwrap_or_default();
+        (format!("{name}@file"), json!({ "loadBalancer": { "servers": [marker, { "address": digest }] } }))
+    })
+}
+
+fn servers(service: &Value) -> impl Iterator<Item = &str> {
+    let servers = service.pointer("/loadBalancer/servers").and_then(Value::as_array).into_iter().flatten();
+    servers.filter_map(|server| server.get("url").or_else(|| server.get("address"))?.as_str())
+}
+
+fn states(entry: &Value, pointer: &str) -> bool { entry.pointer(pointer).is_some_and(|stated| !stated.is_null()) }
+fn is_among(server: &str, backends: &BTreeSet<SocketAddr>) -> bool { backends.iter().any(|backend| server.ends_with(&backend.to_string())) }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn backend(number: u8) -> SocketAddr { ([192, 0, 2, number], 8080).into() }
 

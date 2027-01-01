@@ -56,23 +56,6 @@ struct Selling {
     sales: RefCell<Vec<Sale>>,
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-pub(super) fn continuous(stored: &ArchiveStore) -> Backups { backups(bucket_of(stored).credential("ARCHIVE_DELETE")).continuous(ContinuousArchiving::new("7d").recovery_point_objective("1 min")) }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) async fn recoverable<const MACHINES: usize>(shop: &Deployment<MACHINES>, is_reached: impl Fn(&RecoverableInterval) -> bool) -> Outcome {
-    let listed = async || {
-        let backups = shop.backups().await?;
-        let is_listed = backups.servers().flat_map(|server| &server.intervals).any(&is_reached);
-        Ok(is_listed.ok_or_else(|| format!("nobody can return there yet: {backups:?}"))?)
-    };
-    eventually(listed).await.map_err(|error| format!("{error}\n{}", shop.journals("*")).into())
-}
-
-pub(super) async fn status<const MACHINES: usize>(shop: &Deployment<MACHINES>) -> Outcome<ClusterStatus> { shop.answer(&["database", "status", "production", "ledger"]).await }
-
 impl Selling {
     async fn start(name: &str) -> Outcome<Self> {
         const SALE: &str = "begin; insert into sale default values returning number, timeline, pg_current_xact_id(); commit; \
@@ -121,7 +104,24 @@ impl Selling {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) async fn recoverable<const MACHINES: usize>(shop: &Deployment<MACHINES>, is_reached: impl Fn(&RecoverableInterval) -> bool) -> Outcome {
+    let listed = async || {
+        let backups = shop.backups().await?;
+        let is_listed = backups.servers().flat_map(|server| &server.intervals).any(&is_reached);
+        Ok(is_listed.ok_or_else(|| format!("nobody can return there yet: {backups:?}"))?)
+    };
+    eventually(listed).await.map_err(|error| format!("{error}\n{}", shop.journals("*")).into())
+}
+
+pub(super) async fn status<const MACHINES: usize>(shop: &Deployment<MACHINES>) -> Outcome<ClusterStatus> { shop.answer(&["database", "status", "production", "ledger"]).await }
+
 async fn sales_of(server: &Machine) -> Outcome<BTreeSet<String>> { Ok(server.query("till_db", "select number, timeline from sale").await?.lines().map(str::to_owned).collect()) }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+pub(super) fn continuous(stored: &ArchiveStore) -> Backups { backups(bucket_of(stored).credential("ARCHIVE_DELETE")).continuous(ContinuousArchiving::new("7d").recovery_point_objective("1 min")) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

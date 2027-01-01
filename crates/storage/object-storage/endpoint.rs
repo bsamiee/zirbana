@@ -3,7 +3,6 @@ use core::{fmt, num::NonZero};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const PORT: NonZero<u16> = NonZero::new(8333).unwrap();
-
 pub const REGION: &str = "us-east-1";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -37,6 +36,5 @@ impl Endpoint {
     pub const AUTOMATIC_REGION: &str = "auto";
 
     pub fn new(url: &str, region: &str) -> Self { Self { url: url.to_owned(), region: region.to_owned(), virtual_hosted: false, checksums: ChecksumMode::WhenRequired, authority: None } }
-
     pub fn digitalocean(region: &str) -> Self { Self::new(&format!("https://{region}.digitaloceanspaces.com"), region) }
 }

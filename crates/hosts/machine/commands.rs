@@ -34,11 +34,6 @@ pub fn shell(script: &str) -> Shell {
     Shell(["sh", "-c", &script, "sh"].map(OsString::from).into())
 }
 
-pub(crate) fn quoted(words: impl IntoIterator<Item: AsRef<OsStr>>) -> io::Result<Vec<u8>> {
-    let words = words.into_iter().collect::<Vec<_>>();
-    shlex::bytes::try_join(words.iter().map(|word| word.as_ref().as_encoded_bytes())).map_err(|refused| io::Error::new(ErrorKind::InvalidInput, refused))
-}
-
 pub fn detached(script: &str) -> Shell {
     const DETACHED: &str = r#"
         folder=$(mktemp -d) && exec 3<&0 4>"$folder/out" 5>"$folder/err" 6<"$folder/out" 7<"$folder/err" && rm -r -- "$folder" || exit
@@ -50,6 +45,11 @@ pub fn detached(script: &str) -> Shell {
         cat <&7 >&2
         exit "$status""#;
     shell(DETACHED).args([script, "sh"])
+}
+
+pub(crate) fn quoted(words: impl IntoIterator<Item: AsRef<OsStr>>) -> io::Result<Vec<u8>> {
+    let words = words.into_iter().collect::<Vec<_>>();
+    shlex::bytes::try_join(words.iter().map(|word| word.as_ref().as_encoded_bytes())).map_err(|refused| io::Error::new(ErrorKind::InvalidInput, refused))
 }
 
 // --- [EXECUTION]
@@ -66,17 +66,18 @@ impl Machine {
     }
 
     pub async fn run(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<CommandOutput, MachineError> { self.open(command).await?.output(empty()).await }
-
     pub async fn exec(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Vec<u8>, MachineError> { self.open(command).await?.success(empty()).await }
-
     pub async fn text(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<String, MachineError> { self.exec(command).await.map(String::from_utf8_lossy_owned) }
-
     pub async fn json<T: DeserializeOwned>(&self, subject: &str, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<T, MachineError> { self.decode(subject, &self.exec(command).await?) }
 
     pub async fn lines(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<BoxStream<'static, Result<Vec<u8>, MachineError>>, MachineError> {
         let mut process = self.hold(command).await?;
         drop(process.shutdown().await);
         Ok(stream::try_unfold(BufReader::new(process).split(b'\n'), async |mut lines| Ok(lines.next_segment().await?.map(|line| (line, lines)))).boxed())
+    }
+
+    pub fn require_success(&self, output: CommandOutput, command: impl Display) -> Result<Vec<u8>, MachineError> {
+        output.success(command).map_err(|source| MachineError::Command { host: self.host().into_owned(), source })
     }
 
     async fn invocation(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> (String, Vec<OsString>) {
@@ -99,10 +100,6 @@ impl Machine {
             Privilege::Root => &["sh", "-c", ELEVATED, "sh"],
         };
         (line(&command), elevation.iter().map(OsString::from).chain(command).collect())
-    }
-
-    pub fn require_success(&self, output: CommandOutput, command: impl Display) -> Result<Vec<u8>, MachineError> {
-        output.success(command).map_err(|source| MachineError::Command { host: self.host().into_owned(), source })
     }
 }
 

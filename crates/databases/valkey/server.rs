@@ -16,17 +16,13 @@ use crate::{Changes, Endpoint, Grant, Login, LoginState, ServerSample, Subject, 
 
 mod keys;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const SCAN_COUNT: usize = 1_000;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, derive_more::From)]
 pub struct Server(MultiplexedConnection);
 
 impl Server {
-    // --- [CONNECTIONS]
+    const SCAN_COUNT: usize = 1_000;
 
     pub async fn connect(endpoint: &Endpoint, login: Login<'_>, timeout: Duration) -> Result<Self, ValkeyError> {
         let opening = async { Self::over(endpoint.open().await?, login, Some(timeout)).await };
@@ -41,20 +37,19 @@ impl Server {
         Ok(Self(connection))
     }
 
-    async fn request<T: FromRedisValue>(&self, command: &'static str) -> Result<T, ValkeyError> {
-        let request = Request { command, .. };
-        request.encode().query_async(&mut self.0.clone()).await.map_err(|source| request.refused(source))
-    }
-
     pub async fn statistics(&self) -> Result<ServerSample, ValkeyError> {
         let info = self.request::<String>("INFO ALL").await?;
         Ok(ServerSample::from_info(&info, Timestamp::now()))
     }
 
+    async fn request<T: FromRedisValue>(&self, command: &'static str) -> Result<T, ValkeyError> {
+        let request = Request { command, .. };
+        request.encode().query_async(&mut self.0.clone()).await.map_err(|source| request.refused(source))
+    }
+
     // --- [USERS]
 
     pub async fn users(&self) -> Result<BTreeSet<Vec<u8>>, ValkeyError> { self.request("ACL USERS").await }
-
     pub async fn login_states<'name>(&self, grants: &BTreeMap<&'name str, Grant<'_>>) -> Result<BTreeMap<&'name str, LoginState>, ValkeyError> { Ok(self.listing().await?.states(grants)) }
 
     pub async fn check_prefix(&self, prefix: &str) -> Result<(), ValkeyError> {
@@ -63,11 +58,6 @@ impl Server {
             ErrorKind::Server(ServerErrorKind::NoPerm) => ValkeyError::Prefix { prefix: prefix.to_owned(), source },
             _ => ValkeyError::command("EXISTS")(source),
         })
-    }
-
-    async fn listing(&self) -> Result<Listing, ValkeyError> {
-        let (overrides, entries) = join(self.request("COMMAND"), self.request("ACL LIST")).await;
-        Ok(Listing { overrides: overrides?, entries: entries? })
     }
 
     pub async fn reconcile(&self, changes: &Changes<'_>) -> Result<(), ValkeyError> {
@@ -82,6 +72,11 @@ impl Server {
         });
         let unerased = erasing.collect::<Vec<_>>().await;
         ValkeyError::all(refusals.into_iter().chain(unerased.into_iter().flatten()))
+    }
+
+    async fn listing(&self) -> Result<Listing, ValkeyError> {
+        let (overrides, entries) = join(self.request("COMMAND"), self.request("ACL LIST")).await;
+        Ok(Listing { overrides: overrides?, entries: entries? })
     }
 
     async fn change_users(&self, changes: &Changes<'_>) -> Result<Vec<ValkeyError>, ValkeyError> {
@@ -111,7 +106,7 @@ impl Server {
 
     pub async fn other_prefixes(&self, namespaces: &BTreeSet<&str>, limit: usize) -> Result<BTreeSet<String>, ValkeyError> {
         let mut prefixes = namespaces.iter().map(|namespace| key_prefix(namespace).into_bytes()).collect::<HashSet<_>>();
-        let keys = self.scan("*", SCAN_COUNT).map_ok(|keys| stream::iter(keys.into_iter().map(Ok::<_, RedisError>))).try_flatten();
+        let keys = self.scan("*", Self::SCAN_COUNT).map_ok(|keys| stream::iter(keys.into_iter().map(Ok::<_, RedisError>))).try_flatten();
         let others = keys.try_filter_map(|key: Vec<u8>| {
             let prefix = key.split_inclusive(|&byte| byte == b':').next().unwrap_or_default();
             ready(Ok(prefixes.insert(prefix.to_vec()).then(|| String::from_utf8_lossy(prefix).into_owned())))
@@ -119,7 +114,9 @@ impl Server {
         others.take(limit).try_collect().await.map_err(ValkeyError::command("SCAN"))
     }
 
-    async fn erase(&self, namespace: &str) -> RedisResult<()> { self.scan(&pattern(namespace), SCAN_COUNT).try_for_each(async |keys| Cmd::unlink(keys).query_async(&mut self.0.clone()).await).await }
+    async fn erase(&self, namespace: &str) -> RedisResult<()> {
+        self.scan(&pattern(namespace), Self::SCAN_COUNT).try_for_each(async |keys| Cmd::unlink(keys).query_async(&mut self.0.clone()).await).await
+    }
 
     fn scan(&self, pattern: &str, count: usize) -> impl Stream<Item = RedisResult<Vec<Vec<u8>>>> {
         let batches = stream::try_unfold((self, pattern, count, Some(0_u64)), async |(server, pattern, count, cursor)| {

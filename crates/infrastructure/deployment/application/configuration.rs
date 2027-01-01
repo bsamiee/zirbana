@@ -28,40 +28,12 @@ use crate::observation::session_exporter;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [VERSIONS]
-
-impl Version {
-    pub(crate) fn new(values: Values<'_>, app: &App, run: Run<()>, image: Runnable, origin: Origin, suppliers: &impl Suppliers, on: Option<&Id<{ Kind::Machine }>>) -> Result<Self, DeploymentError> {
-        let (process, connections) = (&run.process.process, suppliers.connections(app)?.into_iter().map(|(name, value)| (name.to_string(), value)));
-        let (inputs, site, exporter) = match app.source {
-            Source::Files(_) => {
-                let read = values.reader(app).resolve(suppliers)?.variables.into_iter().chain(connections);
-                let site = serde_json::to_vec(&read.map(|(name, value)| (name, value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>())?;
-                (values.environment(app, process).resolve(suppliers)?, Some(site), Vec::new())
-            }
-            Source::Base(_) | Source::Dockerfile(_) | Source::Image(_) => {
-                let inputs = values.process(app, process).resolve(suppliers)?;
-                let inputs = Inputs { variables: connections.chain(inputs.variables).collect(), ..inputs };
-                let declared = values.destinations(on)?.variables().collect();
-                let exporter = match origin {
-                    Origin::Release(_) => declared,
-                    Origin::Checkout | Origin::Session { .. } => session_exporter(declared, telemetry_endpoint(), inputs.variables.keys().map(String::as_str)),
-                };
-                (inputs, None, exporter)
-            }
-        };
-        Ok(Self { app: app.clone(), run, image, is_routed: false, origin, inputs, site, exporter })
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) enum Origin {
     Checkout,
     Session { id: Uuid, revision: Option<String> },
     Release(Uuid),
 }
-
-// --- [CONNECTIONS]
 
 pub(crate) struct Surroundings<'run> {
     pub values: Values<'run>,
@@ -127,11 +99,36 @@ impl Suppliers for Connected<'_> {
     }
 
     fn authorities(&self) -> &str { &self.servers.authorities }
-
     fn certificates(&self) -> BTreeMap<String, String> { self.servers.certificates().into_iter().chain(self.imports.certificates.clone()).chain(self.private.certificates.clone()).collect() }
 
     fn shared_inputs(&self) -> Inputs {
         let variables = self.private.variables.iter().map(|(name, value)| (name.clone(), value.as_str().into()));
         Inputs { variables: variables.collect(), networks: self.imports.networks.clone(), hosts: self.private.hosts.clone(), ..Inputs::default() }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Version {
+    pub(crate) fn new(values: Values<'_>, app: &App, run: Run<()>, image: Runnable, origin: Origin, suppliers: &impl Suppliers, on: Option<&Id<{ Kind::Machine }>>) -> Result<Self, DeploymentError> {
+        let (process, connections) = (&run.process.process, suppliers.connections(app)?.into_iter().map(|(name, value)| (name.to_string(), value)));
+        let (inputs, site, exporter) = match app.source {
+            Source::Files(_) => {
+                let read = values.reader(app).resolve(suppliers)?.variables.into_iter().chain(connections);
+                let site = serde_json::to_vec(&read.map(|(name, value)| (name, value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>())?;
+                (values.environment(app, process).resolve(suppliers)?, Some(site), Vec::new())
+            }
+            Source::Base(_) | Source::Dockerfile(_) | Source::Image(_) => {
+                let inputs = values.process(app, process).resolve(suppliers)?;
+                let inputs = Inputs { variables: connections.chain(inputs.variables).collect(), ..inputs };
+                let declared = values.destinations(on)?.variables().collect();
+                let exporter = match origin {
+                    Origin::Release(_) => declared,
+                    Origin::Checkout | Origin::Session { .. } => session_exporter(declared, telemetry_endpoint(), inputs.variables.keys().map(String::as_str)),
+                };
+                (inputs, None, exporter)
+            }
+        };
+        Ok(Self { app: app.clone(), run, image, is_routed: false, origin, inputs, site, exporter })
     }
 }

@@ -30,34 +30,6 @@ mod queries;
 #[derive(Debug, Clone)]
 pub struct TelemetryServer(OtlpReceiver<Service>);
 
-#[derive(Debug)]
-struct Service {
-    store: TelemetryStore,
-    forwarding: Forwarding,
-    query_slots: Semaphore,
-    stopping: watch::Sender<bool>,
-}
-
-impl Service {
-    fn owed(&self, &Payload { signal, provenance, .. }: &Payload) -> Vec<&str> {
-        let is_owed = |exporter: &OtlpExporter| provenance.is_none_or(|stated| stated.received.is_none() && !exporter.route(signal).identify_batches);
-        self.forwarding.destinations.iter().filter(|(_, exporter)| is_owed(exporter)).map(|(destination, _)| destination.as_str()).collect()
-    }
-}
-
-impl Sink for Service {
-    async fn accept(&self, batch: Batch, payload: Payload) -> Result<Acceptance, Refusal> {
-        let owed = self.owed(&payload);
-        self.store.write(&batch, payload, Timestamp::now(), None, &owed).await.map_err(|error| match error {
-            StoreError::Oversized { limit, .. } => Refusal::Size { limit },
-            error => Refusal::Storage(error.into()),
-        })?;
-        Ok(Acceptance { store: self.store.identity().await.ok(), ..Acceptance::default() })
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl TelemetryServer {
     pub const PORT: NonZero<u16> = Protocol::HttpProtobuf.port();
 
@@ -104,19 +76,20 @@ impl TelemetryServer {
     }
 }
 
-// --- [FORWARDING]
-
-impl Forwarding {
-    fn refuse_loop(&self, own: SocketAddr) -> io::Result<()> {
-        let (is_near, address) = (own.ip().is_loopback() || own.ip().is_unspecified(), own.ip().to_string());
-        let is_named = |endpoint: &Url| endpoint.host_str().is_some_and(|host| host.trim_matches(['[', ']']) == address);
-        let is_own = |endpoint: &Url| endpoint.port_or_known_default() == Some(own.port()) && (is_near && is_loopback(endpoint) || is_named(endpoint));
-        let looped = self.exporters().find(|(_, exporter)| Signal::VARIANTS.iter().any(|signal| is_own(&exporter.route(*signal).endpoint)));
-        looped.map_or(Ok(()), |(destination, _)| Err(io::Error::new(io::ErrorKind::InvalidInput, format!("the endpoint of {destination} is this receiver itself, at {own}"))))
-    }
+#[derive(Debug)]
+struct Service {
+    store: TelemetryStore,
+    forwarding: Forwarding,
+    query_slots: Semaphore,
+    stopping: watch::Sender<bool>,
 }
 
 impl Service {
+    fn owed(&self, &Payload { signal, provenance, .. }: &Payload) -> Vec<&str> {
+        let is_owed = |exporter: &OtlpExporter| provenance.is_none_or(|stated| stated.received.is_none() && !exporter.route(signal).identify_batches);
+        self.forwarding.destinations.iter().filter(|(_, exporter)| is_owed(exporter)).map(|(destination, _)| destination.as_str()).collect()
+    }
+
     async fn forward(&self, destination: &str, exporter: &OtlpExporter, mut stopped: watch::Receiver<()>) {
         while stopped.has_changed().is_ok() {
             match self.store.deliver_while(exporter, destination, Timestamp::now(), &|| stopped.has_changed().is_ok()).await {
@@ -135,7 +108,28 @@ impl Service {
     }
 }
 
-// --- [METRICS]
+impl Sink for Service {
+    async fn accept(&self, batch: Batch, payload: Payload) -> Result<Acceptance, Refusal> {
+        let owed = self.owed(&payload);
+        self.store.write(&batch, payload, Timestamp::now(), None, &owed).await.map_err(|error| match error {
+            StoreError::Oversized { limit, .. } => Refusal::Size { limit },
+            error => Refusal::Storage(error.into()),
+        })?;
+        Ok(Acceptance { store: self.store.identity().await.ok(), ..Acceptance::default() })
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Forwarding {
+    fn refuse_loop(&self, own: SocketAddr) -> io::Result<()> {
+        let (is_near, address) = (own.ip().is_loopback() || own.ip().is_unspecified(), own.ip().to_string());
+        let is_named = |endpoint: &Url| endpoint.host_str().is_some_and(|host| host.trim_matches(['[', ']']) == address);
+        let is_own = |endpoint: &Url| endpoint.port_or_known_default() == Some(own.port()) && (is_near && is_loopback(endpoint) || is_named(endpoint));
+        let looped = self.exporters().find(|(_, exporter)| Signal::VARIANTS.iter().any(|signal| is_own(&exporter.route(*signal).endpoint)));
+        looped.map_or(Ok(()), |(destination, _)| Err(io::Error::new(io::ErrorKind::InvalidInput, format!("the endpoint of {destination} is this receiver itself, at {own}"))))
+    }
+}
 
 async fn exposition(State(TelemetryServer(receiver)): State<TelemetryServer>) -> Result<impl IntoResponse, StatusCode> {
     let [pending, bytes] = core::array::from_fn(|_| Family::<[(&str, String); 2], Gauge>::default());

@@ -28,11 +28,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
     }
 
     pub async fn acquire<V: DeserializeOwned>(&mut self, request: &impl Serialize) -> Result<Lease<V>, LeaseError> { self.call(Method::Acquire, request).await }
-
     pub async fn perform<V: DeserializeOwned>(&mut self, handle: &Handle, action: &impl Serialize) -> Result<V, LeaseError> { self.call(Method::Perform, &Performance { handle, action }).await }
-
     pub async fn release(&mut self, handle: Handle) -> Result<(), LeaseError> { self.call(Method::Release, &Release { handle }).await }
-
     pub async fn status<S: DeserializeOwned>(&mut self) -> Result<S, LeaseError> { self.call(Method::Status, &()).await }
 
     pub async fn closed(&mut self) -> LeaseError {
@@ -42,8 +39,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
             }
         }
     }
-
-    // --- [CALLS]
 
     async fn call<V: DeserializeOwned>(&mut self, method: Method, params: &impl Serialize) -> Result<V, LeaseError> {
         let call = self.send(method, params).await?;
@@ -83,8 +78,6 @@ pub struct Held<T> {
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Held<T> {
     pub async fn perform<V: DeserializeOwned>(&mut self, action: &impl Serialize) -> Result<V, LeaseError> { self.client.perform(&self.handle, action).await }
-
     pub async fn release(mut self) -> Result<(), LeaseError> { self.client.release(self.handle).await }
-
     pub async fn closed(&mut self) -> LeaseError { self.client.closed().await }
 }

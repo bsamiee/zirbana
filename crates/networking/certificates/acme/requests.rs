@@ -19,17 +19,7 @@ use tokio::task_local;
 use super::errors::RequestError;
 use crate::certificate::{CertificateError, ExternalAccountKey, PrivateKey};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-task_local! {
-    pub(super) static HELD: AccountKey;
-}
-
-pub(super) static PROVIDER: LazyLock<CryptoProvider> = LazyLock::new(|| CryptoProvider { key_provider: &HeldKey, ..*CryptoProvider::aws_lc_rs() });
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [KEYS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountKey(PrivateKey);
@@ -38,13 +28,6 @@ impl AccountKey {
     pub fn generate() -> Result<Self, CertificateError> { PrivateKey::generate_for(&PKCS_ECDSA_P256_SHA256).map(Self) }
 
     pub(super) fn der(&self) -> Result<PrivatePkcs8KeyDer<'static>, CertificateError> { Ok(PrivatePkcs8KeyDer::from_pem_slice(self.0.expose_secret().as_bytes())?) }
-}
-
-impl ExternalAccountKey {
-    pub(super) fn signer(&self) -> Result<instant_acme::ExternalAccountKey, RequestError> {
-        let key = BASE64_URL_SAFE_NO_PAD.decode(self.key.expose_secret().trim_end_matches('='))?;
-        Ok(instant_acme::ExternalAccountKey::new(self.id.clone(), PROVIDER.hmac.load_key(&key)))
-    }
 }
 
 struct HeldKey;
@@ -58,8 +41,6 @@ impl SigningKeyProvider for HeldKey {
     }
 }
 
-// --- [TRANSPORT]
-
 struct Transport(Client);
 
 impl HttpClient for Transport {
@@ -68,6 +49,14 @@ impl HttpClient for Transport {
         Box::pin(async move { exchange(&client, request).await.map_err(|error| Error::Other(Box::new(error))) })
     }
 }
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+task_local! {
+    pub(super) static HELD: AccountKey;
+}
+
+pub(super) static PROVIDER: LazyLock<CryptoProvider> = LazyLock::new(|| CryptoProvider { key_provider: &HeldKey, ..*CryptoProvider::aws_lc_rs() });
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -90,4 +79,11 @@ pub(super) async fn exchange(client: &Client, request: Request<BodyWrapper<Bytes
 fn retry_at(text: &str, now: Timestamp) -> Option<Timestamp> {
     let delay = text.parse().ok().and_then(|seconds| now.checked_add(SignedDuration::from_secs(seconds)).ok());
     delay.or_else(|| DateTimeParser::new().parse_timestamp(text).ok())
+}
+
+impl ExternalAccountKey {
+    pub(super) fn signer(&self) -> Result<instant_acme::ExternalAccountKey, RequestError> {
+        let key = BASE64_URL_SAFE_NO_PAD.decode(self.key.expose_secret().trim_end_matches('='))?;
+        Ok(instant_acme::ExternalAccountKey::new(self.id.clone(), PROVIDER.hmac.load_key(&key)))
+    }
 }

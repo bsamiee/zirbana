@@ -11,9 +11,19 @@ use zirbana_docker_tests::Network;
 
 use crate::{container::Container, name_server::NameServer};
 
-// --- [VALUES] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
-const RESOLVER_CONFIGURATION: &str = r#"
+#[derive(Debug)]
+pub struct Hierarchy<const SERVERS: usize> {
+    pub parent: [NameServer; 2],
+    pub servers: [NameServer; SERVERS],
+    resolver: Container,
+    hosts: String,
+}
+
+impl<const SERVERS: usize> Hierarchy<SERVERS> {
+    pub fn start(network: &Network, hosts: [&str; SERVERS]) -> io::Result<Self> {
+        const RESOLVER_CONFIGURATION: &str = r#"
 server:
     username: ""
     chroot: ""
@@ -34,19 +44,6 @@ forward-zone:
 stub-zone:
     name: "test."
 "#;
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-pub struct Hierarchy<const SERVERS: usize> {
-    pub parent: [NameServer; 2],
-    pub servers: [NameServer; SERVERS],
-    resolver: Container,
-    hosts: String,
-}
-
-impl<const SERVERS: usize> Hierarchy<SERVERS> {
-    pub fn start(network: &Network, hosts: [&str; SERVERS]) -> io::Result<Self> {
         let boot = |host| NameServer::boot(network, host);
         let (parent, servers, directory) = (["a.nic.test", "b.nic.test"].try_map(boot)?, hosts.try_map(boot)?, TempDir::new_in("/tmp")?);
         let stubs = parent.iter().format_with("", |server, line| line(&format_args!("    stub-addr: {}\n", server.address)));
@@ -63,11 +60,6 @@ impl<const SERVERS: usize> Hierarchy<SERVERS> {
         Ok(hierarchy)
     }
 
-    pub fn delegate(&self, records: &str) -> io::Result<()> {
-        let zone = format!("{}{records}", self.hosts);
-        self.parent.iter().try_for_each(|server| server.serve("test", &zone))
-    }
-
     pub const fn resolver_address(&self) -> Ipv4Addr { self.resolver.address }
 
     pub fn resolver(&self) -> Result<TokioResolver, NetError> {
@@ -76,5 +68,10 @@ impl<const SERVERS: usize> Hierarchy<SERVERS> {
         let options = builder.options_mut();
         (options.cache_size, options.timeout, options.use_hosts_file) = (0, Duration::from_secs(2), ResolveHosts::Never);
         builder.build()
+    }
+
+    pub fn delegate(&self, records: &str) -> io::Result<()> {
+        let zone = format!("{}{records}", self.hosts);
+        self.parent.iter().try_for_each(|server| server.serve("test", &zone))
     }
 }

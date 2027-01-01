@@ -74,12 +74,6 @@ impl Receiver {
 
     pub(crate) fn dashboard(&self, project: &Project) -> Url { self.page("checkout", checkout_name(project)) }
 
-    fn page(&self, filter: &str, value: &str) -> Url {
-        let mut page = self.url();
-        page.query_pairs_mut().append_pair(filter, value);
-        page
-    }
-
     pub(super) fn events(&self, project: &Project) -> BoxStream<'static, Progress> {
         let (store, receiver) = (TelemetryStore::new(&self.history), self.clone());
         let origin = ServiceIdentity { checkout: Some(checkout_name(project).to_owned()), ..ServiceIdentity::default() };
@@ -91,6 +85,12 @@ impl Receiver {
             stream::select(exceptions, told(store.follow(output), printed))
         };
         beginning.flatten_stream().boxed()
+    }
+
+    fn page(&self, filter: &str, value: &str) -> Url {
+        let mut page = self.url();
+        page.query_pairs_mut().append_pair(filter, value);
+        page
     }
 
     fn exception(&self, ErrorGroup { service, exception, last, latest_trace, .. }: ErrorGroup) -> Option<Progress> {
@@ -109,14 +109,6 @@ pub(super) struct Recording {
     running: AbortOnDropHandle<()>,
 }
 
-struct Collector {
-    docker: ProjectClient,
-    origin: ServiceIdentity,
-    store: TelemetryStore,
-    turns: Mutex<BTreeMap<String, Arc<sync::Mutex<()>>>>,
-    stop: CancellationToken,
-}
-
 impl Recording {
     pub(super) fn start(docker: ProjectClient, session: Uuid, store: TelemetryStore) -> Self {
         let stop = CancellationToken::new();
@@ -130,6 +122,14 @@ impl Recording {
         stop.cancel();
         timeout(Ready::within().into(), running).await?.map_err(io::Error::from)
     }
+}
+
+struct Collector {
+    docker: ProjectClient,
+    origin: ServiceIdentity,
+    store: TelemetryStore,
+    turns: Mutex<BTreeMap<String, Arc<sync::Mutex<()>>>>,
+    stop: CancellationToken,
 }
 
 impl Collector {

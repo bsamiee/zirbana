@@ -52,6 +52,14 @@ impl Clusters {
 // --- [GATEWAYS]
 
 impl Snapshot {
+    pub(crate) fn leads_to_gateway(&self, cluster: &Id<{ Kind::Cluster }>) -> bool {
+        let Some(Entrance { exposure: Exposure { public, .. }, hostnames, .. }) = self.gateway(cluster) else { return false };
+        let leads = |records: &RecordSet| records.ips().any(|address| public.contains(&address)) || records.zone_values().any(|value| hostnames.contains(value.trim_end_matches('.')));
+        let now = Timestamp::now();
+        let resolved = self.announced_records().map(|(_, known)| &known.publication);
+        resolved.flat_map(|publication| iter::chain(&publication.records, publication.cached.iter().filter(|cached| cached.until > now).map(|cached| &cached.records))).any(leads)
+    }
+
     pub(super) fn answering_gateways(&self, ingress: Option<&Ingress>, host: &Hostname, visibility: Visibility) -> impl Iterator<Item = &Entrance> {
         let name: &str = host.as_ref();
         let routed = self.publications.values().filter(|publication| visibility == Visibility::Public && publication.led().any(|led| led.hostname == host && led.route.visibility == visibility)).map(
@@ -64,45 +72,53 @@ impl Snapshot {
         let declared = ingress.into_iter().flat_map(Ingress::gateways).map(|gateway| &gateway.cluster).collect::<BTreeSet<_>>();
         leading.into_iter().filter(move |cluster| declared.contains(cluster)).filter_map(|cluster| self.gateway(cluster))
     }
+}
 
-    pub(crate) fn leads_to_gateway(&self, cluster: &Id<{ Kind::Cluster }>) -> bool {
-        let Some(Entrance { exposure: Exposure { public, .. }, hostnames, .. }) = self.gateway(cluster) else { return false };
-        let leads = |records: &RecordSet| records.ips().any(|address| public.contains(&address)) || records.zone_values().any(|value| hostnames.contains(value.trim_end_matches('.')));
-        let now = Timestamp::now();
-        let resolved = self.announced_records().map(|(_, known)| &known.publication);
-        resolved.flat_map(|publication| iter::chain(&publication.records, publication.cached.iter().filter(|cached| cached.until > now).map(|cached| &cached.records))).any(leads)
+impl Operator<'_> {
+    pub(crate) async fn propose_routes(&self, cluster: &Cluster, state: &Snapshot) -> Result<(), DeploymentError> {
+        let listeners = self.gateway_listeners(&cluster.id).collect_vec();
+        let direct = self.view.routes().filter(|routed| routed.route.visibility == Visibility::Public && routed.route.edge.is_none()).collect_vec();
+        let led = direct.iter().filter_map(|routed| Some((routed.route.target.declared()?, LedRoute::from(*routed))));
+        let routes = led.cartesian_product(&listeners).map(|((workload, led), listener)| route(workload, listener, led, None, BTreeMap::new())).collect::<BTreeMap<_, _>>();
+        if routes.is_empty() {
+            return Ok(());
+        }
+        let namespace = self.namespace(&cluster.id, state).await?;
+        let (findings, statuses) = join(namespace.propose_routes(&routes), join_all(listeners.iter().map(|listener| namespace.listener(listener)))).await;
+        let findings = findings?;
+        let mut reported = statuses.into_iter().filter_map(Result::ok).flat_map(|status| status.addresses);
+        let reported = reported.find_map(|address| match address {
+            routes::Address::Hostname(hostname) => Some(hostname),
+            routes::Address::Ip(_) => None,
+        });
+        let unnamed = OptionFuture::from(reported.map(|reported| self.unnamed(&direct, reported))).await.unwrap_or_default();
+        let known = routes.iter().flat_map(|(name, route)| findings.get(name).into_iter().flatten().map(move |finding| (route, finding)));
+        let known = known.filter(|(_, finding)| matches!(finding, Finding::Refused(_)));
+        let reasons = known.map(|(Route { listener, hostname, path, .. }, finding)| refused(&Address::from(&cluster.id), format!("cannot answer at {hostname}{path} by {listener}: {finding}")));
+        DeploymentError::all(reasons.chain(unnamed))
+    }
+
+    async fn unnamed(&self, direct: &[&Addressed], reported: String) -> Vec<DeploymentError> {
+        let has_others = self.environment.ingress.as_ref().is_some_and(|ingress| ingress.entrances.iter().nth(1).is_some());
+        let managed = direct.iter().filter(|routed| !matches!(routed.zone, DnsZone::External { .. })).unique_by(|routed| &routed.hostname);
+        let asked = managed.map(async |Addressed { hostname, zone, .. }| {
+            let is_apex = hostname.to_string() == zone.id().domain().to_string();
+            let flattens = if is_apex && !has_others { self.accounts.zone_client(zone).await?.capabilities().flattens_cnames } else { true };
+            let reason = match (has_others, flattens) {
+                (true, _) => "DNS holds one such name or addresses, and other entrances answer as well. Leave one of the two out of `ingress`",
+                (false, false) =>
+                    "DNS allows no `CNAME` at the top of a zone, and its provider does not flatten one. Give the route a `subdomain`, or serve the zone at a provider that does, such as Cloudflare",
+                (false, true) => return Ok(()),
+            };
+            Err(refused(&Segment::Route(hostname.clone()).into(), format!("leads to {reported}, the name a gateway reports. {reason}")))
+        });
+        join_all(asked).await.into_iter().filter_map(Result::err).collect()
     }
 }
 
+// --- [TRAFFIC]
+
 impl Entrances<'_> {
-    async fn read_gateways(&self, cluster: &Id<{ Kind::Cluster }>, listeners: &BTreeSet<Listener>) -> Result<BTreeSet<Listener>, DeploymentError> {
-        if listeners.is_empty() {
-            return Ok(BTreeSet::new());
-        }
-        let (state, declared) = (self.state(), self.gateway_listeners(cluster).collect::<BTreeSet<_>>());
-        let namespace = self.namespace(cluster).await?;
-        let reading = listeners.iter().map(async |listener| match namespace.listener(listener).await {
-            Ok(status) => Ok(Some((listener.clone(), status.addresses))),
-            Err(failure) if failure.kind() == ErrorKind::PermissionDenied => Ok(Some((listener.clone(), Vec::new()))),
-            Err(failure) if failure.kind() == ErrorKind::NotFound && !declared.contains(listener) => Ok(None),
-            Err(failure) => Err(DeploymentError::from(failure)),
-        });
-        let (present, reported): (BTreeSet<_>, Vec<_>) = DeploymentError::settled::<_, Vec<_>>(reading).await?.into_iter().flatten().unzip();
-        let (public, hostnames) = reported.into_iter().flatten().partition_map(|address| match address {
-            routes::Address::Ip(address) => Either::Left(address),
-            routes::Address::Hostname(hostname) => Either::Right(hostname),
-        });
-        let entrance = Entrance { exposure: Exposure { public, ..Exposure::default() }, hostnames, ..Entrance::default() };
-        if state.gateway(cluster) == Some(&entrance) {
-            return Ok(present);
-        }
-        let address = Address::from(cluster).child(Segment::Ingress);
-        let recording = self.beside([address.operation()], async |claimed| Ok(claimed.claim.update(|state| drop(state.entrances.insert(address.clone(), entrance))).await?));
-        recording.await.map(|()| present)
-    }
-
-    // --- [TRAFFIC]
-
     pub(super) async fn clusters(&self, moves: impl IntoIterator<Item = (Id<{ Kind::Cluster }>, (Traffic, Traffic))>) -> Result<Clusters, DeploymentError> {
         let moves = grouped::<_, _, Vec<_>>(moves.into_iter().map(|(cluster, sides)| (cluster, [sides])));
         let connecting = moves.into_iter().map(async |(cluster, sides)| {
@@ -133,6 +149,32 @@ impl Entrances<'_> {
         });
         let (next, serving): (Vec<_>, BTreeMap<_, _>) = DeploymentError::settled::<_, Vec<_>>(building).await?.into_iter().flatten().unzip();
         Ok(RouteState { serving, next: next.into_iter().flatten().collect(), ..RouteState::default() })
+    }
+
+    async fn read_gateways(&self, cluster: &Id<{ Kind::Cluster }>, listeners: &BTreeSet<Listener>) -> Result<BTreeSet<Listener>, DeploymentError> {
+        if listeners.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let (state, declared) = (self.state(), self.gateway_listeners(cluster).collect::<BTreeSet<_>>());
+        let namespace = self.namespace(cluster).await?;
+        let reading = listeners.iter().map(async |listener| match namespace.listener(listener).await {
+            Ok(status) => Ok(Some((listener.clone(), status.addresses))),
+            Err(failure) if failure.kind() == ErrorKind::PermissionDenied => Ok(Some((listener.clone(), Vec::new()))),
+            Err(failure) if failure.kind() == ErrorKind::NotFound && !declared.contains(listener) => Ok(None),
+            Err(failure) => Err(DeploymentError::from(failure)),
+        });
+        let (present, reported): (BTreeSet<_>, Vec<_>) = DeploymentError::settled::<_, Vec<_>>(reading).await?.into_iter().flatten().unzip();
+        let (public, hostnames) = reported.into_iter().flatten().partition_map(|address| match address {
+            routes::Address::Ip(address) => Either::Left(address),
+            routes::Address::Hostname(hostname) => Either::Right(hostname),
+        });
+        let entrance = Entrance { exposure: Exposure { public, ..Exposure::default() }, hostnames, ..Entrance::default() };
+        if state.gateway(cluster) == Some(&entrance) {
+            return Ok(present);
+        }
+        let address = Address::from(cluster).child(Segment::Ingress);
+        let recording = self.beside([address.operation()], async |claimed| Ok(claimed.claim.update(|state| drop(state.entrances.insert(address.clone(), entrance))).await?));
+        recording.await.map(|()| present)
     }
 
     async fn lead_to(
@@ -193,48 +235,6 @@ fn share(weight: NonZero<u32>, backends: &[&Backend], place: &ComputeTarget) -> 
         };
         Share { weight, backend: named.into_iter().next().unwrap_or(services::Backend::External { sockets, protocol }) }
     }))
-}
-
-impl Operator<'_> {
-    pub(crate) async fn propose_routes(&self, cluster: &Cluster, state: &Snapshot) -> Result<(), DeploymentError> {
-        let listeners = self.gateway_listeners(&cluster.id).collect_vec();
-        let direct = self.view.routes().filter(|routed| routed.route.visibility == Visibility::Public && routed.route.edge.is_none()).collect_vec();
-        let led = direct.iter().filter_map(|routed| Some((routed.route.target.declared()?, LedRoute::from(*routed))));
-        let routes = led.cartesian_product(&listeners).map(|((workload, led), listener)| route(workload, listener, led, None, BTreeMap::new())).collect::<BTreeMap<_, _>>();
-        if routes.is_empty() {
-            return Ok(());
-        }
-        let namespace = self.namespace(&cluster.id, state).await?;
-        let (findings, statuses) = join(namespace.propose_routes(&routes), join_all(listeners.iter().map(|listener| namespace.listener(listener)))).await;
-        let findings = findings?;
-        let mut reported = statuses.into_iter().filter_map(Result::ok).flat_map(|status| status.addresses);
-        let reported = reported.find_map(|address| match address {
-            routes::Address::Hostname(hostname) => Some(hostname),
-            routes::Address::Ip(_) => None,
-        });
-        let unnamed = OptionFuture::from(reported.map(|reported| self.unnamed(&direct, reported))).await.unwrap_or_default();
-        let known = routes.iter().flat_map(|(name, route)| findings.get(name).into_iter().flatten().map(move |finding| (route, finding)));
-        let known = known.filter(|(_, finding)| matches!(finding, Finding::Refused(_)));
-        let reasons = known.map(|(Route { listener, hostname, path, .. }, finding)| refused(&Address::from(&cluster.id), format!("cannot answer at {hostname}{path} by {listener}: {finding}")));
-        DeploymentError::all(reasons.chain(unnamed))
-    }
-
-    async fn unnamed(&self, direct: &[&Addressed], reported: String) -> Vec<DeploymentError> {
-        let has_others = self.environment.ingress.as_ref().is_some_and(|ingress| ingress.entrances.iter().nth(1).is_some());
-        let managed = direct.iter().filter(|routed| !matches!(routed.zone, DnsZone::External { .. })).unique_by(|routed| &routed.hostname);
-        let asked = managed.map(async |Addressed { hostname, zone, .. }| {
-            let is_apex = hostname.to_string() == zone.id().domain().to_string();
-            let flattens = if is_apex && !has_others { self.accounts.zone_client(zone).await?.capabilities().flattens_cnames } else { true };
-            let reason = match (has_others, flattens) {
-                (true, _) => "DNS holds one such name or addresses, and other entrances answer as well. Leave one of the two out of `ingress`",
-                (false, false) =>
-                    "DNS allows no `CNAME` at the top of a zone, and its provider does not flatten one. Give the route a `subdomain`, or serve the zone at a provider that does, such as Cloudflare",
-                (false, true) => return Ok(()),
-            };
-            Err(refused(&Segment::Route(hostname.clone()).into(), format!("leads to {reported}, the name a gateway reports. {reason}")))
-        });
-        join_all(asked).await.into_iter().filter_map(Result::err).collect()
-    }
 }
 
 fn route(workload: &Address, listener: &Listener, led: LedRoute<'_>, timeout: Option<routes::Duration>, split: BTreeMap<String, Share>) -> (String, Route) {

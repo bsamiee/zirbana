@@ -22,14 +22,10 @@ use super::Failure;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DATA: &str = "/data";
-
+const ENCRYPTION_KEY: &str = "bm90LWEtc2VjcmV0LWJ1dC0zMi1ieXRlcy1sb25nISE=";
 const LIMIT: Duration = Duration::from_secs(90);
 
-const ENCRYPTION_KEY: &str = "bm90LWEtc2VjcmV0LWJ1dC0zMi1ieXRlcy1sb25nISE=";
-
-const MEBIBYTE: u64 = 1 << 20;
-
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Started {
     docker: ProjectClient,
@@ -63,6 +59,8 @@ impl Started {
 
     fn container(&self) -> Container<'_> { Container { docker: &self.docker, name: &self.name, engine: self.engine, .. } }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn on_disk(spec: ContainerSpec, size: u64) -> ContainerSpec {
     let options = MountTmpfsOptions { size_bytes: i64::try_from(size).ok(), mode: Some(0o1777), ..MountTmpfsOptions::default() };
@@ -130,6 +128,7 @@ async fn a_server_deletes_what_is_older_than_the_declared_days_and_keeps_the_res
 #[rstest]
 #[tokio::test]
 async fn a_server_that_finds_no_room_for_a_write_tells_what_is_free_on_its_disk(#[values(Engine::Seaweedfs, Engine::Rustfs)] engine: Engine) -> Result<(), Failure> {
+    const MEBIBYTE: u64 = 1 << 20;
     let started = Started::new(engine, &[], Some(256 * MEBIBYTE)).await?;
     let container = started.container();
     let write = async |key: &str, size: u64| {

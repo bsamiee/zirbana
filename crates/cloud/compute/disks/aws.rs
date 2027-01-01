@@ -20,6 +20,8 @@ use crate::machines::aws::{TOKEN, performance};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [DISKS]
+
 impl Kind<Account> for Disk {
     type Native = Regional<types::Volume>;
 

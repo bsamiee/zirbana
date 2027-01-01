@@ -23,28 +23,14 @@ use crate::state::work::routes::Publication;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [DISCOVERY]
+// --- [OBSERVATION]
 
 impl Survey<'_> {
-    fn reachable(&self) -> impl Iterator<Item = &Cluster> { self.recorded.clusters.iter().filter(|cluster| !self.state.is_vacant(&(&cluster.id).into())) }
-
     pub(super) async fn programs(&self) -> Vec<(Target, Result<Effect, Settlement>)> {
         let read = each(self.reachable(), self.operator.run.parallel, async |cluster| {
             self.programs_of(&cluster.id).await.unwrap_or_else(|error| vec![(Address::from(&cluster.id).into(), Err(error.into()))])
         });
         read.await.concat()
-    }
-
-    async fn programs_of(&self, cluster: &Id<{ Kind::Cluster }>) -> Result<Vec<(Target, Result<Effect, Settlement>)>, DeploymentError> {
-        let Programs { versions, tasks, .. } = self.operator.programs_in(cluster, self.state).await?;
-        let versions = versions.into_iter().map(|(owner, rollout)| (owner, rollout.version.name, Program::Version { copies: rollout.copies }));
-        let tasks = tasks.into_iter().map(|ProgramTask { process, attempt: Attempt { name, uid }, progress, .. }| (process, name, Program::Task { uid, progress: progress.to_string() }));
-        let judged = versions.chain(tasks).map(|(owner, name, program)| {
-            let declared = owner.as_ref().filter(|owner| self.declares(owner)).map(|_| Reason::Declared);
-            let kept = owner.as_ref().and_then(|owner| self.protection(owner)).or(declared);
-            (Target::Program { cluster: cluster.clone(), name }, kept.map_or(Ok(Effect::Program { owner, program }), |reason| Err(reason.into())))
-        });
-        Ok(judged.collect())
     }
 
     pub(super) async fn namespaces(&self, kept: &[Outcome]) -> Vec<(Address, Result<Effect, DeploymentError>)> {
@@ -97,16 +83,38 @@ impl Survey<'_> {
         users.is_empty().ok_or(Reason::Attached(users))?;
         Ok(Some(Effect::Claim { cluster: cluster.clone(), name: entry.name().to_owned(), uid: uid.to_owned() }))
     }
+
+    fn reachable(&self) -> impl Iterator<Item = &Cluster> { self.recorded.clusters.iter().filter(|cluster| !self.state.is_vacant(&(&cluster.id).into())) }
+
+    async fn programs_of(&self, cluster: &Id<{ Kind::Cluster }>) -> Result<Vec<(Target, Result<Effect, Settlement>)>, DeploymentError> {
+        let Programs { versions, tasks, .. } = self.operator.programs_in(cluster, self.state).await?;
+        let versions = versions.into_iter().map(|(owner, rollout)| (owner, rollout.version.name, Program::Version { copies: rollout.copies }));
+        let tasks = tasks.into_iter().map(|ProgramTask { process, attempt: Attempt { name, uid }, progress, .. }| (process, name, Program::Task { uid, progress: progress.to_string() }));
+        let judged = versions.chain(tasks).map(|(owner, name, program)| {
+            let declared = owner.as_ref().filter(|owner| self.declares(owner)).map(|_| Reason::Declared);
+            let kept = owner.as_ref().and_then(|owner| self.protection(owner)).or(declared);
+            (Target::Program { cluster: cluster.clone(), name }, kept.map_or(Ok(Effect::Program { owner, program }), |reason| Err(reason.into())))
+        });
+        Ok(judged.collect())
+    }
 }
 
 // --- [REMOVAL]
 
 impl Removing<'_> {
+    const ENDS_WITHIN: Duration = Duration::from_mins(60);
+
     pub(super) async fn end_programs(&self, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
         let cluster = Id::<{ Kind::Cluster }>::try_from(&step.change.address.owner())?;
         self.withdraw_traffic(step, &cluster).await?;
         let ended = each(self.leaving(&step.change.address), self.claimed.run.parallel, async |removal| self.settle(&removal.target, self.end_program(step, &cluster, removal).await));
         DeploymentError::collected(ended.await)
+    }
+
+    pub(super) async fn delete_claim(&self, step: &Step<'_, Infrastructure, DeploymentError>, cluster: &Id<{ Kind::Cluster }>, name: &str, uid: &str) -> Result<(), DeploymentError> {
+        let namespace = self.claimed.namespace(cluster).await?;
+        let deadline = Instant::now() + step.remaining()?.min(Self::ENDS_WITHIN);
+        Ok(step.bounded(namespace.delete_claim(name, uid, deadline)).await??)
     }
 
     async fn withdraw_traffic(&self, step: &Step<'_, Infrastructure, DeploymentError>, cluster: &Id<{ Kind::Cluster }>) -> Result<(), DeploymentError> {
@@ -117,7 +125,7 @@ impl Removing<'_> {
             let RouteState { serving, next, former } = &publication.clusters;
             let former = [serving, next, former].into_iter().filter_map(|side| side.get(cluster)).cloned().collect::<Traffic>();
             let namespace = self.claimed.namespace(cluster).await?;
-            let deadline = Instant::now() + step.remaining()?.min(ENDS_WITHIN);
+            let deadline = Instant::now() + step.remaining()?.min(Self::ENDS_WITHIN);
             step.bounded(namespace.publish(&former, &Traffic::default(), deadline)).await??;
             let left = self.claimed.state().publication(&workload).map(|current| Publication { clusters: current.clusters.clone().filter(|known| known != cluster), ..current.clone() });
             if let Some(left) = left {
@@ -130,7 +138,7 @@ impl Removing<'_> {
     async fn end_program(&self, step: &Step<'_, Infrastructure, DeploymentError>, cluster: &Id<{ Kind::Cluster }>, Removal { target, effect, .. }: &Removal) -> Result<Settlement, DeploymentError> {
         let (Target::Program { name, .. }, Effect::Program { program, .. }) = (target, effect) else { return Err(self.plan.changed(target)) };
         let namespace = self.claimed.namespace(cluster).await?;
-        let deadline = Instant::now() + step.remaining()?.min(ENDS_WITHIN);
+        let deadline = Instant::now() + step.remaining()?.min(Self::ENDS_WITHIN);
         let ending = async {
             match program {
                 Program::Version { .. } => match namespace.versions().await?.into_iter().find(|rollout| rollout.version.name == *name) {
@@ -146,12 +154,4 @@ impl Removing<'_> {
         };
         step.bounded(ending).await?
     }
-
-    pub(super) async fn delete_claim(&self, step: &Step<'_, Infrastructure, DeploymentError>, cluster: &Id<{ Kind::Cluster }>, name: &str, uid: &str) -> Result<(), DeploymentError> {
-        let namespace = self.claimed.namespace(cluster).await?;
-        let deadline = Instant::now() + step.remaining()?.min(ENDS_WITHIN);
-        Ok(step.bounded(namespace.delete_claim(name, uid, deadline)).await??)
-    }
 }
-
-const ENDS_WITHIN: Duration = Duration::from_mins(60);

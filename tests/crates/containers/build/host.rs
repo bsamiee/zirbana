@@ -26,9 +26,11 @@ mod registry;
 
 const NAMESPACE: Namespace = Namespace::new("zirbana-build-tests");
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 type Outcome<T> = Result<T, Box<dyn Error>>;
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn engine() -> Outcome<Docker> {
     pull(&Catalog::Toolchains.references()?)?;
@@ -36,7 +38,6 @@ fn engine() -> Outcome<Docker> {
 }
 
 fn unique(purpose: &str) -> String { format!("{purpose}-{}", Uuid::new_v4().simple()) }
-
 fn checkout(case: &str) -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/crates/containers/build/host/fixtures").join(case) }
 
 // --- [CAPTURES]

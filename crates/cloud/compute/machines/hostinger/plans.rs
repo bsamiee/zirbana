@@ -24,9 +24,7 @@ pub(crate) struct Plan {
 
 impl Plan {
     pub(crate) fn is_named(&self, name: &str) -> bool { [&self.id, &self.name].into_iter().flatten().any(|own| own == name) }
-
     pub(crate) fn hardware(&self) -> Hardware { Hardware::sized(self.count("cpus"), self.count("memory")) }
-
     pub(crate) fn disk_bytes(&self) -> Option<u64> { self.count("disk_space")?.checked_mul(MIB) }
 
     fn count(&self, field: &str) -> Option<u64> { self.metadata.as_ref()?.get(field).and_then(|value| value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())).filter(|count| *count > 0) }

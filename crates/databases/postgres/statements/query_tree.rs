@@ -75,6 +75,20 @@ pub(super) struct Query {
     set_operations: Option<SetOperand>,
 }
 
+impl Query {
+    pub(super) fn parse(tree: &str) -> Result<Self, serde_path_to_error::Error<serde_json::Error>> {
+        let [[query]] = serde_path_to_error::deserialize(node(&mut tokens(tree).peekable()).unwrap_or_default())?;
+        Ok(query)
+    }
+
+    pub(super) fn described<'query>(&'query self, definitions: &'query Definitions) -> impl Iterator<Item = Target> {
+        let scope = Scope { query: self, outer: None, visit: None, definitions };
+        self.targets().map(move |target| Target { type_modifier: target.expr.type_modifier(), nullability: scope.target(target.resno) })
+    }
+
+    fn targets(&self) -> impl Iterator<Item = &TargetEntry> { self.returning_list.as_ref().or(self.target_list.as_ref()).into_iter().flatten().filter(|target| !target.resjunk) }
+}
+
 #[derive(Deserialize)]
 struct CommonTableExpr {
     ctename: Value,
@@ -155,21 +169,6 @@ enum Expression {
     Other,
 }
 
-#[derive(Deserialize)]
-struct Var {
-    varno: usize,
-    varattno: i16,
-    vartypmod: i32,
-    varnullingrels: Vec<usize>,
-    varlevelsup: usize,
-    varreturningtype: VarReturningType,
-}
-
-#[derive(Deserialize)]
-struct CaseWhen {
-    result: Expression,
-}
-
 impl Expression {
     fn type_modifier(&self) -> Option<i32> {
         let modifier = match self {
@@ -193,6 +192,21 @@ impl Expression {
         };
         modifier.filter(|modifier| !modifier.is_negative())
     }
+}
+
+#[derive(Deserialize)]
+struct Var {
+    varno: usize,
+    varattno: i16,
+    vartypmod: i32,
+    varnullingrels: Vec<usize>,
+    varlevelsup: usize,
+    varreturningtype: VarReturningType,
+}
+
+#[derive(Deserialize)]
+struct CaseWhen {
+    result: Expression,
 }
 
 // --- [SCOPES]
@@ -219,7 +233,6 @@ struct Scope<'scope> {
 
 impl Scope<'_> {
     const fn nested<'scope>(&'scope self, query: &'scope Query) -> Scope<'scope> { Scope { query, outer: Some(self), ..*self } }
-
     fn enclosing(&self, levels: usize) -> Option<&Self> { iter::successors(Some(self), |scope| scope.outer).nth(levels) }
 
     fn target(&self, column: i16) -> Nullability {
@@ -286,20 +299,6 @@ impl Scope<'_> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Query {
-    pub(super) fn parse(tree: &str) -> Result<Self, serde_path_to_error::Error<serde_json::Error>> {
-        let [[query]] = serde_path_to_error::deserialize(node(&mut tokens(tree).peekable()).unwrap_or_default())?;
-        Ok(query)
-    }
-
-    pub(super) fn described<'query>(&'query self, definitions: &'query Definitions) -> impl Iterator<Item = Target> {
-        let scope = Scope { query: self, outer: None, visit: None, definitions };
-        self.targets().map(move |target| Target { type_modifier: target.expr.type_modifier(), nullability: scope.target(target.resno) })
-    }
-
-    fn targets(&self) -> impl Iterator<Item = &TargetEntry> { self.returning_list.as_ref().or(self.target_list.as_ref()).into_iter().flatten().filter(|target| !target.resjunk) }
-}
 
 fn node<'tree>(tokens: &mut iter::Peekable<impl Iterator<Item = &'tree str>>) -> Option<Value> {
     Some(match tokens.next()? {

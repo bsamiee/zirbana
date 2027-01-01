@@ -1,5 +1,12 @@
 #![feature(default_field_values, nonpoison_mutex, sync_nonpoison)]
 
+use std::io;
+use std::path::Path;
+use std::process::Stdio;
+
+use tokio::process::Command;
+use zirbana_build::{BuildError, Capture, Evaluation, Image, WorkingTree};
+
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod development;
@@ -9,14 +16,7 @@ mod image;
 mod source;
 mod watcher;
 
-use std::io;
-use std::path::Path;
-use std::process::Stdio;
-
-use tokio::process::Command;
-use zirbana_build::{BuildError, Capture, Evaluation, Image, WorkingTree};
-
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn shell(folder: &Path, script: &str, arguments: &[&str]) -> io::Result<String> {
     let mut command = Command::new("sh");
@@ -30,5 +30,4 @@ async fn shell(folder: &Path, script: &str, arguments: &[&str]) -> io::Result<St
 }
 
 async fn unasked(_: Evaluation<'_>) -> Result<Vec<u8>, BuildError> { Ok(Vec::new()) }
-
 async fn capture(folder: &Path, image: &Image) -> Result<Capture, BuildError> { WorkingTree::read(folder, None).await?.capture(image, unasked).await }

@@ -9,7 +9,7 @@ use zirbana_accounts_tests::{Internet, Objects, Outcome, Shelf, Suppliers, accou
 use zirbana_managed_databases::servers::{Capacity, Change, Engine, Origin, Point, Request, Server, Source, SourceChange};
 use zirbana_managed_databases::{DatabaseService, ServerClient};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const OWNER: Uuid = Uuid::from_u128(1);
 pub(crate) const REMOVAL: Uuid = Uuid::from_u128(7);
@@ -24,12 +24,13 @@ pub(crate) const EMPTY: Origin<'static> = Origin::Empty { engine: Engine::Postgr
 pub(crate) static EVERYONE: LazyLock<BTreeSet<Source>> = LazyLock::new(|| [Source::EVERYONE].into());
 pub(crate) static NOBODY: BTreeSet<Source> = BTreeSet::new();
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 pub(crate) fn capacity(size: &str, nodes: Option<u32>, gibibytes: Option<u64>) -> Capacity {
     Capacity { size: size.to_owned(), nodes: nodes.and_then(NonZero::new), storage_bytes: gibibytes.and_then(|count| NonZero::new(count << 30)), .. }
 }
 
 pub(crate) const fn order<'input>(name: &'input str, origin: Origin<'input>, capacity: &'input Capacity) -> Request<'input> { Request { name, origin, capacity, network: None, sources: None, .. } }
-
 pub(crate) fn range(addresses: &str) -> Source { Source::from(addresses.to_owned()) }
 
 // --- [SUPPLIERS]
@@ -105,7 +106,7 @@ pub(crate) fn projects(objects: &mut Objects) {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [CONTRACT]
 
 pub(crate) async fn resizes_and_replaces_firewall_rules(
     internet: &Internet,

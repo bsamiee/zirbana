@@ -50,61 +50,11 @@ impl<'home> Guest<'home> {
         Ok(Self { home, host: engine.host(), lima })
     }
 
-    async fn requests(&self, own: Option<&Project>) -> Result<Vec<(PathBuf, zirbana::local::Docker)>, DeploymentError> {
-        let (records, unread) = Records::read(self.home).await?;
-        let is_sharing = |(name, checkout): &(String, Checkout)| {
-            own.is_none_or(|project| project.name != *name) && checkout.docker.as_ref().is_none_or(|engine| self.host.local_socket() == Some(engine.socket.as_path()))
-        };
-        let sharing = records.projects.into_iter().filter(is_sharing).filter_map(|(_, checkout)| Some((checkout.guest?, checkout)));
-        let present = sharing.map(async |(request, checkout)| Ok::<_, DeploymentError>((!checkout.is_gone().await?).then(|| (PathBuf::from(checkout.folder), request))));
-        let (requests, unknown): (Vec<_>, Vec<_>) = join_all(present).await.into_iter().filter_map(Result::transpose).partition_result();
-        DeploymentError::all(unread.into_iter().chain(unknown))?;
-        Ok(requests)
-    }
-
     pub(super) async fn machine(&self) -> Result<Machine, DeploymentError> {
         let Login { address, port, user, identity, known_hosts } = self.lima.login(LIMA_INSTANCE).await?;
         let key = private_key(&SecretString::from(fs_err::tokio::read_to_string(identity).await?), None)?;
         let trust = HostKeys::read([known_hosts], address.as_str().into(), port).await?;
         Ok(Client::open(ClientConfig { host: address.into(), port, user: user.into(), auth: key.into(), trust, .. }).await?.into())
-    }
-
-    async fn containers(&self) -> Result<Vec<String>, DockerError> {
-        let listed = match self.host.clone().answer(Duration::ZERO).await {
-            Err(refused) if refused.is_stopped() => Vec::new(),
-            answer => answer?.with_request_timeout(Ready::within().into()).api().list_containers(None::<ListContainersOptions>).await?,
-        };
-        let described = listed.iter().flat_map(|container| {
-            let folder = labelled(container.labels.as_ref(), Label::Folder);
-            names(container).map(move |name| folder.map_or_else(|| name.to_owned(), |folder| format!("{name} of {folder}")))
-        });
-        Ok(described.collect())
-    }
-
-    async fn interrupted(&self, change: Option<&Change>) -> Option<Vec<String>> {
-        let Some(Change::Restart(_)) = change else { return None };
-        Some(self.containers().await.unwrap_or_else(|unread| {
-            tracing::warn!(error = %Report::new(unread), "the containers of the Linux guest could not be listed");
-            Vec::new()
-        }))
-    }
-
-    // --- [CHANGES]
-
-    async fn restart_unless_docker_answers<'lima>(&self, plan: Plan<'lima>) -> Plan<'lima> {
-        match &plan.change {
-            Change::Unchanged if self.host.clone().answer(Ready::within().into()).await.is_err() => plan.with_restart(),
-            Change::Create(_) | Change::Start(_) | Change::Restart(_) | Change::Unchanged => plan,
-        }
-    }
-
-    async fn apply(&self, run: &Run, plan: Plan<'_>) -> Result<(), LimaError> {
-        let plan = self.restart_unless_docker_answers(plan).await;
-        if let Some(containers) = self.interrupted(Some(&plan.change)).await {
-            tracing::warn!(containers = containers.join(", "), "the Linux guest restarts, which stops its containers");
-        }
-        let progress = |requirement: Requirement| preparing(run, format_args!("guest {LIMA_INSTANCE}, {} of {}: {}", requirement.step, requirement.total, requirement.description));
-        plan.apply(progress).await
     }
 
     pub(super) async fn effects(&self, project: &Project, request: &zirbana::local::Docker) -> Result<Vec<Effect>, DeploymentError> {
@@ -155,7 +105,53 @@ impl<'home> Guest<'home> {
         Ok(self.home.services().group(&service_name("lima")).reconcile(&agents).await?)
     }
 
-    // --- [LOGIN]
+    async fn restart_unless_docker_answers<'lima>(&self, plan: Plan<'lima>) -> Plan<'lima> {
+        match &plan.change {
+            Change::Unchanged if self.host.clone().answer(Ready::within().into()).await.is_err() => plan.with_restart(),
+            Change::Create(_) | Change::Start(_) | Change::Restart(_) | Change::Unchanged => plan,
+        }
+    }
+
+    async fn apply(&self, run: &Run, plan: Plan<'_>) -> Result<(), LimaError> {
+        let plan = self.restart_unless_docker_answers(plan).await;
+        if let Some(containers) = self.interrupted(Some(&plan.change)).await {
+            tracing::warn!(containers = containers.join(", "), "the Linux guest restarts, which stops its containers");
+        }
+        let progress = |requirement: Requirement| preparing(run, format_args!("guest {LIMA_INSTANCE}, {} of {}: {}", requirement.step, requirement.total, requirement.description));
+        plan.apply(progress).await
+    }
+
+    async fn requests(&self, own: Option<&Project>) -> Result<Vec<(PathBuf, zirbana::local::Docker)>, DeploymentError> {
+        let (records, unread) = Records::read(self.home).await?;
+        let is_sharing = |(name, checkout): &(String, Checkout)| {
+            own.is_none_or(|project| project.name != *name) && checkout.docker.as_ref().is_none_or(|engine| self.host.local_socket() == Some(engine.socket.as_path()))
+        };
+        let sharing = records.projects.into_iter().filter(is_sharing).filter_map(|(_, checkout)| Some((checkout.guest?, checkout)));
+        let present = sharing.map(async |(request, checkout)| Ok::<_, DeploymentError>((!checkout.is_gone().await?).then(|| (PathBuf::from(checkout.folder), request))));
+        let (requests, unknown): (Vec<_>, Vec<_>) = join_all(present).await.into_iter().filter_map(Result::transpose).partition_result();
+        DeploymentError::all(unread.into_iter().chain(unknown))?;
+        Ok(requests)
+    }
+
+    async fn containers(&self) -> Result<Vec<String>, DockerError> {
+        let listed = match self.host.clone().answer(Duration::ZERO).await {
+            Err(refused) if refused.is_stopped() => Vec::new(),
+            answer => answer?.with_request_timeout(Ready::within().into()).api().list_containers(None::<ListContainersOptions>).await?,
+        };
+        let described = listed.iter().flat_map(|container| {
+            let folder = labelled(container.labels.as_ref(), Label::Folder);
+            names(container).map(move |name| folder.map_or_else(|| name.to_owned(), |folder| format!("{name} of {folder}")))
+        });
+        Ok(described.collect())
+    }
+
+    async fn interrupted(&self, change: Option<&Change>) -> Option<Vec<String>> {
+        let Some(Change::Restart(_)) = change else { return None };
+        Some(self.containers().await.unwrap_or_else(|unread| {
+            tracing::warn!(error = %Report::new(unread), "the containers of the Linux guest could not be listed");
+            Vec::new()
+        }))
+    }
 
     fn agents<'checkout>(&self, requests: impl IntoIterator<Item = &'checkout zirbana::local::Docker>) -> Result<Vec<Service>, DeploymentError> {
         let (command, lock) = (self.lima.start_command(LIMA_INSTANCE), self.home.path(Location::DockerLock));

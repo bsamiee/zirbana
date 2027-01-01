@@ -22,8 +22,6 @@ use crate::state::record::Location;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Deploying<'_> {
-    // --- [PLACEMENT]
-
     pub(super) async fn place_poolers(&self, instance: &Instance<Hosting>) -> Result<(), DeploymentError> {
         let used = self.connectivity(&self.claimed.state()).poolers(instance);
         if used.is_empty() {
@@ -35,34 +33,6 @@ impl Deploying<'_> {
         let serving = instance.hosting.machines().filter_map(|on| self.hosts.get(on.name())).filter(|host| host.runtime.initialized());
         self.rule_hosts(Change::Open, serving).await
     }
-
-    pub(super) async fn end_poolers(&self) -> Result<(), DeploymentError> {
-        let (state, project) = (self.claimed.state(), &self.claimed.project);
-        let connectivity = self.connectivity(&state);
-        let recorded = state.services.instances.iter().flat_map(|(name, held)| held.poolers.keys().filter_map(Location::machine).map(move |on| (name.0.clone(), on)));
-        let observed = self.hosts.values().filter_map(|host| Some((&host.machine.id, host.runtime.get()?))).flat_map(|(on, runtime)| {
-            let services = runtime.observed.listed.iter().filter_map(|held| Component::read(held.labels.as_ref()));
-            services.filter_map(move |component| if let Component::Service { instance, role: ServiceRole::Pooler } = component { Some((instance, on)) } else { None })
-        });
-        let is_used = |(name, on): &(Name, &Id<{ Kind::Machine }>)| match self.placement.instance(&state.services.address(name)) {
-            Some(instance) => connectivity.poolers(instance).contains(*on),
-            None => state.services.instances.contains_key(name) && state.leases_on(name).next().is_some(),
-        };
-        let ending = recorded.chain(observed).unique().filter(|pooler| !is_used(pooler)).map(async |(name, on)| {
-            match self.hosts.get(on.name()).map(|host| host.runtime.get()) {
-                Some(Some(runtime)) => {
-                    UnitName::Router(name.to_string()).dismiss(runtime.connection.clone().into(), project).await?;
-                    runtime.recovery.remove_owned([ServiceRole::Pooler.container_name(project, &name).as_str()]).await?;
-                }
-                Some(None) => return Ok(()),
-                None => {}
-            }
-            Ok(self.claimed.claim.update(|next| next.services.instances.get_mut(&name).into_iter().for_each(|held| drop(held.poolers.remove(&Location::from(Some(on)))))).await?)
-        });
-        DeploymentError::settled(ending).await
-    }
-
-    // --- [ROUTES]
 
     pub(super) async fn open_poolers(&self, name: &Name, server: &Administration<'_>, limits: PoolerLimits) -> Result<(), DeploymentError> {
         let state = self.claimed.claim.with_current_writers().await?;
@@ -95,5 +65,31 @@ impl Deploying<'_> {
         if let Some(Err(error)) = leading {
             tracing::warn!(machine = %on, server = %instance.address(), %error, "could not start its PgBouncer there, so the next copy that starts there does");
         }
+    }
+
+    pub(super) async fn end_poolers(&self) -> Result<(), DeploymentError> {
+        let (state, project) = (self.claimed.state(), &self.claimed.project);
+        let connectivity = self.connectivity(&state);
+        let recorded = state.services.instances.iter().flat_map(|(name, held)| held.poolers.keys().filter_map(Location::machine).map(move |on| (name.0.clone(), on)));
+        let observed = self.hosts.values().filter_map(|host| Some((&host.machine.id, host.runtime.get()?))).flat_map(|(on, runtime)| {
+            let services = runtime.observed.listed.iter().filter_map(|held| Component::read(held.labels.as_ref()));
+            services.filter_map(move |component| if let Component::Service { instance, role: ServiceRole::Pooler } = component { Some((instance, on)) } else { None })
+        });
+        let is_used = |(name, on): &(Name, &Id<{ Kind::Machine }>)| match self.placement.instance(&state.services.address(name)) {
+            Some(instance) => connectivity.poolers(instance).contains(*on),
+            None => state.services.instances.contains_key(name) && state.leases_on(name).next().is_some(),
+        };
+        let ending = recorded.chain(observed).unique().filter(|pooler| !is_used(pooler)).map(async |(name, on)| {
+            match self.hosts.get(on.name()).map(|host| host.runtime.get()) {
+                Some(Some(runtime)) => {
+                    UnitName::Router(name.to_string()).dismiss(runtime.connection.clone().into(), project).await?;
+                    runtime.recovery.remove_owned([ServiceRole::Pooler.container_name(project, &name).as_str()]).await?;
+                }
+                Some(None) => return Ok(()),
+                None => {}
+            }
+            Ok(self.claimed.claim.update(|next| next.services.instances.get_mut(&name).into_iter().for_each(|held| drop(held.poolers.remove(&Location::from(Some(on)))))).await?)
+        });
+        DeploymentError::settled(ending).await
     }
 }

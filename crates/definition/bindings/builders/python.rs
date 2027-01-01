@@ -19,10 +19,6 @@ use crate::python::{blocks, documentation, identifier, listed, union};
 use crate::source::format_body;
 use crate::types::{Body, Declaration, Type};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const SPELLING: crate::python::Spelling = crate::python::Spelling { json: "Mapping[str, object] | bool", list: "ListOf", map: "Mapping", is_deferred: true };
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(super) struct Python;
@@ -72,7 +68,10 @@ impl Syntax for Python {
 struct Spelling<'builders>(Module<'builders>);
 
 impl Spelling<'_> {
-    fn annotation(self, value: &Type) -> python::Tokens { SPELLING.spelled(value, &|name| self.target(name)) }
+    const SPELLING: crate::python::Spelling = crate::python::Spelling { json: "Mapping[str, object] | bool", list: "ListOf", map: "Mapping", is_deferred: true };
+
+    fn annotation(self, value: &Type) -> python::Tokens { Self::SPELLING.spelled(value, &|name| self.target(name)) }
+    fn named(self, name: &str) -> String { self.0.spelled(name, self.0.package) }
 
     fn target(self, name: &str) -> python::Tokens {
         let catalog = self.0.catalog;
@@ -80,19 +79,17 @@ impl Spelling<'_> {
             (Some(Target::Key(request)), _) => quote!(str | $(self.named(request))),
             (Some(Target::Expression { name, admitted: Admitted::Public }), _) => quote!($(self.named(&format!("Public{name}")))),
             (Some(Target::Expression { admitted: Admitted::Unnamed, .. }), _) => quote!($(self.named("Entry"))),
-            (None, Some(body)) if catalog.is_anonymous(name) && body.fields().is_none() => SPELLING.body(body, &|name| self.target(name)),
+            (None, Some(body)) if catalog.is_anonymous(name) && body.fields().is_none() => Self::SPELLING.body(body, &|name| self.target(name)),
             (Some(Target::Handle | Target::Tree | Target::Expression { admitted: Admitted::Named, .. }) | None, _) => quote!($(self.named(name))),
         }
     }
-
-    fn named(self, name: &str) -> String { self.0.spelled(name, self.0.package) }
 
     fn declaration(self, name: &str, own: &Declaration) -> python::Tokens {
         let (local, summary) = (local(name), translate(self.0, own.description.as_deref().unwrap_or_default()));
         match self.0.catalog.targets.get(name) {
             Some(Target::Expression { .. }) => alias(&local, &expression(self.0, &own.body, None), &summary),
             Some(Target::Tree) => alias(&local, &tree(&local, own.body.annotations().into_iter().map(|leaf| self.annotation(leaf))), &summary),
-            Some(Target::Handle | Target::Key(_)) | None => SPELLING.declared(&local, own, &|name| self.target(name), &|text| translate(self.0, text)),
+            Some(Target::Handle | Target::Key(_)) | None => Self::SPELLING.declared(&local, own, &|name| self.target(name), &|text| translate(self.0, text)),
         }
     }
 }

@@ -14,19 +14,28 @@ use rstest::rstest;
 use zirbana_rollouts::autoscaling::{Autoscaler, Backlog, Cause, Desired, Load, Policy, PolicyError, RequestRate, Requests, Target, Worker};
 use zirbana_rollouts::copies::{Weight, WeightError};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const MOST: NonZero<u16> = NonZero::new(20).unwrap();
 const AGE: Target = Target::QueueAge(Duration::from_secs(30));
 
-fn cpu() -> Result<Target, WeightError> { Weight::try_from(0.7).map(Target::Cpu) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn counts(policy: &Policy, first: usize, readings: impl IntoIterator<Item = Load>) -> Vec<usize> {
+    let followed = readings.into_iter().zip(1..).scan(declared(first), |scaler, (load, at)| {
+        *scaler = scaler.clone().advance(policy, &load, minute(at));
+        Some(scaler.desired().copies)
+    });
+    followed.collect()
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn cpu() -> Result<Target, WeightError> { Weight::try_from(0.7).map(Target::Cpu) }
 fn requests() -> Result<Target, PolicyError> { RequestRate::try_from(50.0).map(Target::Requests) }
 
 fn web() -> Result<Policy, Box<dyn Error>> { Ok(Policy::new(2, MOST, nev![cpu()?, requests()?], None)?) }
-
 fn worker() -> Result<Policy, Box<dyn Error>> { Ok(Policy::new(0, MOST, nev![AGE], None)?) }
-
 fn renderer() -> Result<Policy, Box<dyn Error>> { Ok(Policy::new(0, MOST, nev![AGE, Target::Memory(Weight::try_from(0.7)?)], None)?) }
 
 fn minute(count: i64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_mins(count) }
@@ -36,11 +45,8 @@ fn used(cpu: impl IntoIterator<Item = f64>, serving: usize, per_second: f64) -> 
 }
 
 fn alike(serving: usize, cpu: f64, per_second: f64) -> Load { used(iter::repeat_n(cpu, serving), serving, per_second) }
-
 fn filled(serving: usize, memory: f64) -> Load { Load { serving, memory: Some(vec![memory; serving]), queues: Some(vec![]), .. } }
-
 fn queued(serving: usize, backlog: Backlog) -> Load { Load { serving, queues: Some(vec![backlog]), .. } }
-
 fn jobs(serving: usize, ready: u64, leased: u64) -> Load { queued(serving, Backlog { ready, leased, .. }) }
 
 fn paced(ready: u64, oldest_seconds: u64, attempt_milliseconds: u64, slots: u16) -> Backlog {
@@ -49,14 +55,6 @@ fn paced(ready: u64, oldest_seconds: u64, attempt_milliseconds: u64, slots: u16)
 }
 
 fn declared(copies: usize) -> Autoscaler { Autoscaler::new(Desired { copies, since: minute(0), cause: Cause::Declared }, minute(0)) }
-
-fn counts(policy: &Policy, first: usize, readings: impl IntoIterator<Item = Load>) -> Vec<usize> {
-    let followed = readings.into_iter().zip(1..).scan(declared(first), |scaler, (load, at)| {
-        *scaler = scaler.clone().advance(policy, &load, minute(at));
-        Some(scaler.desired().copies)
-    });
-    followed.collect()
-}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

@@ -19,12 +19,11 @@ use zirbana_reverse_proxy::traefik::{Backend, HealthRequest, Host, Http, Proxies
 
 pub(crate) const DIRECTORY: &str = "/routes";
 pub(crate) const WITHIN: Duration = Duration::from_secs(30);
+
 pub(crate) const HTTP: EntryPoint<'static> = EntryPoint { name: "web", port: 80, read_timeout: Some(Duration::from_secs(3)), .. };
 pub(crate) const CALLS: EntryPoint<'static> = EntryPoint { name: "calls", port: 9000, .. };
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-// --- [HOST]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub(crate) struct Interruptible {
@@ -47,21 +46,14 @@ impl Interruptible {
 #[async_trait]
 impl Host for Interruptible {
     async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, RouteError> { self.call(self.container.read(path)).await }
-
     async fn write(&self, files: &BTreeMap<String, Option<SecretSlice<u8>>>) -> Result<(), RouteError> { self.call(self.container.write(files)).await }
-
     async fn restart_with(&self, files: &BTreeMap<String, SecretSlice<u8>>) -> Result<(), RouteError> { self.call(self.container.restart_with(files)).await }
-
     async fn get(&self, url: &str) -> Result<Vec<u8>, RouteError> { self.call(self.container.get(url)).await }
-
     async fn check(&self, requests: &[HealthRequest]) -> Result<Vec<Result<StatusCode, String>>, RouteError> { self.call(self.container.check(requests)).await }
-
     async fn log(&self) -> Result<Vec<u8>, RouteError> { self.call(self.container.log()).await }
 }
 
-pub(crate) fn interrupted(proxy: &Proxy<Interruptible>, point: &Arc<Failpoint>) -> Proxy<Interruptible> {
-    Proxy { host: Interruptible { point: Some(Arc::clone(point)), ..proxy.host.clone() }, ..proxy.clone() }
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [CONTAINERS]
 
@@ -83,6 +75,19 @@ pub(crate) fn start_container(network: &str, arguments: &[&str]) -> io::Result<(
     Ok((name, address))
 }
 
+pub(crate) fn start_backends(network: &str) -> Result<(String, [SocketAddr; 6]), Box<dyn Error>> {
+    const LISTEN: &str = r#"for port in $(seq 8001 8006); do nc -lk -p "$port" -e sh -c "$ANSWER" sh "$(hostname -i):$port" & done; wait"#;
+    const ANSWER: &str = r#"ANSWER=read -r method _
+        while read -r line && [ ${#line} -gt 1 ]; do :; done
+        [ "$method" = GET ] || read -r line
+        printf "HTTP/1.1 200 OK\r\ncontent-length: ${#1}\r\nconnection: close\r\n\r\n$1""#;
+    let (container, address) = start_container(network, &["--env", ANSWER, "--entrypoint", "sh", &image("traefik")?, "-c", LISTEN])?;
+    let address = address.parse::<IpAddr>()?;
+    Ok((container, [8001, 8002, 8003, 8004, 8005, 8006].map(|port| (address, port).into())))
+}
+
+// --- [PROXIES]
+
 pub(crate) async fn start_proxy(docker: &ProjectClient, network: &str, options: &[&str], arguments: impl Iterator<Item = String>) -> Result<Proxy<Interruptible>, Box<dyn Error>> {
     let (image, start, arguments) = (image("traefik")?, format!("mkdir -p {DIRECTORY} && exec traefik \"$@\""), arguments.collect::<Vec<_>>());
     let command = ["--entrypoint", "sh", &image, "-c", &start, "traefik"].into_iter().chain(arguments.iter().map(String::as_str));
@@ -100,17 +105,6 @@ pub(crate) async fn start_published_proxy(engine: &ProjectClient, network: &str)
     Ok((proxy, address))
 }
 
-pub(crate) fn start_backends(network: &str) -> Result<(String, [SocketAddr; 6]), Box<dyn Error>> {
-    const LISTEN: &str = r#"for port in $(seq 8001 8006); do nc -lk -p "$port" -e sh -c "$ANSWER" sh "$(hostname -i):$port" & done; wait"#;
-    const ANSWER: &str = r#"ANSWER=read -r method _
-        while read -r line && [ ${#line} -gt 1 ]; do :; done
-        [ "$method" = GET ] || read -r line
-        printf "HTTP/1.1 200 OK\r\ncontent-length: ${#1}\r\nconnection: close\r\n\r\n$1""#;
-    let (container, address) = start_container(network, &["--env", ANSWER, "--entrypoint", "sh", &image("traefik")?, "-c", LISTEN])?;
-    let address = address.parse::<IpAddr>()?;
-    Ok((container, [8001, 8002, 8003, 8004, 8005, 8006].map(|port| (address, port).into())))
-}
-
 pub(crate) async fn start_proxy_with_backends(engine: &ProjectClient) -> Result<(Proxies<'static, String, Interruptible>, String, [SocketAddr; 6]), Box<dyn Error>> {
     let network = create_network()?;
     let (_, backends) = start_backends(&network)?;
@@ -120,6 +114,10 @@ pub(crate) async fn start_proxy_with_backends(engine: &ProjectClient) -> Result<
 
 pub(crate) fn grouped<const COUNT: usize>(proxies: [(&str, Proxy<Interruptible>); COUNT]) -> Proxies<'static, String, Interruptible> {
     Proxies { members: proxies.map(|(name, proxy)| (name.to_owned(), proxy)).into(), loads_within: WITHIN, .. }
+}
+
+pub(crate) fn interrupted(proxy: &Proxy<Interruptible>, point: &Arc<Failpoint>) -> Proxy<Interruptible> {
+    Proxy { host: Interruptible { point: Some(Arc::clone(point)), ..proxy.host.clone() }, ..proxy.clone() }
 }
 
 // --- [REQUESTS]

@@ -21,15 +21,15 @@ use zirbana::resource::bucket::WebOrigin;
 use zirbana::resource::postgres::ExtensionName;
 use zirbana::route::Subdomain;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const ADDRESS_SEGMENTS: &[&str] =
     &["app:shop", "replica:3", "bucket:mainFiles", "queue:uploads-in", "subnet:10.0.1.0/24", "subnet:fd00::/48", "route-table", "zone:example.com", "route:*.example.com"];
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 fn canonical<T: FromStr + Display>(text: &str) -> Option<String> { text.parse::<T>().ok().map(|value| value.to_string()) }
-
 fn traced<T: FromStr + Debug>(text: &str) -> Option<String> { text.parse::<T>().ok().map(|value| format!("{value:?}")) }
-
 fn invalid_part<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { text.parse::<T>().err().and_then(|invalid| invalid.found) }
 
 fn supplier(text: &str) -> Option<String> {

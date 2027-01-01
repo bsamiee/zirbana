@@ -31,12 +31,6 @@ use crate::secrets::{self, Resolved, Sources};
 use crate::telemetry::Telemetry;
 use crate::values::{Content, Derived, Expression, Field, Form, Join, Output, Secret, SettingValue, Source, Supplier, Tree};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const UNNAMED: &str = "state the `name` of the secret. Only a setting and a build secret have an entry of their own";
-
-static COMPUTER: LazyLock<Output> = LazyLock::new(|| Output { from: Producer::Declared(Segment::Machine(literal!(Name, LOCAL)).into()), field: Property::Host });
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -49,23 +43,14 @@ pub struct View<'document> {
 
 impl<'document> View<'document> {
     pub fn new(document: &'document Document, environment: &'document Environment) -> Self { Self { document, environment, routes: Arc::default(), hostnames: Arc::default() } }
-
     pub fn local(document: &'document Document) -> Self { Self::new(document, &document.local.environment) }
 
     pub fn site(&self) -> Site { Site::from(&self.environment.id) }
-
     pub fn own_address(&self) -> EnvironmentAddress { EnvironmentAddress { backend: self.document.backend.clone(), environment: self.environment.id.clone() } }
-
-    fn defaults(&self) -> Option<&'document Document> { (!self.environment.is_local()).then_some(self.document) }
-
     pub fn mesh(&self) -> Option<&'document Mesh> { self.environment.mesh.as_ref().or(self.defaults()?.mesh.as_ref()) }
-
     pub fn repository(&self) -> Option<&'document ImageRepository> { self.environment.registry.as_ref().or(self.defaults()?.registry.as_ref()) }
-
     pub fn builders(&self) -> &'document [Builder] { self.environment.builds.builders.as_ref().or_else(|| self.defaults()?.builds.builders.as_ref()).map_or_default(Vec::as_slice) }
-
     pub fn build_cache(&self) -> Option<&'document ImageRepository> { self.environment.builds.cache.as_ref().or(self.defaults()?.builds.cache.as_ref()) }
-
     pub fn telemetry(&self) -> Option<&'document Telemetry> { self.environment.telemetry.as_ref().or(self.document.telemetry.as_ref()) }
 
     pub fn secret_sources(&self) -> Resolved<'document> {
@@ -79,6 +64,8 @@ impl<'document> View<'document> {
             exchange: source(|sources| sources.exchange.as_ref()).unwrap_or(state),
         }
     }
+
+    fn defaults(&self) -> Option<&'document Document> { (!self.environment.is_local()).then_some(self.document) }
 
     // --- [PLACEMENT]
 
@@ -110,8 +97,6 @@ impl<'document> View<'document> {
         self.document.apps.iter().filter(move |app| environment.runs(&app.id))
     }
 
-    fn replaced(&self, app: &App) -> Option<(Site, &'document Override)> { self.site().rows("overrides", &self.environment.overrides).find(|(_, row)| row.app == app.id) }
-
     pub fn binding(&self, app: &App, key: &Key) -> Option<(Site, &'document Binding)> {
         let (at, row) = self.replaced(app)?;
         Some((at.keys(&["resources", key.as_ref()]), row.resources.get(key)?))
@@ -141,10 +126,11 @@ impl<'document> View<'document> {
         unapplied.filter(|(.., fields)| !fields.is_empty())
     }
 
+    fn replaced(&self, app: &App) -> Option<(Site, &'document Override)> { self.site().rows("overrides", &self.environment.overrides).find(|(_, row)| row.app == app.id) }
+
     // --- [ROUTES]
 
     pub fn routes(&self) -> impl Iterator<Item = &Addressed> + Clone { self.addressed().0.iter().map(|(_, routed)| routed) }
-
     pub fn unaddressed(&self) -> &[Refusal] { &self.addressed().1 }
 
     pub(crate) fn addressed(&self) -> &(Vec<(Site, Addressed)>, Vec<Refusal>) { self.routes.get_or_init(|| self.address_routes()) }
@@ -173,15 +159,18 @@ impl<'document> View<'document> {
     // --- [PROGRAMS]
 
     pub fn programs(&self) -> Vec<Program<'document>> { self.addressed_programs().map(|program| self.evaluate(program).0).collect() }
-
     pub fn program(&self, address: &Address) -> Option<Program<'document>> { self.addressed_programs().find(|program| program.address == *address).map(|program| self.evaluate(program).0) }
-
     pub fn running(&self) -> impl Iterator<Item = Program<'document>> + use<'document> { self.programs().into_iter().filter(Program::is_run) }
 
     pub fn waits(&self) -> Vec<(Address, Address)> {
         let running = self.running().collect_vec();
         let waits = running.iter().flat_map(|program| program.waits(self).into_iter().map(move |Wait { earlier, .. }| (program.address.clone(), earlier)));
         waits.filter(|(_, earlier)| running.iter().any(|program| program.address == *earlier)).collect()
+    }
+
+    pub(crate) fn evaluated(&self) -> (Vec<Program<'document>>, Vec<Refusal>) {
+        let (programs, refusals): (_, Vec<_>) = self.declared_programs().map(|program| self.evaluate(program)).unzip();
+        (programs, refusals.concat())
     }
 
     fn addressed_programs(&self) -> impl Iterator<Item = Program<'document>> {
@@ -222,17 +211,17 @@ impl<'document> View<'document> {
         own.chain(contexts).chain(containers).chain(daemons)
     }
 
-    pub(crate) fn evaluated(&self) -> (Vec<Program<'document>>, Vec<Refusal>) {
-        let (programs, refusals): (_, Vec<_>) = self.declared_programs().map(|program| self.evaluate(program)).unzip();
-        (programs, refusals.concat())
-    }
-
     fn evaluate(&self, program: Program<'document>) -> (Program<'document>, Vec<Refusal>) {
         let (inputs, refusals): (_, Vec<_>) = self.inputs(program.kind, &program.at).into_iter().map(Validated::ok).partition_result();
         (Program { inputs, ..program }, refusals.into_iter().flatten().collect())
     }
 
     // --- [INPUTS]
+
+    pub(crate) fn input(&self, assignment: Input<'document, &'document Expression>) -> Validated<Input<'document>, Refusal> {
+        let (at, destination) = (assignment.at.clone(), assignment.destination);
+        Input::read(self.document, Some(at), destination, self.content(assignment, &[]))
+    }
 
     fn inputs(&self, kind: ProgramKind<'document>, at: &Site) -> Vec<Validated<Input<'document>, Refusal>> {
         let app = if let ProgramKind::Process(app, ..) | ProgramKind::Command(app) = kind { Some(app) } else { None };
@@ -251,11 +240,6 @@ impl<'document> View<'document> {
         replacement.unwrap_or(declared)
     }
 
-    pub(crate) fn input(&self, assignment: Input<'document, &'document Expression>) -> Validated<Input<'document>, Refusal> {
-        let (at, destination) = (assignment.at.clone(), assignment.destination);
-        Input::read(self.document, Some(at), destination, self.content(assignment, &[]))
-    }
-
     // --- [CONTENTS]
 
     pub(crate) fn content(
@@ -263,6 +247,7 @@ impl<'document> View<'document> {
         Input { at, destination, content: value }: Input<'document, &'document Expression>,
         path: &[(&'document Name, &'document Key)],
     ) -> Validated<Content<'document>, Refusal> {
+        const UNNAMED: &str = "state the `name` of the secret. Only a setting and a build secret have an entry of their own";
         let part = |place: Site, inner: &'document Expression| self.content(Input { at: place, destination, content: inner }, path);
         let form = match value {
             Expression::Literal(SettingValue::Integer(number)) if let Some(reason) = destination.unreadable(*number) => Validated::fail(at.clone().refuse(reason)),
@@ -344,6 +329,7 @@ impl<'document> View<'document> {
     }
 
     fn bound(&self, app: &'document App, key: &'document Key, property: Property, path: &[(&'document Name, &'document Key)]) -> Option<Validated<Content<'document>, Refusal>> {
+        static COMPUTER: LazyLock<Output> = LazyLock::new(|| Output { from: Producer::Declared(Segment::Machine(literal!(Name, LOCAL)).into()), field: Property::Host });
         let (at, endpoint) = self.endpoint(app, key)?;
         let interface = app.connection(key)?.interface;
         let (from, value) = endpoint.supply(interface, property)?;

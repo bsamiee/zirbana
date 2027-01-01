@@ -28,19 +28,10 @@ use crate::support::{BUSYBOX, Invocation};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CALL: &str = "app:web/process:call";
-
 const GRIND: &str = "app:mill/process:web";
-
 const HTTP: NonZero<u16> = NonZero::new(8080).unwrap();
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn ways<'plan, H: 'plan>(paths: impl IntoIterator<Item = &'plan CallerPath<H>>) -> BTreeSet<(String, IpAddr, Encryption)> {
-    paths.into_iter().filter_map(|path| Some((path.from.to_string(), path.route.to?.address?, path.encryption))).collect()
-}
-
-fn way(from: &Machine, to: Ipv4Addr, encryption: Encryption) -> BTreeSet<(String, IpAddr, Encryption)> { [(format!("machine:{}", from.name()), to.into(), encryption)].into() }
 
 pub(super) async fn published(machine: &Machine, program: &str, port: NonZero<u16>, address: Ipv4Addr) -> Outcome<SocketAddrV4> {
     let bindings = machine.exec(&["docker", "port", &machine.copy(program).await?, &format!("{port}/tcp")])?;
@@ -48,15 +39,19 @@ pub(super) async fn published(machine: &Machine, program: &str, port: NonZero<u1
     Ok(socket.ok_or_else(|| format!("{program} answers at {bindings}, and not at {address}"))?)
 }
 
-// --- [MESH]
+pub(super) fn mesh_address(machine: &Machine) -> Outcome<Ipv4Addr> {
+    mesh_addresses(machine)?.into_iter().exactly_one().map_err(|addresses| format!("{} has {:?} in its mesh", machine.name(), addresses.collect_vec()).into())
+}
+
+fn ways<'plan, H: 'plan>(paths: impl IntoIterator<Item = &'plan CallerPath<H>>) -> BTreeSet<(String, IpAddr, Encryption)> {
+    paths.into_iter().filter_map(|path| Some((path.from.to_string(), path.route.to?.address?, path.encryption))).collect()
+}
+
+fn way(from: &Machine, to: Ipv4Addr, encryption: Encryption) -> BTreeSet<(String, IpAddr, Encryption)> { [(format!("machine:{}", from.name()), to.into(), encryption)].into() }
 
 fn mesh_addresses(machine: &Machine) -> Outcome<BTreeSet<Ipv4Addr>> {
     const SHOW: &str = r#"ip -oneline -4 address show dev "$(wg show interfaces)" | awk '{ sub("/.*", "", $4); print $4 }'"#;
     Ok(machine.exec(&["sh", "-ec", SHOW])?.lines().map(str::parse).collect::<Result<_, _>>()?)
-}
-
-pub(super) fn mesh_address(machine: &Machine) -> Outcome<Ipv4Addr> {
-    mesh_addresses(machine)?.into_iter().exactly_one().map_err(|addresses| format!("{} has {:?} in its mesh", machine.name(), addresses.collect_vec()).into())
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -231,6 +226,7 @@ async fn one_database_server_answers_its_mesh_and_with_tls_a_backend_that_reache
 
 #[tokio::test]
 async fn a_program_calls_a_worker_at_one_address_while_it_is_released_grows_and_moves_also_to_a_second_supplier_behind_a_firewall() -> Outcome {
+    const CALL: &str = "app:web/process:call";
     const CALLS: &str = r#"while :; do
         word=$(wget -qO- -T 2 "$ZIRBANA_MILL_URL" 2>&1) || word="failed: $word"
         echo "$word" >>/journal/answers
@@ -272,8 +268,6 @@ async fn a_program_calls_a_worker_at_one_address_while_it_is_released_grows_and_
     let heard = answers().await?.into_iter().skip(begun).collect::<BTreeSet<_>>();
     assert_eq!(heard, ["first", "second", "third", "fourth"].map(str::to_owned).into(), "what the calls got from the first release until somebody deletes their route");
 
-    // --- [CHANGES_OF_SOMEBODY]
-
     let (_, proxy) = front.components().await?.into_iter().find(|(address, _)| matches!(address.root(), Segment::Instance(_))).ok_or("no proxy runs beside the program")?;
     front.run(&proxy, &["sh", "-c", "rm /etc/traefik/dynamic/app_mill.*"]).await?;
     let changed = GRIND.parse::<Address>()?.child(Segment::Ingress);
@@ -300,8 +294,6 @@ async fn a_program_calls_a_worker_at_one_address_while_it_is_released_grows_and_
     assert_eq!((before, admits(), plan.reasons()), (false, true, BTreeMap::from([(&runtime, &reason)])), "somebody removed the rules of the copy");
     shop.converge().await?;
     assert!(!admits(), "`apply` does not put the rules back");
-
-    // --- [SECOND_SUPPLIER]
 
     let unencrypted = shop.review().await?;
     shop.deploy(&served("fifth", &[far], &network.clone().mesh(mesh()))).await?;

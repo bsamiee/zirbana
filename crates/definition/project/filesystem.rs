@@ -46,7 +46,6 @@ pub enum Source {
 
 impl Source {
     pub fn origin(&self) -> &Origin { self.supplied().map_or(&Origin::Create, |(_, origin)| origin) }
-
     pub fn provider_scope(&self) -> Option<ProviderScope<'_>> { self.supplied().map(|(scope, _)| scope) }
 
     fn supplied(&self) -> Option<(ProviderScope<'_>, &Origin)> {

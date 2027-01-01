@@ -30,12 +30,6 @@ pub(crate) struct Containers(ProjectClient);
 impl Containers {
     pub(crate) fn of(docker: &Docker, project: &Project) -> Self { Self(docker.project(project, NonZero::<usize>::MIN)) }
 
-    async fn started(&self) -> Outcome<Vec<ContainerSummary>> {
-        let mut listed = self.summaries().await?;
-        listed.retain(|held| held.state == Some(RUNNING));
-        Ok(listed)
-    }
-
     pub(crate) async fn components(&self) -> Outcome<BTreeMap<Address, String>> {
         Ok(self.started().await?.into_iter().filter_map(|held| Some(((&Component::read(held.labels.as_ref())?).into(), held.id?))).collect())
     }
@@ -120,5 +114,11 @@ impl Containers {
         };
         let (done, read) = tokio::join!(working, reading);
         Ok((done?, read?))
+    }
+
+    async fn started(&self) -> Outcome<Vec<ContainerSummary>> {
+        let mut listed = self.summaries().await?;
+        listed.retain(|held| held.state == Some(RUNNING));
+        Ok(listed)
     }
 }

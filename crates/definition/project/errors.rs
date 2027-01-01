@@ -21,7 +21,6 @@ pub struct InvalidValue {
 
 impl InvalidValue {
     pub fn new(expected: impl Into<Cow<'static, str>>, found: impl Into<String>) -> Self { Self { expected: expected.into(), found: Some(found.into()).filter(|text| !text.contains(['@', '"'])) } }
-
     pub fn withheld(expected: impl Into<Cow<'static, str>>) -> Self { Self { expected: expected.into(), found: None } }
 }
 
@@ -71,14 +70,7 @@ pub struct Site {
 
 impl Site {
     pub fn key(&self, key: &(impl AsRef<str> + ?Sized)) -> Self { self.within([Segment::Key(key.as_ref().to_owned())]) }
-
     pub fn keys(&self, keys: &[&str]) -> Self { self.within(keys.iter().map(|&key| Segment::Key(key.to_owned()))) }
-
-    pub(crate) fn case(&self, value: &impl Serialize) -> Self {
-        let written = json!(value);
-        self.within(written.as_object().into_iter().flat_map(|fields| fields.keys().cloned().map(Segment::Key)))
-    }
-
     pub fn index(&self, index: usize) -> Self { self.within([Segment::Index(index)]) }
 
     pub fn rows<Rows>(&self, list: &str, rows: Rows) -> impl Iterator<Item = (Self, Rows::Item)> + Clone + use<Rows>
@@ -88,6 +80,11 @@ impl Site {
     }
 
     pub fn refuse(self, reason: impl Into<Box<str>>) -> Refusal { Refusal { at: self, reason: reason.into(), related: Box::default() } }
+
+    pub(crate) fn case(&self, value: &impl Serialize) -> Self {
+        let written = json!(value);
+        self.within(written.as_object().into_iter().flat_map(|fields| fields.keys().cloned().map(Segment::Key)))
+    }
 
     pub(crate) fn faults<const N: usize>(&self, faults: [(&'static [&'static str], Option<String>); N]) -> impl Iterator<Item = Refusal> + use<N> {
         let at = self.clone();
@@ -177,6 +174,7 @@ where
 }
 
 pub fn repeated<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: impl Fn(&K) -> String) -> Vec<Refusal> { contested(claims, |key, _| reason(key)) }
+pub fn prefixed(prefix: &str, value: Option<impl fmt::Display>) -> impl fmt::Display { fmt::from_fn(move |out| value.iter().try_for_each(|value| write!(out, "{prefix}{value}"))) }
 
 pub(crate) fn contested<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: impl Fn(&K, &Site) -> String) -> Vec<Refusal> {
     let sites = grouped::<_, _, Vec<_>>(claims.into_iter().map(|(key, site)| (key, [site])));
@@ -198,8 +196,6 @@ pub(crate) fn circular(references: &[(Address, Address, Option<Site>)], relation
     });
     refused.unique_by(|refusal| refusal.at.clone()).collect()
 }
-
-pub fn prefixed(prefix: &str, value: Option<impl fmt::Display>) -> impl fmt::Display { fmt::from_fn(move |out| value.iter().try_for_each(|value| write!(out, "{prefix}{value}"))) }
 
 pub(crate) fn listed<K: Ord + fmt::Display>(list: &Site, keys: impl IntoIterator<Item = K>) -> Vec<Refusal> {
     contested(keys.into_iter().enumerate().map(|(index, key)| (key, list.index(index))), |key, first| format!("`{key}` is in this list already, at {}", first.field))

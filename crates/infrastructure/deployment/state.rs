@@ -78,8 +78,6 @@ pub mod work;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [REVIEWS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Basis {
@@ -108,8 +106,6 @@ impl Basis {
         changed.map_or(Ok(()), |address| Err(StateFailure::Changed { partition: environment.to_string(), address: address.to_string() }))
     }
 }
-
-// --- [SNAPSHOTS]
 
 #[partitioned]
 #[serde_with::apply(BTreeMap => #[serde(skip_serializing_if = "BTreeMap::is_empty")])]
@@ -202,11 +198,13 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    // --- [RECORDS]
-
     pub(crate) fn from_storage(services: record::Record) -> Self { Self { services, ..Self::default() } }
 
     pub fn record(&self, address: &Address) -> Option<&Record<Infrastructure>> { if is_operating(address) { self.operations.get(&address.subject()) } else { self.records.get(address) } }
+
+    pub fn condition(&self, machine: &Name) -> &Condition {
+        self.conditions.get(machine).unwrap_or(const { &Condition { fences: BTreeMap::new(), awaiting: BTreeMap::new(), updated: None, idle_since: None } })
+    }
 
     pub(crate) fn all_records(&self) -> impl Iterator<Item = (Address, &Record<Infrastructure>)> {
         let operations = self.operations.iter().map(|(subject, record)| (subject.operation(), record));
@@ -214,20 +212,12 @@ impl Snapshot {
     }
 
     pub(crate) fn live(&self) -> impl Iterator<Item = (&Address, &Request<Infrastructure>)> { self.records.iter().flat_map(|(address, record)| record.live().map(move |request| (address, request))) }
-
     pub(crate) fn occupied(&self) -> impl Iterator<Item = &Address> { self.records.iter().filter(|(_, record)| !record.is_vacant()).map(|(address, _)| address) }
-
+    pub(crate) fn resources(&self) -> impl Iterator<Item = &Address> { self.records.iter().filter(|(_, record)| record.current.is_some()).map(|(address, _)| address) }
     pub(crate) fn is_vacant(&self, address: &Address) -> bool { self.record(address).is_none_or(Record::is_vacant) }
-
     pub(crate) fn current(&self, address: &Address) -> Option<&Request<Infrastructure>> { self.record(address)?.current.as_ref() }
-
     pub(crate) fn open(&self, address: &Address) -> Option<&Request<Infrastructure>> { self.record(address)?.open() }
-
     pub(crate) fn work(&self, address: &Address) -> Option<&Work> { self.current(address).map(|request| &request.work) }
-
-    pub fn condition(&self, machine: &Name) -> &Condition {
-        self.conditions.get(machine).unwrap_or(const { &Condition { fences: BTreeMap::new(), awaiting: BTreeMap::new(), updated: None, idle_since: None } })
-    }
 
     pub(crate) fn native(&self) -> NativeNames {
         let mut names = self.services.native();
@@ -279,7 +269,6 @@ impl Snapshot {
     }
 
     pub(crate) fn writing_machine(&self, instance: &Name) -> Option<&Id<{ Kind::Machine }>> { self.writer(instance).ok()?.machine }
-
     pub(crate) fn writes_on(&self, instance: &Name, machine: Option<&Name>) -> bool { self.writer(instance).is_ok_and(|server| server.machine.map(Id::name) == machine) }
 
     pub(crate) fn writer_of<'state>(&'state self, instance: &'state Instance<Hosting>) -> Option<&'state Id<{ Kind::Machine }>> {
@@ -356,8 +345,6 @@ impl Snapshot {
         gone.into_iter().filter(|(_, held)| held.created().is_some()).map(|(_, held)| held.volume).collect()
     }
 
-    pub(crate) fn resources(&self) -> impl Iterator<Item = &Address> { self.records.iter().filter(|(_, record)| record.current.is_some()).map(|(address, _)| address) }
-
     // --- [OBJECTS]
 
     pub fn object(&self, address: &Address) -> Option<&ObjectReference> { self.supplied(address).map(|(object, _)| object) }
@@ -370,11 +357,8 @@ impl Snapshot {
     }
 
     pub(crate) fn origin(&self, address: &Address, stated: &Origin) -> Origin { sustained(self.supplied(address).map(|(_, origin)| origin), stated).clone() }
-
     pub(crate) fn is_new(&self, address: &Address, stated: &Origin) -> bool { *stated == Origin::Create && self.is_vacant(address) }
-
     pub(crate) fn is_adopted(&self, address: &Address) -> bool { matches!(self.supplied(address), Some((_, Origin::Adopt { .. }))) }
-
     pub(crate) fn is_borrowed(&self, address: &Address) -> bool { self.object(address).is_some_and(|object| object.owner.is_none()) }
 
     pub(crate) fn acquired(&self, address: &Address, origin: &Origin, provider: Option<Provider>) -> Result<Option<ObjectReference>, DeploymentError> {
@@ -538,13 +522,9 @@ impl Snapshot {
     }
 
     pub(crate) const fn renaming(&self) -> bool { !self.moving.is_empty() || !self.journal.is_empty() }
-
     pub(crate) fn changed_by(&self, address: &Address) -> Option<Fingerprint> { self.changed_by.get(address).copied() }
-
     pub(crate) fn key(&self) -> Option<SecretString> { self.release_key.as_deref().cloned() }
-
     pub(crate) fn fresh_key() -> SecretString { format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()).into() }
-
     pub(crate) fn keep_key(&mut self, key: &SecretString) { _ = self.release_key.get_or_insert_with(|| key.clone().into()); }
 
     // --- [PARTS]
@@ -572,14 +552,11 @@ pub(crate) fn differing<'map, K: Ord, V: PartialEq>(base: &'map BTreeMap<K, V>, 
 }
 
 pub(crate) fn sealed(key: &SecretString, inputs: &impl Serialize) -> Result<Fingerprint, serde_json::Error> { Fingerprint::of(&(key.expose_secret(), inputs)) }
-
 pub(crate) fn environment_address() -> Address { Segment::Release.into() }
-
 pub(crate) fn is_operating(address: &Address) -> bool { matches!(address.segments(), [Segment::Operation, ..]) }
-
 pub(crate) fn environment_scope() -> Scope { Scope::everything().except([Segment::Operation]) }
-
 pub(crate) fn covered(apps: &BTreeSet<Id<{ Kind::App }>>) -> BTreeSet<Address> { if apps.is_empty() { BTreeSet::from([environment_address()]) } else { apps.iter().map(Address::from).collect() } }
+pub(crate) fn is_released(address: &Address) -> bool { matches!(StepKind::of(address), Some(StepKind::Release(_) | StepKind::Publication(Segment::Container(_)))) }
 
 pub(crate) fn covers<'covered>(covered: impl IntoIterator<Item = &'covered Address>, address: &Address) -> bool {
     covered.into_iter().any(|holder| matches!(holder.segments(), [Segment::Release]) || holder.contains(address))
@@ -592,8 +569,6 @@ pub(crate) fn claimed(address: &Address) -> Address {
         _ => address.owner(),
     }
 }
-
-pub(crate) fn is_released(address: &Address) -> bool { matches!(StepKind::of(address), Some(StepKind::Release(_) | StepKind::Publication(Segment::Container(_)))) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

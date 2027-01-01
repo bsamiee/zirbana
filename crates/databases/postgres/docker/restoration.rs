@@ -19,8 +19,6 @@ use crate::server::{execute, identifier, literal, poll};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [COPY]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RestoredCopy {
@@ -43,8 +41,6 @@ impl RestoredCopy {
     }
 }
 
-// --- [OBSERVATION]
-
 #[derive(Debug, Clone, FromRow)]
 struct Database {
     oid: Oid,
@@ -61,8 +57,6 @@ enum Observed {
     Beside { former: Database, copy: Option<RestoredCopy> },
     Installed { serving: Option<Database>, copy: Option<RestoredCopy> },
 }
-
-// --- [RESTORATION]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -89,6 +83,9 @@ impl Restoration {
         server.with_cluster(server.administrator.database, observing).await
     }
 
+    pub fn copy_name(&self) -> String { format!("copy_{}", self.id.simple()) }
+    pub fn former_name(&self) -> String { format!("former_{}", self.id.simple()) }
+
     pub async fn run(&self, server: &Instance<'_>, archive: impl AsyncRead + Unpin + Send + 'static, preparation: Option<&Preparation>) -> Result<RestoredCopy, PostgresError> {
         self.admit(server).await?;
         self.stage(server, archive, preparation).await?;
@@ -106,6 +103,8 @@ impl Restoration {
         };
         self.advance(server, admitting).await
     }
+
+    fn provisional_name(&self) -> String { format!("partial_{}", self.id.simple()) }
 
     // --- [COPY]
 
@@ -174,7 +173,6 @@ impl Restoration {
     }
 
     pub async fn settle(&self, server: &Instance<'_>) -> Result<Option<RestoredCopy>, PostgresError> { if self.give_up(server).await? { Ok(None) } else { self.install(server).await.map(Some) } }
-
     pub async fn undo(&self, server: &Instance<'_>) -> Result<(), PostgresError> { self.give_up(server).await?.ok_or_else(|| self.refused("already is the restored copy")) }
 
     pub async fn forget(&self, server: &Instance<'_>) -> Result<(), PostgresError> {
@@ -226,18 +224,9 @@ impl Restoration {
         self.advance(server, exchanging).await
     }
 
-    // --- [NAMES]
-
-    pub fn copy_name(&self) -> String { format!("copy_{}", self.id.simple()) }
-
-    pub fn former_name(&self) -> String { format!("former_{}", self.id.simple()) }
-
-    fn provisional_name(&self) -> String { format!("partial_{}", self.id.simple()) }
-
     // --- [REFUSALS]
 
     fn refused(&self, reason: impl Display) -> PostgresError { PostgresError::refused(format_args!("database `{}`", self.database), reason) }
-
     fn unstaged(&self) -> PostgresError { self.refused("has no complete copy to serve") }
 
     // --- [OBSERVATION]

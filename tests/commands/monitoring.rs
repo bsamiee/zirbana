@@ -42,14 +42,14 @@ use zirbana_telemetry::{Batch, Protocol, ServiceIdentity, TelemetryStore};
 
 use super::{Invocation, PROBE, Project, Running, WITHIN};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const HISTORY: &str = "observations.sqlite3";
 const MACHINE: &str = "web";
 const FAST: &str = "--alert=fast=0.1:1m:1m";
 const TAKEOVER: Duration = Duration::from_mins(1);
 
-// --- [SITES]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Site {
     address: String,
@@ -72,9 +72,9 @@ impl Site {
         Ok(Self { address, page, notifications, _serving: serving })
     }
 
-    fn recover(&self) { self.page.store(StatusCode::OK.as_u16(), Ordering::Relaxed); }
-
     fn alerts(&self) -> String { format!("{}/alerts", self.address) }
+
+    fn recover(&self) { self.page.store(StatusCode::OK.as_u16(), Ordering::Relaxed); }
 
     async fn told(&mut self, rule: &str) -> Outcome<Notification> {
         let telling = async {
@@ -90,6 +90,18 @@ impl Site {
 
     fn received(&mut self) -> Vec<Notification> { iter::from_fn(|| self.notifications.try_recv().ok()).collect() }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn evaluated(telemetry: &TelemetryStore, count: usize) -> io::Result<StoredSeries> {
+    let reports = telemetry.follow(Query::from(SeriesFilter { metric: Some("monitoring.success".to_owned()), ..SeriesFilter::default() }));
+    let reports = reports.map_ok(|page| stream::iter(page.records).map(Ok::<_, StoreError>)).try_flatten().take(count);
+    reports.try_collect::<Vec<_>>().await.map_err(io::Error::other)?.pop().ok_or_else(|| ErrorKind::UnexpectedEof.into())
+}
+
+async fn alerts(store: &MonitoringStore) -> Result<Vec<Occurrence>, StoreError> { Ok(store.history(true, None, NonZero::<u32>::MAX, Timestamp::now()).await?.alerts) }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 // --- [COMMANDS]
 
@@ -138,11 +150,8 @@ fn unused_addresses<const COUNT: usize>() -> io::Result<[SocketAddr; COUNT]> {
 }
 
 fn host(name: &str) -> Machine { machine(name, ssh(format!("{name}.example.net"))) }
-
 fn watched(production: Environment) -> Backend { backend(PROBE.namespace).environments(production) }
-
 fn receiving(site: &Site) -> Environment { environment(PROBE.environment).receivers(alert_receiver("ops", alert_webhook(site.alerts())).timeout("5s")) }
-
 fn uptime(site: &Site, window: &str) -> Objective { objective("uptime", probe(&site.address, "1s"), 0.9, "1m").alerts(BurnRate::new("fast", 0.1, window, window)) }
 
 fn stores<const COUNT: usize>(every: &str, listening: [(&Machine, SocketAddr); COUNT]) -> Collection {
@@ -163,14 +172,6 @@ fn monitor(project: &Project, on: &str, watched: &Backend, sources: Option<Sourc
     project.write("monitor.json", &serde_json::to_string(&monitor.sampling(sources))?)?;
     project.engine(&["internal", "maintain", "monitor"]).arg(project.path("monitor.json")).start()
 }
-
-async fn evaluated(telemetry: &TelemetryStore, count: usize) -> io::Result<StoredSeries> {
-    let reports = telemetry.follow(Query::from(SeriesFilter { metric: Some("monitoring.success".to_owned()), ..SeriesFilter::default() }));
-    let reports = reports.map_ok(|page| stream::iter(page.records).map(Ok::<_, StoreError>)).try_flatten().take(count);
-    reports.try_collect::<Vec<_>>().await.map_err(io::Error::other)?.pop().ok_or_else(|| ErrorKind::UnexpectedEof.into())
-}
-
-async fn alerts(store: &MonitoringStore) -> Result<Vec<Occurrence>, StoreError> { Ok(store.history(true, None, NonZero::<u32>::MAX, Timestamp::now()).await?.alerts) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

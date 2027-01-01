@@ -27,11 +27,13 @@ pub trait Object: Resource<Scope: Scope, DynamicType = ()> + Clone + Debug + Des
 
 impl<K: Resource<Scope: Scope, DynamicType = ()> + Clone + Debug + DeserializeOwned + Serialize + Send + Sync + 'static> Object for K {}
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [OBJECTS]
+
 impl ObjectName {
     pub(crate) fn of<K: Object>(name: impl Into<String>) -> Self { Self { kind: K::kind(&()).into_owned(), name: name.into() } }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Namespace {
     pub(crate) async fn owned<K: Object>(&self, name: &str) -> Result<Option<K>, KubernetesError> {
@@ -62,19 +64,40 @@ impl Namespace {
         self.apply(object).await
     }
 
-    async fn send<K: Object>(&self, mut object: K, params: PatchParams) -> Result<K, KubernetesError> {
-        object.labels_mut().extend(self.owner.labels());
-        let params = PatchParams { field_manager: Some(self.owner.field_manager()), ..params }.force().validation_strict();
-        Ok(self.objects::<K>().patch(&object.name_any(), &params, &Patch::Apply(&object)).await?)
-    }
-
     pub(crate) async fn remove<K: Object>(&self, name: &str) -> Result<(), KubernetesError> {
         let Some(current) = self.owned::<K>(name).await? else { return Ok(()) };
         delete(&self.objects::<K>(), name, &current.uid().unwrap_or_default()).await
     }
 
-    // --- [REHEARSALS]
+    async fn send<K: Object>(&self, mut object: K, params: PatchParams) -> Result<K, KubernetesError> {
+        object.labels_mut().extend(self.owner.labels());
+        let params = PatchParams { field_manager: Some(self.owner.field_manager()), ..params }.force().validation_strict();
+        Ok(self.objects::<K>().patch(&object.name_any(), &params, &Patch::Apply(&object)).await?)
+    }
+}
 
+pub(crate) async fn each<Item, Work: Future<Output = Result<(), KubernetesError>>>(items: impl IntoIterator<Item = Item>, work: impl FnMut(Item) -> Work) -> Result<(), KubernetesError> {
+    join_all(items.into_iter().map(work)).await.into_iter().collect()
+}
+
+pub(crate) async fn delete<K: Object>(objects: &Api<K>, name: &str, uid: &str) -> Result<(), KubernetesError> {
+    let params = DeleteParams::background().preconditions(Preconditions { uid: Some(uid.to_owned()), resource_version: None });
+    match objects.delete_opt(name, &params).await {
+        Err(kube::Error::Api(refusal)) if refusal.is_conflict() => Ok(()),
+        deleted => Ok(deleted.map(drop)?),
+    }
+}
+
+pub(crate) fn succeeding<K: Object>(mut object: K, current: Option<K>) -> K {
+    const ABSENT: &str = "1";
+    object.meta_mut().resource_version = current.is_none().then(|| ABSENT.to_owned());
+    object.meta_mut().uid = current.and_then(|current| current.uid());
+    object
+}
+
+// --- [REHEARSALS]
+
+impl Namespace {
     pub(crate) async fn rehearse<K: Object>(&self, object: K) -> Vec<KubernetesError> {
         let is_denied = |failure: &KubernetesError| failure.kind() == ErrorKind::PermissionDenied;
         let (is_present, conditioned, unread) = match self.owned::<K>(&object.name_any()).await {
@@ -104,9 +127,11 @@ impl Namespace {
         let ended = self.objects::<K>().delete_opt(name, &DeleteParams::foreground().dry_run()).await;
         ended.err().map(KubernetesError::from).into_iter().collect()
     }
+}
 
-    // --- [WAITS]
+// --- [WAITS]
 
+impl Namespace {
     pub(crate) async fn vacated<K: Object, W: Into<Obstacle>>(&self, name: &str, deadline: Instant, remainder: impl Fn(&K) -> W) -> Result<(), KubernetesError> {
         until(ObjectName::of::<K>(name), deadline, watch_object(self.objects::<K>(), name).default_backoff(), |current| {
             let leaving = current.filter(|current| current.meta().deletion_timestamp.is_some());
@@ -123,25 +148,6 @@ impl Namespace {
     ) -> Result<T, KubernetesError> {
         until(ObjectName::of::<K>(name), deadline, watch_object(self.objects::<K>(), name).default_backoff(), observe).await
     }
-}
-
-pub(crate) async fn each<Item, Work: Future<Output = Result<(), KubernetesError>>>(items: impl IntoIterator<Item = Item>, work: impl FnMut(Item) -> Work) -> Result<(), KubernetesError> {
-    join_all(items.into_iter().map(work)).await.into_iter().collect()
-}
-
-pub(crate) async fn delete<K: Object>(objects: &Api<K>, name: &str, uid: &str) -> Result<(), KubernetesError> {
-    let params = DeleteParams::background().preconditions(Preconditions { uid: Some(uid.to_owned()), resource_version: None });
-    match objects.delete_opt(name, &params).await {
-        Err(kube::Error::Api(refusal)) if refusal.is_conflict() => Ok(()),
-        deleted => Ok(deleted.map(drop)?),
-    }
-}
-
-pub(crate) fn succeeding<K: Object>(mut object: K, current: Option<K>) -> K {
-    const ABSENT: &str = "1";
-    object.meta_mut().resource_version = current.is_none().then(|| ABSENT.to_owned());
-    object.meta_mut().uid = current.and_then(|current| current.uid());
-    object
 }
 
 pub(crate) fn observing<Change, State: Future>(changes: impl Stream<Item = Change>, mut observe: impl FnMut() -> State) -> Pin<Box<impl Stream<Item = State::Output>>> {

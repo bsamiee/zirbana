@@ -49,107 +49,10 @@ pub(crate) struct Directory {
     pub(crate) site: Tree,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Access {
-    Read,
-    Change,
-    Create,
-}
-
-impl Access {
-    const fn words(self) -> [&'static str; 2] {
-        match self {
-            Self::Read => ["-s", ""],
-            Self::Change => ["-x", ""],
-            Self::Create => ["-x", "create"],
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct Page {
-    pub(crate) id: Uuid,
-    pub(crate) record: Result<Record, VolumeRefusal>,
-    pub(crate) folders: Option<BTreeSet<Uuid>>,
-    pub(crate) transfers: BTreeSet<Direction>,
-    name: Option<Uuid>,
-}
-
-impl Page {
-    pub(crate) async fn read_catalog(machine: &Machine, catalog: &Path) -> Result<Vec<Self>, MachineError> {
-        const EACH: &str = r#"
-            cd -- "$1" 2>/dev/null || exit 0
-            set -- $(printf '%s\n' *-*-*-*-* | cut -c 1-36 | sort -u)"#;
-        Self::read_all(machine, &machine.exec(shell(&[NAME, EACH, READ].join("\n")).args([catalog])).await?)
-    }
-
-    fn read_all(machine: &Machine, reply: &[u8]) -> Result<Vec<Self>, MachineError> {
-        let lines = reply.split(|&byte| byte == b'\n').collect::<Vec<_>>();
-        let volumes = lines.as_chunks::<5>().0.iter().filter_map(|&[id, name, record, folders, transfers]| Some((identity(id)?, name, record, folders, transfers)));
-        let pages = volumes.map(|(id, name, record, folders, transfers)| {
-            let record = match (name, record) {
-                ([], _) => Err(VolumeRefusal::Vacant),
-                (_, []) => Err(VolumeRefusal::Unreadable),
-                (_, record) => Ok(machine.decode("record of a volume", record)?),
-            };
-            let folders = (!folders.is_empty()).then(|| folders.split(|&byte| byte == b' ').filter_map(identity).collect());
-            let transfers = transfers.split(|&byte| byte == b' ').filter_map(|direction| str::from_utf8(direction).ok()?.parse().ok()).collect();
-            Ok(Self { id, record, folders, transfers, name: identity(name) })
-        });
-        pages.collect()
-    }
-
-    pub(crate) fn open(&self) -> Result<&Record, VolumeRefusal> {
-        let record = self.record.as_ref().map_err(VolumeRefusal::clone)?;
-        self.folders.as_ref().map(|_| record).ok_or(VolumeRefusal::Missing)
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct Ledger {
-    pub(crate) page: Page,
-    directory: Directory,
-    session: ShellSession,
-}
-
-impl Ledger {
-    pub(crate) fn open<C: Kind>(&self) -> Result<Record<C>, VolumeError> {
-        let record = self.page.open().cloned().and_then(|record| Ok(Record { contents: C::try_from(record.contents)?, ..record }));
-        record.map_err(|refusal| self.directory.refused(refusal))
-    }
-
-    pub(crate) async fn save(self, record: &Record) -> Result<(), VolumeError> {
-        const SAVE: &str = r#"
-            umask 077
-            volume=$1 next=$2 record=$3
-            set -- "$volume".*.json
-            printf %s "$record" >"$volume.$next.json" && sync -- "$volume.$next.json" "${volume%/*}" || exit
-            failure=$(printf %s "$next" | dd conv=notrunc,fsync status=none 2>&1 >&9) || { printf '%s\n%s' "$(name "$volume")" "$failure"; exit 0; }
-            rm -f -- "$@" 2>/dev/null || :"#;
-        let Self { page: Page { name, .. }, directory, session } = self;
-        let bytes = serde_json::to_vec(record).map_err(|source| directory.machine.failed("encode the record of a volume", Some(source.into())))?;
-        let next = Uuid::new_v4();
-        let words = [directory.path().into_os_string(), next.to_string().into(), OsString::from_vec(bytes)];
-        let refused = session.exec(shell(&[NAME, SAVE].join("\n")).args(words)).await?;
-        let refusal = refused.split_once(|&byte| byte == b'\n').map(|(present, reason)| match identity(present) {
-            present if present != name && present != Some(next) => VolumeRefusal::Superseded,
-            _ => VolumeRefusal::Unwritten(String::from_utf8_lossy(reason).into_owned()),
-        });
-        refusal.map_or(Ok(()), |refusal| Err(directory.refused(refusal)))
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl Directory {
-    // --- [PATHS]
-
     pub(crate) fn path(&self) -> PathBuf { self.mount.directory(self.id) }
-
     pub(crate) fn files(&self, folder: Uuid) -> PathBuf { self.path().join(subpath(folder)) }
-
     pub(crate) fn tree(&self, folder: Uuid) -> Tree { Tree::new(self.site.machine.clone(), self.site.path.join(subpath(folder))) }
-
     pub(crate) fn refused(&self, refusal: VolumeRefusal) -> VolumeError { refusal.at(&self.machine, self.path()) }
 
     // --- [LOCKS]
@@ -201,5 +104,97 @@ impl Directory {
         Ok(self.site.machine.exec(shell(DELETE).args(words)).await.map(drop)?)
     }
 }
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Access {
+    Read,
+    Change,
+    Create,
+}
+
+impl Access {
+    const fn words(self) -> [&'static str; 2] {
+        match self {
+            Self::Read => ["-s", ""],
+            Self::Change => ["-x", ""],
+            Self::Create => ["-x", "create"],
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Page {
+    pub(crate) id: Uuid,
+    pub(crate) record: Result<Record, VolumeRefusal>,
+    pub(crate) folders: Option<BTreeSet<Uuid>>,
+    pub(crate) transfers: BTreeSet<Direction>,
+    name: Option<Uuid>,
+}
+
+impl Page {
+    pub(crate) async fn read_catalog(machine: &Machine, catalog: &Path) -> Result<Vec<Self>, MachineError> {
+        const EACH: &str = r#"
+            cd -- "$1" 2>/dev/null || exit 0
+            set -- $(printf '%s\n' *-*-*-*-* | cut -c 1-36 | sort -u)"#;
+        Self::read_all(machine, &machine.exec(shell(&[NAME, EACH, READ].join("\n")).args([catalog])).await?)
+    }
+
+    pub(crate) fn open(&self) -> Result<&Record, VolumeRefusal> {
+        let record = self.record.as_ref().map_err(VolumeRefusal::clone)?;
+        self.folders.as_ref().map(|_| record).ok_or(VolumeRefusal::Missing)
+    }
+
+    fn read_all(machine: &Machine, reply: &[u8]) -> Result<Vec<Self>, MachineError> {
+        let lines = reply.split(|&byte| byte == b'\n').collect::<Vec<_>>();
+        let volumes = lines.as_chunks::<5>().0.iter().filter_map(|&[id, name, record, folders, transfers]| Some((identity(id)?, name, record, folders, transfers)));
+        let pages = volumes.map(|(id, name, record, folders, transfers)| {
+            let record = match (name, record) {
+                ([], _) => Err(VolumeRefusal::Vacant),
+                (_, []) => Err(VolumeRefusal::Unreadable),
+                (_, record) => Ok(machine.decode("record of a volume", record)?),
+            };
+            let folders = (!folders.is_empty()).then(|| folders.split(|&byte| byte == b' ').filter_map(identity).collect());
+            let transfers = transfers.split(|&byte| byte == b' ').filter_map(|direction| str::from_utf8(direction).ok()?.parse().ok()).collect();
+            Ok(Self { id, record, folders, transfers, name: identity(name) })
+        });
+        pages.collect()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Ledger {
+    pub(crate) page: Page,
+    directory: Directory,
+    session: ShellSession,
+}
+
+impl Ledger {
+    pub(crate) fn open<C: Kind>(&self) -> Result<Record<C>, VolumeError> {
+        let record = self.page.open().cloned().and_then(|record| Ok(Record { contents: C::try_from(record.contents)?, ..record }));
+        record.map_err(|refusal| self.directory.refused(refusal))
+    }
+
+    pub(crate) async fn save(self, record: &Record) -> Result<(), VolumeError> {
+        const SAVE: &str = r#"
+            umask 077
+            volume=$1 next=$2 record=$3
+            set -- "$volume".*.json
+            printf %s "$record" >"$volume.$next.json" && sync -- "$volume.$next.json" "${volume%/*}" || exit
+            failure=$(printf %s "$next" | dd conv=notrunc,fsync status=none 2>&1 >&9) || { printf '%s\n%s' "$(name "$volume")" "$failure"; exit 0; }
+            rm -f -- "$@" 2>/dev/null || :"#;
+        let Self { page: Page { name, .. }, directory, session } = self;
+        let bytes = serde_json::to_vec(record).map_err(|source| directory.machine.failed("encode the record of a volume", Some(source.into())))?;
+        let next = Uuid::new_v4();
+        let words = [directory.path().into_os_string(), next.to_string().into(), OsString::from_vec(bytes)];
+        let refused = session.exec(shell(&[NAME, SAVE].join("\n")).args(words)).await?;
+        let refusal = refused.split_once(|&byte| byte == b'\n').map(|(present, reason)| match identity(present) {
+            present if present != name && present != Some(next) => VolumeRefusal::Superseded,
+            _ => VolumeRefusal::Unwritten(String::from_utf8_lossy(reason).into_owned()),
+        });
+        refusal.map_or(Ok(()), |refusal| Err(directory.refused(refusal)))
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn identity(name: &[u8]) -> Option<Uuid> { Uuid::try_parse_ascii(name).ok() }

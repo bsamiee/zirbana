@@ -28,17 +28,10 @@ pub struct Memory {
     ignores: fn(Option<&UpdateVersion>) -> bool,
 }
 
-impl Default for Memory {
-    fn default() -> Self { Self { records: Arc::default(), started: Instant::now(), point: Failpoint::off(), admits: Arc::new(|_, _| Ok(())), ignores: |_| false } }
-}
-
 impl Memory {
     pub fn behind(&self, point: &Arc<Failpoint>) -> Self { Self { point: Arc::clone(point), ..self.clone() } }
-
     pub fn admitting(self, admits: impl Fn(&Path, Access) -> Result<()> + Send + Sync + 'static) -> Self { Self { admits: Arc::new(admits), ..self } }
-
     pub fn ignoring(self, ignores: fn(Option<&UpdateVersion>) -> bool) -> Self { Self { ignores, ..self } }
-
     pub fn copied(&self) -> Self { Self { records: Arc::new(Mutex::new(self.records.lock().clone())), ..self.clone() } }
 
     async fn answer<T>(&self, key: &Path, access: Access, effect: impl FnOnce(&mut BTreeMap<Path, Stored>) -> T) -> Result<T> {
@@ -47,6 +40,10 @@ impl Memory {
     }
 
     fn now(&self) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::try_from(self.started.elapsed()).unwrap_or(SignedDuration::MAX) }
+}
+
+impl Default for Memory {
+    fn default() -> Self { Self { records: Arc::default(), started: Instant::now(), point: Failpoint::off(), admits: Arc::new(|_, _| Ok(())), ignores: |_| false } }
 }
 
 #[async_trait]

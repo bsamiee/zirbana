@@ -18,12 +18,9 @@ use crate::state::work::continuity::Database;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [NOTES]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Note {
-    // --- [MACHINES]
     #[display("SSH is closed to the declared `operators`, so machines behind it were not read. `apply` opens it first and plans the rest then")]
     ClosedSsh,
     #[display("Docker has not answered. Volumes, networks and containers are planned once it does")]
@@ -39,7 +36,6 @@ pub enum Note {
     )]
     ResizedMachine { machine: Address, follows: Option<Address>, alone: BTreeSet<Address> },
 
-    // --- [ORDERS]
     #[display("{pool} has no server, so `apply` orders one that builds {} and gives it back after them", apps.iter().format(", "))]
     OrderedBuilder { pool: Address, apps: BTreeSet<Address> },
     #[display("a quota for {order} could not be read: {reason}")]
@@ -48,11 +44,9 @@ pub enum Note {
     UnlistedQuota { order: Address },
     #[display("quota {name} in {scope} changed while it was read, and its lowest reading ({remaining} remaining) counts")]
     VaryingQuota { scope: String, name: String, remaining: u64 },
-
     #[display("AWS keeps the daily backups of {filesystem} for up to 35 days after this and charges for them")]
     RemainingBackups { filesystem: Address },
 
-    // --- [PLACEMENT]
     #[display("{} wait for the first version of {volume}. `zirbana volume publish` adds it", programs.iter().format(", "))]
     AwaitedVersion { volume: Address, programs: BTreeSet<Address> },
     #[display("{volume} stays on {from} until `zirbana volume move` takes it to {to}")]
@@ -82,17 +76,14 @@ pub enum Note {
     AttendedFailover { server: Address, machines: BTreeSet<Address> },
     #[display("no controller is installed, so nobody attends to {}. A controller needs a shared state store", work.iter().format(", "))]
     WithoutController { work: BTreeSet<Unattended> },
-
     #[display("no registry holds the images of {}, so a loss of {machine} takes them with it. These releases start elsewhere only from the files they were built from", apps.iter().format(", "))]
     UnsavedImages { machine: Address, apps: BTreeSet<Address> },
 
-    // --- [CLUSTERS]
     #[display("{process} runs in {cluster}, where {}", guarantees.iter().format(", "))]
     Scheduled { process: Address, cluster: Address, guarantees: BTreeSet<Guarantee> },
     #[display("what {cluster} answers for {subject}: {}", findings.iter().format("; "))]
     ClusterFindings { subject: Address, cluster: Address, findings: Vec<String> },
 
-    // --- [MESHES]
     #[display("{mesh} needs {}", needs.iter().format(", "))]
     MeshPrerequisites { mesh: String, needs: BTreeSet<String> },
     #[display(
@@ -118,7 +109,6 @@ pub enum Note {
         range: Ipv4Net,
     },
 
-    // --- [TRAFFIC]
     #[display("nothing encrypts what {from} sends to {} on {to}. {remedy}", servers.iter().format(", "))]
     UnencryptedPath { from: Address, to: Address, servers: BTreeSet<Address>, remedy: Remedy },
     #[display("nothing encrypts the files that {} read and write on {filesystem}, as its server takes no TLS", machines.iter().format(" and "))]
@@ -147,7 +137,6 @@ pub enum Note {
     #[display("{bucket} is public, and {machine} serves it on its private addresses alone, as no route leads to a bucket. Nobody on the internet reads it")]
     UnroutedBucket { bucket: Address, machine: Address },
 
-    // --- [DATA]
     #[display("{bucket} has no bucket `{name}` yet")]
     MissingBucket { bucket: Address, name: String },
     #[display("volume {name} holds {content}, which no declaration uses")]
@@ -170,7 +159,6 @@ pub enum Note {
     #[display("{server} {admission}")]
     Admission { server: Address, admission: Admission },
 
-    // --- [ARCHIVES]
     #[display(
         "this `apply` leaves {store}. Its archives stay under `{prefix}`, and nothing deletes them by itself from then on. `backup list` shows them, `backup prune --apply` deletes those past the \
             `keep` they had, and `backup remove` deletes each one"
@@ -179,7 +167,6 @@ pub enum Note {
     #[display("archives go to a store on {machine}, so a loss of {domain} takes them together with {}. Choose a `store` elsewhere", data.iter().format(", "))]
     SharedArchives { machine: Address, domain: String, data: BTreeSet<Address> },
 
-    // --- [GRANTS]
     #[display("What this environment grants and imports could not be read: {reason}")]
     UnreadGrants { reason: String },
     #[display(
@@ -221,8 +208,6 @@ impl Note {
     }
 }
 
-// --- [MEMBERS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[display("{machine} ({}) {role}", failure_domain.as_deref().unwrap_or("nobody states where"))]
@@ -244,8 +229,6 @@ pub enum DatabaseRole {
     Joining,
 }
 
-// --- [CLUSTERS]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Guarantee {
@@ -262,8 +245,6 @@ pub enum Guarantee {
     #[display("nothing listens for it on `127.0.0.1` of a machine")]
     Loopback,
 }
-
-// --- [REASONS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]

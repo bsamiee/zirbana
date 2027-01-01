@@ -45,21 +45,6 @@ pub enum Subject {
     Resources(#[serde(serialize_with = "documents")] Vec<zirbana_resources::Request>),
 }
 
-fn documents<S: Serializer>(requests: &[zirbana_resources::Request], serializer: S) -> Result<S::Ok, S::Error> {
-    #[derive(Serialize)]
-    struct Resource {
-        key: &'static str,
-        request: Value,
-        local: Option<Value>,
-    }
-
-    let resources = requests.iter().map(|&zirbana_resources::Request { key, declaration, local }| {
-        let read = |text: &str| text.parse::<Value>().map_err(|error| S::Error::custom(format_args!("the request of `{key}` is no JSON: {error}")));
-        Ok(Resource { key, request: read(declaration)?, local: local.map(read).transpose()? })
-    });
-    resources.collect::<Result<Vec<_>, S::Error>>()?.serialize(serializer)
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Isolation {
@@ -118,4 +103,21 @@ pub(crate) struct Values {
     pub(crate) resources: BTreeMap<String, BTreeMap<String, String>>,
     pub(crate) processes: BTreeMap<String, BTreeMap<String, String>>,
     pub(crate) variables: BTreeMap<String, String>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn documents<S: Serializer>(requests: &[zirbana_resources::Request], serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Resource {
+        key: &'static str,
+        request: Value,
+        local: Option<Value>,
+    }
+
+    let resources = requests.iter().map(|&zirbana_resources::Request { key, declaration, local }| {
+        let read = |text: &str| text.parse::<Value>().map_err(|error| S::Error::custom(format_args!("the request of `{key}` is no JSON: {error}")));
+        Ok(Resource { key, request: read(declaration)?, local: local.map(read).transpose()? })
+    });
+    resources.collect::<Result<Vec<_>, S::Error>>()?.serialize(serializer)
 }

@@ -16,9 +16,7 @@ use zirbana_deployment::controller::update::{Member, next};
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn at(second: u32) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second.into()) }
-
 fn failed() -> Turn { Turn::Failed("the store does not answer".to_owned()) }
-
 fn open() -> Request { Request::Open { version: "2.0.0".to_owned() } }
 
 fn schedule<'turn>(start: Instant, turns: impl IntoIterator<Item = &'turn (u32, Duty, Turn)>) -> Schedule {

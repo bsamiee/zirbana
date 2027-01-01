@@ -13,10 +13,6 @@ use sha2::{Digest, Sha256};
 
 use crate::{collections::grouped, supervision::Period};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const WEEKDAYS: Range<u16> = 0..7;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -62,13 +58,15 @@ pub(crate) struct Recurrence {
 }
 
 impl Recurrence {
+    const WEEKDAYS: Range<u16> = 0..7;
+
     fn from_cron(Cron { pattern }: &Cron) -> Option<Vec<Self>> {
         const YEARS: RangeInclusive<u16> = 1_970..=2_199;
         let CronPattern { seconds, minutes, hours, months, years, .. } = pattern;
         let is_leap = |year: u16| is_leap_year(year.into());
         let (years, months) = (years.values().into_iter().filter(|year| YEARS.contains(year)).collect::<Vec<_>>(), months.values());
         let lengths = years.iter().copied().unique_by(|&year| is_leap(year));
-        let dates = iproduct!(lengths, months.iter().copied(), 1_u16..=31, WEEKDAYS).filter_map(|(year, month, day, weekday)| {
+        let dates = iproduct!(lengths, months.iter().copied(), 1_u16..=31, Self::WEEKDAYS).filter_map(|(year, month, day, weekday)| {
             let matched = pattern.day_match(year.into(), month.into(), day.into(), Weekday::from_days_from_sunday(weekday.into())).ok()?;
             let length = u16::try_from(days_in_month(year.into(), month.into())).ok()?;
             let places = [
@@ -98,7 +96,7 @@ impl Recurrence {
             months: restricted(within.into_iter().collect(), 1..=12),
             days: span,
             from_end,
-            weekdays: restricted(weekdays.iter().copied().collect(), WEEKDAYS),
+            weekdays: restricted(weekdays.iter().copied().collect(), Self::WEEKDAYS),
             ..clock.clone()
         });
         Some(recurrences.collect::<Vec<_>>()).filter(|recurrences| !recurrences.is_empty())
@@ -110,7 +108,7 @@ impl Recurrence {
         let daily = grouped::<_, _, Vec<_>>(clocks.into_iter().map(|((weekday, hour), minutes)| ((weekday, minutes), [hour])));
         let weekly = grouped::<_, _, Vec<_>>(daily.into_iter().map(|((weekday, minutes), hours)| ((hours, minutes), [weekday])));
         let recurrences = weekly.into_iter().map(|((hours, minutes), weekdays)| Self {
-            weekdays: restricted(weekdays, WEEKDAYS),
+            weekdays: restricted(weekdays, Self::WEEKDAYS),
             hours: restricted(hours, 0..Period::DAY / Period::HOUR),
             minutes: restricted(minutes, 0..Period::HOUR),
             seconds: vec![0],
@@ -138,6 +136,6 @@ impl Period {
     }
 }
 
-fn restricted(values: Vec<u16>, every: impl IntoIterator<Item = u16>) -> Vec<u16> { Some(values).filter(|values| !values.iter().copied().eq(every)).unwrap_or_default() }
-
 pub(crate) fn duration(within: Duration) -> String { SpanPrinter::new().unsigned_duration_to_string(&within) }
+
+fn restricted(values: Vec<u16>, every: impl IntoIterator<Item = u16>) -> Vec<u16> { Some(values).filter(|values| !values.iter().copied().eq(every)).unwrap_or_default() }

@@ -22,10 +22,6 @@ pub struct Document<T> {
     value: PhantomData<fn() -> T>,
 }
 
-impl<T> Clone for Document<T> {
-    fn clone(&self) -> Self { Self { place: self.place.clone(), value: PhantomData } }
-}
-
 impl<T: Value> Document<T> {
     pub async fn read(&self) -> Result<Option<T>, StateFailure> { Ok(self.read_dated().await?.map(|(_, value)| value)) }
 
@@ -34,13 +30,10 @@ impl<T: Value> Document<T> {
         Ok(self.value(&head)?.map(|value| (stored.modified, value)))
     }
 
-    fn value(&self, head: &Head) -> Result<Option<T>, StateFailure> {
-        self.place.require_active(head)?;
-        let value = self.place.value(head, &Seal::of(head.vault.as_ref(), self.place.key.as_deref())?)?;
-        value.map(|value| self.decode(&value)).transpose()
+    pub fn changes(&self, interval: Duration) -> impl Stream<Item = Result<Option<T>, StateFailure>> + Send + use<T> {
+        let document = self.clone();
+        self.place.heads(&Scope::default(), interval).map(move |head| head?.map_or(Ok(None), |head| document.value(&head)))
     }
-
-    // --- [CHANGES]
 
     pub async fn write(&self, value: &T) -> Result<(), StateFailure> {
         let next = serde_json::to_value(value)?;
@@ -55,6 +48,20 @@ impl<T: Value> Document<T> {
             Ok((serde_json::to_value(next).map_err(StateFailure::from)?, result))
         });
         deriving.await
+    }
+
+    pub async fn share(&self, readers: &Readers) -> Result<(), StateFailure> {
+        self.place.require_reader(readers)?;
+        Attempt::new(&self.place, &[]).free_ancestors().await?;
+        self.place.reseal(readers, true, None).await
+    }
+
+    pub async fn remove(&self) -> Result<(), StateFailure> { self.place.erase(async |head: &Head| self.place.require_active(head).map(|()| true)).await.map(drop) }
+
+    fn value(&self, head: &Head) -> Result<Option<T>, StateFailure> {
+        self.place.require_active(head)?;
+        let value = self.place.value(head, &Seal::of(head.vault.as_ref(), self.place.key.as_deref())?)?;
+        value.map(|value| self.decode(&value)).transpose()
     }
 
     async fn replace<R, E: From<StateFailure>>(&self, derive: impl Fn(Option<&serde_json::Value>) -> Result<(serde_json::Value, R), E>) -> Result<R, E> {
@@ -78,20 +85,11 @@ impl<T: Value> Document<T> {
         replacing.await
     }
 
-    pub async fn share(&self, readers: &Readers) -> Result<(), StateFailure> {
-        self.place.require_reader(readers)?;
-        Attempt::new(&self.place, &[]).free_ancestors().await?;
-        self.place.reseal(readers, true, None).await
-    }
-
-    pub async fn remove(&self) -> Result<(), StateFailure> { self.place.erase(async |head: &Head| self.place.require_active(head).map(|()| true)).await.map(drop) }
-
-    pub fn changes(&self, interval: Duration) -> impl Stream<Item = Result<Option<T>, StateFailure>> + Send + use<T> {
-        let document = self.clone();
-        self.place.heads(&Scope::default(), interval).map(move |head| head?.map_or(Ok(None), |head| document.value(&head)))
-    }
-
     fn decode(&self, value: &serde_json::Value) -> Result<T, StateFailure> { serde_path_to_error::deserialize(value).map_err(|source| StateFailure::unread(&self.place, source)) }
+}
+
+impl<T> Clone for Document<T> {
+    fn clone(&self) -> Self { Self { place: self.place.clone(), value: PhantomData } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

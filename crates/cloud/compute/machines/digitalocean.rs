@@ -141,6 +141,24 @@ impl Kind<Team> for Machine {
     }
 }
 
+#[async_trait]
+impl Compute for Team {
+    fn suppliers(&self) -> Suppliers<'_> { Suppliers { disks: Some(self), snapshots: Some(self), images: Some(self), addresses: Some(self) } }
+
+    async fn health(&self, machine: &Observation<Machine>) -> Result<Report, ProviderError> {
+        let droplet = droplet_id(&machine.identity.id)?;
+        let reclaims = present(self.client.list::<Reclaim>(["reports", "droplet_pending_reclaim"], []).await)?.unwrap_or_default();
+        let announced = reclaims.into_iter().filter(|reclaim| reclaim.droplet_id == droplet);
+        let events =
+            announced.map(|reclaim| Event { kind: EventKind::Retirement, description: Some("DigitalOcean takes the spot Droplet back".to_owned()), starts: Some(reclaim.estimated_reclaim_at), .. });
+        let events = events.collect::<Vec<_>>();
+        Ok(Report { events: (!events.is_empty()).then_some(events), .. })
+    }
+}
+
+pub(crate) fn droplet_id(id: &str) -> Result<NonZero<u64>, ProviderError> { id.parse().map_err(ProviderError::sdk(PROVIDER, "decode the Droplet ID")) }
+pub(crate) async fn sizes(client: &Client) -> Result<Arc<[DropletSize]>, ProviderError> { client.cache.get("sizes", async || client.list::<DropletSize>(["sizes"], []).await.map(Arc::from)).await }
+
 fn order(team: &Team, request: &Request<'_>, owner: Uuid) -> Result<Value, ProviderError> {
     let (Launch { image, vpc, subnet, ipv6 }, MachineOrder { size, boot, .. }) = (request.launch::<Launch>(PROVIDER)?, request.order);
     (*boot == BootDisk::default()).ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("the Droplet size fixes its boot disk")))?;
@@ -156,23 +174,4 @@ fn order(team: &Team, request: &Request<'_>, owner: Uuid) -> Result<Value, Provi
         "vpc_uuid": vpc,
         "subnet_uuid": subnet,
     }))
-}
-
-pub(crate) fn droplet_id(id: &str) -> Result<NonZero<u64>, ProviderError> { id.parse().map_err(ProviderError::sdk(PROVIDER, "decode the Droplet ID")) }
-
-pub(crate) async fn sizes(client: &Client) -> Result<Arc<[DropletSize]>, ProviderError> { client.cache.get("sizes", async || client.list::<DropletSize>(["sizes"], []).await.map(Arc::from)).await }
-
-#[async_trait]
-impl Compute for Team {
-    fn suppliers(&self) -> Suppliers<'_> { Suppliers { disks: Some(self), snapshots: Some(self), images: Some(self), addresses: Some(self) } }
-
-    async fn health(&self, machine: &Observation<Machine>) -> Result<Report, ProviderError> {
-        let droplet = droplet_id(&machine.identity.id)?;
-        let reclaims = present(self.client.list::<Reclaim>(["reports", "droplet_pending_reclaim"], []).await)?.unwrap_or_default();
-        let announced = reclaims.into_iter().filter(|reclaim| reclaim.droplet_id == droplet);
-        let events =
-            announced.map(|reclaim| Event { kind: EventKind::Retirement, description: Some("DigitalOcean takes the spot Droplet back".to_owned()), starts: Some(reclaim.estimated_reclaim_at), .. });
-        let events = events.collect::<Vec<_>>();
-        Ok(Report { events: (!events.is_empty()).then_some(events), .. })
-    }
 }

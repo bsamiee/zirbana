@@ -4,8 +4,6 @@ use std::{env, ffi::OsString, path::PathBuf};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [VALUES]
-
 pub trait Value: Sized {
     fn read(
         source: &mut dyn FnMut(&str) -> Option<OsString>,
@@ -31,27 +29,6 @@ impl<T: Scalar> Value for T {
             }]
         };
         Option::<T>::read(source, name)?.ok_or_else(missing)
-    }
-}
-
-impl<T: Scalar> Value for Option<T> {
-    fn read(
-        source: &mut dyn FnMut(&str) -> Option<OsString>,
-        name: &str,
-    ) -> Result<Self, Vec<Fault>> {
-        let value = source(name).map(|text| {
-            let value = text.into_string().map_err(|_| Reason::NotUnicode)?;
-            T::parse(&value).ok_or(Reason::Malformed {
-                value,
-                expected: T::EXPECTED,
-            })
-        });
-        value.transpose().map_err(|reason| {
-            vec![Fault {
-                variable: name.to_owned(),
-                reason,
-            }]
-        })
     }
 }
 
@@ -84,8 +61,6 @@ macro_rules! record {
     )*};
 }
 
-// --- [RESOURCES]
-
 #[derive(Debug)]
 pub struct Resource<T, R = ()> {
     pub app: &'static str,
@@ -93,14 +68,6 @@ pub struct Resource<T, R = ()> {
     pub request: R,
     pub(crate) value: PhantomData<fn() -> T>,
 }
-
-impl<T, R: Copy> Clone for Resource<T, R> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<T, R: Copy> Copy for Resource<T, R> {}
 
 impl<T> Resource<T> {
     pub const fn new(app: &'static str, variable: &'static str) -> Self {
@@ -137,6 +104,14 @@ impl<T: Value, R> Resource<T, R> {
         })
     }
 }
+
+impl<T, R: Copy> Clone for Resource<T, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T, R: Copy> Copy for Resource<T, R> {}
 
 // --- [FAILURES]
 
@@ -225,6 +200,14 @@ impl Deref for Secret {
     }
 }
 
+impl Scalar for Secret {
+    const EXPECTED: &'static str = "text";
+
+    fn parse(text: &str) -> Option<Self> {
+        Some(text.into())
+    }
+}
+
 impl fmt::Debug for Secret {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("<hidden>")
@@ -260,24 +243,49 @@ impl Deref for DatabaseUrl {
     }
 }
 
+impl Scalar for DatabaseUrl {
+    const EXPECTED: &'static str = "a URL";
+
+    fn parse(text: &str) -> Option<Self> {
+        Some(text.into())
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl<T: Scalar> Value for Option<T> {
+    fn read(
+        source: &mut dyn FnMut(&str) -> Option<OsString>,
+        name: &str,
+    ) -> Result<Self, Vec<Fault>> {
+        let value = source(name).map(|text| {
+            let value = text.into_string().map_err(|_| Reason::NotUnicode)?;
+            T::parse(&value).ok_or(Reason::Malformed {
+                value,
+                expected: T::EXPECTED,
+            })
+        });
+        value.transpose().map_err(|reason| {
+            vec![Fault {
+                variable: name.to_owned(),
+                reason,
+            }]
+        })
+    }
+}
 
 macro_rules! scalars {
     ($($ty:ty: $expected:expr, |$text:ident| $value:expr;)+) => {$(
         impl Scalar for $ty {
             const EXPECTED: &'static str = $expected;
 
-            fn parse($text: &str) -> Option<Self> {
-                $value
-            }
+            fn parse($text: &str) -> Option<Self> { $value }
         }
     )+};
 }
 
 scalars! {
     String: "text", |text| Some(text.to_owned());
-    Secret: "text", |text| Some(text.into());
-    DatabaseUrl: "a URL", |text| Some(text.into());
     PathBuf: "a path", |text| Some(text.into());
     IpAddr: "an IP address", |text| text.parse().ok();
     SocketAddr: "an IP address with a port", |text| text.parse().ok();

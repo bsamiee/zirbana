@@ -31,33 +31,12 @@ use crate::state::availability::Availability;
 use crate::state::controllers::{Fleet, Roster};
 use crate::{DeploymentError, FailureClass};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [CONTACTS]
 
 pub(crate) struct Contacts {
     pub roster: Roster,
     pub machines: BTreeMap<Id<{ Kind::Machine }>, Contact<Id<{ Kind::Machine }>, Id<{ Kind::Machine }>>>,
     pub routes: BTreeMap<Address, Contact<Id<{ Kind::Machine }>, Address>>,
-}
-
-// --- [SUBJECTS]
-
-struct Subject<'held> {
-    address: Address,
-    probing: LocalBoxFuture<'held, Result<(Attempt, Option<zirbana_ssh::Client>), DeploymentError>>,
-}
-
-// --- [OBSERVER]
-
-#[derive(Default)]
-struct Latest {
-    subjects: Option<BTreeSet<Address>>,
-    attempts: BTreeMap<Address, (Instant, Attempt)>,
 }
 
 #[derive(Default)]
@@ -98,9 +77,20 @@ impl Observer {
     }
 }
 
+#[derive(Default)]
+struct Latest {
+    subjects: Option<BTreeSet<Address>>,
+    attempts: BTreeMap<Address, (Instant, Attempt)>,
+}
+
+struct Subject<'held> {
+    address: Address,
+    probing: LocalBoxFuture<'held, Result<(Attempt, Option<zirbana_ssh::Client>), DeploymentError>>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [CONTACTS]
+// --- [EVALUATION]
 
 impl Operator<'_> {
     pub(crate) async fn contacts(&self) -> Result<Contacts, DeploymentError> {
@@ -124,7 +114,7 @@ fn located<Subject: Clone + Hash + Ord>(
     Locations { enrolled, gateways: gateways.collect(), fresh_for: roster.lease }.contacts(&records, roster.at)
 }
 
-// --- [SUBJECTS]
+// --- [TARGETS]
 
 impl Operator<'_> {
     fn subjects<'held>(&'held self, state: &Arc<Snapshot>, location: &Id<{ Kind::Machine }>, clients: &BTreeMap<Address, Option<zirbana_ssh::Client>>) -> Vec<Subject<'held>> {
@@ -157,6 +147,7 @@ fn routes(state: &Snapshot, view: &View<'_>, location: &Id<{ Kind::Machine }>) -
 // --- [PROBES]
 
 async fn reach(operator: &Operator<'_>, state: &Snapshot, machine: &zirbana::machine::Machine, open: Option<zirbana_ssh::Client>) -> Result<(Attempt, Option<zirbana_ssh::Client>), DeploymentError> {
+    const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
     let client = match open.filter(|client| !client.is_closed()) {
         Some(client) => client,
         None => operator.with_environment(state.declared.as_deref().unwrap_or(operator.environment)).open(machine, state.into()).await?,

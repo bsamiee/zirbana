@@ -35,8 +35,6 @@ use crate::{DeploymentError, FailureClass, during};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const INTERVAL: Duration = Duration::from_secs(1);
-
 const PATIENCE: Duration = Duration::from_mins(2);
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -47,23 +45,12 @@ struct Replicating<'step, 'run> {
     deadline: Instant,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Deploying<'_> {
-    pub(super) async fn replicate(&self, address: &Address, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
-        let instance = self.placement.instance(address).ok_or_else(|| refused(address, "is no longer declared"))?;
-        let deadline = Instant::now() + step.remaining()?.saturating_sub(PATIENCE);
-        let settled = |on: &Id<{ Kind::Machine }>| step.settle_part(&instance.address().child(Segment::Machine(on.name().clone())), Ok(Outputs::default()));
-        Replicating { deploying: self, instance, deadline }.converge(&settled).await
-    }
-}
-
 impl Replicating<'_, '_> {
+    const INTERVAL: Duration = Duration::from_secs(1);
+
     async fn converge(&self, settled: &impl Fn(&Id<{ Kind::Machine }>)) -> Result<(), DeploymentError> {
         let name = self.instance.name();
         self.deploying.claimed.claim.update(|next| _ = next.services.instances.entry(name.clone().into()).or_default().member_logins.get_or_insert_with(MemberCredentials::generate)).await?;
-
-        // --- [WRITER]
 
         let state = self.current().await?;
         let writer = &self.writer(&state)?;
@@ -86,8 +73,6 @@ impl Replicating<'_, '_> {
             server.issue_service_login(login).await?;
         }
 
-        // --- [STANDBYS]
-
         let state = self.current().await?;
         let (following, joining): (Vec<_>, Vec<_>) = self.standbys(&state, writer).partition(|on| self.has_data(&state, on));
         for on in &following {
@@ -99,8 +84,6 @@ impl Replicating<'_, '_> {
         OptionFuture::from(is_unencrypted.then(|| self.write(writer))).await.transpose()?;
         let joined = join_all(joining.iter().map(async |on| self.follow(on).await.map(|()| settled(on)))).await;
         DeploymentError::collected::<_, ()>(joined)?;
-
-        // --- [CLUSTER]
 
         self.write(writer).await?;
         for on in following.iter().chain(&joining) {
@@ -185,7 +168,7 @@ impl Replicating<'_, '_> {
         Ok(())
     }
 
-    // --- [MEMBERS]
+    // --- [SERVERS]
 
     async fn follow(&self, on: &Id<{ Kind::Machine }>) -> Result<(), DeploymentError> {
         let installing = self.replicating(async |_| self.place(on, true).await).await?;
@@ -205,8 +188,6 @@ impl Replicating<'_, '_> {
         let Operations { plan, mut parts } = operations.of(|owner| *owner == address)?;
         let (plan, OperationPart { server: installing, failures, .. }) = (plan.without_removals(), parts.remove(&address).unwrap_or_default());
         DeploymentError::all(failures)?;
-
-        // --- [REPLACEMENT]
 
         let is_replaced = plan.replacement(&self.server()).is_some();
         let machine = Machine::from(runtime.connection.clone());
@@ -273,7 +254,7 @@ impl Replicating<'_, '_> {
             };
             failing = failure.map(|reason| failing.filter(|(known, _)| *known == reason).unwrap_or_else(|| (reason, Instant::now())));
             failing.as_ref().is_none_or(|(_, since)| since.elapsed() < PATIENCE).ok_or_else(|| refused(&self.address(on), format!("does not start: {pending}")))?;
-            sleep(INTERVAL).await;
+            sleep(Self::INTERVAL).await;
         }
         Err(DeploymentError::reported(FailureClass::Unavailable, format!("{} {pending}. Its machine goes on with that by itself. Apply again once it is done", self.address(on))))
     }
@@ -350,7 +331,6 @@ impl Replicating<'_, '_> {
     // --- [READING]
 
     async fn current(&self) -> Result<Arc<Snapshot>, DeploymentError> { Ok(self.deploying.claimed.claim.current().await?) }
-
     async fn sample(&self, on: &Id<{ Kind::Machine }>) -> Result<Member, DeploymentError> { Ok(docker::sample::<Member>(&self.runtime(on)?.docker, &self.server()).await?) }
 
     async fn until(&self, on: &Id<{ Kind::Machine }>, pending: &str, holds: impl Fn(&Member) -> bool) -> Result<(), DeploymentError> {
@@ -361,22 +341,29 @@ impl Replicating<'_, '_> {
                 Err(silent) => format!("does not answer: {silent}"),
             };
             (Instant::now() < self.deadline).ok_or_else(|| DeploymentError::reported(FailureClass::Unavailable, format!("{} {reason}. Apply again once that is over", self.address(on))))?;
-            sleep(INTERVAL).await;
+            sleep(Self::INTERVAL).await;
         }
     }
 
     fn members<T>(&self, state: &Snapshot, read: impl FnOnce(Members<'_>) -> T) -> T { read(Members::new(self.instance, &self.deploying.connectivity(state))) }
-
     fn has_data(&self, state: &Snapshot, on: &Id<{ Kind::Machine }>) -> bool { state.services.has_data(self.instance.name(), on.name()) }
-
     fn runtime(&self, on: &Id<{ Kind::Machine }>) -> Result<&Runtime, DeploymentError> { self.deploying.host(on.name())?.ready() }
+    fn server(&self) -> String { ServiceRole::Server.container_name(&self.deploying.claimed.project, self.instance.name()) }
+    fn address(&self, on: &Id<{ Kind::Machine }>) -> Address { self.instance.address().child(Segment::Machine(on.name().clone())) }
 
     fn target<'state>(&'state self, state: &'state Snapshot, on: &'state Id<{ Kind::Machine }>) -> Result<ServiceTarget<'state>, DeploymentError> {
         let stored = state.services.member(self.instance.name(), Some(on.name()))?;
         Ok(ServiceTarget { docker: &self.runtime(on)?.docker, stored })
     }
+}
 
-    fn server(&self) -> String { ServiceRole::Server.container_name(&self.deploying.claimed.project, self.instance.name()) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-    fn address(&self, on: &Id<{ Kind::Machine }>) -> Address { self.instance.address().child(Segment::Machine(on.name().clone())) }
+impl Deploying<'_> {
+    pub(super) async fn replicate(&self, address: &Address, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
+        let instance = self.placement.instance(address).ok_or_else(|| refused(address, "is no longer declared"))?;
+        let deadline = Instant::now() + step.remaining()?.saturating_sub(PATIENCE);
+        let settled = |on: &Id<{ Kind::Machine }>| step.settle_part(&instance.address().child(Segment::Machine(on.name().clone())), Ok(Outputs::default()));
+        Replicating { deploying: self, instance, deadline }.converge(&settled).await
+    }
 }

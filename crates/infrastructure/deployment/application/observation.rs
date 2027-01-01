@@ -37,48 +37,12 @@ use crate::state::work::{self, Work};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CONTAINERS]
-
 pub(crate) struct Expected<'plan> {
     pub owner: Address,
     pub machine: &'plan Id<{ Kind::Machine }>,
     pub name: String,
     settings: Settings<'plan>,
 }
-
-#[derive(Clone, Default)]
-struct Settings<'plan> {
-    memory: Option<Size>,
-    cpus: Option<Cpus>,
-    command: Option<NEVec<String>>,
-    mounts: Option<&'plan BTreeMap<MountPath, Id<{ Kind::Volume }>>>,
-}
-
-impl<'plan> From<&'plan Work> for Settings<'plan> {
-    fn from(work: &'plan Work) -> Self {
-        match work {
-            Work::Process(work::workloads::Process { run: resources::Run { entry, memory, cpus, mounts, .. }, .. }) =>
-                Self { memory: *memory, cpus: *cpus, command: entry.clone(), mounts: Some(mounts) },
-            Work::Container(work::workloads::Container { declared: container::Container { command, memory, cpus, mounts, .. }, .. }) =>
-                Self { memory: *memory, cpus: *cpus, command: command.clone(), mounts: Some(mounts) },
-            Work::Server(work::servers::Server { memory, cpus, .. }) => Self { memory: *memory, cpus: *cpus, ..Self::default() },
-            _ => Self::default(),
-        }
-    }
-}
-
-struct Member<'plan> {
-    id: Option<&'plan str>,
-    declared: Option<Settings<'plan>>,
-}
-
-struct Comparison {
-    fields: Vec<Field>,
-    is_present: bool,
-    differs: BTreeSet<String>,
-}
-
-// --- [WORKLOADS]
 
 pub(crate) struct Workloads<'plan> {
     pub operator: &'plan Operator<'plan>,
@@ -131,8 +95,6 @@ impl<'plan> Workloads<'plan> {
         observations.collect()
     }
 
-    // --- [MEMBERS]
-
     fn members(&self) -> BTreeMap<(Address, ComputeTarget, String), Member<'plan>> {
         let is_counted = |owner: &Address| self.state.replicas.contains_key(owner);
         let outputs = self.state.records.iter().filter(|(owner, _)| !is_counted(owner)).filter_map(|(owner, record)| Some((owner, record.outputs()?.values.containers()?)));
@@ -173,8 +135,6 @@ impl<'plan> Workloads<'plan> {
         )
     }
 
-    // --- [INTERRUPTION]
-
     fn stops(&self, owner: &Address, running: &BTreeMap<(&Name, &str), &Container>) -> bool {
         let Some(placement) = self.placement else { return false };
         let on = |machine: &Name, name: &str| running.get(&(machine, name)).copied().filter(|former| former.is_running());
@@ -195,8 +155,6 @@ impl<'plan> Workloads<'plan> {
         let former = declared.names().find_map(|name| on(declared.on.name(), &self.operator.project.container_name(name)));
         former.is_some_and(|former| stops(former, HostConfig { mounts: Some(mounts), ..settings(former) }))
     }
-
-    // --- [COMPARISON]
 
     fn version(&self, owner: &Address, name: &str, contents: &Contents) -> Comparison {
         let found = contents.programs.iter().find(|rollout| rollout.version.name == name);
@@ -241,16 +199,41 @@ impl<'plan> Workloads<'plan> {
     }
 }
 
+#[derive(Clone, Default)]
+struct Settings<'plan> {
+    memory: Option<Size>,
+    cpus: Option<Cpus>,
+    command: Option<NEVec<String>>,
+    mounts: Option<&'plan BTreeMap<MountPath, Id<{ Kind::Volume }>>>,
+}
+
+impl<'plan> From<&'plan Work> for Settings<'plan> {
+    fn from(work: &'plan Work) -> Self {
+        match work {
+            Work::Process(work::workloads::Process { run: resources::Run { entry, memory, cpus, mounts, .. }, .. }) =>
+                Self { memory: *memory, cpus: *cpus, command: entry.clone(), mounts: Some(mounts) },
+            Work::Container(work::workloads::Container { declared: container::Container { command, memory, cpus, mounts, .. }, .. }) =>
+                Self { memory: *memory, cpus: *cpus, command: command.clone(), mounts: Some(mounts) },
+            Work::Server(work::servers::Server { memory, cpus, .. }) => Self { memory: *memory, cpus: *cpus, ..Self::default() },
+            _ => Self::default(),
+        }
+    }
+}
+
+struct Member<'plan> {
+    id: Option<&'plan str>,
+    declared: Option<Settings<'plan>>,
+}
+
+struct Comparison {
+    fields: Vec<Field>,
+    is_present: bool,
+    differs: BTreeSet<String>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [EXPECTATIONS]
-
 impl Context<'_> {
-    fn settings<'plan>(&self, run: &'plan resources::Run<Assignment>) -> Settings<'plan> {
-        let command = self.document.apps.find(&run.process.app).and_then(|app| run.command(&app.source).ok().flatten());
-        Settings { memory: run.memory, cpus: run.cpus, command, mounts: Some(&run.mounts) }
-    }
-
     pub(crate) fn expected<'plan>(&'plan self, placement: &'plan Placement) -> impl Iterator<Item = Expected<'plan>> {
         let containers = placement.resources.containers.iter().filter(|container| !container.run.is_task()).map(move |container| {
             let settings = Settings { memory: container.memory, cpus: container.cpus, command: container.command.clone(), mounts: Some(&container.mounts) };
@@ -270,9 +253,12 @@ impl Context<'_> {
         });
         containers.chain(processes).chain(servers)
     }
-}
 
-// --- [READINGS]
+    fn settings<'plan>(&self, run: &'plan resources::Run<Assignment>) -> Settings<'plan> {
+        let command = self.document.apps.find(&run.process.app).and_then(|app| run.command(&app.source).ok().flatten());
+        Settings { memory: run.memory, cpus: run.cpus, command, mounts: Some(&run.mounts) }
+    }
+}
 
 fn readings(owner: &Address, limits: [Option<u64>; 2], command: Reading, mounts: impl IntoIterator<Item = (String, String)>) -> BTreeMap<String, Reading> {
     let limits = iter::zip(["HostConfig.Memory", "HostConfig.NanoCpus"], limits).map(|(name, amount)| (name.to_owned(), amount.map(Value::from).into()));

@@ -32,93 +32,7 @@ use crate::state::availability::{Availability, Cause};
 use crate::state::controllers::UnmetDemand;
 use crate::state::work::lifecycle::{MachineAddition, MachineChange};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const COUNTED_JOBS: NonZero<u32> = NonZero::new(10_000).unwrap();
-const OFFER_LIFETIME: Duration = Duration::from_mins(5);
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [TURNS]
-
-#[derive(derive_more::Deref)]
-struct Turn<'run> {
-    #[deref(forward)]
-    operator: &'run Operator<'run>,
-    state: &'run Snapshot,
-    waiting: BTreeSet<Address>,
-    heartbeat: Duration,
-}
-
-impl Turn<'_> {
-    fn is_waiting(&self, process: &ProcessReference) -> bool { self.waiting.iter().any(|workload| workload.contains(&Address::from(process))) }
-}
-
-// --- [DEMAND]
-
-struct Count {
-    autoscaler: Autoscaler,
-    settled: Option<Instant> = None,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct Demand {
-    desired: BTreeMap<ProcessReference, Desired>,
-    counted: BTreeSet<Address>,
-    machines: BTreeSet<Id<{ Kind::Machine }>>,
-    is_short: bool,
-}
-
-// --- [MEMBERS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Standing {
-    Vacant,
-    Wanted,
-    Retiring,
-    Spare(Option<Timestamp>),
-    Kept,
-    Misjudged,
-    Gone,
-}
-
-struct Member<'run> {
-    machine: &'run Machine,
-    standing: Standing,
-    change: MachineRequest,
-}
-
-impl<'run> Member<'run> {
-    fn of(turn: &Turn<'run>, pool: &MachinePool, machine: &'run Machine) -> Self {
-        let (state, target) = (turn.state, turn.state.target(machine));
-        let is_placed = state.replicas.values().any(|replicas| replicas.places.contains_key(&machine.id.clone().into()));
-        let is_reserved = turn.environment.builds.reserves(machine);
-        let is_called_back = state.machine_operation(machine.id.name()).is_some_and(|open| open.request.withdrawal().is_some());
-        let is_idle = |since| Duration::try_from(Timestamp::now().duration_since(since)).is_ok_and(|idle| idle >= Duration::from(pool.stabilization));
-        let (standing, change) = match &target.availability {
-            _ if target.is_given_back() => (Standing::Gone, MachineRequest::Continuation),
-            Availability::Absent => (if is_placed && !is_reserved { Standing::Wanted } else { Standing::Vacant }, MachineAddition::Capacity.into()),
-            Availability::Ordered { .. } =>
-                (if is_placed || is_reserved { Standing::Kept } else { Standing::Spare(None) }, MachineRequest::Withdrawal("nothing needs the machine any more".to_owned())),
-            Availability::Cordoned { cause: Cause::Retirement, .. } if !is_called_back =>
-                (if is_placed { Standing::Wanted } else { Standing::Retiring }, MachineRequest::Withdrawal("the machine is needed again".to_owned())),
-            Availability::Active => {
-                let standing = match (state.needs(machine), state.condition(machine.id.name()).idle_since) {
-                    (true, Some(_)) | (false, None) => Standing::Misjudged,
-                    (false, Some(since)) if is_idle(since) => Standing::Spare(Some(since)),
-                    (true, None) | (false, Some(_)) => Standing::Kept,
-                };
-                (standing, MachineChange::Retirement.into())
-            }
-            Availability::Lost { .. } if turn.environment.recovery.automatic().is_none() => (Standing::Gone, MachineRequest::Continuation),
-            Availability::Off { .. } => (Standing::Gone, MachineRequest::Continuation),
-            Availability::Cordoned { .. } | Availability::Lost { .. } => (Standing::Kept, MachineRequest::Continuation),
-        };
-        Self { machine, standing, change }
-    }
-}
-
-// --- [SCALERS]
 
 #[derive(Default)]
 pub(super) struct Scaler {
@@ -187,6 +101,7 @@ impl Scaler {
     }
 
     async fn read_queues(&mut self, turn: &Turn<'_>, ranges: &BTreeMap<ProcessReference, &Policy<quantities::Duration>>) -> Vec<DeploymentError> {
+        const COUNTED_JOBS: NonZero<u32> = NonZero::new(10_000).unwrap();
         let follows_queue = |policy: &Policy<quantities::Duration>| policy.targets().iter().any(|target| matches!(target, Target::QueueAge(_)));
         let followers = ranges.iter().filter(|(_, policy)| follows_queue(policy)).map(|(process, _)| process.app.clone()).collect::<BTreeSet<_>>();
         self.queues.retain(|app, _| followers.contains(app));
@@ -346,11 +261,85 @@ impl Scaler {
     }
 
     async fn offer(&mut self, turn: &Turn<'_>, pool: &MachinePool) -> Result<(), DeploymentError> {
+        const OFFER_LIFETIME: Duration = Duration::from_mins(5);
         let is_fresh = self.offers.get(&pool.id).is_some_and(|(at, _)| at.elapsed() < OFFER_LIFETIME);
         let Some(member) = turn.environment.pool_members(&pool.id).next().filter(|_| !is_fresh) else { return Ok(()) };
         let offering = turn.run.bounded(async || Ok::<_, DeploymentError>(turn.accounts.offering(member, turn.environment, Timestamp::now()).await?)).await?;
         self.offers.extend(offering.map(|offering| (pool.id.clone(), (Instant::now(), offering))));
         Ok(())
+    }
+}
+
+#[derive(derive_more::Deref)]
+struct Turn<'run> {
+    #[deref(forward)]
+    operator: &'run Operator<'run>,
+    state: &'run Snapshot,
+    waiting: BTreeSet<Address>,
+    heartbeat: Duration,
+}
+
+impl Turn<'_> {
+    fn is_waiting(&self, process: &ProcessReference) -> bool { self.waiting.iter().any(|workload| workload.contains(&Address::from(process))) }
+}
+
+struct Count {
+    autoscaler: Autoscaler,
+    settled: Option<Instant> = None,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Demand {
+    desired: BTreeMap<ProcessReference, Desired>,
+    counted: BTreeSet<Address>,
+    machines: BTreeSet<Id<{ Kind::Machine }>>,
+    is_short: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Standing {
+    Vacant,
+    Wanted,
+    Retiring,
+    Spare(Option<Timestamp>),
+    Kept,
+    Misjudged,
+    Gone,
+}
+
+struct Member<'run> {
+    machine: &'run Machine,
+    standing: Standing,
+    change: MachineRequest,
+}
+
+impl<'run> Member<'run> {
+    fn of(turn: &Turn<'run>, pool: &MachinePool, machine: &'run Machine) -> Self {
+        let (state, target) = (turn.state, turn.state.target(machine));
+        let is_placed = state.replicas.values().any(|replicas| replicas.places.contains_key(&machine.id.clone().into()));
+        let is_reserved = turn.environment.builds.reserves(machine);
+        let is_called_back = state.machine_operation(machine.id.name()).is_some_and(|open| open.request.withdrawal().is_some());
+        let is_idle = |since| Duration::try_from(Timestamp::now().duration_since(since)).is_ok_and(|idle| idle >= Duration::from(pool.stabilization));
+        let (standing, change) = match &target.availability {
+            _ if target.is_given_back() => (Standing::Gone, MachineRequest::Continuation),
+            Availability::Absent => (if is_placed && !is_reserved { Standing::Wanted } else { Standing::Vacant }, MachineAddition::Capacity.into()),
+            Availability::Ordered { .. } =>
+                (if is_placed || is_reserved { Standing::Kept } else { Standing::Spare(None) }, MachineRequest::Withdrawal("nothing needs the machine any more".to_owned())),
+            Availability::Cordoned { cause: Cause::Retirement, .. } if !is_called_back =>
+                (if is_placed { Standing::Wanted } else { Standing::Retiring }, MachineRequest::Withdrawal("the machine is needed again".to_owned())),
+            Availability::Active => {
+                let standing = match (state.needs(machine), state.condition(machine.id.name()).idle_since) {
+                    (true, Some(_)) | (false, None) => Standing::Misjudged,
+                    (false, Some(since)) if is_idle(since) => Standing::Spare(Some(since)),
+                    (true, None) | (false, Some(_)) => Standing::Kept,
+                };
+                (standing, MachineChange::Retirement.into())
+            }
+            Availability::Lost { .. } if turn.environment.recovery.automatic().is_none() => (Standing::Gone, MachineRequest::Continuation),
+            Availability::Off { .. } => (Standing::Gone, MachineRequest::Continuation),
+            Availability::Cordoned { .. } | Availability::Lost { .. } => (Standing::Kept, MachineRequest::Continuation),
+        };
+        Self { machine, standing, change }
     }
 }
 

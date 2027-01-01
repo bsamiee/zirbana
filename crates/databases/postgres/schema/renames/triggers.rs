@@ -34,10 +34,7 @@ impl<'schema> Name<'schema> {
         }
     }
 
-    // --- [EXPRESSIONS]
-
     fn quoted(&self) -> String { if self.as_str().starts_with('"') { self.as_str().to_owned() } else { format!("\"{}\"", self.as_str()) } }
-
     fn written(&self) -> String { format!("new.{}", self.quoted()) }
 
     fn cast(&self, expression: &str) -> String {
@@ -61,7 +58,7 @@ impl<'schema> Name<'schema> {
     }
 }
 
-// --- [TRIGGER]
+// --- [PROPAGATIONS]
 
 impl RenamedColumns {
     pub(super) fn new(links: &[Link<'_>]) -> Self {

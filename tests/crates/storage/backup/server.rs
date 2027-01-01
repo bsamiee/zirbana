@@ -19,8 +19,6 @@ use zirbana_object_storage::{Endpoint, ObjectStorage, REGION};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [STORE]
-
 #[derive(Debug, Clone)]
 pub struct ArchiveStore {
     address: SocketAddr,
@@ -30,13 +28,13 @@ pub struct ArchiveStore {
 }
 
 impl ArchiveStore {
-    const ADMINISTRATOR: AccessKey<'static> = AccessKey { id: "administrator", secret: "administrator-secret", session_token: None };
     pub const BUCKET: &str = "archives";
     pub const REMOVER: AccessKey<'static> = AccessKey { id: "remover", secret: "remove-trial", session_token: None };
     pub const WRITER: AccessKey<'static> = AccessKey { id: "writer", secret: "write-trial", session_token: None };
 
-    pub async fn start(engine: Engine) -> Result<Self, Box<dyn Error>> { Self::open(engine, false).await }
+    const ADMINISTRATOR: AccessKey<'static> = AccessKey { id: "administrator", secret: "administrator-secret", session_token: None };
 
+    pub async fn start(engine: Engine) -> Result<Self, Box<dyn Error>> { Self::open(engine, false).await }
     pub async fn with_object_lock(engine: Engine) -> Result<Self, Box<dyn Error>> { Self::open(engine, true).await }
 
     async fn open(engine: Engine, has_object_lock: bool) -> Result<Self, Box<dyn Error>> {
@@ -62,6 +60,11 @@ impl ArchiveStore {
         Ok(store)
     }
 
+    pub fn endpoint(&self) -> String { format!("http://{}", self.address) }
+    pub fn storage(&self) -> ObjectStorage { ObjectStorage::open(self.engine.into(), &Self::ADMINISTRATOR.config(&self.endpoint(), REGION).build()) }
+    pub fn archives(&self) -> Store { Store::s3(self.storage(), Self::BUCKET.to_owned()) }
+    pub fn repository(&self, prefix: &str) -> Repository { Repository::new(self.archives(), prefix) }
+
     pub fn on(self, network: &Network) -> io::Result<Self> {
         let joined = network.join(&self.service.container)?;
         Ok(Self { address: (joined.address, self.service.port).into(), _joined: Some(Arc::new(joined)), ..self })
@@ -85,19 +88,7 @@ impl ArchiveStore {
         });
         Ok(StoreProxy { store, upstream: self.address, target, _relay: Arc::new(AbortOnDropHandle::new(tokio::spawn(relay))) })
     }
-
-    // --- [CLIENTS]
-
-    pub fn endpoint(&self) -> String { format!("http://{}", self.address) }
-
-    pub fn storage(&self) -> ObjectStorage { ObjectStorage::open(self.engine.into(), &Self::ADMINISTRATOR.config(&self.endpoint(), REGION).build()) }
-
-    pub fn archives(&self) -> Store { Store::s3(self.storage(), Self::BUCKET.to_owned()) }
-
-    pub fn repository(&self, prefix: &str) -> Repository { Repository::new(self.archives(), prefix) }
 }
-
-// --- [INTERCEPTION]
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::IsVariant)]
 pub enum StoreCall {

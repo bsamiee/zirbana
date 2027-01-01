@@ -24,8 +24,6 @@ use crate::services::{Hosting, Instance, ServicePlacement, reverse_proxy};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [FLEETS]
-
 #[derive(Debug, Clone)]
 pub(super) struct Fleet {
     pub environment: Environment,
@@ -34,11 +32,8 @@ pub(super) struct Fleet {
 
 impl Fleet {
     pub(super) const fn is_distributed(&self) -> bool { self.environment.machines.len() + self.environment.clusters.len() > 1 }
-
     pub(super) fn pool(&self, target: &ComputeTarget) -> Option<&Id<{ Kind::MachinePool }>> { self.environment.machines.find(target.try_as_machine_ref()?)?.pool.as_ref() }
-
     pub(super) fn members(&self, pool: &MachinePool) -> Vec<ComputeTarget> { self.environment.pool_members(&pool.id).map(|machine| machine.id.clone().into()).collect() }
-
     pub(super) fn is_member(&self, machine: &Id<{ Kind::Machine }>) -> bool { self.environment.clusters.iter().flat_map(Cluster::members).any(|member| member == machine) }
 
     pub(super) fn hosts<'target>(&'target self, target: &'target ComputeTarget) -> Option<Vec<&'target Id<{ Kind::Machine }>>> {
@@ -56,8 +51,6 @@ impl Fleet {
         }
     }
 }
-
-// --- [OCCUPANCY]
 
 #[derive(Debug, Clone)]
 pub(crate) struct Occupancy {
@@ -88,7 +81,10 @@ impl Occupancy {
 
     // --- [WORKLOADS]
 
-    fn demand(&self, workload: &Address) -> &Demand { self.workloads.get(workload).unwrap_or(const { &Demand { .. } }) }
+    pub(crate) fn is_clustered(&self, workload: &Address) -> bool {
+        let requested = self.workloads.requested.get(workload).map(|demand| demand.targets.keys().any(|target| target.try_as_cluster_ref().is_some()));
+        requested.unwrap_or_else(|| self.present.get(workload).is_some_and(|on| on.clusters().next().is_some()))
+    }
 
     pub(super) fn staying(&self) -> impl Iterator<Item = (&Address, &Assignment)> { self.present.iter().filter(|(workload, _)| !self.workloads.requested.contains_key(*workload)) }
 
@@ -99,11 +95,6 @@ impl Occupancy {
     pub(super) fn is_vacant(&self, target: &ComputeTarget) -> bool {
         let front = target.try_as_machine_ref().map(proxy);
         self.staying().all(|(workload, on)| on.on(target).is_none() || Some(workload) == front.as_ref())
-    }
-
-    pub(crate) fn is_clustered(&self, workload: &Address) -> bool {
-        let requested = self.workloads.requested.get(workload).map(|demand| demand.targets.keys().any(|target| target.try_as_cluster_ref().is_some()));
-        requested.unwrap_or_else(|| self.present.get(workload).is_some_and(|on| on.clusters().next().is_some()))
     }
 
     pub(super) fn movable(&self) -> impl Iterator<Item = (&Address, &Demand)> {
@@ -154,11 +145,6 @@ impl Occupancy {
         assigned.map_or(any, |assigned| Range::exactly(whole(assigned.on(target).map_or(0, NonZero::get))))
     }
 
-    fn stored(&self, workload: &Address, demand: &Demand) -> BTreeSet<&Id<{ Kind::Machine }>> {
-        let is_left_out = |machine: &Id<{ Kind::Machine }>| demand.targets.get(&ComputeTarget::from(machine.clone())).is_some_and(|range| range.most == 0);
-        self.evidence.workload(workload).stored.iter().filter(|machine| !is_left_out(machine)).collect()
-    }
-
     pub(super) fn unsuitable(&self, workload: &Address, demand: &Demand, machine: &Id<{ Kind::Machine }>) -> Option<UnsuitableReason> {
         let Some(limits) = self.evidence.machines.get(machine) else { return Some(UnsuitableReason::Unobserved) };
         let unavailable = (!limits.availability.is_usable()).then_some(UnsuitableReason::Unavailable);
@@ -166,6 +152,13 @@ impl Occupancy {
         let used = self.workloads.uses.iter().filter(|(program, _)| program == workload).map(|(_, resource)| resource.clone());
         let unmet = || workload.ancestors().chain(used).find(|part| limits.incompatible.contains(part));
         unavailable.or_else(|| stored.map(|stored| UnsuitableReason::Stored(stored.into_iter().cloned().collect()))).or_else(|| unmet().map(UnsuitableReason::Incompatible))
+    }
+
+    fn demand(&self, workload: &Address) -> &Demand { self.workloads.get(workload).unwrap_or(const { &Demand { .. } }) }
+
+    fn stored(&self, workload: &Address, demand: &Demand) -> BTreeSet<&Id<{ Kind::Machine }>> {
+        let is_left_out = |machine: &Id<{ Kind::Machine }>| demand.targets.get(&ComputeTarget::from(machine.clone())).is_some_and(|range| range.most == 0);
+        self.evidence.workload(workload).stored.iter().filter(|machine| !is_left_out(machine)).collect()
     }
 
     // --- [PROXIES]
@@ -179,12 +172,6 @@ impl Occupancy {
 
     // --- [CAPACITY]
 
-    fn compute(&self, workload: &Address, target: &ComputeTarget) -> Compute {
-        let (demand, observed) = (self.demand(workload), self.evidence.workload(workload).compute.get(target).copied());
-        let compute = if self.workloads.requested.contains_key(workload) { demand.starting(observed) } else { demand.running(observed) };
-        self.shares.get(&(workload.clone(), target.clone())).map_or(compute, |&memory| Compute { memory, ..compute })
-    }
-
     pub(super) fn amount(&self, workload: &Address, target: &ComputeTarget, limits: &Limits, resource: Resource) -> u64 {
         limits.capacity(resource).map_or_else(|| self.demand(workload).declared, |_| self.compute(workload, target)).amount(resource)
     }
@@ -196,6 +183,12 @@ impl Occupancy {
         let busy = self.workloads.requested.keys().filter(|_| resource != Resource::Disk).map(|workload| (workload, self.invocations(workload, target)));
         let claimed = |(workload, copies): (&Address, usize)| (copies > 0).then(|| (workload.clone(), self.amount(workload, target, limits, resource).saturating_mul(copies as u64)));
         [held.filter_map(&claimed).collect(), busy.filter_map(&claimed).collect()]
+    }
+
+    fn compute(&self, workload: &Address, target: &ComputeTarget) -> Compute {
+        let (demand, observed) = (self.demand(workload), self.evidence.workload(workload).compute.get(target).copied());
+        let compute = if self.workloads.requested.contains_key(workload) { demand.starting(observed) } else { demand.running(observed) };
+        self.shares.get(&(workload.clone(), target.clone())).map_or(compute, |&memory| Compute { memory, ..compute })
     }
 
     fn shares(&self) -> BTreeMap<(Address, ComputeTarget), Option<Size>> {
@@ -226,10 +219,9 @@ impl Occupancy {
         ends.into_iter().all(is_usable) && (from == to || !prerequisite.is_local() && self.joined.contains(&(dialing.clone(), answering.clone())))
     }
 
-    // --- [ASSIGNED]
+    // --- [ASSIGNMENTS]
 
     pub(crate) fn assigned(&self) -> impl Iterator<Item = (&Address, &Assignment)> { self.evidence.workloads.iter().filter_map(|(workload, known)| Some((workload, known.assigned.as_ref()?))) }
-
     pub(crate) fn assignment(&self, workload: &Address) -> Option<&Assignment> { self.evidence.workload(workload).assigned.as_ref() }
 
     pub(crate) fn served<'on>(&'on self, workload: &Address) -> impl Iterator<Item = &'on ComputeTarget> + use<'on> {

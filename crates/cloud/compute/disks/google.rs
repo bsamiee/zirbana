@@ -15,6 +15,10 @@ use crate::machines::google::{Instances, id_from_link, performance};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn source(project: &Project, location: &Location, disk: &str) -> Result<String, ProviderError> {
+    if disk.contains('/') { Ok(disk.to_owned()) } else { Ok(format!("projects/{}/zones/{}/disks/{disk}", project.id, model::Disk::path(project, location, disk)?.place.name())) }
+}
+
 // --- [DISKS]
 
 impl Kind<Project> for Disk {
@@ -91,11 +95,6 @@ async fn grow(project: &Project, path: Path<'_>, gibibytes: i64) -> Result<Opera
 impl Kind<Project> for Snapshot {
     type Native = model::Snapshot;
 
-    async fn create(project: &Project, disk: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let snapshot = model::Snapshot::new().set_source_disk(source(project, &disk.location, &disk.identity.id)?).set_labels(marks(owner));
-        project.insert::<Self, _>(&disk, owner, snapshot).await
-    }
-
     fn observe(_: &Project, native: model::Snapshot, (): &()) -> Result<Observation<Self>, ProviderError> {
         let observed = Self {
             bytes: bytes(native.disk_size_gb),
@@ -105,20 +104,17 @@ impl Kind<Project> for Snapshot {
         };
         native.observation(native.condition(), observed)
     }
+
+    async fn create(project: &Project, disk: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let snapshot = model::Snapshot::new().set_source_disk(source(project, &disk.location, &disk.identity.id)?).set_labels(marks(owner));
+        project.insert::<Self, _>(&disk, owner, snapshot).await
+    }
 }
 
 // --- [IMAGES]
 
 impl Kind<Project> for Image {
     type Native = model::Image;
-
-    async fn create(project: &Project, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let ImageRequest { machine, .. } = request;
-        let boot = machine.observed.disks.iter().find(|disk| disk.boot).and_then(|disk| disk.id.as_deref());
-        let boot = boot.ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::Unsupported("an image needs a persistent boot disk")))?;
-        let image = model::Image::new().set_source_disk(source(project, &machine.location, boot)?).set_labels(marks(owner));
-        project.insert::<Self, _>(&request, owner, image).await
-    }
 
     fn observe(_: &Project, native: model::Image, (): &()) -> Result<Observation<Self>, ProviderError> {
         let named = native.architecture.as_ref().filter(|arch| **arch != image::Architecture::Unspecified);
@@ -129,8 +125,12 @@ impl Kind<Project> for Image {
         };
         native.observation(native.condition(), observed)
     }
-}
 
-fn source(project: &Project, location: &Location, disk: &str) -> Result<String, ProviderError> {
-    if disk.contains('/') { Ok(disk.to_owned()) } else { Ok(format!("projects/{}/zones/{}/disks/{disk}", project.id, model::Disk::path(project, location, disk)?.place.name())) }
+    async fn create(project: &Project, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let ImageRequest { machine, .. } = request;
+        let boot = machine.observed.disks.iter().find(|disk| disk.boot).and_then(|disk| disk.id.as_deref());
+        let boot = boot.ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::Unsupported("an image needs a persistent boot disk")))?;
+        let image = model::Image::new().set_source_disk(source(project, &machine.location, boot)?).set_labels(marks(owner));
+        project.insert::<Self, _>(&request, owner, image).await
+    }
 }

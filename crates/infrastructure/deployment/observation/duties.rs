@@ -39,8 +39,6 @@ pub(crate) struct HostDuties<'run> {
     pub hosted: Option<&'run [Instance]>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl HostDuties<'_> {
     pub(crate) fn is_needed(&self) -> bool {
         let Self { operator, placement, state, machine, roles, hosted } = self;
@@ -71,13 +69,6 @@ impl HostDuties<'_> {
         hosted.into_iter().flatten().chain([(HostDuty::Supervisor, supervisor.transpose())]).collect()
     }
 
-    // --- [MONITOR]
-
-    fn monitor(&self) -> Result<Option<Monitor>, DeploymentError> {
-        let database = settings_path(&self.operator.project, HostDuty::Monitor).with_file_name("observations.sqlite3");
-        Monitor::assigned(self.operator, self.placement, &self.roles, self.machine, database)
-    }
-
     pub(crate) async fn planned_monitor(&self, machine: &Machine, architecture: &Arch) -> Result<Option<Service>, DeploymentError> {
         let Some(monitor) = self.monitor()? else { return Ok(None) };
         let installed = machine.root().read(&settings_path(&self.operator.project, HostDuty::Monitor)).await?;
@@ -91,6 +82,11 @@ impl HostDuties<'_> {
         let daemons = collection::daemons(&self.operator.project, manager, beside, is_complete).await?;
         monitor.enroll(self.operator, &manager.machine).await?;
         self.monitor_unit(version, &monitor.sampling(Some(Sources::placed(self, daemons)))).map(Some)
+    }
+
+    fn monitor(&self) -> Result<Option<Monitor>, DeploymentError> {
+        let database = settings_path(&self.operator.project, HostDuty::Monitor).with_file_name("observations.sqlite3");
+        Monitor::assigned(self.operator, self.placement, &self.roles, self.machine, database)
     }
 
     fn monitor_unit(&self, version: &str, monitor: &Monitor) -> Result<Service, DeploymentError> {

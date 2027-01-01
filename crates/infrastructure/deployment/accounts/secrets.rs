@@ -45,6 +45,7 @@ impl Secrets {
     }
 
     pub(crate) fn stated(&self, name: &VariableName) -> Option<&SecretString> { [&self.names, &self.blank].into_iter().find_map(|values| values.get(name.as_ref())) }
+    pub(crate) const fn is_ambient(&self) -> bool { self.ambient }
 
     // --- [SOURCES]
 
@@ -133,8 +134,6 @@ impl Secrets {
     // --- [CLIENTS]
 
     pub fn accounts(&self) -> Accounts { Accounts::over(Supply { origin: None, secrets: OnceCell::new_with(Some(self.clone())) }) }
-
-    pub(crate) const fn is_ambient(&self) -> bool { self.ambient }
 
     fn docker_config(&self, home: &Path) -> AuthConfig {
         let file = self.ambient.then(|| AuthConfig::user(home)).and_then(|inherited| inherited.file);

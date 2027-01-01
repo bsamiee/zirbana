@@ -45,26 +45,6 @@ struct Lookup<'run> {
     clusters: Vec<Id<{ Kind::Cluster }>>,
 }
 
-struct Container {
-    address: Address,
-    runtime: Runtime,
-    is_running: bool,
-    created: Option<i64>,
-    service: Option<Service>,
-}
-
-enum Runtime {
-    Docker { docker: ProjectClient, id: String },
-    Pod { namespace: Namespace, program: Option<String>, name: String },
-}
-
-#[derive(Clone)]
-struct Service {
-    instance: Name,
-    engine: ServiceEngine,
-    account: Option<(String, String)>,
-}
-
 impl<'run> Lookup<'run> {
     async fn open(context: &'run Context<'run>, address: &'run Address) -> Result<Self, DeploymentError> {
         let (host, subject) = match address.segments() {
@@ -188,6 +168,26 @@ impl<'run> Lookup<'run> {
             Some(Binding::Process(_)) | None => Ok(Vec::new()),
         }
     }
+}
+
+struct Container {
+    address: Address,
+    runtime: Runtime,
+    is_running: bool,
+    created: Option<i64>,
+    service: Option<Service>,
+}
+
+enum Runtime {
+    Docker { docker: ProjectClient, id: String },
+    Pod { namespace: Namespace, program: Option<String>, name: String },
+}
+
+#[derive(Clone)]
+struct Service {
+    instance: Name,
+    engine: ServiceEngine,
+    account: Option<(String, String)>,
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

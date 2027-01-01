@@ -55,12 +55,6 @@ struct App {
     settings: BTreeMap<String, String>,
 }
 
-impl Deref for App {
-    type Target = Database;
-
-    fn deref(&self) -> &Database { &self.database }
-}
-
 impl App {
     fn new(owner: &'static str) -> Result<Self, Box<dyn Error>> { Ok(Self::on(&SharedServer::of_this_run()?, owner)) }
 
@@ -95,33 +89,22 @@ impl App {
         }
     }
 
-    // --- [REQUESTS]
-
     const fn contents(&self) -> Contents<'_> { Contents { extensions: &self.extensions, settings: &self.settings, .. } }
+    const fn acquiring<'spec>(&'spec self, acquisition: Acquisition<'spec>) -> DatabaseSpec<'spec> { DatabaseSpec { name: self.database.name.as_str(), roles: &self.roles, acquisition, .. } }
+    const fn creating<'spec>(&'spec self, contents: Contents<'spec>) -> DatabaseSpec<'spec> { self.acquiring(Acquisition::Create(contents)) }
+    const fn spec(&self) -> DatabaseSpec<'_> { self.creating(self.contents()) }
+    const fn with<'spec>(&'spec self, folder: &'spec Folder) -> DatabaseSpec<'spec> { self.creating(self.declared(folder)) }
+    const fn adopting(&self) -> DatabaseSpec<'_> { self.acquiring(Acquisition::Adopt(self.contents())) }
+    fn reading<'spec>(&'spec self, host: &'spec Self) -> DatabaseSpec<'spec> { DatabaseSpec { name: &host.name, ..self.acquiring(Acquisition::Read) } }
+    fn recorded(&self) -> [(String, RoleNames); 1] { [(self.name.clone(), self.roles.clone())] }
 
     const fn declared<'spec>(&'spec self, folder: &'spec Folder) -> Contents<'spec> {
         Contents { schema: Some(Desired::Declared { declaration: folder.declaration(), evaluation: self.database.server.evaluation() }), ..self.contents() }
     }
 
-    const fn acquiring<'spec>(&'spec self, acquisition: Acquisition<'spec>) -> DatabaseSpec<'spec> { DatabaseSpec { name: self.database.name.as_str(), roles: &self.roles, acquisition, .. } }
-
-    const fn creating<'spec>(&'spec self, contents: Contents<'spec>) -> DatabaseSpec<'spec> { self.acquiring(Acquisition::Create(contents)) }
-
-    const fn spec(&self) -> DatabaseSpec<'_> { self.creating(self.contents()) }
-
-    const fn with<'spec>(&'spec self, folder: &'spec Folder) -> DatabaseSpec<'spec> { self.creating(self.declared(folder)) }
-
-    const fn adopting(&self) -> DatabaseSpec<'_> { self.acquiring(Acquisition::Adopt(self.contents())) }
-
-    fn reading<'spec>(&'spec self, host: &'spec Self) -> DatabaseSpec<'spec> { DatabaseSpec { name: &host.name, ..self.acquiring(Acquisition::Read) } }
-
     fn server_spec<'spec>(&'spec self, database: DatabaseSpec<'spec>) -> ServerSpec<'spec> {
         ServerSpec { databases: vec![database], credentials: self.roles.iter().map(|role| (role, self.database.server.password)).collect(), .. }
     }
-
-    fn recorded(&self) -> [(String, RoleNames); 1] { [(self.name.clone(), self.roles.clone())] }
-
-    // --- [OPERATIONS]
 
     fn server(&self) -> Server<'_> {
         let server = *self.database.server.server(self.owner);
@@ -131,7 +114,6 @@ impl App {
     }
 
     async fn reconcile(&self, database: DatabaseSpec<'_>) -> Result<(), PostgresError> { self.server().reconcile(&self.server_spec(database)).await }
-
     async fn left(&self, database: DatabaseSpec<'_>) -> Result<Option<String>, PostgresError> { left(&self.server(), &self.server_spec(database)).await }
 
     async fn proposed(&self, database: DatabaseSpec<'_>) -> Result<Option<Proposal>, PostgresError> {
@@ -143,18 +125,11 @@ impl App {
         failures.into_values().next().map_or(Ok(()), Err)
     }
 
-    async fn drop_databases(&self) -> Result<Vec<String>, PostgresError> {
-        self.server().drop_databases(&ServerSpec { recorded: &self.recorded(), .. }).await?;
-        Ok(self.remaining().await?)
-    }
-
     async fn remaining(&self) -> Result<Vec<String>, sqlx::Error> {
         const REMAINING: &str =
             "SELECT name FROM (SELECT datname::text FROM pg_database UNION ALL SELECT rolname::text FROM pg_roles) objects(name) WHERE starts_with(name, $1) ORDER BY name COLLATE \"C\"";
         sqlx::query_scalar(REMAINING).bind(&self.name).fetch_all(&self.database.server.connect("postgres")).await
     }
-
-    // --- [SESSIONS]
 
     async fn admits(&self, role: &str) -> Result<bool, sqlx::Error> {
         match self.enter(role).await? {
@@ -172,6 +147,17 @@ impl App {
             },
         }
     }
+
+    async fn drop_databases(&self) -> Result<Vec<String>, PostgresError> {
+        self.server().drop_databases(&ServerSpec { recorded: &self.recorded(), .. }).await?;
+        Ok(self.remaining().await?)
+    }
+}
+
+impl Deref for App {
+    type Target = Database;
+
+    fn deref(&self) -> &Database { &self.database }
 }
 
 // --- [SCHEMAS]
@@ -202,19 +188,21 @@ impl Folder {
     fn version(&self) -> BTreeSet<String> { BTreeSet::from([self.declaration().digest()]) }
 }
 
-fn id(kind: Kind, path: &str) -> Id { Id { kind, path: path.to_owned() } }
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [SCHEMAS]
 
 pub(super) fn hazards(named: &[(HazardKind, &str)]) -> BTreeSet<Hazard> { named.iter().map(|&(kind, path)| Hazard { kind, path: path.to_owned() }).collect() }
+pub(super) fn same(to: &str) -> Renamed { Renamed::Same(to.to_owned()) }
 
 pub(super) fn renames(entries: &[(&str, Renamed)]) -> Result<Renames, InvalidRenames> {
     entries.iter().map(|(former, renamed)| ((*former).to_owned(), renamed.clone())).collect::<BTreeMap<_, _>>().try_into()
 }
 
-pub(super) fn same(to: &str) -> Renamed { Renamed::Same(to.to_owned()) }
-
+fn id(kind: Kind, path: &str) -> Id { Id { kind, path: path.to_owned() } }
 fn converted(to: &str, up: &str, down: &str) -> Renamed { Renamed::Converted { to: to.to_owned(), up: up.to_owned(), down: down.to_owned() } }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [PLANS]
 
 async fn planned<'spec>(server: &Server<'_>, spec: &'spec ServerSpec<'spec>) -> Result<ServerPlan<'spec>, PostgresError> {
     let mut plan = server.plan(spec).await?;

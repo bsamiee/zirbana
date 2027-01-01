@@ -19,7 +19,7 @@ use zirbana_project_tests::document;
 
 use crate::programs::{Failure, Project, ROOT, consumer, reader, shop, write};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const FOLDER: &str = "apps/portfolio";
 
@@ -42,12 +42,28 @@ macro_rules! package {
 }
 
 const RECORDS: (&str, &str) = ("pyproject.toml", "[project]\nname = \"desk\"\ndependencies = [\"Company_Records>=1\"]");
-
 const REQUIREMENTS: [(&str, &str); 2] = [("pyproject.toml", "[project]\nname = \"desk\""), ("requirements.txt", "zirbana==1.0.0 --hash=sha256:00\n")];
-
 const COMPANY: (&str, &str) = ("Api.csproj", csproj!("net11.0", r#"<ItemGroup><PackageReference Include="Company.Records" Version="1.0.0" /></ItemGroup>"#));
-
 const ORDERS: (&str, &str) = ("Api.csproj", csproj!("net11.0", r#"<ItemGroup><ProjectReference Include="../orders/Orders.csproj" /></ItemGroup>"#));
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum Fate {
+    Removed,
+    Moved,
+    Image,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn located(files: &[(&str, &str)], app: App) -> Result<Reader, Failure> {
+    let ((_temp, root), apps) = (tree(files)?, compiled([app])?);
+    let reader = build_tree(&root).locate(&apps, |_, _| None).await?.pop().map(|(_, reader)| reader).transpose()?;
+    reader.ok_or(Failure::Unplaced { project: root })
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn tree(files: &[(&str, &str)]) -> io::Result<(TempDir, PathBuf)> {
     let temp = TempDir::new()?;
@@ -58,7 +74,6 @@ fn tree(files: &[(&str, &str)]) -> io::Result<(TempDir, PathBuf)> {
 }
 
 const fn source_tree(root: &Path) -> SourceTree<'_> { SourceTree { root, .. } }
-
 fn build_tree(root: &Path) -> SourceTree<'_> { SourceTree { root: Path::new(ROOT), build_root: Some(root), .. } }
 
 fn portfolio(files: &[(&str, &str)]) -> App {
@@ -72,12 +87,6 @@ fn portfolio(files: &[(&str, &str)]) -> App {
 
 fn compiled<const N: usize>(apps: [App; N]) -> io::Result<[zirbana::App; N]> {
     document(&backend("readers").apps(apps))?.apps.try_into().map_err(|apps: Vec<_>| io::Error::other(format!("{} apps in place of {N}", apps.len())))
-}
-
-async fn located(files: &[(&str, &str)], app: App) -> Result<Reader, Failure> {
-    let ((_temp, root), apps) = (tree(files)?, compiled([app])?);
-    let reader = build_tree(&root).locate(&apps, |_, _| None).await?.pop().map(|(_, reader)| reader).transpose()?;
-    reader.ok_or(Failure::Unplaced { project: root })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -530,13 +539,6 @@ async fn a_second_run_repairs_an_edited_file_alone() -> Result<(), Failure> {
     let left = (fs_err::exists(rules)?, fs_err::read_to_string(edited)?, fs_err::metadata(beside)?.modified()?);
     assert_eq!(left, (false, "written".to_owned(), SystemTime::UNIX_EPOCH), "rules the team removed, the edited file and the one beside it");
     Ok(())
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Fate {
-    Removed,
-    Moved,
-    Image,
 }
 
 #[rstest]

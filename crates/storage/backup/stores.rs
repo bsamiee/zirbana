@@ -23,6 +23,7 @@ mod s3;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const CONCURRENT_PARTS: NonZero<usize> = NonZero::new(4).unwrap();
+
 const DELETE: &str = "delete the archive";
 const DOWNLOAD: &str = "download the archive";
 const LIST: &str = "list the archives";
@@ -32,12 +33,29 @@ const UPLOAD: &str = "upload the archive";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[async_trait]
+pub(crate) trait Backend: Debug + Send + Sync {
+    fn provider(&self) -> Provider;
+
+    async fn list(&self, prefix: &str, versions: Versions) -> Result<Vec<ObjectVersion>, ProviderError>;
+    async fn find(&self, key: &str, version: Option<&str>) -> Result<Option<Object>, ProviderError>;
+    async fn create(&self, key: &str, upload: Upload<'_>) -> Result<Option<String>, ProviderError>;
+    async fn download(&self, key: &str, version: Option<&str>, file: File) -> Result<bool, ProviderError>;
+    async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError>;
+    async fn has_object_lock(&self) -> Result<bool, ProviderError> { Ok(false) }
+
+    async fn retain_until(&self, key: &str, _: Option<&str>, _: Timestamp) -> Result<(), ProviderError> {
+        Err(self.provider().refuse(key, Refusal::Unsupported("the store locks no single archive. Set a retention policy on its bucket")))
+    }
+
+    async fn finished(&self) {}
+    async fn discard(&self, _: &str, _: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync), _: NonZero<usize>) -> Result<Vec<ProviderError>, ProviderError> { Ok(Vec::new()) }
+}
+
 #[derive(Debug, Clone)]
 pub struct Store(pub(crate) Arc<dyn Backend>);
 
 impl Store {
-    fn new(backend: impl Backend + 'static) -> Self { Self(Arc::new(backend)) }
-
     pub async fn open(bucket: &Bucket) -> Result<Self, ProviderError> {
         match &bucket.service {
             Service::S3 { config, .. } => Ok(Self::s3(ObjectStorage::open(bucket.provider, config), bucket.name.clone())),
@@ -52,34 +70,9 @@ impl Store {
             _ => Err(bucket.provider.refuse(&bucket.name, Refusal::Unsupported("this program was built without the archive store of its supplier"))),
         }
     }
+
+    fn new(backend: impl Backend + 'static) -> Self { Self(Arc::new(backend)) }
 }
-
-#[async_trait]
-pub(crate) trait Backend: Debug + Send + Sync {
-    fn provider(&self) -> Provider;
-
-    async fn list(&self, prefix: &str, versions: Versions) -> Result<Vec<ObjectVersion>, ProviderError>;
-
-    async fn find(&self, key: &str, version: Option<&str>) -> Result<Option<Object>, ProviderError>;
-
-    async fn create(&self, key: &str, upload: Upload<'_>) -> Result<Option<String>, ProviderError>;
-
-    async fn download(&self, key: &str, version: Option<&str>, file: File) -> Result<bool, ProviderError>;
-
-    async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError>;
-
-    async fn has_object_lock(&self) -> Result<bool, ProviderError> { Ok(false) }
-
-    async fn retain_until(&self, key: &str, _: Option<&str>, _: Timestamp) -> Result<(), ProviderError> {
-        Err(self.provider().refuse(key, Refusal::Unsupported("the store locks no single archive. Set a retention policy on its bucket")))
-    }
-
-    async fn finished(&self) {}
-
-    async fn discard(&self, _: &str, _: &(dyn for<'key> Fn(&'key str, Timestamp) -> bool + Sync), _: NonZero<usize>) -> Result<Vec<ProviderError>, ProviderError> { Ok(Vec::new()) }
-}
-
-// --- [OBJECTS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Versions {
@@ -133,7 +126,6 @@ pub(crate) struct Upload<'object> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn occupied(provider: Provider) -> ProviderError { Answer::from(Status::Changed).error(provider, UPLOAD, "its key holds an object already") }
-
 pub(crate) fn is_occupied(refusal: &ProviderError) -> bool { matches!(refusal.status(), Status::Conflict | Status::Changed) }
 
 fn part_bytes(length: u64, least: NonZero<u64>, most_parts: NonZero<u64>) -> NonZero<u64> { NonZero::new(length.div_ceil(most_parts.get())).map_or(least, |bytes| bytes.max(least)) }

@@ -15,10 +15,6 @@ use zirbana_accounts::{Provider, ProviderError, Refusal, present};
 
 use super::{Backend, DELETE, DOWNLOAD, Hold, Object, ObjectVersion, READ, RECORD, Store, UPLOAD, Upload, Versions, write_to};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const LOCKED_IN_JSON: &str = "Locked";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
@@ -26,10 +22,6 @@ struct Google {
     storage: Storage,
     control: StorageControl,
     bucket: String,
-}
-
-impl Store {
-    pub fn google(bucket: &str, storage: Storage, control: StorageControl) -> Self { Self::new(Google { storage, control, bucket: format!("projects/_/buckets/{bucket}") }) }
 }
 
 impl Google {
@@ -73,6 +65,7 @@ impl Backend for Google {
 
     async fn create(&self, key: &str, Upload { file, content_type, record, retain_until, .. }: Upload<'_>) -> Result<Option<String>, ProviderError> {
         const ATTEMPTS: u32 = 10;
+        const LOCKED_IN_JSON: &str = "Locked";
         let file = fs_err::tokio::File::open(file).await.map_err(ProviderError::sdk(PROVIDER, UPLOAD))?;
         let upload = self.storage.write_object(&self.bucket, key, file.into_parts().0).with_retry_policy(RetryableErrors.with_attempt_limit(ATTEMPTS));
         let upload = upload.set_if_generation_match(0).set_content_type(content_type).set_metadata(record.map(|record| (RECORD, record)));
@@ -116,8 +109,10 @@ impl Backend for Google {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl Store {
+    pub fn google(bucket: &str, storage: Storage, control: StorageControl) -> Self { Self::new(Google { storage, control, bucket: format!("projects/_/buckets/{bucket}") }) }
+}
+
 fn generation(version: &str) -> Result<i64, ProviderError> { version.parse::<NonZero<i64>>().map(NonZero::get).map_err(ProviderError::sdk(PROVIDER, "address the archive generation")) }
-
 fn timestamp(date: google_cloud_wkt::Timestamp) -> Result<Timestamp, jiff::Error> { Timestamp::new(date.seconds(), date.nanos()) }
-
 fn retention(mode: Mode, until: Timestamp) -> Retention { Retention::new().set_mode(mode).set_retain_until_time(google_cloud_wkt::Timestamp::clamp(until.as_second(), until.subsec_nanosecond())) }

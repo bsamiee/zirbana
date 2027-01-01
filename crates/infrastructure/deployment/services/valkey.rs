@@ -40,6 +40,13 @@ impl KeyValueServer<'_> {
 
 // --- [CONTAINERS]
 
+pub(crate) fn server(target: ServiceTarget<'_>) -> Result<KeyValueServer<'_>, DeploymentError> {
+    match &target.stored.ownership()?.engine {
+        record::Engine::KeyValue(engine) => Ok(KeyValueServer { target, name: target.container(), engine: *engine }),
+        engine => Err(DeploymentError::refused(target.stored.name, format!("{engine} holds no keys"))),
+    }
+}
+
 pub(super) fn ready(engine: Engine) -> (NonZero<u16>, Probed<Ready>) { (PORT, Probe::Exec(engine.ready()).into()) }
 
 pub(super) fn container(
@@ -72,13 +79,6 @@ pub(super) fn container(
     container.map_err(|taken| DeploymentError::refused(stored.name, taken))
 }
 
-pub(crate) fn server(target: ServiceTarget<'_>) -> Result<KeyValueServer<'_>, DeploymentError> {
-    match &target.stored.ownership()?.engine {
-        record::Engine::KeyValue(engine) => Ok(KeyValueServer { target, name: target.container(), engine: *engine }),
-        engine => Err(DeploymentError::refused(target.stored.name, format!("{engine} holds no keys"))),
-    }
-}
-
 // --- [SESSIONS]
 
 pub(crate) async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOnce(Server) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -86,6 +86,17 @@ pub(crate) async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOn
 }
 
 // --- [LOGINS]
+
+pub(crate) async fn change(target: ServiceTarget<'_>, changes: &Changes<'_>) -> Result<(), DeploymentError> { connected(target, async |server| Ok(server.reconcile(changes).await?)).await }
+
+pub(crate) async fn issue(target: ServiceTarget<'_>, namespace: &str, login: Login<'_>) -> Result<(), DeploymentError> {
+    Ok(server(target)?.container().issue(target.stored.administrator()?.into(), login, writer(namespace), Ready::within().into()).await?)
+}
+
+pub(crate) fn grants<'record>(stored: InstanceRecord<'record>, namespaces: impl IntoIterator<Item = &'record str>) -> BTreeMap<&'record str, Grant<'record>> {
+    let logins = namespaces.into_iter().filter_map(|namespace| Some((namespace, stored.login(namespace).ok()?)));
+    logins.map(|(namespace, PasswordLogin { user, password })| (user.as_str(), Grant { scope: writer(namespace), passwords: nev![&**password] })).collect()
+}
 
 pub(super) async fn settle(target: ServiceTarget<'_>, requests: &[ShareRequest<'_>], state: &Snapshot, leaving: BTreeSet<&str>, tasks: &[Task<Backends>]) -> Result<Settled, DeploymentError> {
     let selected = requests.iter().filter(|request| request.is_selected).map(|request| (request.share.native_name.as_str(), true));
@@ -114,17 +125,6 @@ pub(super) async fn settle(target: ServiceTarget<'_>, requests: &[ShareRequest<'
     });
     let refused = unrecorded.into_iter().chain(refused).into_grouping_map().reduce(|first: DeploymentError, _, other| first.beside(other));
     Ok(Settled { refused: refused.into_iter().map(|(login, failure)| (login.to_owned(), failure)).collect(), failures, .. })
-}
-
-pub(crate) async fn change(target: ServiceTarget<'_>, changes: &Changes<'_>) -> Result<(), DeploymentError> { connected(target, async |server| Ok(server.reconcile(changes).await?)).await }
-
-pub(crate) async fn issue(target: ServiceTarget<'_>, namespace: &str, login: Login<'_>) -> Result<(), DeploymentError> {
-    Ok(server(target)?.container().issue(target.stored.administrator()?.into(), login, writer(namespace), Ready::within().into()).await?)
-}
-
-pub(crate) fn grants<'record>(stored: InstanceRecord<'record>, namespaces: impl IntoIterator<Item = &'record str>) -> BTreeMap<&'record str, Grant<'record>> {
-    let logins = namespaces.into_iter().filter_map(|namespace| Some((namespace, stored.login(namespace).ok()?)));
-    logins.map(|(namespace, PasswordLogin { user, password })| (user.as_str(), Grant { scope: writer(namespace), passwords: nev![&**password] })).collect()
 }
 
 const fn writer(namespace: &str) -> Scope<'_> { Scope::Namespace { name: namespace, access: Access::Write } }

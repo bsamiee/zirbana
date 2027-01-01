@@ -15,11 +15,12 @@ use zirbana_project_tests::document;
 
 use crate::programs::write;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const REFERRING: &str = r#"{ "openapi": "3.1.0", "paths": { "/a": { "get": { "responses": { "200": { "content": { "application/json": { "schema": { "$ref": "schemas/a.yaml" } } } } } } } } }"#;
-
 const STOCK: &str = "syntax = \"proto3\";\npackage stock.v1;\nimport \"stock/item.proto\";\nservice Stock { rpc Get(Item) returns (Item); }\n";
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Shop {
     checkout: TempDir,
@@ -34,14 +35,10 @@ impl Shop {
         Ok(shop)
     }
 
-    fn write(&self, file: &str, text: &str) -> io::Result<()> { write(&self.checkout.path().join("shop"), [(file, text)]) }
-
-    fn read(&self, file: &str) -> io::Result<String> { fs_err::read_to_string(self.checkout.path().join("shop").join(file)) }
-
     fn tree(&self) -> SourceTree<'_> { SourceTree { root: self.checkout.path(), .. } }
-
+    fn read(&self, file: &str) -> io::Result<String> { fs_err::read_to_string(self.checkout.path().join("shop").join(file)) }
+    fn write(&self, file: &str, text: &str) -> io::Result<()> { write(&self.checkout.path().join("shop"), [(file, text)]) }
     async fn interface(&self) -> Option<Result<Interface, ProjectError>> { self.tree().interfaces(&self.document.apps).await.pop().map(|(_, interface)| interface) }
-
     async fn digest(&self) -> Result<String, Box<dyn Error>> { Ok(self.interface().await.ok_or("no process is described")??.digest) }
 
     async fn printed(&self, variables: &Variables) -> Result<Option<PathBuf>, ProjectError> {

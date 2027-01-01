@@ -1,15 +1,18 @@
-mod resources;
-
 use std::error::Error;
 
-use resources::messages::{
+use serde_json::{from_str, to_string};
+
+use crate::resources::messages::{
     AmountsMessage, AmountsMessageItem, DotnetMessage, DotnetMessageValue, DotnetMessageValueCard, FoldersMessage, InboxMessage, InboxMessageState, MovesMessage, MovesMessageMoved,
     MovesMessageMovedType, MovesMessageNode, PaymentsMessage, PaymentsMessageMoved, PaymentsMessagePaid, PaymentsMessagePaidMethod, PydanticMessage, PydanticMessageCard, ReceiptMessage,
     ReceiptMessageValue, ReceiptsMessage, ReceiptsMessageLinesItem, ReceiptsMessageState, SchemarsMessage, SchemarsMessageCard, SentMessage, SentMessageCard, ShapesMessage, ShapesMessageAmount,
     ShapesMessageCard, ShapesMessageCardKind, ShapesMessageEffect, ShapesMessageEffectMailFields, ShapesMessageLevel, ShapesMessagePaid, ShapesMessagePaidBank, ShapesMessagePaidBankKind,
     ShapesMessageStatus, ShapesMessageStatusCode2, ZodMessage, ZodMessageCard,
 };
-use serde_json::{from_str, to_string};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod resources;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -18,7 +21,6 @@ const CARD: &str = r#"{ "last4": "4242", "kind": "card" }"#;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn node(label: &str) -> MovesMessageNode { MovesMessageNode { label: label.to_owned(), next: None, children: None } }
-
 fn line(name: &str) -> ReceiptsMessageLinesItem { ReceiptsMessageLinesItem { name: name.to_owned(), none: None } }
 
 fn read(paid: &str, effect: &str, amount: &str) -> serde_json::Result<ShapesMessage> {
@@ -31,8 +33,6 @@ fn read(paid: &str, effect: &str, amount: &str) -> serde_json::Result<ShapesMess
 fn main() -> Result<(), Box<dyn Error>> {
     let incoming = resources::INCOMING.read_from(|name| Some(if name.ends_with("_TLS") { "false" } else { name }.to_owned()))?;
     assert_eq!((incoming.name.as_str(), incoming.tls), ("ZIRBANA_INCOMING_NAME", false));
-
-    // --- [CASES]
 
     let last4 = "4242".to_owned();
     let paid = from_str::<PaymentsMessage>(r#"{ "amount": 7, "method": "card", "type": "paid" }"#)?;
@@ -57,8 +57,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!((card.paid, card.effect, card.amount), (ShapesMessagePaid::Card(first), ShapesMessageEffect::None, ShapesMessageAmount::Number(0.5)));
     let newer = read(r#"{ "kind": "cash", "last4": "", "bills": 3 }"#, r#"{ "Fax": 1 }"#, "0.5")?;
     assert!(matches!((&newer.paid, &newer.effect), (ShapesMessagePaid::Unrecognized(_), ShapesMessageEffect::Unrecognized(_))));
-
-    // --- [VALUES]
 
     let lines = vec![ReceiptsMessageLinesItem { none: Some(false), ..line("pen") }, line("cup")];
     let receipts = ReceiptsMessage { id: 9_007_199_254_740_993, lines, state: ReceiptsMessageState::Open, amounts: None, ledger: None, note: None };

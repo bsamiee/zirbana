@@ -57,7 +57,6 @@ impl Suppliers<'_> {
             return Ok(Outputs::default());
         }
         match (work.at_supplier().ok_or_else(unheld)?, is_removed) {
-            // --- [MACHINES]
             (SupplierKind::Machine, false) => {
                 let machine = claimed.require::<Machine>(address)?;
                 let has_left = state.target(machine.id.name()).retains_work() && !claimed.claim.current().await?.target(machine.id.name()).retains_work();
@@ -75,7 +74,6 @@ impl Suppliers<'_> {
             }
             (SupplierKind::Cluster, false) => boxed(|| claimed.converge_cluster(connectivity, step)).await,
 
-            // --- [STORAGE]
             (SupplierKind::Disk | SupplierKind::Snapshot | SupplierKind::Image | SupplierKind::Address, false) => boxed(async || asset(step).await?.acquire(state, step).await).await,
             (SupplierKind::Attachment, false) => boxed(async || asset(step).await?.attach(step).await).await,
             (SupplierKind::Attachment, true) => boxed(async || asset(step).await?.detach(step).await).await,
@@ -83,7 +81,6 @@ impl Suppliers<'_> {
             (SupplierKind::HostedFilesystem, false) => boxed(async || filesystem(step).await?.acquire(state, step).await).await,
             (SupplierKind::MountTarget, false) => boxed(async || filesystem(step).await?.acquire_target(state, step).await).await,
 
-            // --- [NETWORKS]
             (SupplierKind::Network, _) => {
                 let topology = claimed.topology(state);
                 let is_retired = is_removed || matches!(StepKind::of(address), Some(StepKind::Forwarding(host)) if !topology.forwards(host));
@@ -97,11 +94,9 @@ impl Suppliers<'_> {
             }
             (SupplierKind::Account, true) => state.deactivate_account(step).await,
 
-            // --- [SERVERS]
             (SupplierKind::HostedServer, false) => boxed(|| claimed.acquire_hosted_server(connectivity, state, step)).await,
             (SupplierKind::RestoredServer, false) => boxed(|| claimed.order_restored_server(state, step)).await,
 
-            // --- [REMOVAL]
             (
                 SupplierKind::Disk
                 | SupplierKind::Snapshot
@@ -119,14 +114,11 @@ impl Suppliers<'_> {
                 boxed(|| held.remove(address, object, false, state, step)).await.map(|()| Outputs::default())
             }
 
-            // --- [OTHERS]
             (SupplierKind::Machine | SupplierKind::Cluster | SupplierKind::Detachment | SupplierKind::RestoredServer, true)
             | (SupplierKind::Retirement | SupplierKind::Account | SupplierKind::ArchiveServer | SupplierKind::ServerCopy, false) => Err(unheld()),
         }
     }
 }
-
-// --- [OBJECTS]
 
 pub(crate) enum Held<'definition> {
     Asset(Box<AssetWork<'definition>>),
@@ -136,24 +128,6 @@ pub(crate) enum Held<'definition> {
     MountTarget(Arc<dyn Offers>),
     Zone(Arc<dyn ZoneProvider>),
     Tunnel(Box<Tunnels>),
-}
-
-impl<'definition> Operator<'definition> {
-    pub(crate) async fn held(&self, address: &Address, work: &Work, state: &Snapshot) -> Result<Held<'definition>, DeploymentError> {
-        Ok(match work {
-            Work::Disk(_) | Work::Snapshot(_) | Work::Image(_) | Work::Address(_) => Held::Asset(Box::new(self.asset(address, state.into()).await?)),
-            Work::Network(_) => Held::Network(Box::new(self.clone())),
-            Work::HostedServer(HostedServer { provider: offering, .. })
-            | Work::RestoredServer(RestoredServer { offering, .. })
-            | Work::ServerCopy(ServerCopy { offering, .. })
-            | Work::ArchiveServer(ArchiveServer { offering, .. }) => Held::Server(self.accounts.database_account(address, offering).await?),
-            Work::HostedFilesystem(_) => Held::Filesystem(self.recorded_filesystem(address, state).await?),
-            Work::MountTarget(_) => Held::MountTarget(self.recorded_filesystem(address, state).await?),
-            Work::Zone(zone) => Held::Zone(self.accounts.zone_provider(zone).await?.ok_or_else(|| refused(address, "is served outside the selected providers"))?),
-            Work::Tunnel(_) => Held::Tunnel(Box::new(self.tunnel_client(address).await?)),
-            _ => return Err(refused(address, "names nothing a supplier holds")),
-        })
-    }
 }
 
 impl Held<'_> {
@@ -174,5 +148,25 @@ impl Held<'_> {
             Self::Zone(zones) => withdraw::<Zone>(step, &**zones, object, is_adopted).await,
             Self::Tunnel(tunnels) => withdraw::<zirbana_edge::Tunnel>(step, &**tunnels, object, is_adopted).await,
         }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl<'definition> Operator<'definition> {
+    pub(crate) async fn held(&self, address: &Address, work: &Work, state: &Snapshot) -> Result<Held<'definition>, DeploymentError> {
+        Ok(match work {
+            Work::Disk(_) | Work::Snapshot(_) | Work::Image(_) | Work::Address(_) => Held::Asset(Box::new(self.asset(address, state.into()).await?)),
+            Work::Network(_) => Held::Network(Box::new(self.clone())),
+            Work::HostedServer(HostedServer { provider: offering, .. })
+            | Work::RestoredServer(RestoredServer { offering, .. })
+            | Work::ServerCopy(ServerCopy { offering, .. })
+            | Work::ArchiveServer(ArchiveServer { offering, .. }) => Held::Server(self.accounts.database_account(address, offering).await?),
+            Work::HostedFilesystem(_) => Held::Filesystem(self.recorded_filesystem(address, state).await?),
+            Work::MountTarget(_) => Held::MountTarget(self.recorded_filesystem(address, state).await?),
+            Work::Zone(zone) => Held::Zone(self.accounts.zone_provider(zone).await?.ok_or_else(|| refused(address, "is served outside the selected providers"))?),
+            Work::Tunnel(_) => Held::Tunnel(Box::new(self.tunnel_client(address).await?)),
+            _ => return Err(refused(address, "names nothing a supplier holds")),
+        })
     }
 }

@@ -25,11 +25,13 @@ use zirbana_leases::pool::{Drain, Pool, Shared};
 use zirbana_leases::server::{Broker, Lent, Offer, Resource, Unreleased, answer};
 use zirbana_leases::{Client, Lease, LeaseError, Refusal};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
-const SECOND: Duration = Duration::from_secs(1);
 const DEADLINE: Duration = Duration::from_secs(30);
 const IDLE: Duration = Duration::from_millis(1);
+const SECOND: Duration = Duration::from_secs(1);
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct Full {
@@ -62,6 +64,39 @@ impl Hotel<'_> {
     }
 }
 
+impl Broker for Hotel<'_> {
+    type Request = Room;
+    type Status = usize;
+    type Error = io::Error;
+
+    async fn lend(&self, room: Room, offer: Offer<io::Error>) -> Lent<io::Error> {
+        let departed = offer.departed();
+        let booking = async {
+            match room {
+                Room::Broken | Room::Free | Room::Stuck => (),
+                Room::Late => sleep(SECOND * 60).await,
+                Room::Full => return Err(ErrorKind::QuotaExceeded.into()),
+                Room::Waited => {
+                    departed.cancelled().await;
+                    return Err(ErrorKind::ConnectionAborted.into());
+                }
+            }
+            Ok::<_, io::Error>((Booking { hotel: self, room, guests: 0 }, room))
+        };
+        offer.lend(booking).await
+    }
+
+    fn status(&self) -> usize { self.vacated.borrow().len() }
+    fn pools(&self) -> Vec<&dyn Drain<io::Error>> { self.pools.clone() }
+
+    fn refusal(error: &io::Error) -> Refusal {
+        match error.kind() {
+            ErrorKind::QuotaExceeded => Refusal::new(error, &Full { until: 9 }),
+            _ => Refusal::internal(error),
+        }
+    }
+}
+
 struct Booking<'hotel> {
     hotel: &'hotel Hotel<'hotel>,
     room: Room,
@@ -86,39 +121,7 @@ impl Resource for Booking<'_> {
     }
 }
 
-impl Broker for Hotel<'_> {
-    type Request = Room;
-    type Status = usize;
-    type Error = io::Error;
-
-    async fn lend(&self, room: Room, offer: Offer<io::Error>) -> Lent<io::Error> {
-        let departed = offer.departed();
-        let booking = async {
-            match room {
-                Room::Broken | Room::Free | Room::Stuck => (),
-                Room::Late => sleep(SECOND * 60).await,
-                Room::Full => return Err(ErrorKind::QuotaExceeded.into()),
-                Room::Waited => {
-                    departed.cancelled().await;
-                    return Err(ErrorKind::ConnectionAborted.into());
-                }
-            }
-            Ok::<_, io::Error>((Booking { hotel: self, room, guests: 0 }, room))
-        };
-        offer.lend(booking).await
-    }
-
-    fn status(&self) -> usize { self.vacated.borrow().len() }
-
-    fn pools(&self) -> Vec<&dyn Drain<io::Error>> { self.pools.clone() }
-
-    fn refusal(error: &io::Error) -> Refusal {
-        match error.kind() {
-            ErrorKind::QuotaExceeded => Refusal::new(error, &Full { until: 9 }),
-            _ => Refusal::internal(error),
-        }
-    }
-}
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn endpoint(folder: &Path) -> Endpoint { Endpoint { socket: folder.join("leases.sock") } }
 

@@ -23,26 +23,6 @@ use crate::state::replication::{Failover, Replication};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DIVERGENCE]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(rename = "DivergedMember")]
-pub struct Diverged {
-    pub machine: Id<{ Kind::Machine }>,
-    #[schemars(with = "String")]
-    pub at: Timestamp,
-    #[schemars(with = "Option<String>")]
-    pub fork: Option<Position>,
-    #[schemars(with = "String")]
-    pub end: Position,
-    pub commits: Vec<Commit>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub messages: Vec<Messages>,
-}
-
-// --- [STATUS]
-
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "DatabaseServers")]
@@ -56,6 +36,30 @@ pub struct ClusterStatus {
     pub failover: Option<OpenFailover>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub divergences: Vec<Diverged>,
+}
+
+impl fmt::Display for ClusterStatus {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { environment, instance, replication, members, failover, divergences } = self;
+        writeln!(out, "{instance} in {environment}")?;
+        members.iter().try_for_each(|member| writeln!(out, "  {member}"))?;
+        let quorum = |quorum: &Quorum| format!("each commit is on {} of {} before it succeeds", quorum.policy().synchronous(), quorum.policy().voters().iter().format(", "));
+        let quorum = |held: &Replication| held.quorum.as_ref().filter(|held| held.policy().synchronous() > 0).map_or_else(|| "no commit is proven to wait for a standby".to_owned(), quorum);
+        replication.iter().filter(|_| members.len() > 1).try_for_each(|held| writeln!(out, "  Timeline {}, and {}", held.timeline, quorum(held)))?;
+        failover.iter().try_for_each(|OpenFailover { stage, waiting }| {
+            writeln!(out, "  A failover is {stage}")?;
+            waiting.iter().try_for_each(|Waiting { since, reason, .. }| writeln!(out, "    waits since {since}, as {reason}"))
+        })?;
+        replication.iter().flat_map(|held| &held.failovers).try_for_each(|Failover { former, divergence, loss, at, .. }| {
+            let uncertain = if matches!(loss, Loss::AtLeast { .. }) { ". Writes after that are uncertain" } else { "" };
+            writeln!(out, "  {former} was replaced at {at}. The new writer has its log up to {}, and lost {loss}{uncertain}", divergence.lsn)
+        })?;
+        divergences.iter().try_for_each(|Diverged { machine, at, commits, messages, .. }| {
+            writeln!(out, "  {machine} came back at {at} with {} commits that no other member has", commits.len())?;
+            commits.iter().try_for_each(|Commit { position, at, tables, .. }| writeln!(out, "    {at} at {position}: {}", tables.iter().format(", ")))?;
+            messages.iter().try_for_each(|messages| writeln!(out, "    {messages}"))
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -77,6 +81,21 @@ pub struct MemberStatus {
     pub silent: Option<String>,
 }
 
+impl fmt::Display for MemberStatus {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { machine, writes, position, lag_bytes, paused, streaming, silent } = self;
+        write!(out, "{machine} {}", if *writes { "writes" } else { "follows" })?;
+        position.iter().try_for_each(|position| write!(out, ", at {}", position.lsn))?;
+        lag_bytes.iter().filter(|_| !writes).try_for_each(|&bytes| write!(out, ", {} behind", ByteSize(bytes)))?;
+        silent.iter().try_for_each(|silent| write!(out, ", and does not answer: {silent}"))?;
+        match (paused, *writes || *streaming || silent.is_some()) {
+            (true, _) => write!(out, ", with its replay paused"),
+            (false, false) => write!(out, ", without a stream from the writer"),
+            (false, true) => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenFailover {
@@ -85,7 +104,21 @@ pub struct OpenFailover {
     pub waiting: Option<Waiting>,
 }
 
-// --- [PROMOTION]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "DivergedMember")]
+pub struct Diverged {
+    pub machine: Id<{ Kind::Machine }>,
+    #[schemars(with = "String")]
+    pub at: Timestamp,
+    #[schemars(with = "Option<String>")]
+    pub fork: Option<Position>,
+    #[schemars(with = "String")]
+    pub end: Position,
+    pub commits: Vec<Commit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<Messages>,
+}
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -98,6 +131,22 @@ pub struct Switchover {
     pub planned: bool,
     pub max_lag: u64,
     pub applied: bool,
+}
+
+impl fmt::Display for Switchover {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { status, successor, planned, max_lag, applied } = self;
+        write!(out, "{status}")?;
+        if *applied {
+            return Ok(());
+        }
+        match successor {
+            Some(successor) if *planned => writeln!(out, "{successor} takes over from a writer that answers, and no commit is lost. Requests wait meanwhile, and open sessions end")?,
+            Some(successor) => writeln!(out, "{successor} has the most of the log. The former writer is fenced first, and at most {} of its known log may be lost", ByteSize(*max_lag))?,
+            None => writeln!(out, "No standby can take over now")?,
+        }
+        writeln!(out, "Nothing was changed. `--apply` carries it out")
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -116,6 +165,15 @@ impl Operator<'_> {
             Ok::<_, DeploymentError>(Switchover { status, successor, planned, max_lag: if planned { 0 } else { max_lag.or(declared).unwrap_or_default() }, applied: is_applied })
         };
         Ok((self.run.bounded(reading).await?, failure))
+    }
+
+    pub(super) async fn record_divergence(&self, instance: &Name, diverged: Diverged) -> Result<(), DeploymentError> {
+        let divergences = self.divergences(instance).await?;
+        let recording = divergences.revise(|recorded| {
+            let others = recorded.unwrap_or_default().into_iter().filter(|known| (&known.machine, known.end) != (&diverged.machine, diverged.end));
+            (others.chain([diverged.clone()]).collect(), ())
+        });
+        Ok(recording.await?)
     }
 
     async fn read_servers(&self, state: &Snapshot, instance: &Name) -> Result<ClusterStatus, DeploymentError> {
@@ -146,73 +204,5 @@ impl Operator<'_> {
         Ok(ClusterStatus { environment: self.name().clone(), instance: instance.clone(), replication: state.replication(instance).cloned(), members: members.collect(), failover, divergences })
     }
 
-    // --- [DIVERGENCE]
-
     async fn divergences(&self, instance: &Name) -> Result<Document<Vec<Diverged>>, DeploymentError> { Ok(self.partition().await?.child("divergences").document(instance.as_ref())) }
-
-    pub(super) async fn record_divergence(&self, instance: &Name, diverged: Diverged) -> Result<(), DeploymentError> {
-        let divergences = self.divergences(instance).await?;
-        let recording = divergences.revise(|recorded| {
-            let others = recorded.unwrap_or_default().into_iter().filter(|known| (&known.machine, known.end) != (&diverged.machine, diverged.end));
-            (others.chain([diverged.clone()]).collect(), ())
-        });
-        Ok(recording.await?)
-    }
-}
-
-// --- [TEXT]
-
-impl fmt::Display for MemberStatus {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { machine, writes, position, lag_bytes, paused, streaming, silent } = self;
-        write!(out, "{machine} {}", if *writes { "writes" } else { "follows" })?;
-        position.iter().try_for_each(|position| write!(out, ", at {}", position.lsn))?;
-        lag_bytes.iter().filter(|_| !writes).try_for_each(|&bytes| write!(out, ", {} behind", ByteSize(bytes)))?;
-        silent.iter().try_for_each(|silent| write!(out, ", and does not answer: {silent}"))?;
-        match (paused, *writes || *streaming || silent.is_some()) {
-            (true, _) => write!(out, ", with its replay paused"),
-            (false, false) => write!(out, ", without a stream from the writer"),
-            (false, true) => Ok(()),
-        }
-    }
-}
-
-impl fmt::Display for ClusterStatus {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { environment, instance, replication, members, failover, divergences } = self;
-        writeln!(out, "{instance} in {environment}")?;
-        members.iter().try_for_each(|member| writeln!(out, "  {member}"))?;
-        let quorum = |quorum: &Quorum| format!("each commit is on {} of {} before it succeeds", quorum.policy().synchronous(), quorum.policy().voters().iter().format(", "));
-        let quorum = |held: &Replication| held.quorum.as_ref().filter(|held| held.policy().synchronous() > 0).map_or_else(|| "no commit is proven to wait for a standby".to_owned(), quorum);
-        replication.iter().filter(|_| members.len() > 1).try_for_each(|held| writeln!(out, "  Timeline {}, and {}", held.timeline, quorum(held)))?;
-        failover.iter().try_for_each(|OpenFailover { stage, waiting }| {
-            writeln!(out, "  A failover is {stage}")?;
-            waiting.iter().try_for_each(|Waiting { since, reason, .. }| writeln!(out, "    waits since {since}, as {reason}"))
-        })?;
-        replication.iter().flat_map(|held| &held.failovers).try_for_each(|Failover { former, divergence, loss, at, .. }| {
-            let uncertain = if matches!(loss, Loss::AtLeast { .. }) { ". Writes after that are uncertain" } else { "" };
-            writeln!(out, "  {former} was replaced at {at}. The new writer has its log up to {}, and lost {loss}{uncertain}", divergence.lsn)
-        })?;
-        divergences.iter().try_for_each(|Diverged { machine, at, commits, messages, .. }| {
-            writeln!(out, "  {machine} came back at {at} with {} commits that no other member has", commits.len())?;
-            commits.iter().try_for_each(|Commit { position, at, tables, .. }| writeln!(out, "    {at} at {position}: {}", tables.iter().format(", ")))?;
-            messages.iter().try_for_each(|messages| writeln!(out, "    {messages}"))
-        })
-    }
-}
-
-impl fmt::Display for Switchover {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { status, successor, planned, max_lag, applied } = self;
-        write!(out, "{status}")?;
-        if *applied {
-            return Ok(());
-        }
-        match successor {
-            Some(successor) if *planned => writeln!(out, "{successor} takes over from a writer that answers, and no commit is lost. Requests wait meanwhile, and open sessions end")?,
-            Some(successor) => writeln!(out, "{successor} has the most of the log. The former writer is fenced first, and at most {} of its known log may be lost", ByteSize(*max_lag))?,
-            None => writeln!(out, "No standby can take over now")?,
-        }
-        writeln!(out, "Nothing was changed. `--apply` carries it out")
-    }
 }

@@ -69,9 +69,7 @@ impl Shop {
     }
 
     fn of(&self, project: &Project) -> Self { Self(self.docker.project(project, BOUND)) }
-
     fn in_session(&self, home: &str, session: &str) -> Self { self.of(&self.project.clone().owned_by(Owner { home: home.to_owned(), session: session.to_owned(), engine: "engine".to_owned() })) }
-
     fn helpers(&self) -> Self { self.of(&Project::helper(self.project.namespace.clone())) }
 
     // --- [DECLARATIONS]
@@ -158,6 +156,8 @@ impl Cut {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [CHECKS]
+
 async fn at_each_write(fault: Fault, trial: impl AsyncFn(&Arc<Failpoint>) -> Outcome<()>) -> Outcome<()> {
     sweep(fault, 4, async |point| Box::pin(trial(point)).await).await.map_err(|broken| broken.to_string().into())
 }
@@ -180,19 +180,15 @@ async fn echoed(client: &mut TcpStream) -> io::Result<()> {
 // --- [SETTINGS]
 
 fn words<const COUNT: usize>(command: [&str; COUNT]) -> Vec<String> { command.map(str::to_owned).into() }
+fn published(port: Option<u16>) -> PortMap { publish([PublishedPort::tcp(PORT, Ipv4Addr::LOCALHOST.into(), port.and_then(NonZero::new))]) }
+fn restarting(name: RestartPolicyNameEnum) -> RestartPolicy { RestartPolicy { name: Some(name), ..RestartPolicy::default() } }
+fn check(script: &str) -> Check { Check::Command(nev!["sh".to_owned(), "-c".to_owned(), script.to_owned()]) }
+const fn shell(script: &str) -> [&str; 3] { ["sh", "-c", script] }
 
 fn on(mut spec: ContainerSpec, host: HostConfig) -> ContainerSpec {
     spec.body.host_config = Some(host);
     spec
 }
-
-fn published(port: Option<u16>) -> PortMap { publish([PublishedPort::tcp(PORT, Ipv4Addr::LOCALHOST.into(), port.and_then(NonZero::new))]) }
-
-fn restarting(name: RestartPolicyNameEnum) -> RestartPolicy { RestartPolicy { name: Some(name), ..RestartPolicy::default() } }
-
-fn check(script: &str) -> Check { Check::Command(nev!["sh".to_owned(), "-c".to_owned(), script.to_owned()]) }
-
-const fn shell(script: &str) -> [&str; 3] { ["sh", "-c", script] }
 
 // --- [FILES]
 

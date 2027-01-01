@@ -20,12 +20,9 @@ mod queries;
 
 pub(crate) const LAYOUT: Layout = Layout { folder: "resources", reader: "mod.rs", library: "zirbana-resources", copies_fixtures: false, sources: || vec![("connections.rs", library())], render };
 
-const ATTRIBUTES: &str = r#"#![cfg_attr(rustfmt, rustfmt::skip)]
-#![allow(elided_lifetimes_in_paths, missing_copy_implementations, missing_debug_implementations, missing_docs, single_use_lifetimes, unnameable_types)]
-#![allow(unreachable_pub, unused, unused_lifetimes, unused_qualifications, unused_results)]
-#![allow(clippy::all, clippy::nursery, clippy::pedantic, clippy::restriction, reason = "an app uses a part of this file and formats none of it")]"#;
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [FILES]
 
 fn render(path: &Path, access: &Access<'_>) -> Files {
     let connections = (access.library == Library::Embedded).then(|| {
@@ -43,7 +40,13 @@ fn library() -> String { format!("// {LIBRARY}\n\nuse crate::reading::{{Database
 
 // --- [TEXT]
 
-fn file(access: &Access<'_>, content: &str, body: &str) -> String { format!("// {}\n{ATTRIBUTES}\n\n{body}", access.heading(content)) }
+fn file(access: &Access<'_>, content: &str, body: &str) -> String {
+    const ATTRIBUTES: &str = r#"#![cfg_attr(rustfmt, rustfmt::skip)]
+#![allow(elided_lifetimes_in_paths, missing_copy_implementations, missing_debug_implementations, missing_docs, single_use_lifetimes, unnameable_types)]
+#![allow(unreachable_pub, unused, unused_lifetimes, unused_qualifications, unused_results)]
+#![allow(clippy::all, clippy::nursery, clippy::pedantic, clippy::restriction, reason = "an app uses a part of this file and formats none of it")]"#;
+    format!("// {}\n{ATTRIBUTES}\n\n{body}", access.heading(content))
+}
 
 const fn scalar(encoding: Encoding) -> &'static str {
     match encoding {
@@ -75,23 +78,6 @@ fn record(name: &str, description: &str, fields: impl Iterator<Item = (String, O
 }
 
 // --- [RESOURCES]
-
-fn property(entry: &Entry<'_>) -> String { AsShoutySnakeCase(entry.key.as_ref()).to_string() }
-
-fn constant(entry: &Entry<'_>) -> String {
-    match property(entry) {
-        name if matches!(name.as_str(), "APP" | "RESOURCES") => format!("{name}_"),
-        name => name,
-    }
-}
-
-fn annotation(entry: &Entry<'_>) -> String {
-    match &entry.form {
-        Form::Setting(encoding) => scalar(*encoding).to_owned(),
-        Form::Connection(Connection { interface, message: None, .. }) => interface.to_string(),
-        Form::Connection(Connection { interface, message: Some(message), .. }) => format!("Channel<{interface}, messages::{}>", message.name),
-    }
-}
 
 fn reader(access: &Access<'_>) -> String {
     let (app, entries): (&str, _) = (access.app.as_ref(), &access.entries);
@@ -163,6 +149,23 @@ pub mod processes {{
         processes.format("")
     )
 }
+
+fn annotation(entry: &Entry<'_>) -> String {
+    match &entry.form {
+        Form::Setting(encoding) => scalar(*encoding).to_owned(),
+        Form::Connection(Connection { interface, message: None, .. }) => interface.to_string(),
+        Form::Connection(Connection { interface, message: Some(message), .. }) => format!("Channel<{interface}, messages::{}>", message.name),
+    }
+}
+
+fn constant(entry: &Entry<'_>) -> String {
+    match property(entry) {
+        name if matches!(name.as_str(), "APP" | "RESOURCES") => format!("{name}_"),
+        name => name,
+    }
+}
+
+fn property(entry: &Entry<'_>) -> String { AsShoutySnakeCase(entry.key.as_ref()).to_string() }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

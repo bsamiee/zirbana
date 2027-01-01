@@ -8,8 +8,6 @@ use super::{Lsn, Member, MemberName, Objection, Position, Role, Standby};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [MODES]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, strum::EnumString)]
 #[serde(rename_all = "camelCase")]
 #[strum(serialize_all = "lowercase")]
@@ -34,36 +32,6 @@ pub struct DataDirectory {
     pub is_running: bool,
 }
 
-// --- [VERDICTS]
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub enum Verdict {
-    #[display("writes")]
-    Writing,
-    #[display("is following, as `{ahead}` is ahead of it")]
-    Behind { ahead: MemberName },
-    #[display("is diverged, as `{ahead}` does not have all that was written here")]
-    Diverged { ahead: MemberName, fork: Option<Position> },
-    #[display(
-        "is {mode}, as {}{}",
-        if objections.is_empty() { "no other member is ahead of it" } else { "" },
-        objections.iter().format_with(", ", |(member, objection), out| out(&format_args!("`{member}` {objection}")))
-    )]
-    Undecided { mode: Mode, objections: BTreeMap<MemberName, Objection> },
-}
-
-impl Verdict {
-    pub const fn mode(&self) -> Mode {
-        match self {
-            Self::Writing => Mode::Writing,
-            Self::Behind { .. } => Mode::Following,
-            Self::Diverged { .. } => Mode::Diverged,
-            Self::Undecided { mode, .. } => *mode,
-        }
-    }
-}
-
 impl DataDirectory {
     pub fn judge<E: Display>(&self, answers: &BTreeMap<MemberName, Result<Member, E>>) -> Verdict {
         let others = answers.iter().filter_map(|(name, answer)| Some((name, answer.as_ref().ok()?)));
@@ -85,8 +53,6 @@ impl DataDirectory {
         let spans = iter::zip(starts, own).map(move |(start, (timeline, end))| (timeline, start.max(fork.lsn)..end));
         spans.filter(move |(timeline, span)| *timeline >= fork.timeline && span.start < span.end)
     }
-
-    // --- [COMPARISON]
 
     fn is_passed_by(&self, member: &Member) -> bool {
         let (own, other) = (self.position, member.position);
@@ -122,6 +88,34 @@ impl DataDirectory {
             Ok(Member { is_held: true, .. }) => Some(Objection::Held),
             Ok(Member { position, role: Role::Standby(Standby { awaits_wal, .. }), .. }) =>
                 (position.timeline == own.timeline && !awaits_wal && position.lsn > own.lsn).then_some(Objection::Replaying),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Verdict {
+    #[display("writes")]
+    Writing,
+    #[display("is following, as `{ahead}` is ahead of it")]
+    Behind { ahead: MemberName },
+    #[display("is diverged, as `{ahead}` does not have all that was written here")]
+    Diverged { ahead: MemberName, fork: Option<Position> },
+    #[display(
+        "is {mode}, as {}{}",
+        if objections.is_empty() { "no other member is ahead of it" } else { "" },
+        objections.iter().format_with(", ", |(member, objection), out| out(&format_args!("`{member}` {objection}")))
+    )]
+    Undecided { mode: Mode, objections: BTreeMap<MemberName, Objection> },
+}
+
+impl Verdict {
+    pub const fn mode(&self) -> Mode {
+        match self {
+            Self::Writing => Mode::Writing,
+            Self::Behind { .. } => Mode::Following,
+            Self::Diverged { .. } => Mode::Diverged,
+            Self::Undecided { mode, .. } => *mode,
         }
     }
 }

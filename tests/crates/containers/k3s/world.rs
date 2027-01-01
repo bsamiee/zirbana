@@ -19,18 +19,12 @@ use zirbana_machine::Machine;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const HOSTS: [&str; 5] = ["a", "b", "c", "d", "e"];
-
 pub(super) const TOKENS: [&str; 3] = ["first", "second", "third"];
 
 pub(super) const OLDER: Version = Version { major: 1, minor: 36, patch: 8, revision: 1 };
-
 pub(super) const NEWER: Version = Version { major: 1, minor: 37, patch: 4, revision: 1 };
 
-const AUTHORITY: &str = "5a13ba5c2b9c4a6b0f3f6f5e8d1c7b2a5a13ba5c2b9c4a6b0f3f6f5e8d1c7b2a";
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [HISTORIES]
 
 #[derive(Debug, Clone)]
 pub(super) struct Declaration {
@@ -77,8 +71,6 @@ pub(super) enum Event {
     Recover,
 }
 
-// --- [HOSTS]
-
 #[derive(Debug, Clone)]
 struct Computer {
     system: NodeSystemInfo,
@@ -119,8 +111,6 @@ enum Launch {
     Learning,
     Running,
 }
-
-// --- [WORLD]
 
 #[derive(Debug, Clone)]
 struct Saved {
@@ -209,9 +199,7 @@ impl World {
     }
 
     fn voters(&self) -> impl Iterator<Item = &EtcdMember> { self.members.iter().filter(|member| !member.is_learner) }
-
     fn up(&self) -> BTreeSet<NodeName> { self.voters().filter(|voter| self.is_up(voter)).map(EtcdMember::node).collect() }
-
     fn is_serving(&self) -> bool { self.voters().next().is_some() && self.up().len() >= Quorum { voters: self.voters().count() }.needed() }
 
     // --- [OBSERVATION]
@@ -242,8 +230,6 @@ impl World {
         Members { topology: &self.topology, tokens: &self.tokens, machines: &machines, fenced, recovery: self.recovery.as_ref(), .. }.plan(observation)
     }
 
-    fn is_due(&self) -> bool { self.recovery.as_ref().is_some_and(|recovery| recovery.stage != Stage::Restored) }
-
     pub(super) fn step(&self, fenced: &BTreeSet<NodeName>) -> Result<Result<Option<Action>, Reason>, String> {
         let observation = self.observe();
         if self.is_serving() {
@@ -261,6 +247,8 @@ impl World {
         }
         Ok(self.plan(&observation, fenced))
     }
+
+    fn is_due(&self) -> bool { self.recovery.as_ref().is_some_and(|recovery| recovery.stage != Stage::Restored) }
 
     // --- [PASSAGE_OF_TIME]
 
@@ -558,8 +546,6 @@ impl World {
         }
     }
 
-    // --- [RISKS]
-
     fn risk(&self, action: &Action) -> Option<String> {
         let (voters, up) = (self.voters().count(), self.up());
         let restarted = match action {
@@ -682,6 +668,7 @@ impl World {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn secured(token: &Token) -> Option<Token> {
+    const AUTHORITY: &str = "5a13ba5c2b9c4a6b0f3f6f5e8d1c7b2a5a13ba5c2b9c4a6b0f3f6f5e8d1c7b2a";
     let name = TOKENS.into_iter().find(|name| name.parse::<Token>().is_ok_and(|other| other == *token))?;
     format!("K10{AUTHORITY}::server:{name}").parse().ok()
 }
@@ -691,7 +678,6 @@ const fn installed(role: Role) -> Host {
 }
 
 fn address(name: &str) -> IpAddr { Ipv4Addr::new(10, 0, 0, name.bytes().next().unwrap_or_default()).into() }
-
 fn occupant() -> Occupant { Occupant { namespace: "shop".to_owned(), name: "api".to_owned(), uid: "api".to_owned(), losses: BTreeSet::new(), occupancy: Occupancy::Running } }
 
 fn registration(name: &NodeName, serial: u32) -> Registration {

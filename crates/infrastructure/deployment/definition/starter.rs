@@ -27,8 +27,6 @@ use crate::host::{Host, Run};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CHOICES]
-
 #[derive(Debug)]
 pub struct Choices<'folder> {
     pub name: Option<Name> = None,
@@ -61,19 +59,33 @@ impl Remote {
     }
 }
 
-// --- [DECLARATIONS]
-
-pub(super) enum Term {
-    Text(String),
-    Number(NonZero<u16>),
-    Words(Vec<String>),
-    Server,
-    Web(Vec<(&'static str, Self)>),
-    Call(Call),
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Installation {
+    pub file: PathBuf,
+    pub excluded: BTreeSet<PathBuf>,
+    pub backend: Name,
+    pub apps: BTreeMap<Name, PathBuf>,
+    pub skipped: BTreeMap<PathBuf, String>,
+    pub environment: Option<Name>,
+    pub domain: Option<Domain>,
 }
 
-impl Term {
-    fn text(text: impl Display) -> Self { Self::Text(text.to_string()) }
+impl Display for Installation {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(out, "Wrote {}", self.file.display())?;
+        self.excluded.iter().try_for_each(|project| writeln!(out, "  excluded it from the build of {}", project.display()))?;
+        self.apps.iter().try_for_each(|(name, source)| writeln!(out, "  {name} from {}", source.display()))?;
+        self.skipped.iter().try_for_each(|(path, reason)| writeln!(out, "  skipped {}: {reason}", path.display()))?;
+        self.domain.iter().try_for_each(|domain| writeln!(out, "Point {domain} at the deployment machine before applying"))
+    }
+}
+
+pub(super) struct Starter {
+    pub(super) backend: Name,
+    pub(super) apps: Vec<Call>,
+    pub(super) server: Option<Call>,
+    pub(super) environment: Option<Call>,
 }
 
 pub(super) struct Call {
@@ -84,6 +96,15 @@ pub(super) struct Call {
 }
 
 impl Call {
+    pub(super) fn builders(&self) -> BTreeSet<&'static str> {
+        let terms = iter::chain(&self.keys, &self.declared).chain(self.options.iter().map(|(_, term)| term));
+        let within = terms.filter_map(|term| match term {
+            Term::Call(call) => Some(call.builders()),
+            Term::Text(_) | Term::Number(_) | Term::Words(_) | Term::Server | Term::Web(_) => None,
+        });
+        iter::chain([self.builder], within.flatten()).collect()
+    }
+
     fn app(id: &Name, Candidate { content, entry }: &Candidate, port: Option<NonZero<u16>>) -> Self {
         let (builder, path, binary) = match content {
             Content::Application(Application { ecosystem: Ecosystem::Node { folder, .. }, .. }) => ("node", folder, None),
@@ -99,25 +120,20 @@ impl Call {
         let processes = (!web.is_empty()).then_some(("processes", Term::Web(web)));
         Self { builder: "app", keys: vec![Term::text(id), Term::Call(source)], options: processes.into_iter().collect(), .. }
     }
-
-    pub(super) fn builders(&self) -> BTreeSet<&'static str> {
-        let terms = iter::chain(&self.keys, &self.declared).chain(self.options.iter().map(|(_, term)| term));
-        let within = terms.filter_map(|term| match term {
-            Term::Call(call) => Some(call.builders()),
-            Term::Text(_) | Term::Number(_) | Term::Words(_) | Term::Server | Term::Web(_) => None,
-        });
-        iter::chain([self.builder], within.flatten()).collect()
-    }
 }
 
-pub(super) struct Starter {
-    pub(super) backend: Name,
-    pub(super) apps: Vec<Call>,
-    pub(super) server: Option<Call>,
-    pub(super) environment: Option<Call>,
+pub(super) enum Term {
+    Text(String),
+    Number(NonZero<u16>),
+    Words(Vec<String>),
+    Server,
+    Web(Vec<(&'static str, Self)>),
+    Call(Call),
 }
 
-// --- [SYNTAX]
+impl Term {
+    fn text(text: impl Display) -> Self { Self::Text(text.to_string()) }
+}
 
 pub(super) struct Syntax {
     pub(super) name: fn(&str) -> String,
@@ -125,13 +141,6 @@ pub(super) struct Syntax {
     pub(super) options: (&'static str, &'static str, &'static str),
     pub(super) web: (&'static str, &'static str),
     pub(super) field: (&'static str, &'static str) = ("", ": "),
-}
-
-pub(super) struct Parts {
-    pub(super) imports: String,
-    pub(super) server: Option<String>,
-    pub(super) backend: String,
-    pub(super) declared: String,
 }
 
 impl Syntax {
@@ -169,28 +178,11 @@ impl Syntax {
     }
 }
 
-// --- [INSTALLATION]
-
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Installation {
-    pub file: PathBuf,
-    pub excluded: BTreeSet<PathBuf>,
-    pub backend: Name,
-    pub apps: BTreeMap<Name, PathBuf>,
-    pub skipped: BTreeMap<PathBuf, String>,
-    pub environment: Option<Name>,
-    pub domain: Option<Domain>,
-}
-
-impl Display for Installation {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(out, "Wrote {}", self.file.display())?;
-        self.excluded.iter().try_for_each(|project| writeln!(out, "  excluded it from the build of {}", project.display()))?;
-        self.apps.iter().try_for_each(|(name, source)| writeln!(out, "  {name} from {}", source.display()))?;
-        self.skipped.iter().try_for_each(|(path, reason)| writeln!(out, "  skipped {}: {reason}", path.display()))?;
-        self.domain.iter().try_for_each(|domain| writeln!(out, "Point {domain} at the deployment machine before applying"))
-    }
+pub(super) struct Parts {
+    pub(super) imports: String,
+    pub(super) server: Option<String>,
+    pub(super) backend: String,
+    pub(super) declared: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -250,7 +242,7 @@ impl Host {
     }
 }
 
-// --- [NAMES]
+pub(super) fn quoted(text: impl AsRef<str>) -> String { Value::from(text.as_ref()).to_string() }
 
 fn filename(path: &Path) -> Option<&str> { path.file_name().and_then(OsStr::to_str) }
 
@@ -258,8 +250,6 @@ fn project_name(text: &str) -> Result<Name, DeploymentError> {
     let name = text.rsplit('/').next().unwrap_or_default().to_kebab_case();
     Name::try_new(name).or_else(|_| Name::derived(&zirbana::literal!(Name, "app"), text, None)).map_err(DeploymentError::from)
 }
-
-// --- [FILES]
 
 fn vacant(root: PathBuf) -> Result<fs_err::File, DeploymentError> {
     let folder = fs_err::File::open(root)?;
@@ -280,7 +270,3 @@ fn write(folder: &fs_err::File, language: Language, text: &str) -> io::Result<Pa
     folder.sync_all()?;
     Ok(path)
 }
-
-// --- [TEXT]
-
-pub(super) fn quoted(text: impl AsRef<str>) -> String { Value::from(text.as_ref()).to_string() }

@@ -59,7 +59,113 @@ pub(crate) struct PodRuntime<'run> {
     exposed: BTreeSet<Address>,
 }
 
+impl PodRuntime<'_> {
+    async fn program(&self, version: &Version, member: Option<&Member>) -> Result<Program, DeploymentError> {
+        let Version { app, run, image, inputs: Inputs { variables, files, hosts, .. }, site, .. } = version;
+        let release = member.map(|member| member.release).or_else(|| version.release());
+        let component = Component::Process { process: run.process.clone(), replica: None };
+        let service = workload(&self.origin, Some(&component), None, release.map(|release| release.to_string()).as_deref());
+        let own = version.variables(&service, release, None).into_iter().map(|(variable, value)| (variable, value.into_bytes().into()));
+        let content = site.iter().map(|bytes| (Version::SITE_FILE.to_owned(), File { contents: bytes.clone().into(), .. }));
+        let files = files.iter().map(|file| (file.path.clone(), File { contents: file.content.expose_secret().to_vec().into(), mode: u16::try_from(file.mode).unwrap_or(0o600) }));
+        let architectures = self.registry.resolve(&image.reference.reference).await?.architectures();
+        let exposure = if self.exposed.contains(&Address::from(&run.process)) { Exposure::Nodes } else { Exposure::Cluster };
+        Ok(Program {
+            login: self.registry.login(&image.reference).await?.as_ref().map(Login::from),
+            architectures,
+            variables: own.chain(variables.iter().map(|(variable, value)| (variable.clone(), value.into()))).collect(),
+            files: content.chain(files).collect(),
+            hosts: grouped(hosts.iter().map(|(hostname, address)| (*address, [hostname.to_string()]))),
+            ..outline(app, run, image.reference.clone(), &image.config, exposure, &self.claim.state().volumes)?
+        })
+    }
+
+    fn version(&self, name: &str) -> Result<versions::Version, DeploymentError> {
+        named_version(&self.namespace, name).ok_or_else(|| refused(&(&self.cluster).into(), format!("runs no version with the name {name}")))
+    }
+}
+
+#[async_trait(?Send)]
+impl Runtime for PodRuntime<'_> {
+    fn target(&self) -> Option<ComputeTarget> { Some(self.cluster.clone().into()) }
+    fn attempts(&self) -> &dyn Attempts { &self.namespace }
+    fn probe(&self) -> connectivity::Probe<'_> { connectivity::Probe::Pod }
+
+    async fn image(&self, release: &ReleaseVersion<'_>) -> Result<Option<Runnable>, DeploymentError> {
+        let Some(image) = release.published(&self.cluster.clone().into()) else { return Ok(None) };
+        Runnable::published(&self.registry, &image.reference).await.map(Some)
+    }
+
+    async fn create(&self, version: &Version, copy: Option<(&str, &Member)>) -> Result<String, DeploymentError> {
+        const DIGITS: usize = 10;
+        let program = self.program(version, copy.map(|(_, member)| member)).await?;
+        let Some((name, member)) = copy else {
+            let process = service_name(&version.run.process);
+            let name = format!("{process}-{:.DIGITS$}", Uuid::new_v4().simple().to_string());
+            let workload = program.workload(&name, &self.namespace.version(process, "task").labels());
+            return Ok(self.namespace.prepare_task(workload).await?.attempt.to_string());
+        };
+        let running = self.version(name)?;
+        running.apply(running.workload(&program), wanted(member)).await?;
+        Ok(name.to_owned())
+    }
+
+    fn draw(&self, run: &Run<()>, release: Uuid, copies: usize, _: &BTreeSet<NonZero<u16>>, _: &Snapshot) -> Vec<(String, Member)> {
+        let counted = Copies { wanted: copies, ready: 0, .. };
+        let name = version(&self.namespace, &run.process, release).name;
+        vec![(name, Member::starting(run, release, self.cluster.clone().into(), counted, BTreeMap::new()))]
+    }
+
+    async fn room(&self, copy: Option<&String>, run: &Run<()>, release: &ReleaseVersion<'_>) -> Result<Option<usize>, DeploymentError> {
+        let Some(image) = release.published(&self.cluster.clone().into()) else { return Ok(None) };
+        let version = copy.map_or_else(|| Ok(version(&self.namespace, &run.process, release.release)), |name| self.version(name))?;
+        let program = outline(&release.contents.app, run, image, &ImageConfig::default(), Exposure::Cluster, &self.claim.state().volumes)?;
+        Ok(version.room(&version.workload(&program)).await?.map(|room| room.copies))
+    }
+
+    async fn find(&self, copy: &str) -> Result<Option<Presence>, DeploymentError> {
+        let rollout = self.version(copy)?.observe().await?;
+        let started = |pods: &[PodStatus]| pods.first().map_or_else(Timestamp::now, |pod| pod.created);
+        Ok(rollout.map(|rollout| Presence { is_active: rollout.available > 0, started: Some(started(&rollout.pods)), id: copy.to_owned() }))
+    }
+
+    async fn resume(&self, copy: &str, member: &Member, until: Option<Timestamp>) -> Result<Resumed, DeploymentError> {
+        let version = self.version(copy)?;
+        version.resize(wanted(member)).await?;
+        let (is_ready, ports) = join(version.is_ready(until), version.node_ports()).await;
+        Ok(Resumed { id: copy.to_owned(), ports: ports?, is_ready: is_ready? })
+    }
+
+    async fn adopt(&self, version: &Version, name: &str, member: &Member, applies: bool) -> Result<bool, DeploymentError> {
+        let (running, program) = (self.version(name)?, self.program(version, Some(member)).await?);
+        let (current, rollout) = (running.workload(&program), running.observe().await?);
+        let runs = |workload: &Workload| rollout.as_ref().is_some_and(|rollout| rollout.runs(workload));
+        if runs(&current) {
+            return Ok(true);
+        }
+        let turned = |listener: Listener| Listener { exposure: if listener.exposure == Exposure::Cluster { Exposure::Nodes } else { Exposure::Cluster }, ..listener };
+        let fits = runs(&running.workload(&Program { listener: program.listener.map(turned), ..program }));
+        if fits && applies {
+            running.apply(current, wanted(member)).await?;
+        }
+        Ok(fits)
+    }
+
+    async fn backend(&self, copy: &str, listener: (NonZero<u16>, traefik::Protocol), places: &BTreeSet<ComputeTarget>, connectivity: &Connectivity<'_>) -> Result<Backend, DeploymentError> {
+        let missing = || KubernetesError::Absent { object: ObjectName { kind: "Service".to_owned(), name: copy.to_owned() } };
+        let backends = self.version(copy)?.backends().await?.ok_or_else(missing)?;
+        Backend::clustered(copy, &self.cluster, listener, &backends.nodes, places, connectivity)
+    }
+
+    async fn discard(&self, copy: &str) -> Result<(), DeploymentError> {
+        const PATIENCE: Duration = Duration::from_secs(30);
+        Ok(self.version(copy)?.end(Instant::now() + PATIENCE).await?)
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [PLANS]
 
 impl<'claim> Claimed<'claim> {
     pub(crate) async fn pods(&self, on: &Id<{ Kind::Cluster }>, connectivity: &Connectivity<'_>) -> Result<PodRuntime<'claim>, DeploymentError> {
@@ -69,8 +175,6 @@ impl<'claim> Claimed<'claim> {
         Ok(PodRuntime { namespace, cluster: on.clone(), registry: self.registry()?, origin: self.origin(), claim: self.claim, exposed })
     }
 }
-
-// --- [PLANS]
 
 impl Operator<'_> {
     pub(crate) fn unclustered(&self, placement: &Placement) -> Vec<DeploymentError> {
@@ -154,114 +258,6 @@ fn user(image: &ImageConfig) -> Option<User> {
     Some(User { id, group: group.map_or_else(|| Some((id == 0).then_some(0)), |group| number(group).map(Some))? })
 }
 
-impl PodRuntime<'_> {
-    async fn program(&self, version: &Version, member: Option<&Member>) -> Result<Program, DeploymentError> {
-        let Version { app, run, image, inputs: Inputs { variables, files, hosts, .. }, site, .. } = version;
-        let release = member.map(|member| member.release).or_else(|| version.release());
-        let component = Component::Process { process: run.process.clone(), replica: None };
-        let service = workload(&self.origin, Some(&component), None, release.map(|release| release.to_string()).as_deref());
-        let own = version.variables(&service, release, None).into_iter().map(|(variable, value)| (variable, value.into_bytes().into()));
-        let content = site.iter().map(|bytes| (Version::SITE_FILE.to_owned(), File { contents: bytes.clone().into(), .. }));
-        let files = files.iter().map(|file| (file.path.clone(), File { contents: file.content.expose_secret().to_vec().into(), mode: u16::try_from(file.mode).unwrap_or(0o600) }));
-        let architectures = self.registry.resolve(&image.reference.reference).await?.architectures();
-        let exposure = if self.exposed.contains(&Address::from(&run.process)) { Exposure::Nodes } else { Exposure::Cluster };
-        Ok(Program {
-            login: self.registry.login(&image.reference).await?.as_ref().map(Login::from),
-            architectures,
-            variables: own.chain(variables.iter().map(|(variable, value)| (variable.clone(), value.into()))).collect(),
-            files: content.chain(files).collect(),
-            hosts: grouped(hosts.iter().map(|(hostname, address)| (*address, [hostname.to_string()]))),
-            ..outline(app, run, image.reference.clone(), &image.config, exposure, &self.claim.state().volumes)?
-        })
-    }
-
-    fn version(&self, name: &str) -> Result<versions::Version, DeploymentError> {
-        named_version(&self.namespace, name).ok_or_else(|| refused(&(&self.cluster).into(), format!("runs no version with the name {name}")))
-    }
-}
-
-// --- [COPIES]
-
-#[async_trait(?Send)]
-impl Runtime for PodRuntime<'_> {
-    fn target(&self) -> Option<ComputeTarget> { Some(self.cluster.clone().into()) }
-
-    fn attempts(&self) -> &dyn Attempts { &self.namespace }
-
-    fn probe(&self) -> connectivity::Probe<'_> { connectivity::Probe::Pod }
-
-    async fn image(&self, release: &ReleaseVersion<'_>) -> Result<Option<Runnable>, DeploymentError> {
-        let Some(image) = release.published(&self.cluster.clone().into()) else { return Ok(None) };
-        Runnable::published(&self.registry, &image.reference).await.map(Some)
-    }
-
-    async fn create(&self, version: &Version, copy: Option<(&str, &Member)>) -> Result<String, DeploymentError> {
-        const DIGITS: usize = 10;
-        let program = self.program(version, copy.map(|(_, member)| member)).await?;
-        let Some((name, member)) = copy else {
-            let process = service_name(&version.run.process);
-            let name = format!("{process}-{:.DIGITS$}", Uuid::new_v4().simple().to_string());
-            let workload = program.workload(&name, &self.namespace.version(process, "task").labels());
-            return Ok(self.namespace.prepare_task(workload).await?.attempt.to_string());
-        };
-        let running = self.version(name)?;
-        running.apply(running.workload(&program), wanted(member)).await?;
-        Ok(name.to_owned())
-    }
-
-    fn draw(&self, run: &Run<()>, release: Uuid, copies: usize, _: &BTreeSet<NonZero<u16>>, _: &Snapshot) -> Vec<(String, Member)> {
-        let counted = Copies { wanted: copies, ready: 0, .. };
-        let name = version(&self.namespace, &run.process, release).name;
-        vec![(name, Member::starting(run, release, self.cluster.clone().into(), counted, BTreeMap::new()))]
-    }
-
-    async fn room(&self, copy: Option<&String>, run: &Run<()>, release: &ReleaseVersion<'_>) -> Result<Option<usize>, DeploymentError> {
-        let Some(image) = release.published(&self.cluster.clone().into()) else { return Ok(None) };
-        let version = copy.map_or_else(|| Ok(version(&self.namespace, &run.process, release.release)), |name| self.version(name))?;
-        let program = outline(&release.contents.app, run, image, &ImageConfig::default(), Exposure::Cluster, &self.claim.state().volumes)?;
-        Ok(version.room(&version.workload(&program)).await?.map(|room| room.copies))
-    }
-
-    async fn find(&self, copy: &str) -> Result<Option<Presence>, DeploymentError> {
-        let rollout = self.version(copy)?.observe().await?;
-        let started = |pods: &[PodStatus]| pods.first().map_or_else(Timestamp::now, |pod| pod.created);
-        Ok(rollout.map(|rollout| Presence { is_active: rollout.available > 0, started: Some(started(&rollout.pods)), id: copy.to_owned() }))
-    }
-
-    async fn resume(&self, copy: &str, member: &Member, until: Option<Timestamp>) -> Result<Resumed, DeploymentError> {
-        let version = self.version(copy)?;
-        version.resize(wanted(member)).await?;
-        let (is_ready, ports) = join(version.is_ready(until), version.node_ports()).await;
-        Ok(Resumed { id: copy.to_owned(), ports: ports?, is_ready: is_ready? })
-    }
-
-    async fn adopt(&self, version: &Version, name: &str, member: &Member, applies: bool) -> Result<bool, DeploymentError> {
-        let (running, program) = (self.version(name)?, self.program(version, Some(member)).await?);
-        let (current, rollout) = (running.workload(&program), running.observe().await?);
-        let runs = |workload: &Workload| rollout.as_ref().is_some_and(|rollout| rollout.runs(workload));
-        if runs(&current) {
-            return Ok(true);
-        }
-        let turned = |listener: Listener| Listener { exposure: if listener.exposure == Exposure::Cluster { Exposure::Nodes } else { Exposure::Cluster }, ..listener };
-        let fits = runs(&running.workload(&Program { listener: program.listener.map(turned), ..program }));
-        if fits && applies {
-            running.apply(current, wanted(member)).await?;
-        }
-        Ok(fits)
-    }
-
-    async fn backend(&self, copy: &str, listener: (NonZero<u16>, traefik::Protocol), places: &BTreeSet<ComputeTarget>, connectivity: &Connectivity<'_>) -> Result<Backend, DeploymentError> {
-        let missing = || KubernetesError::Absent { object: ObjectName { kind: "Service".to_owned(), name: copy.to_owned() } };
-        let backends = self.version(copy)?.backends().await?.ok_or_else(missing)?;
-        Backend::clustered(copy, &self.cluster, listener, &backends.nodes, places, connectivity)
-    }
-
-    async fn discard(&self, copy: &str) -> Result<(), DeploymentError> {
-        const PATIENCE: Duration = Duration::from_secs(30);
-        Ok(self.version(copy)?.end(Instant::now() + PATIENCE).await?)
-    }
-}
-
 fn wanted(member: &Member) -> u16 { u16::try_from(member.copies.wanted).unwrap_or(u16::MAX) }
 
 // --- [ATTEMPTS]
@@ -281,6 +277,5 @@ impl Attempts for Namespace {
     }
 
     async fn output(&self, attempt: &str, lines: usize) -> Result<Option<String>, DeploymentError> { Ok(self.task(attempt.parse::<Attempt>()?).output(lines).await?) }
-
     async fn discard(&self, attempt: &str) -> Result<(), DeploymentError> { Ok(self.task(attempt.parse::<Attempt>()?).remove().await?) }
 }

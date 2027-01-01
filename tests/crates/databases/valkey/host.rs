@@ -37,6 +37,24 @@ static NAMESPACE: Namespace = Namespace::new("zirbana-valkey-tests");
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+struct Tenant {
+    name: String,
+    password: SecretString,
+}
+
+impl Tenant {
+    fn new(purpose: &str) -> Self { Self { name: unique(purpose), password: unique("password").into() } }
+
+    fn key(&self, name: &str) -> String { format!("{}{name}", key_prefix(&self.name)) }
+    const fn login(&self) -> Login<'_> { Login { user: self.name.as_str(), password: &self.password } }
+
+    fn reaching<'name>(&'name self, namespace: &'name Self, access: Access) -> (&'name str, Option<Grant<'name>>) {
+        (&self.name, Some(Grant { scope: Scope::Namespace { name: &namespace.name, access }, passwords: nev![&self.password] }))
+    }
+
+    fn granted(&self) -> (&str, Option<Grant<'_>>) { self.reaching(self, Access::Write) }
+}
+
 struct Started {
     docker: ProjectClient,
     spec: ContainerSpec,
@@ -96,9 +114,7 @@ impl Started {
     // --- [ADMINISTRATION]
 
     async fn administrator(&self) -> Result<Server, Box<dyn Error>> { Ok(self.session(bootstrap()).await?.into()) }
-
     async fn call<T: FromRedisValue>(&self, words: impl ToRedisArgs) -> Result<T, Box<dyn Error>> { Ok(call(&self.session(bootstrap()).await?, words).await?) }
-
     async fn change(&self, changes: Changes<'_>) -> Result<(), Box<dyn Error>> { Ok(self.administrator().await?.reconcile(&changes).await?) }
 
     async fn permissions(&self, user: &Tenant) -> Result<Option<String>, Box<dyn Error>> {
@@ -126,28 +142,38 @@ impl Started {
     }
 }
 
-struct Tenant {
-    name: String,
-    password: SecretString,
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn call<T: FromRedisValue>(session: &MultiplexedConnection, words: impl ToRedisArgs) -> RedisResult<T> { Cmd::new().arg(words).query_async(&mut session.clone()).await }
+
+async fn answers<T: FromRedisValue>(session: &MultiplexedConnection, lines: impl IntoIterator<Item = impl AsRef<str>>) -> RedisResult<Vec<RedisResult<T>>> {
+    let mut batch = pipe();
+    batch.ignore_errors();
+    lines.into_iter().for_each(|line| _ = batch.add_command(Cmd::new().arg(line.as_ref().split(' ').collect::<Vec<_>>()).take()));
+    batch.query_async(&mut session.clone()).await
 }
 
-impl Tenant {
-    fn new(purpose: &str) -> Self { Self { name: unique(purpose), password: unique("password").into() } }
+async fn admitted<'line>(session: &MultiplexedConnection, lines: impl Iterator<Item = &'line str> + Clone) -> RedisResult<Vec<&'line str>> {
+    let is_denied = |attempt: &RedisResult<Value>| attempt.as_ref().err().map(RedisError::kind) == Some(ErrorKind::Server(ServerErrorKind::NoPerm));
+    Ok(iter::zip(lines.clone(), answers::<Value>(session, lines).await?).filter(|(_, attempt)| !is_denied(attempt)).map(|(line, _)| line).collect())
+}
 
-    fn key(&self, name: &str) -> String { format!("{}{name}", key_prefix(&self.name)) }
+async fn has_ended(session: &MultiplexedConnection) -> bool { call::<String>(session, "PING").await.is_err_and(|ended| ended.is_unrecoverable_error()) }
 
-    const fn login(&self) -> Login<'_> { Login { user: self.name.as_str(), password: &self.password } }
+fn lines(command: &str, key: &str) -> impl Iterator<Item = String> {
+    let stated: [&[(usize, &str)]; 6] = [&[], &[(0, "1")], &[(1, "1")], &[(0, "MEMORY")], &[(0, "STREAMS")], &[(0, "GROUP"), (3, "STREAMS")]];
+    (0..8).cartesian_product(stated).map(move |(length, words)| {
+        let argument = |place| words.iter().find(|(at, _)| *at == place).map_or(key, |(_, word)| word);
+        command.split('|').chain((0..length).map(argument)).join(" ")
+    })
+}
 
-    fn reaching<'name>(&'name self, namespace: &'name Self, access: Access) -> (&'name str, Option<Grant<'name>>) {
-        (&self.name, Some(Grant { scope: Scope::Namespace { name: &namespace.name, access }, passwords: nev![&self.password] }))
-    }
-
-    fn granted(&self) -> (&str, Option<Grant<'_>>) { self.reaching(self, Access::Write) }
+async fn judged<'line>(administrator: &MultiplexedConnection, Tenant { name, .. }: &Tenant, asked: &[(&'line str, String)], is_granted: bool) -> RedisResult<BTreeSet<&'line str>> {
+    let judgments = answers::<String>(administrator, asked.iter().map(|(_, line)| format!("ACL DRYRUN {name} {line}"))).await?;
+    Ok(iter::zip(asked, judgments).filter(|(_, judgment)| judgment.as_ref().is_ok_and(|text| (text == "OK") == is_granted)).map(|((command, _), _)| *command).collect())
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
-
-// --- [SERVERS]
 
 fn unique(purpose: &str) -> String { format!("{purpose}-{:012x}", Uuid::new_v4().as_u128() >> 80) }
 
@@ -166,39 +192,6 @@ fn opened(copy: &[u8]) -> io::Result<File> {
 }
 
 fn neighbors(base: &str) -> [Tenant; 2] { [format!(r"{base}[x]\*?"), format!(r"{base}[x]\*?:other")].map(|name| Tenant { name, ..Tenant::new("") }) }
-
-// --- [REQUESTS]
-
-async fn call<T: FromRedisValue>(session: &MultiplexedConnection, words: impl ToRedisArgs) -> RedisResult<T> { Cmd::new().arg(words).query_async(&mut session.clone()).await }
-
-async fn answers<T: FromRedisValue>(session: &MultiplexedConnection, lines: impl IntoIterator<Item = impl AsRef<str>>) -> RedisResult<Vec<RedisResult<T>>> {
-    let mut batch = pipe();
-    batch.ignore_errors();
-    lines.into_iter().for_each(|line| _ = batch.add_command(Cmd::new().arg(line.as_ref().split(' ').collect::<Vec<_>>()).take()));
-    batch.query_async(&mut session.clone()).await
-}
-
-async fn admitted<'line>(session: &MultiplexedConnection, lines: impl Iterator<Item = &'line str> + Clone) -> RedisResult<Vec<&'line str>> {
-    let is_denied = |attempt: &RedisResult<Value>| attempt.as_ref().err().map(RedisError::kind) == Some(ErrorKind::Server(ServerErrorKind::NoPerm));
-    Ok(iter::zip(lines.clone(), answers::<Value>(session, lines).await?).filter(|(_, attempt)| !is_denied(attempt)).map(|(line, _)| line).collect())
-}
-
-async fn has_ended(session: &MultiplexedConnection) -> bool { call::<String>(session, "PING").await.is_err_and(|ended| ended.is_unrecoverable_error()) }
-
-// --- [COMMANDS]
-
-fn lines(command: &str, key: &str) -> impl Iterator<Item = String> {
-    let stated: [&[(usize, &str)]; 6] = [&[], &[(0, "1")], &[(1, "1")], &[(0, "MEMORY")], &[(0, "STREAMS")], &[(0, "GROUP"), (3, "STREAMS")]];
-    (0..8).cartesian_product(stated).map(move |(length, words)| {
-        let argument = |place| words.iter().find(|(at, _)| *at == place).map_or(key, |(_, word)| word);
-        command.split('|').chain((0..length).map(argument)).join(" ")
-    })
-}
-
-async fn judged<'line>(administrator: &MultiplexedConnection, Tenant { name, .. }: &Tenant, asked: &[(&'line str, String)], is_granted: bool) -> RedisResult<BTreeSet<&'line str>> {
-    let judgments = answers::<String>(administrator, asked.iter().map(|(_, line)| format!("ACL DRYRUN {name} {line}"))).await?;
-    Ok(iter::zip(asked, judgments).filter(|(_, judgment)| judgment.as_ref().is_ok_and(|text| (text == "OK") == is_granted)).map(|((command, _), _)| *command).collect())
-}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -576,7 +569,11 @@ async fn a_restored_server_holds_the_copy_and_what_is_written_after_it(#[values(
         restoration.stage(server, opened(&damaged)?).await?;
         let outcome = timeout(LIMIT, restoration.install(server)).await?;
         assert_matches!(outcome, Err(ValkeyError::Unloaded { id, .. }) if id == restoration.id, "a server that ends while it loads the copy ends the wait");
-        assert_matches!(stopped.forget(server).await, Err(ValkeyError::Restore { refusal: Refusal::Open { awaited }, .. }) if awaited.ends_with(&restoration.id.to_string()), "data that may be the last to load stays");
+        assert_matches!(
+            stopped.forget(server).await,
+            Err(ValkeyError::Restore { refusal: Refusal::Open { awaited }, .. }) if awaited.ends_with(&restoration.id.to_string()),
+            "data that may be the last to load stays"
+        );
         Ok::<_, Box<dyn Error>>(())
     };
     let broken = Restoration::of(server).await?;

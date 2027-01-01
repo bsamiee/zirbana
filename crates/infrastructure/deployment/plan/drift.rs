@@ -60,8 +60,6 @@ pub struct Report {
 }
 
 impl Report {
-    pub(crate) fn into_failures(self) -> Option<DeploymentError> { (!self.unread.is_empty()).then_some(DeploymentError::unresolved("drift observations")) }
-
     pub fn is_drifted(&self) -> bool { self.differences.values().flatten().any(Field::is_drifted) }
 
     pub(crate) fn subjects(&self) -> impl Iterator<Item = (&Address, Option<&str>, &[Field])> {
@@ -71,20 +69,7 @@ impl Report {
         })
     }
 
-    fn withheld(self) -> Self {
-        let Self { differences, unread, changing, .. } = self;
-        let is_settled = |address: &Address| !changing.iter().any(|claim| claim.contains(address));
-        let differences = differences.into_iter().filter(|(address, fields)| is_settled(address) && !fields.is_empty()).map(|(address, mut fields)| {
-            fields.sort_by(|left, right| (&left.subject, &left.name).cmp(&(&right.subject, &right.name)));
-            fields.dedup();
-            (address, fields)
-        });
-        let differences = differences.collect();
-        let unread = unread.into_iter().filter(|unread| unread.address.as_ref().is_none_or(is_settled));
-        let open = changing.iter().map(|address| Unread { address: Some(address.clone()), reason: "it was being changed during the review".to_owned() });
-        let unread = unread.chain(open).collect();
-        Self { differences, unread, changing, ..self }
-    }
+    pub(crate) fn into_failures(self) -> Option<DeploymentError> { (!self.unread.is_empty()).then_some(DeploymentError::unresolved("drift observations")) }
 
     pub(super) fn declaring(self, graph: &Graph<Infrastructure>, state: &Snapshot) -> Self {
         let changes = graph.iter().filter(|change| !matches!(change.address.kind(), Kind::Artifacts | Kind::Release)).map(|change| {
@@ -102,6 +87,21 @@ impl Report {
             (change.address.clone(), fields)
         });
         Self { differences: grouped(self.differences.into_iter().chain(changes)), ..self }.withheld()
+    }
+
+    fn withheld(self) -> Self {
+        let Self { differences, unread, changing, .. } = self;
+        let is_settled = |address: &Address| !changing.iter().any(|claim| claim.contains(address));
+        let differences = differences.into_iter().filter(|(address, fields)| is_settled(address) && !fields.is_empty()).map(|(address, mut fields)| {
+            fields.sort_by(|left, right| (&left.subject, &left.name).cmp(&(&right.subject, &right.name)));
+            fields.dedup();
+            (address, fields)
+        });
+        let differences = differences.collect();
+        let unread = unread.into_iter().filter(|unread| unread.address.as_ref().is_none_or(is_settled));
+        let open = changing.iter().map(|address| Unread { address: Some(address.clone()), reason: "it was being changed during the review".to_owned() });
+        let unread = unread.chain(open).collect();
+        Self { differences, unread, changing, ..self }
     }
 }
 
@@ -125,11 +125,26 @@ impl fmt::Display for Report {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl ResourceObservation {
-    fn differences(&self, is_recorded: bool) -> Vec<Field> {
-        let present = |is_present: bool| is_present.then_some(Value::Bool(true)).into();
-        let absence = matches!(self.state, ObservedState::Absent).then(|| Field::compared("resource", [present(true), present(is_recorded), Reading::Absent])).flatten();
-        self.fields.iter().cloned().chain(absence).collect()
+impl Operator<'_> {
+    pub async fn drift(&self) -> Result<Report, DeploymentError> {
+        let intended = self.declared().await?;
+        let proposal = self.plan(&intended, Review { extent: Extent::Apps(Purpose::Drift), .. }).await?;
+        proposal.plan.drift.ok_or_else(|| DeploymentError::unplanned(self.name()))
+    }
+
+    pub(crate) async fn follow_drift(&self) -> Result<(), DeploymentError> {
+        if !monitoring::enabled(self.environment) {
+            return Ok(());
+        }
+        let report = Box::pin(self.drift()).await?;
+        let is_silent = report.unread.iter().any(|unread| !unread.address.as_ref().is_some_and(|address| report.changing.contains(address)));
+        let changing = report.changing.first().filter(|_| !is_silent).map(ToString::to_string);
+        let is_reviewed = self.review_drift(report).await?;
+        match changing {
+            _ if is_reviewed => Ok(()),
+            Some(address) => Err(StateFailure::Changed { partition: self.name().to_string(), address }.into()),
+            None => Err(DeploymentError::unresolved("resources the drift review could not read")),
+        }
     }
 }
 
@@ -164,26 +179,11 @@ impl Draft<'_> {
     }
 }
 
-impl Operator<'_> {
-    pub async fn drift(&self) -> Result<Report, DeploymentError> {
-        let intended = self.declared().await?;
-        let proposal = self.plan(&intended, Review { extent: Extent::Apps(Purpose::Drift), .. }).await?;
-        proposal.plan.drift.ok_or_else(|| DeploymentError::unplanned(self.name()))
-    }
-
-    pub(crate) async fn follow_drift(&self) -> Result<(), DeploymentError> {
-        if !monitoring::enabled(self.environment) {
-            return Ok(());
-        }
-        let report = Box::pin(self.drift()).await?;
-        let is_silent = report.unread.iter().any(|unread| !unread.address.as_ref().is_some_and(|address| report.changing.contains(address)));
-        let changing = report.changing.first().filter(|_| !is_silent).map(ToString::to_string);
-        let is_reviewed = self.review_drift(report).await?;
-        match changing {
-            _ if is_reviewed => Ok(()),
-            Some(address) => Err(StateFailure::Changed { partition: self.name().to_string(), address }.into()),
-            None => Err(DeploymentError::unresolved("resources the drift review could not read")),
-        }
+impl ResourceObservation {
+    fn differences(&self, is_recorded: bool) -> Vec<Field> {
+        let present = |is_present: bool| is_present.then_some(Value::Bool(true)).into();
+        let absence = matches!(self.state, ObservedState::Absent).then(|| Field::compared("resource", [present(true), present(is_recorded), Reading::Absent])).flatten();
+        self.fields.iter().cloned().chain(absence).collect()
     }
 }
 

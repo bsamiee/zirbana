@@ -42,7 +42,7 @@ use crate::state::work::continuity::{CompletedRestore, Data, DataChange, Databas
 use crate::state::work::workloads::Generation;
 use crate::state::{Claim, Snapshot};
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [WRITES]
 
@@ -77,7 +77,6 @@ impl RestoreStage {
 
 impl Restoration {
     pub(super) fn title(&self) -> String { format!("restore {}", self.id) }
-
     pub(super) fn owners(&self) -> BTreeSet<Address> { self.entries.iter().flat_map(|entry| &entry.owners).cloned().collect() }
 
     pub(super) fn duties(&self) -> impl Iterator<Item = (Name, HostDuty)> {
@@ -92,8 +91,6 @@ impl Restoration {
     }
 
     pub(super) fn reads(&self, state: &Snapshot) -> BTreeSet<Address> { self.entries.iter().filter_map(|entry| entry.data.server(state).or_else(|| entry.data.owner().cloned())).collect() }
-
-    // --- [STAGES]
 
     pub(super) fn operates(&self, stage: &RestoreStage, state: &Snapshot) -> BTreeSet<Address> {
         let (RestoreStage::Resuming { .. } | RestoreStage::Activating { .. }) = stage else { return BTreeSet::new() };
@@ -122,14 +119,6 @@ impl Restoration {
         (has_data || next != *stage).then_some(next)
     }
 
-    fn reached(&self, written: &BTreeMap<usize, Write>, state: &Snapshot) -> BTreeMap<usize, Write> {
-        self.entries().filter_map(|(index, entry)| Some((index, entry.reached(written.get(&index), state)?))).collect()
-    }
-
-    fn left_beside(&self, writes: &BTreeMap<usize, Write>) -> impl Iterator<Item = (usize, &RestoredData)> {
-        self.with(writes, RestoreOutcome::Restored).filter(|(_, entry)| matches!(entry.change, DataChange::Disk { .. }))
-    }
-
     pub(super) fn conclusion(&self, owners: BTreeSet<Address>, completed: CompletedRestore) -> Next<RestoreStage, CompletedRestore> {
         let is_left = |(index, entry): (usize, &RestoredData)| match entry.outcome(completed.writes.get(&index)) {
             RestoreOutcome::Undone => entry.change.is_staged(),
@@ -143,8 +132,6 @@ impl Restoration {
             (true, false) => Next::Complete(completed),
         }
     }
-
-    // --- [FORMER_DATA]
 
     pub(super) fn former(&self, completed: &CompletedRestore) -> FormerContents {
         let Self { id, backend, environment, keep_until, .. } = self.clone();
@@ -165,9 +152,15 @@ impl Restoration {
         });
         DeploymentError::collected(forgetting.collect::<Vec<_>>().await)
     }
-}
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+    fn reached(&self, written: &BTreeMap<usize, Write>, state: &Snapshot) -> BTreeMap<usize, Write> {
+        self.entries().filter_map(|(index, entry)| Some((index, entry.reached(written.get(&index), state)?))).collect()
+    }
+
+    fn left_beside(&self, writes: &BTreeMap<usize, Write>) -> impl Iterator<Item = (usize, &RestoredData)> {
+        self.with(writes, RestoreOutcome::Restored).filter(|(_, entry)| matches!(entry.change, DataChange::Disk { .. }))
+    }
+}
 
 // --- [EXECUTION]
 
@@ -286,7 +279,14 @@ impl Cutover<'_> {
         }
     }
 
-    // --- [REVIEW]
+    pub(super) fn deploys(&self) -> BTreeSet<Address> {
+        let daemons = self.writers.duties.keys().map(|machine| Address::from(Segment::Machine(machine.clone())).child(Segment::Daemons));
+        match self.work.entries.iter().any(|entry| entry.reservation.is_some()) {
+            true => self.writers.owners.iter().cloned().chain(daemons).collect(),
+            false if self.misses_machine() => self.holders(),
+            false => BTreeSet::new(),
+        }
+    }
 
     async fn require_archives(&self, entry: &RestoredData, pinned: Option<&Archive>) -> Result<(), DeploymentError> {
         let (data, archives, subject) = (&entry.data, self.archives(), entry.data.subject(self.machines.state));
@@ -328,8 +328,6 @@ impl Cutover<'_> {
         Ok(())
     }
 
-    // --- [ARCHIVES]
-
     async fn read(&self, entry: &RestoredData) -> Result<(Contents, NamedTempFile), DeploymentError> {
         let archives = self.archives();
         let archive = entry.archive.as_ref().ok_or_else(|| DeploymentError::refused(&entry.data, "comes from a continuous archive, which holds no file of this data alone"))?;
@@ -358,8 +356,6 @@ impl Cutover<'_> {
         };
         step.bounded(saving()).await?
     }
-
-    // --- [EXCHANGE]
 
     async fn each<'entry, T>(
         &self,
@@ -406,8 +402,6 @@ impl Cutover<'_> {
         DeploymentError::all(disagreements.into_iter().map(|(database, conflict)| DeploymentError::refused(database, conflict)))
     }
 
-    // --- [ENDING]
-
     async fn settle(&self, request: Uuid, pause: &Pause, completed: &CompletedRestore) -> Result<(), DeploymentError> {
         let (Machines { state, claimed, .. }, writes) = (&self.machines, &completed.writes);
         let restored = self.work.with(writes, RestoreOutcome::Restored).map(|(_, entry)| entry).collect::<Vec<_>>();
@@ -447,15 +441,6 @@ impl Cutover<'_> {
         let servers = self.work.with(writes, outcome).filter(|(_, entry)| entry.data.is_postgres());
         self.each(servers, async |_, destination| destination.serve(&self.machines.claimed, outcome).await).await.map(drop)
     }
-
-    pub(super) fn deploys(&self) -> BTreeSet<Address> {
-        let daemons = self.writers.duties.keys().map(|machine| Address::from(Segment::Machine(machine.clone())).child(Segment::Daemons));
-        match self.work.entries.iter().any(|entry| entry.reservation.is_some()) {
-            true => self.writers.owners.iter().cloned().chain(daemons).collect(),
-            false if self.misses_machine() => self.holders(),
-            false => BTreeSet::new(),
-        }
-    }
 }
 
 fn unreleased(error: &DeploymentError) {
@@ -483,8 +468,6 @@ impl Cutover<'_> {
         (!self.has_lost(entry)).ok_or_else(|| DeploymentError::refused(&entry.data, format_args!("was on {}, which was lost since the plan", entry.on)))?;
         self.machines.open(entry).await?.destination(self.work.id, &entry.change)
     }
-
-    // --- [LOGINS]
 
     fn misses_machine(&self) -> bool {
         let state = self.machines.claimed.state();

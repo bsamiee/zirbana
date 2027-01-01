@@ -34,45 +34,6 @@ pub struct TelemetryStore {
     arrivals: watch::Sender<i64>,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum StoreError {
-    #[error("open observation store `{}`: {error}", path.display())]
-    Open {
-        path: PathBuf,
-        #[source]
-        error: sqlx::Error,
-    },
-    #[error("observation query: {0}")]
-    Query(String),
-    #[error("no shared observation store {}", if .0.is_empty() { "is named".to_owned() } else { format!("answers {}", .0.join(", ")) })]
-    Unanswered(Vec<String>),
-    #[error("the compressed {signal} batch exceeds its retention limit of {limit} bytes")]
-    Oversized { signal: Signal, limit: u64 },
-    #[error("telemetry delivery {sequence} was claimed by another sender before settlement")]
-    Displaced { sequence: i64 },
-    #[error("query the observation store: {error}")]
-    Database {
-        #[source]
-        error: sqlx::Error,
-    },
-}
-
-impl StoreError {
-    pub const fn kind(&self) -> ErrorKind {
-        match self {
-            Self::Query(_) | Self::Oversized { .. } => ErrorKind::InvalidInput,
-            Self::Unanswered(stores) if stores.is_empty() => ErrorKind::InvalidInput,
-            Self::Displaced { .. } => ErrorKind::Interrupted,
-            Self::Open { .. } | Self::Unanswered(_) | Self::Database { .. } => ErrorKind::Other,
-        }
-    }
-}
-
-impl From<sqlx::Error> for StoreError {
-    fn from(error: sqlx::Error) -> Self { Self::Database { error } }
-}
-
 impl TelemetryStore {
     pub fn new(path: &Path) -> Self {
         let database = Database::new(path, include_str!("storage.sql")).with_derived_schema(include_str!("storage/index.sql"));
@@ -87,6 +48,12 @@ impl TelemetryStore {
     pub async fn record(&self, batch: &Batch, received: Timestamp, identity: Option<Uuid>, destinations: &[&str]) -> Result<Option<i64>, StoreError> {
         let provenance = identity.map(|id| Provenance { id, recorded: received, received: Some(received) });
         self.write(batch, Payload { provenance, ..Payload::from(batch) }, received, None, destinations).await
+    }
+
+    pub async fn abandon(&self, destination: &str, now: Timestamp) -> Result<(), StoreError> {
+        let mut transaction = self.begin().await?;
+        sqlx::query("DELETE FROM telemetry_destination WHERE name = ?").bind(destination).execute(&mut *transaction).await?;
+        Ok(expire_and_commit(transaction, now).await?)
     }
 
     pub(crate) async fn write(&self, batch: &Batch, payload: Payload, now: Timestamp, checkpoint: Option<(&str, &str)>, destinations: &[&str]) -> Result<Option<i64>, StoreError> {
@@ -139,12 +106,6 @@ impl TelemetryStore {
         Ok(is_new.then_some(sequence))
     }
 
-    pub async fn abandon(&self, destination: &str, now: Timestamp) -> Result<(), StoreError> {
-        let mut transaction = self.begin().await?;
-        sqlx::query("DELETE FROM telemetry_destination WHERE name = ?").bind(destination).execute(&mut *transaction).await?;
-        Ok(expire_and_commit(transaction, now).await?)
-    }
-
     async fn begin(&self) -> Result<Transaction<'static, Sqlite>, StoreError> {
         loop {
             let mut transaction = self.database.writer().await?.begin_with("BEGIN IMMEDIATE").await?;
@@ -164,6 +125,45 @@ impl TelemetryStore {
         drop(snapshot);
         self.begin().await
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum StoreError {
+    #[error("open observation store `{}`: {error}", path.display())]
+    Open {
+        path: PathBuf,
+        #[source]
+        error: sqlx::Error,
+    },
+    #[error("observation query: {0}")]
+    Query(String),
+    #[error("no shared observation store {}", if .0.is_empty() { "is named".to_owned() } else { format!("answers {}", .0.join(", ")) })]
+    Unanswered(Vec<String>),
+    #[error("the compressed {signal} batch exceeds its retention limit of {limit} bytes")]
+    Oversized { signal: Signal, limit: u64 },
+    #[error("telemetry delivery {sequence} was claimed by another sender before settlement")]
+    Displaced { sequence: i64 },
+    #[error("query the observation store: {error}")]
+    Database {
+        #[source]
+        error: sqlx::Error,
+    },
+}
+
+impl StoreError {
+    pub const fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Query(_) | Self::Oversized { .. } => ErrorKind::InvalidInput,
+            Self::Unanswered(stores) if stores.is_empty() => ErrorKind::InvalidInput,
+            Self::Displaced { .. } => ErrorKind::Interrupted,
+            Self::Open { .. } | Self::Unanswered(_) | Self::Database { .. } => ErrorKind::Other,
+        }
+    }
+}
+
+impl From<sqlx::Error> for StoreError {
+    fn from(error: sqlx::Error) -> Self { Self::Database { error } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

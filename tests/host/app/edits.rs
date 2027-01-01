@@ -30,41 +30,9 @@ use crate::support::fixtures::{eventually, settles, visited_every};
 use crate::support::programs::{file_server, httpd, idle, idle_container, kill_on_stop, site};
 use crate::support::{BUSYBOX, Invocation, WITHIN, own, unique};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const LOCKFILE: &str = include_str!("../../crates/containers/build/host/fixtures/lone/pnpm-lock.yaml");
-
-const MANIFEST: &str = r#"{ "packageManager": "pnpm@13.0.0-alpha.0", "type": "module" }"#;
-
-const BUILD: &str = "import { randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
-import { title } from '../shared/title.js';
-if (title === 'draft') throw new Error('no page for a draft');
-writeFileSync('page.js', `export const page = () => '${title} ${randomUUID()}';`);
-";
-
-const MIGRATE: &str = "import { writeFileSync } from 'node:fs';
-import { title } from '../shared/title.js';
-if (title === 'unplanned') throw new Error('no schema for this title');
-writeFileSync('/runs/schema', title);
-";
-
-const PREVIEW: &str = "import { readFileSync } from 'node:fs';
-import { title } from '../shared/title.js';
-const schema = readFileSync('/runs/schema', 'utf8');
-export const page = () => `${title} on ${schema}, ${readFileSync('/runs/marks', 'utf8')}`;
-";
-
-const SERVER: &str = "import { createServer } from 'node:http';
-import { page } from './page.js';
-const server = createServer((_, answer) => answer.end(page())).listen(Number(process.env.PORT));
-process.once('SIGTERM', () => server.close());
-";
-
-// --- [OBSERVATIONS] --------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn artifacts(app: &App) -> String { format!("{}/artifacts", app.address()) }
-
 fn update<'session>(session: &'session Session, address: &str) -> Option<&'session Phase> { component(session, address)?.update.as_ref().map(|update| &update.phase) }
 
 fn failures(session: &Session) -> BTreeMap<String, &str> {
@@ -146,6 +114,29 @@ execFileSync('sh', ['-c', 'test ! -p ../gate || cat ../gate']);
 
 #[tokio::test]
 async fn an_edit_reaches_each_process_once_what_it_needs_has_run_and_nobody_is_refused_meanwhile() -> Outcome {
+    const LOCKFILE: &str = include_str!("../../crates/containers/build/host/fixtures/lone/pnpm-lock.yaml");
+    const MANIFEST: &str = r#"{ "packageManager": "pnpm@13.0.0-alpha.0", "type": "module" }"#;
+    const BUILD: &str = "import { randomUUID } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+import { title } from '../shared/title.js';
+if (title === 'draft') throw new Error('no page for a draft');
+writeFileSync('page.js', `export const page = () => '${title} ${randomUUID()}';`);
+";
+    const MIGRATE: &str = "import { writeFileSync } from 'node:fs';
+import { title } from '../shared/title.js';
+if (title === 'unplanned') throw new Error('no schema for this title');
+writeFileSync('/runs/schema', title);
+";
+    const PREVIEW: &str = "import { readFileSync } from 'node:fs';
+import { title } from '../shared/title.js';
+const schema = readFileSync('/runs/schema', 'utf8');
+export const page = () => `${title} on ${schema}, ${readFileSync('/runs/marks', 'utf8')}`;
+";
+    const SERVER: &str = "import { createServer } from 'node:http';
+import { page } from './page.js';
+const server = createServer((_, answer) => answer.end(page())).listen(Number(process.env.PORT));
+process.once('SIGTERM', () => server.close());
+";
     let (trial, runs) = (Checkout::new("sources").await?, volume("runs"));
     let title = |word: &str| format!("export const title = '{word}';\n");
     let files = [

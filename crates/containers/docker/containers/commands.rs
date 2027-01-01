@@ -1,10 +1,11 @@
 use core::{mem::DropGuard, num::NonZero, ops::ControlFlow, pin::pin, time::Duration};
 use std::{env, error::Report};
 
+use bollard::container::LogOutput;
+use bollard::errors::Error;
 use bollard::exec::{CreateExecResults, StartExecOptions, StartExecResults};
 use bollard::models::{ExecConfig, ExecInspectResponse, HostConfig};
 use bollard::query_parameters::ResizeExecOptions;
-use bollard::{container::LogOutput, errors::Error};
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt, stream::BoxStream};
 use tokio::time::timeout;
 use tokio_util::{bytes::Bytes, io::simplex};
@@ -29,19 +30,9 @@ pub struct Commands<'client> {
 }
 
 impl<'client> Commands<'client> {
-    // --- [SETTINGS]
-
     pub fn with(self, config: ExecConfig) -> Self { Self { config, ..self } }
-
     pub fn with_input(self, input: &'client [u8]) -> Self { Self { input, ..self } }
-
     pub fn within(self, limit: Duration) -> Self { Self { limit, ..self } }
-
-    fn config(self, words: impl IntoIterator<Item: AsRef<str>>) -> ExecConfig {
-        ExecConfig { attach_stdin: Some(true), attach_stdout: Some(true), attach_stderr: Some(true), cmd: Some(words.into_iter().map(|word| word.as_ref().to_owned()).collect()), ..self.config }
-    }
-
-    // --- [EXECUTION]
 
     pub async fn open(self, words: impl IntoIterator<Item: AsRef<str>>) -> Result<Process<DockerError>, DockerError> { self.start(words, Capture::default()).await.map(|(_, process)| process) }
 
@@ -54,21 +45,6 @@ impl<'client> Commands<'client> {
         let (container, input, limit) = (self.container, self.input, self.limit);
         within(limit, container, async { self.open(words).await?.success(input).await }).await
     }
-
-    pub(super) async fn start(self, words: impl IntoIterator<Item: AsRef<str>>, mut diagnostics: Capture) -> Result<(String, Process<DockerError>), DockerError> {
-        const BUFFER: usize = 1 << 16;
-        let (docker, container, config) = (self.client.docker.clone(), self.container.to_owned(), self.config(words));
-        let command = line(config.cmd.iter().flatten());
-        let Attached { id, input, output } = docker.attach_exec(&container, config).boxed().await?;
-        let (exec, (sink, stdout)) = (id.clone(), simplex::new(BUFFER));
-        let ended = async move {
-            _ = Console::new(sink, &mut diagnostics).relay(frames(output)).await?;
-            Ok((ExitStatus::Exited(docker.exit_status(&exec).await?), diagnostics))
-        };
-        Ok((id, Process::new(command, input, stdout, ended, move |source| DockerError::Exited { container: container.clone(), source })))
-    }
-
-    // --- [INTERACTION]
 
     pub async fn interact(self, words: impl IntoIterator<Item: AsRef<str>>, console: Console<'_>) -> Result<ExitStatus, DockerError> {
         let (client, container, config) = (self.client, self.container.to_owned(), self.config(words));
@@ -103,6 +79,23 @@ impl<'client> Commands<'client> {
         };
         drop(DropGuard::dismiss(unattended));
         Ok(ExitStatus::Exited(status))
+    }
+
+    pub(super) async fn start(self, words: impl IntoIterator<Item: AsRef<str>>, mut diagnostics: Capture) -> Result<(String, Process<DockerError>), DockerError> {
+        const BUFFER: usize = 1 << 16;
+        let (docker, container, config) = (self.client.docker.clone(), self.container.to_owned(), self.config(words));
+        let command = line(config.cmd.iter().flatten());
+        let Attached { id, input, output } = docker.attach_exec(&container, config).boxed().await?;
+        let (exec, (sink, stdout)) = (id.clone(), simplex::new(BUFFER));
+        let ended = async move {
+            _ = Console::new(sink, &mut diagnostics).relay(frames(output)).await?;
+            Ok((ExitStatus::Exited(docker.exit_status(&exec).await?), diagnostics))
+        };
+        Ok((id, Process::new(command, input, stdout, ended, move |source| DockerError::Exited { container: container.clone(), source })))
+    }
+
+    fn config(self, words: impl IntoIterator<Item: AsRef<str>>) -> ExecConfig {
+        ExecConfig { attach_stdin: Some(true), attach_stdout: Some(true), attach_stderr: Some(true), cmd: Some(words.into_iter().map(|word| word.as_ref().to_owned()).collect()), ..self.config }
     }
 }
 
@@ -147,6 +140,13 @@ fn frames(output: impl Stream<Item = Result<LogOutput, Error>> + Send + 'static)
 // --- [SIGNALS]
 
 impl ProjectClient {
+    pub async fn signal(&self, container: &str, signal: Signal) -> Result<(), DockerError> {
+        let running = self.container(container).await?.filter(Container::is_running);
+        let process =
+            running.and_then(|running| running.inspection.state?.pid).filter(|process| *process > 0).ok_or_else(|| DockerError::missing(format!("running program of container {container}")))?;
+        self.signal_process(container, process, signal).await
+    }
+
     async fn end_exec(&self, exec: &str) -> Result<u32, DockerError> {
         const GRACE: Duration = Duration::from_secs(10);
         for signal in [Signal::Hup, Signal::Kill] {
@@ -158,13 +158,6 @@ impl ProjectClient {
             sent?;
         }
         within(GRACE, exec, self.exit_status(exec)).await
-    }
-
-    pub async fn signal(&self, container: &str, signal: Signal) -> Result<(), DockerError> {
-        let running = self.container(container).await?.filter(Container::is_running);
-        let process =
-            running.and_then(|running| running.inspection.state?.pid).filter(|process| *process > 0).ok_or_else(|| DockerError::missing(format!("running program of container {container}")))?;
-        self.signal_process(container, process, signal).await
     }
 
     async fn signal_process(&self, container: &str, process: i64, signal: Signal) -> Result<(), DockerError> {

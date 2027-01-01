@@ -72,8 +72,6 @@ impl Deploying<'_> {
         }
     }
 
-    // --- [VOLUMES]
-
     pub(super) async fn mount_volume(&self, on: &Name, step: &Step<'_, Infrastructure, DeploymentError>) -> Result<(), DeploymentError> {
         let runtime = self.host(on)?.ready()?;
         match step.change.action {

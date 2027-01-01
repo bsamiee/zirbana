@@ -67,55 +67,6 @@ pub(crate) mod writers;
 
 // --- [SELECTION]
 
-impl Selector {
-    pub(crate) fn selects(&self, data: &Data) -> bool { *self == Self::from(data) }
-
-    fn stored(self, state: &Snapshot) -> Result<Self, DeploymentError> {
-        match &self {
-            Self::Resource(address) if matches!(address.kind(), Kind::Database | Kind::Kv) => {
-                let (instance, object) = state.services.home(address).ok_or_else(|| DeploymentError::refused(address, "has no data on a server of the environment yet"))?;
-                let instance = instance.clone().into();
-                Ok(Self::Database(if address.kind() == Kind::Kv { Database::key_value(instance) } else { Database { instance, name: object.to_owned() } }))
-            }
-            Self::Resource(owner) if !data::owns_archive(state, owner) => Err(DeploymentError::refused(owner, "another resource owns its archive history")),
-            Self::Resource(_) | Self::Database(_) => Ok(self),
-        }
-    }
-
-    fn within(self, folder: ArchiveFolder, state: &Snapshot) -> Result<ArchivedData, DeploymentError> {
-        if folder != ArchiveFolder::Sanitized {
-            let data = self.stored(state)?;
-            return Ok(ArchivedData { folder, subject: data.subject(state), data });
-        }
-        let owner = match self {
-            Self::Resource(owner) => owner,
-            Self::Database(database) => {
-                let owner = state.services.stored(&database.instance)?.ownership()?.shares.get(&database.name).cloned();
-                owner.ok_or_else(|| DeploymentError::refused(&database, "is the database of no resource on record. Name the resource, such as app:shop/database:db"))?
-            }
-        };
-        Ok(ArchivedData { folder, subject: sanitized::subject(&owner), data: Self::Resource(owner) })
-    }
-
-    fn subject(&self, state: &Snapshot) -> Subject {
-        match self {
-            Self::Database(database) => database.subject(),
-            Self::Resource(owner) => sanitized::subject(data::archive_owner(state, owner)),
-        }
-    }
-}
-
-impl From<&Data> for Selector {
-    fn from(data: &Data) -> Self {
-        match data {
-            Data::Database(database) => Self::Database(database.clone()),
-            Data::KeyValue(instance) | Data::Keys { instance, .. } => Self::Database(Database::key_value(instance.clone())),
-            Data::Bucket { owner, .. } | Data::Volume(owner) => Self::Resource(owner.clone()),
-            Data::Server(instance) => Self::Resource(Segment::Instance(instance.0.clone()).into()),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ArchivedData {
@@ -132,11 +83,11 @@ impl fmt::Display for ArchivedData {
     }
 }
 
-fn named(Subject { service, name }: &Subject) -> impl fmt::Display {
-    fmt::from_fn(move |out| match service.parse::<Name>() {
-        Ok(instance) => write!(out, "{instance}/{name}"),
-        Err(_) => out.write_str(service),
-    })
+#[derive(Debug, Clone)]
+pub(crate) struct ArchivedImage {
+    pub image: Reference,
+    pub subject: String,
+    pub until: Timestamp,
 }
 
 // --- [COVERAGE]
@@ -145,6 +96,34 @@ fn named(Subject { service, name }: &Subject) -> impl fmt::Display {
 pub struct Coverage {
     pub archived: BTreeSet<Selector>,
     pub excluded: BTreeSet<Exclusion>,
+}
+
+impl Coverage {
+    pub(crate) fn of(instances: &[Instance<impl ServicePlacement>], named: &Environment, state: &Snapshot) -> Self {
+        let (lost, here) = (lost_machine::Awaited::of(state), named.id.name());
+        let outside = |resource: Address, instance: &Name, reason| (resource.clone(), Err(Exclusion { resource, instance: instance.clone(), reason }));
+        let hosted = instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share))).filter_map(|(instance, share)| {
+            let reason = match &share.kind {
+                ShareKind::Database { .. } if instance.hosting.provider().is_some() => ExclusionReason::HostedPostgres,
+                ShareKind::Bucket(_) if instance.hosting.engine().is_none() => ExclusionReason::ObjectStorage,
+                _ => return None,
+            };
+            Some(outside(share.owner.clone(), instance.name(), reason))
+        });
+        let declared = declared(instances, volumes(named));
+        let declared = declared.map(|declared| (declared.owner.clone(), declared.exclusion(state, &lost, here).map_or_else(|| Ok(Selector::from(&declared.data)), Err)));
+        let retained = state.services.instances.iter().filter(|(_, held)| held.keeps_data());
+        let mounted = retained.clone().flat_map(|(name, held)| iter::once(held.address(name)).chain(held.volumes().filter_map(|volume| state.volumes.find(volume)).map(VolumeEntry::owner)));
+        let managed = instances.iter().filter_map(|instance| instance.volume.as_ref().map(Address::from)).chain(mounted).collect::<BTreeSet<_>>();
+        let services = retained.flat_map(|(name, held)| held.data(name).into_iter().map(move |resource| outside(resource, name, ExclusionReason::RetainedService)));
+        let volumes = state.volumes.iter().filter(|volume| !managed.contains(&volume.owner()));
+        let volumes = volumes.map(|volume| outside(volume.owner(), volume.machine().unwrap_or(here), ExclusionReason::RetainedVolume));
+        let verdicts = services.chain(volumes).chain(hosted).chain(declared).collect::<BTreeMap<_, _>>();
+        let (archived, excluded) = verdicts.into_values().partition_result();
+        Self { archived, excluded }
+    }
+
+    pub(crate) fn lacks_data(&self) -> bool { self.archived.is_empty() && !self.excluded.iter().any(|exclusion| matches!(exclusion.reason, ExclusionReason::Unpublished | ExclusionReason::Awaited)) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, JsonSchema)]
@@ -176,34 +155,6 @@ pub enum ExclusionReason {
     Awaited,
 }
 
-impl Coverage {
-    pub(crate) fn lacks_data(&self) -> bool { self.archived.is_empty() && !self.excluded.iter().any(|exclusion| matches!(exclusion.reason, ExclusionReason::Unpublished | ExclusionReason::Awaited)) }
-
-    pub(crate) fn of(instances: &[Instance<impl ServicePlacement>], named: &Environment, state: &Snapshot) -> Self {
-        let (lost, here) = (lost_machine::Awaited::of(state), named.id.name());
-        let outside = |resource: Address, instance: &Name, reason| (resource.clone(), Err(Exclusion { resource, instance: instance.clone(), reason }));
-        let hosted = instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share))).filter_map(|(instance, share)| {
-            let reason = match &share.kind {
-                ShareKind::Database { .. } if instance.hosting.provider().is_some() => ExclusionReason::HostedPostgres,
-                ShareKind::Bucket(_) if instance.hosting.engine().is_none() => ExclusionReason::ObjectStorage,
-                _ => return None,
-            };
-            Some(outside(share.owner.clone(), instance.name(), reason))
-        });
-        let declared = declared(instances, volumes(named));
-        let declared = declared.map(|declared| (declared.owner.clone(), declared.exclusion(state, &lost, here).map_or_else(|| Ok(Selector::from(&declared.data)), Err)));
-        let retained = state.services.instances.iter().filter(|(_, held)| held.keeps_data());
-        let mounted = retained.clone().flat_map(|(name, held)| iter::once(held.address(name)).chain(held.volumes().filter_map(|volume| state.volumes.find(volume)).map(VolumeEntry::owner)));
-        let managed = instances.iter().filter_map(|instance| instance.volume.as_ref().map(Address::from)).chain(mounted).collect::<BTreeSet<_>>();
-        let services = retained.flat_map(|(name, held)| held.data(name).into_iter().map(move |resource| outside(resource, name, ExclusionReason::RetainedService)));
-        let volumes = state.volumes.iter().filter(|volume| !managed.contains(&volume.owner()));
-        let volumes = volumes.map(|volume| outside(volume.owner(), volume.machine().unwrap_or(here), ExclusionReason::RetainedVolume));
-        let verdicts = services.chain(volumes).chain(hosted).chain(declared).collect::<BTreeMap<_, _>>();
-        let (archived, excluded) = verdicts.into_values().partition_result();
-        Self { archived, excluded }
-    }
-}
-
 // --- [REPORTS]
 
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -221,9 +172,62 @@ pub struct CreatedArchives {
     pub branches: BTreeMap<Name, String>,
 }
 
+impl CreatedArchives {
+    pub(crate) fn into_failures(self) -> Vec<DeploymentError> { self.failures }
+
+    fn beside(self, other: Self) -> Self {
+        Self {
+            archives: iter::chain(self.archives, other.archives).collect(),
+            failures: iter::chain(self.failures, other.failures).collect(),
+            excluded: iter::chain(self.excluded, other.excluded).collect(),
+            cleared: iter::chain(self.cleared, other.cleared).collect(),
+            copies: iter::chain(self.copies, other.copies).collect(),
+            branches: iter::chain(self.branches, other.branches).collect(),
+        }
+    }
+}
+
+impl fmt::Display for CreatedArchives {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}", described(&self.archives))?;
+        self.failures.iter().try_for_each(|failure| writeln!(out, "{failure}"))?;
+        self.cleared.iter().flat_map(|(owner, cleared)| cleared.iter().map(move |cleared| (owner, cleared))).try_for_each(|(owner, cleared)| writeln!(out, "{owner}: {cleared}"))?;
+        self.copies.iter().try_for_each(|copy| writeln!(out, "{copy}"))?;
+        self.branches.iter().try_for_each(|(instance, server)| writeln!(out, "New previews start from {server}, a branch with the sanitized archives of {instance}"))?;
+        self.excluded.iter().try_for_each(|share| writeln!(out, "Outside archive coverage, {share}"))
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Backups {
     pub stores: Vec<StoredArchives>,
+}
+
+impl Backups {
+    pub fn archives(&self) -> impl Iterator<Item = &Archive> { self.stores.iter().flat_map(|store| &store.listing.archives) }
+    pub fn servers(&self) -> impl Iterator<Item = &ServerArchive> { self.stores.iter().flat_map(|store| &store.servers) }
+
+    fn failures(self) -> impl Iterator<Item = DeploymentError> {
+        self.stores.into_iter().flat_map(|store| store.failures.into_iter().chain(store.listing.unread.into_iter().map(|unread| ArchiveError::from(unread).into())))
+    }
+}
+
+impl fmt::Display for Backups {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.stores.iter().try_for_each(|StoredArchives { store, prefix, is_former, is_continuous, listing: Listing { archives, unread }, servers, failures }| {
+            if *is_former {
+                writeln!(out, "In {store}, which the environment left:")?;
+            }
+            write!(out, "{}", described(archives))?;
+            unread.iter().try_for_each(|unread| writeln!(out, "{}", ArchiveError::from(unread.clone())))?;
+            servers.iter().try_for_each(|server| write!(out, "{server}"))?;
+            failures.iter().try_for_each(|failure| writeln!(out, "{failure}"))?;
+            if *is_former && *is_continuous {
+                writeln!(out, "pgBackRest archives of whole servers can be there under `{prefix}{}/`. `backup prune` deletes them once they are past the `keep` they had", ArchiveFolder::Continuous)?;
+            }
+            Ok(())
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -263,107 +267,6 @@ impl Classified for ArchiveError {
     }
 
     fn next(&self, environment: Option<&Name>) -> Option<SuggestedCall> { Some(SuggestedCall::BackupList(environment?.clone().into())) }
-}
-
-impl Classified for RepositoryError {
-    fn class(&self) -> FailureClass { classed(self, self.kind()) }
-
-    fn next(&self, environment: Option<&Name>) -> Option<SuggestedCall> {
-        let is_listed = matches!(self, Self::Archive { problem: Problem::Missing | Problem::Damaged { .. }, .. } | Self::Description { .. });
-        environment.filter(|_| is_listed).map(|environment| SuggestedCall::BackupList(environment.clone().into()))
-    }
-
-    fn raised(self) -> DeploymentError {
-        match self {
-            Self::Unread(unread) => ArchiveError::Unread(unread).into(),
-            error => Arc::new(error).into(),
-        }
-    }
-}
-
-impl CreatedArchives {
-    pub(crate) fn into_failures(self) -> Vec<DeploymentError> { self.failures }
-
-    fn beside(self, other: Self) -> Self {
-        Self {
-            archives: iter::chain(self.archives, other.archives).collect(),
-            failures: iter::chain(self.failures, other.failures).collect(),
-            excluded: iter::chain(self.excluded, other.excluded).collect(),
-            cleared: iter::chain(self.cleared, other.cleared).collect(),
-            copies: iter::chain(self.copies, other.copies).collect(),
-            branches: iter::chain(self.branches, other.branches).collect(),
-        }
-    }
-}
-
-impl fmt::Display for CreatedArchives {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{}", described(&self.archives))?;
-        self.failures.iter().try_for_each(|failure| writeln!(out, "{failure}"))?;
-        self.cleared.iter().flat_map(|(owner, cleared)| cleared.iter().map(move |cleared| (owner, cleared))).try_for_each(|(owner, cleared)| writeln!(out, "{owner}: {cleared}"))?;
-        self.copies.iter().try_for_each(|copy| writeln!(out, "{copy}"))?;
-        self.branches.iter().try_for_each(|(instance, server)| writeln!(out, "New previews start from {server}, a branch with the sanitized archives of {instance}"))?;
-        self.excluded.iter().try_for_each(|share| writeln!(out, "Outside archive coverage, {share}"))
-    }
-}
-
-impl Backups {
-    pub fn archives(&self) -> impl Iterator<Item = &Archive> { self.stores.iter().flat_map(|store| &store.listing.archives) }
-
-    pub fn servers(&self) -> impl Iterator<Item = &ServerArchive> { self.stores.iter().flat_map(|store| &store.servers) }
-
-    fn failures(self) -> impl Iterator<Item = DeploymentError> {
-        self.stores.into_iter().flat_map(|store| store.failures.into_iter().chain(store.listing.unread.into_iter().map(|unread| ArchiveError::from(unread).into())))
-    }
-}
-
-fn described(archives: &[Archive]) -> impl fmt::Display {
-    fmt::from_fn(move |out| {
-        archives.iter().try_for_each(|archive @ Archive { subject, id, captured, expiry, bytes, hold, .. }| {
-            write!(out, "{}  {id}  {captured}  {}  ", named(subject), bytesize::ByteSize(*bytes))?;
-            match expiry {
-                Expiry::Scheduled => out.write_str("scheduled"),
-                Expiry::Never => out.write_str("on request"),
-                Expiry::At(end) => write!(out, "former contents until {end}"),
-            }?;
-            match hold {
-                Some(Hold::Until(until)) => writeln!(out, "  held until {until}"),
-                Some(Hold::Indefinite) => writeln!(out, "  held"),
-                None => writeln!(out),
-            }?;
-            match archive.read_description() {
-                Ok(Contents::Postgres(backup::Snapshot { excluded, .. })) => excluded.iter().try_for_each(|extension| writeln!(out, "    comes without {extension}")),
-                Ok(Contents::KeyValue(_) | Contents::Keys | Contents::Bucket(_) | Contents::Volume(_)) | Err(_) => Ok(()),
-            }
-        })
-    })
-}
-
-impl fmt::Display for Backups {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.stores.iter().try_for_each(|StoredArchives { store, prefix, is_former, is_continuous, listing: Listing { archives, unread }, servers, failures }| {
-            if *is_former {
-                writeln!(out, "In {store}, which the environment left:")?;
-            }
-            write!(out, "{}", described(archives))?;
-            unread.iter().try_for_each(|unread| writeln!(out, "{}", ArchiveError::from(unread.clone())))?;
-            servers.iter().try_for_each(|server| write!(out, "{server}"))?;
-            failures.iter().try_for_each(|failure| writeln!(out, "{failure}"))?;
-            if *is_former && *is_continuous {
-                writeln!(out, "pgBackRest archives of whole servers can be there under `{prefix}{}/`. `backup prune` deletes them once they are past the `keep` they had", ArchiveFolder::Continuous)?;
-            }
-            Ok(())
-        })
-    }
-}
-
-// --- [IMAGES]
-
-#[derive(Debug, Clone)]
-pub(crate) struct ArchivedImage {
-    pub image: Reference,
-    pub subject: String,
-    pub until: Timestamp,
 }
 
 // --- [ACCESS]
@@ -406,20 +309,6 @@ impl ArchiveAccess<Accounts> {
     }
 }
 
-impl Operator<'_> {
-    pub(crate) fn archive_prefix(&self) -> String { format!("{}/{}/", self.document.backend, self.name()) }
-
-    fn archive_access(&self, store: &Store, deletion: Option<&VariableName>) -> ArchiveAccess<Accounts> {
-        ArchiveAccess {
-            backend: self.document.backend.clone(),
-            environment: self.name().clone(),
-            store: store.clone(),
-            credential: deletion.or_else(|| store.credential_scope()).cloned(),
-            logins: self.accounts.clone(),
-        }
-    }
-}
-
 struct Archives<'run> {
     operator: Operator<'run>,
     policy: zirbana::backups::Backups,
@@ -427,8 +316,6 @@ struct Archives<'run> {
 }
 
 impl<'run> Archives<'run> {
-    // --- [OPENING]
-
     fn new(operator: &Operator<'run>, policy: &zirbana::backups::Backups) -> Self { Self { operator: operator.clone(), policy: policy.clone(), repository: OnceCell::new() } }
 
     fn open(operator: &Operator<'run>) -> Result<Self, DeploymentError> {
@@ -470,6 +357,8 @@ impl<'run> Archives<'run> {
         Ok(stores.swap_remove(index))
     }
 
+    fn is_former(&self) -> bool { !is_declared(self.operator.environment, &self.policy) }
+
     async fn holds(&self, state: &Snapshot, selection: Option<(&Selector, &Selection)>) -> Result<bool, DeploymentError> {
         if !lost_machine::Awaited::of(state).is_empty() {
             return Ok(self.require_awaited(state).is_ok());
@@ -481,10 +370,6 @@ impl<'run> Archives<'run> {
     }
 
     fn require_awaited(&self, state: &Snapshot) -> Result<(), DeploymentError> { lost_machine::Awaited::of(state).require_store(&self.operator.environment.id, Some(&self.policy.store)) }
-
-    // --- [FORMER_STORES]
-
-    fn is_former(&self) -> bool { !is_declared(self.operator.environment, &self.policy) }
 
     async fn forget_empty(&self, command: impl fmt::Display) -> Result<Option<Withheld<Store>>, DeploymentError> {
         let run = self.operator.run;
@@ -511,18 +396,8 @@ impl<'run> Archives<'run> {
         Ok(archiving::ExpiringServers::open(self.operator.local_docker().await?, &servers).await?.is_empty())
     }
 
-    // --- [REPOSITORIES]
-
     async fn repository(&self) -> Result<&Repository, DeploymentError> { self.repository.get_or_try_init(async || self.folder(ArchiveFolder::Backups).await).await }
-
-    async fn finished(&self) {
-        if let Some(repository) = self.repository.get() {
-            repository.finished().await;
-        }
-    }
-
     async fn current(&self) -> Result<Listing, DeploymentError> { self.operator.run.bounded(async || Ok(self.repository().await?.list(None, Versions::Current).await?)).await }
-
     async fn folder(&self, folder: ArchiveFolder) -> Result<Repository, DeploymentError> { self.operator.archive_access(&self.policy.store, None).folder(folder).await }
 
     fn deleting(&self) -> Result<ArchiveAccess<Accounts>, DeploymentError> {
@@ -573,28 +448,95 @@ impl<'run> Archives<'run> {
         let Self { operator, policy, .. } = self;
         operator.archive_access(&policy.store, None).with_archiver(operator.run, folder, expiry, folder.lock(policy), work).await
     }
-}
 
-// --- [REVIEW]
-
-impl Context<'_> {
-    pub(crate) async fn reviewed<T>(&self, scope: Scope, command: impl fmt::Display, work: impl AsyncFnOnce(Review<'_, Self>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        OptionFuture::from(self.to_operator().map(async |operator| Box::pin(operator.finish_restores()).await)).await.transpose()?;
-        let reviewing = self.overlapping(scope, command, async |review| {
-            review.state().require_idle(self.name(), None)?;
-            work(review).await
-        });
-        reviewing.await
-    }
-}
-
-impl Operator<'_> {
-    pub(crate) async fn reviewed<T>(&self, scope: Scope, command: impl fmt::Display, work: impl AsyncFnOnce(Review<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        Context::reviewed(self, scope, command, async |review| work(review.at(self)).await).await
+    async fn finished(&self) {
+        if let Some(repository) = self.repository.get() {
+            repository.finished().await;
+        }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [SELECTION]
+
+impl Selector {
+    pub(crate) fn selects(&self, data: &Data) -> bool { *self == Self::from(data) }
+
+    fn stored(self, state: &Snapshot) -> Result<Self, DeploymentError> {
+        match &self {
+            Self::Resource(address) if matches!(address.kind(), Kind::Database | Kind::Kv) => {
+                let (instance, object) = state.services.home(address).ok_or_else(|| DeploymentError::refused(address, "has no data on a server of the environment yet"))?;
+                let instance = instance.clone().into();
+                Ok(Self::Database(if address.kind() == Kind::Kv { Database::key_value(instance) } else { Database { instance, name: object.to_owned() } }))
+            }
+            Self::Resource(owner) if !data::owns_archive(state, owner) => Err(DeploymentError::refused(owner, "another resource owns its archive history")),
+            Self::Resource(_) | Self::Database(_) => Ok(self),
+        }
+    }
+
+    fn within(self, folder: ArchiveFolder, state: &Snapshot) -> Result<ArchivedData, DeploymentError> {
+        if folder != ArchiveFolder::Sanitized {
+            let data = self.stored(state)?;
+            return Ok(ArchivedData { folder, subject: data.subject(state), data });
+        }
+        let owner = match self {
+            Self::Resource(owner) => owner,
+            Self::Database(database) => {
+                let owner = state.services.stored(&database.instance)?.ownership()?.shares.get(&database.name).cloned();
+                owner.ok_or_else(|| DeploymentError::refused(&database, "is the database of no resource on record. Name the resource, such as app:shop/database:db"))?
+            }
+        };
+        Ok(ArchivedData { folder, subject: sanitized::subject(&owner), data: Self::Resource(owner) })
+    }
+
+    fn subject(&self, state: &Snapshot) -> Subject {
+        match self {
+            Self::Database(database) => database.subject(),
+            Self::Resource(owner) => sanitized::subject(data::archive_owner(state, owner)),
+        }
+    }
+}
+
+impl From<&Data> for Selector {
+    fn from(data: &Data) -> Self {
+        match data {
+            Data::Database(database) => Self::Database(database.clone()),
+            Data::KeyValue(instance) | Data::Keys { instance, .. } => Self::Database(Database::key_value(instance.clone())),
+            Data::Bucket { owner, .. } | Data::Volume(owner) => Self::Resource(owner.clone()),
+            Data::Server(instance) => Self::Resource(Segment::Instance(instance.0.clone()).into()),
+        }
+    }
+}
+
+fn named(Subject { service, name }: &Subject) -> impl fmt::Display {
+    fmt::from_fn(move |out| match service.parse::<Name>() {
+        Ok(instance) => write!(out, "{instance}/{name}"),
+        Err(_) => out.write_str(service),
+    })
+}
+
+fn described(archives: &[Archive]) -> impl fmt::Display {
+    fmt::from_fn(move |out| {
+        archives.iter().try_for_each(|archive @ Archive { subject, id, captured, expiry, bytes, hold, .. }| {
+            write!(out, "{}  {id}  {captured}  {}  ", named(subject), bytesize::ByteSize(*bytes))?;
+            match expiry {
+                Expiry::Scheduled => out.write_str("scheduled"),
+                Expiry::Never => out.write_str("on request"),
+                Expiry::At(end) => write!(out, "former contents until {end}"),
+            }?;
+            match hold {
+                Some(Hold::Until(until)) => writeln!(out, "  held until {until}"),
+                Some(Hold::Indefinite) => writeln!(out, "  held"),
+                None => writeln!(out),
+            }?;
+            match archive.read_description() {
+                Ok(Contents::Postgres(backup::Snapshot { excluded, .. })) => excluded.iter().try_for_each(|extension| writeln!(out, "    comes without {extension}")),
+                Ok(Contents::KeyValue(_) | Contents::Keys | Contents::Bucket(_) | Contents::Volume(_)) | Err(_) => Ok(()),
+            }
+        })
+    })
+}
 
 // --- [SOURCES]
 
@@ -610,6 +552,53 @@ fn borrowed(work: &Work) -> Option<&str> { if let Origin::Existing(name) = &work
 fn readers<'state>(state: &'state Snapshot, instance: &Name, name: &str) -> impl Iterator<Item = &'state Address> {
     let server = state.services.address(instance);
     state.live().filter(move |(_, request)| request.dependencies.contains(&server) && borrowed(&request.work) == Some(name)).map(|(address, _)| address)
+}
+
+// --- [ACCESS]
+
+impl Context<'_> {
+    pub(crate) async fn reviewed<T>(&self, scope: Scope, command: impl fmt::Display, work: impl AsyncFnOnce(Review<'_, Self>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        OptionFuture::from(self.to_operator().map(async |operator| Box::pin(operator.finish_restores()).await)).await.transpose()?;
+        let reviewing = self.overlapping(scope, command, async |review| {
+            review.state().require_idle(self.name(), None)?;
+            work(review).await
+        });
+        reviewing.await
+    }
+}
+
+impl Operator<'_> {
+    pub(crate) fn archive_prefix(&self) -> String { format!("{}/{}/", self.document.backend, self.name()) }
+
+    pub(crate) async fn reviewed<T>(&self, scope: Scope, command: impl fmt::Display, work: impl AsyncFnOnce(Review<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        Context::reviewed(self, scope, command, async |review| work(review.at(self)).await).await
+    }
+
+    fn archive_access(&self, store: &Store, deletion: Option<&VariableName>) -> ArchiveAccess<Accounts> {
+        ArchiveAccess {
+            backend: self.document.backend.clone(),
+            environment: self.name().clone(),
+            store: store.clone(),
+            credential: deletion.or_else(|| store.credential_scope()).cloned(),
+            logins: self.accounts.clone(),
+        }
+    }
+}
+
+impl Classified for RepositoryError {
+    fn class(&self) -> FailureClass { classed(self, self.kind()) }
+
+    fn next(&self, environment: Option<&Name>) -> Option<SuggestedCall> {
+        let is_listed = matches!(self, Self::Archive { problem: Problem::Missing | Problem::Damaged { .. }, .. } | Self::Description { .. });
+        environment.filter(|_| is_listed).map(|environment| SuggestedCall::BackupList(environment.clone().into()))
+    }
+
+    fn raised(self) -> DeploymentError {
+        match self {
+            Self::Unread(unread) => ArchiveError::Unread(unread).into(),
+            error => Arc::new(error).into(),
+        }
+    }
 }
 
 // --- [BACKUP]

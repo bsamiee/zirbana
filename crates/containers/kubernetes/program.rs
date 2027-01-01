@@ -26,6 +26,8 @@ use zirbana_service_manager::supervision::{Check, Stop};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [PROGRAMS]
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Program {
@@ -48,6 +50,132 @@ pub struct Program {
     pub gpus: Option<NonZero<u16>> = None,
     pub mounts: BTreeMap<String, Mount> = BTreeMap::new(),
     pub hosts: BTreeMap<IpAddr, BTreeSet<String>> = BTreeMap::new(),
+}
+
+impl Program {
+    pub const CONTAINER: &str = "program";
+    pub(crate) const FILES: &str = "files";
+    const GPU: &str = "nvidia.com/gpu";
+
+    pub fn workload(&self, name: &str, labels: &BTreeMap<String, String>) -> Workload {
+        let secret = |content: &str, kind: &str, data: BTreeMap<String, ByteString>| {
+            let name = format!("{name}-{content}-{:.10}", hex::encode(Sha256::digest(json!(data).to_string())));
+            let metadata = ObjectMeta { labels: Some(labels.clone()), name: Some(name), ..ObjectMeta::default() };
+            (!data.is_empty()).then(|| Secret { data: Some(data), immutable: Some(true), metadata, type_: Some(kind.to_owned()), ..Secret::default() })
+        };
+        let variables = secret("variables", "Opaque", self.variables.iter().map(|(variable, value)| (variable.clone(), bytes(value))).collect());
+        let files = secret("files", "Opaque", self.files.values().enumerate().map(|(index, file)| (index.to_string(), bytes(&file.contents))).collect());
+        let login = secret("login", "kubernetes.io/dockerconfigjson", self.login.iter().map(|login| (".dockerconfigjson".to_owned(), credentials(&self.image, login))).collect());
+        let spec = self.pod([&variables, &files, &login].map(|secret| secret.as_ref().and_then(|secret| secret.metadata.name.clone())));
+        let template = PodTemplateSpec { metadata: Some(ObjectMeta { labels: Some(labels.clone()), ..ObjectMeta::default() }), spec: Some(spec) };
+        let min_ready = match (&self.readiness, self.listener) {
+            (None, None) => self.min_ready,
+            _ => Duration::ZERO,
+        };
+        Workload { name: name.to_owned(), template, secrets: [variables, files, login].into_iter().flatten().collect(), listener: self.listener, ready_within: self.ready_within, min_ready }
+    }
+
+    fn pod(&self, [variables, files, login]: [Option<String>; 3]) -> PodSpec {
+        let drain = self.listener.map(|listener| listener.drain).filter(|drain| !drain.is_zero());
+        let claims = self.mounts.values().map(|mount| mount.claim.as_str()).sorted_unstable().dedup().collect::<Vec<_>>();
+        let volume = |claim: &str| format!("claim-{}", claims.partition_point(|other| *other < claim));
+        let mounted = self.mounts.iter().map(|(path, Mount { claim, folder, read_only })| VolumeMount {
+            mount_path: path.clone(),
+            name: volume(claim),
+            read_only: read_only.then_some(true),
+            sub_path: folder.clone(),
+            ..VolumeMount::default()
+        });
+        let written = self.files.keys().enumerate().map(|(index, path)| VolumeMount {
+            mount_path: path.clone(),
+            name: Self::FILES.to_owned(),
+            read_only: Some(true),
+            sub_path: Some(index.to_string()),
+            ..VolumeMount::default()
+        });
+        let items = self.files.values().enumerate().map(|(index, file)| KeyToPath { key: index.to_string(), mode: Some(file.mode.into()), path: index.to_string(), user: None });
+        let files = files.map(|name| Volume {
+            name: Self::FILES.to_owned(),
+            secret: Some(SecretVolumeSource { items: Some(items.collect()), secret_name: Some(name), ..SecretVolumeSource::default() }),
+            ..Volume::default()
+        });
+        let storage = claims.iter().map(|claim| Volume {
+            name: volume(claim),
+            persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource { claim_name: (*claim).to_owned(), read_only: None }),
+            ..Volume::default()
+        });
+        let restricted = self.user.filter(|user| user.id != 0);
+        let architectures = Some(self.architectures.iter().map(ToString::to_string).collect::<Vec<_>>()).filter(|names| !names.is_empty());
+        let container = Container {
+            args: (!self.arguments.is_empty()).then(|| self.arguments.iter().map(|word| literal(word)).collect()),
+            command: self.command.as_ref().map(|command| command.iter().map(|word| literal(word)).collect()),
+            env_from: variables.map(|name| vec![EnvFromSource { secret_ref: Some(SecretEnvSource { name, optional: None }), ..EnvFromSource::default() }]),
+            image: Some(self.image.reference.to_string()),
+            lifecycle: Some(Lifecycle {
+                pre_stop: drain.map(|drain| LifecycleHandler { sleep: Some(SleepAction { seconds: seconds(drain).into() }), ..LifecycleHandler::default() }),
+                stop_signal: self.stop.signal.map(|signal| format!("SIG{signal}")),
+                ..Lifecycle::default()
+            }),
+            liveness_probe: self.liveness.as_ref().map(v1::Probe::from),
+            name: Self::CONTAINER.to_owned(),
+            ports: self.listener.map(|listener| vec![ContainerPort { container_port: listener.port.get().into(), protocol: Some("TCP".to_owned()), ..ContainerPort::default() }]),
+            readiness_probe: self.readiness.clone().or_else(|| self.listener.map(Probe::from)).as_ref().map(v1::Probe::from),
+            resources: Some(self.resources()),
+            security_context: Some(SecurityContext {
+                allow_privilege_escalation: restricted.map(|_| false),
+                capabilities: restricted.map(|_| Capabilities { add: None, drop: Some(vec!["ALL".to_owned()]) }),
+                ..SecurityContext::default()
+            }),
+            termination_message_policy: Some("FallbackToLogsOnError".to_owned()),
+            volume_mounts: Some(mounted.chain(written).collect()),
+            ..Container::default()
+        };
+        PodSpec {
+            affinity: architectures.map(among),
+            automount_service_account_token: Some(false),
+            containers: vec![container],
+            enable_service_links: Some(false),
+            host_aliases: (!self.hosts.is_empty()).then(|| self.hosts.iter().map(|(address, names)| HostAlias { hostnames: Some(names.iter().cloned().collect()), ip: address.to_string() }).collect()),
+            image_pull_secrets: login.map(|name| vec![LocalObjectReference { name }]),
+            os: Some(PodOS { name: "linux".to_owned() }),
+            security_context: Some(PodSecurityContext {
+                fs_group: self.user.map(|user| user.group.unwrap_or(user.id).into()),
+                fs_group_change_policy: self.user.map(|_| "OnRootMismatch".to_owned()),
+                run_as_group: self.user.and_then(|user| user.group).map(Into::into),
+                run_as_non_root: restricted.map(|_| true),
+                run_as_user: self.user.map(|user| user.id.into()),
+                seccomp_profile: Some(SeccompProfile { localhost_profile: None, type_: "RuntimeDefault".to_owned() }),
+                sysctls: self.listener.map(|_| vec![Sysctl { name: "net.ipv4.ip_unprivileged_port_start".to_owned(), value: "0".to_owned() }]),
+                ..PodSecurityContext::default()
+            }),
+            termination_grace_period_seconds: Some(seconds(drain.unwrap_or_default().saturating_add(self.stop.within)).into()),
+            volumes: Some(storage.chain(files).collect()),
+            ..PodSpec::default()
+        }
+    }
+
+    fn resources(&self) -> ResourceRequirements {
+        let limits =
+            [self.memory.map(|bytes| ("memory", bytes.to_string())), self.millicpus.map(|thousandths| ("cpu", format!("{thousandths}m"))), self.gpus.map(|count| (Self::GPU, count.to_string()))];
+        let limits = limits.into_iter().flatten().map(|(resource, amount)| (resource.to_owned(), Quantity(amount))).collect::<BTreeMap<_, _>>();
+        let limits = Some(limits).filter(|limits| !limits.is_empty());
+        ResourceRequirements { claims: None, limits: limits.clone(), requests: limits }
+    }
+}
+
+#[derive(Clone, derive_more::Debug)]
+pub struct Workload {
+    pub name: String,
+    pub template: PodTemplateSpec,
+    #[debug(skip)]
+    pub secrets: Vec<Secret>,
+    pub listener: Option<Listener>,
+    pub ready_within: Option<Duration>,
+    pub min_ready: Duration,
+}
+
+impl Workload {
+    pub(crate) fn digest(&self) -> String { hex::encode(Sha256::digest(json!([self.template, self.listener]).to_string())) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -187,139 +315,19 @@ impl From<&Probe> for v1::Probe {
     }
 }
 
-// --- [WORKLOADS]
-
-#[derive(Clone, derive_more::Debug)]
-pub struct Workload {
-    pub name: String,
-    pub template: PodTemplateSpec,
-    #[debug(skip)]
-    pub secrets: Vec<Secret>,
-    pub listener: Option<Listener>,
-    pub ready_within: Option<Duration>,
-    pub min_ready: Duration,
-}
-
-impl Workload {
-    pub(crate) fn digest(&self) -> String { hex::encode(Sha256::digest(json!([self.template, self.listener]).to_string())) }
-}
-
-impl Program {
-    pub const CONTAINER: &str = "program";
-    pub(crate) const FILES: &str = "files";
-    const GPU: &str = "nvidia.com/gpu";
-
-    pub fn workload(&self, name: &str, labels: &BTreeMap<String, String>) -> Workload {
-        let secret = |content: &str, kind: &str, data: BTreeMap<String, ByteString>| {
-            let name = format!("{name}-{content}-{:.10}", hex::encode(Sha256::digest(json!(data).to_string())));
-            let metadata = ObjectMeta { labels: Some(labels.clone()), name: Some(name), ..ObjectMeta::default() };
-            (!data.is_empty()).then(|| Secret { data: Some(data), immutable: Some(true), metadata, type_: Some(kind.to_owned()), ..Secret::default() })
-        };
-        let variables = secret("variables", "Opaque", self.variables.iter().map(|(variable, value)| (variable.clone(), bytes(value))).collect());
-        let files = secret("files", "Opaque", self.files.values().enumerate().map(|(index, file)| (index.to_string(), bytes(&file.contents))).collect());
-        let login = secret("login", "kubernetes.io/dockerconfigjson", self.login.iter().map(|login| (".dockerconfigjson".to_owned(), credentials(&self.image, login))).collect());
-        let spec = self.pod([&variables, &files, &login].map(|secret| secret.as_ref().and_then(|secret| secret.metadata.name.clone())));
-        let template = PodTemplateSpec { metadata: Some(ObjectMeta { labels: Some(labels.clone()), ..ObjectMeta::default() }), spec: Some(spec) };
-        let min_ready = match (&self.readiness, self.listener) {
-            (None, None) => self.min_ready,
-            _ => Duration::ZERO,
-        };
-        Workload { name: name.to_owned(), template, secrets: [variables, files, login].into_iter().flatten().collect(), listener: self.listener, ready_within: self.ready_within, min_ready }
-    }
-
-    fn pod(&self, [variables, files, login]: [Option<String>; 3]) -> PodSpec {
-        let drain = self.listener.map(|listener| listener.drain).filter(|drain| !drain.is_zero());
-        let claims = self.mounts.values().map(|mount| mount.claim.as_str()).sorted_unstable().dedup().collect::<Vec<_>>();
-        let volume = |claim: &str| format!("claim-{}", claims.partition_point(|other| *other < claim));
-        let mounted = self.mounts.iter().map(|(path, Mount { claim, folder, read_only })| VolumeMount {
-            mount_path: path.clone(),
-            name: volume(claim),
-            read_only: read_only.then_some(true),
-            sub_path: folder.clone(),
-            ..VolumeMount::default()
-        });
-        let written = self.files.keys().enumerate().map(|(index, path)| VolumeMount {
-            mount_path: path.clone(),
-            name: Self::FILES.to_owned(),
-            read_only: Some(true),
-            sub_path: Some(index.to_string()),
-            ..VolumeMount::default()
-        });
-        let items = self.files.values().enumerate().map(|(index, file)| KeyToPath { key: index.to_string(), mode: Some(file.mode.into()), path: index.to_string(), user: None });
-        let files = files.map(|name| Volume {
-            name: Self::FILES.to_owned(),
-            secret: Some(SecretVolumeSource { items: Some(items.collect()), secret_name: Some(name), ..SecretVolumeSource::default() }),
-            ..Volume::default()
-        });
-        let storage = claims.iter().map(|claim| Volume {
-            name: volume(claim),
-            persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource { claim_name: (*claim).to_owned(), read_only: None }),
-            ..Volume::default()
-        });
-        let restricted = self.user.filter(|user| user.id != 0);
-        let architectures = Some(self.architectures.iter().map(ToString::to_string).collect::<Vec<_>>()).filter(|names| !names.is_empty());
-        let container = Container {
-            args: (!self.arguments.is_empty()).then(|| self.arguments.iter().map(|word| literal(word)).collect()),
-            command: self.command.as_ref().map(|command| command.iter().map(|word| literal(word)).collect()),
-            env_from: variables.map(|name| vec![EnvFromSource { secret_ref: Some(SecretEnvSource { name, optional: None }), ..EnvFromSource::default() }]),
-            image: Some(self.image.reference.to_string()),
-            lifecycle: Some(Lifecycle {
-                pre_stop: drain.map(|drain| LifecycleHandler { sleep: Some(SleepAction { seconds: seconds(drain).into() }), ..LifecycleHandler::default() }),
-                stop_signal: self.stop.signal.map(|signal| format!("SIG{signal}")),
-                ..Lifecycle::default()
-            }),
-            liveness_probe: self.liveness.as_ref().map(v1::Probe::from),
-            name: Self::CONTAINER.to_owned(),
-            ports: self.listener.map(|listener| vec![ContainerPort { container_port: listener.port.get().into(), protocol: Some("TCP".to_owned()), ..ContainerPort::default() }]),
-            readiness_probe: self.readiness.clone().or_else(|| self.listener.map(Probe::from)).as_ref().map(v1::Probe::from),
-            resources: Some(self.resources()),
-            security_context: Some(SecurityContext {
-                allow_privilege_escalation: restricted.map(|_| false),
-                capabilities: restricted.map(|_| Capabilities { add: None, drop: Some(vec!["ALL".to_owned()]) }),
-                ..SecurityContext::default()
-            }),
-            termination_message_policy: Some("FallbackToLogsOnError".to_owned()),
-            volume_mounts: Some(mounted.chain(written).collect()),
-            ..Container::default()
-        };
-        PodSpec {
-            affinity: architectures.map(among),
-            automount_service_account_token: Some(false),
-            containers: vec![container],
-            enable_service_links: Some(false),
-            host_aliases: (!self.hosts.is_empty()).then(|| self.hosts.iter().map(|(address, names)| HostAlias { hostnames: Some(names.iter().cloned().collect()), ip: address.to_string() }).collect()),
-            image_pull_secrets: login.map(|name| vec![LocalObjectReference { name }]),
-            os: Some(PodOS { name: "linux".to_owned() }),
-            security_context: Some(PodSecurityContext {
-                fs_group: self.user.map(|user| user.group.unwrap_or(user.id).into()),
-                fs_group_change_policy: self.user.map(|_| "OnRootMismatch".to_owned()),
-                run_as_group: self.user.and_then(|user| user.group).map(Into::into),
-                run_as_non_root: restricted.map(|_| true),
-                run_as_user: self.user.map(|user| user.id.into()),
-                seccomp_profile: Some(SeccompProfile { localhost_profile: None, type_: "RuntimeDefault".to_owned() }),
-                sysctls: self.listener.map(|_| vec![Sysctl { name: "net.ipv4.ip_unprivileged_port_start".to_owned(), value: "0".to_owned() }]),
-                ..PodSecurityContext::default()
-            }),
-            termination_grace_period_seconds: Some(seconds(drain.unwrap_or_default().saturating_add(self.stop.within)).into()),
-            volumes: Some(storage.chain(files).collect()),
-            ..PodSpec::default()
-        }
-    }
-
-    fn resources(&self) -> ResourceRequirements {
-        let limits =
-            [self.memory.map(|bytes| ("memory", bytes.to_string())), self.millicpus.map(|thousandths| ("cpu", format!("{thousandths}m"))), self.gpus.map(|count| (Self::GPU, count.to_string()))];
-        let limits = limits.into_iter().flatten().map(|(resource, amount)| (resource.to_owned(), Quantity(amount))).collect::<BTreeMap<_, _>>();
-        let limits = Some(limits).filter(|limits| !limits.is_empty());
-        ResourceRequirements { claims: None, limits: limits.clone(), requests: limits }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [RENDERING]
 
+pub(crate) fn seconds(duration: Duration) -> i32 { i32::try_from(duration.as_millis().div_ceil(1000)).unwrap_or(i32::MAX) }
+
+pub(crate) fn required(nodes: NodeSelectorTerm) -> Affinity {
+    let selector = NodeSelector { node_selector_terms: vec![nodes] };
+    Affinity { node_affinity: Some(NodeAffinity { required_during_scheduling_ignored_during_execution: Some(selector), ..NodeAffinity::default() }), ..Affinity::default() }
+}
+
 fn bytes(value: &Value) -> ByteString { ByteString(value.secret().expose_secret().to_vec()) }
+fn literal(word: &str) -> String { word.replace('$', "$$") }
 
 fn credentials(image: &PinnedImage, Login { username, password }: &Login) -> ByteString {
     let host = Host::from(&image.reference).to_string();
@@ -327,22 +335,12 @@ fn credentials(image: &PinnedImage, Login { username, password }: &Login) -> Byt
     ByteString(json!({ "auths": { host: { "username": username, "password": password } } }).to_string().into_bytes())
 }
 
-fn literal(word: &str) -> String { word.replace('$', "$$") }
-
-pub(crate) fn seconds(duration: Duration) -> i32 { i32::try_from(duration.as_millis().div_ceil(1000)).unwrap_or(i32::MAX) }
-
 fn among(architectures: Vec<String>) -> Affinity {
     let requirement = NodeSelectorRequirement { key: "kubernetes.io/arch".to_owned(), operator: "In".to_owned(), values: Some(architectures) };
     required(NodeSelectorTerm { match_expressions: Some(vec![requirement]), match_fields: None })
 }
 
-pub(crate) fn required(nodes: NodeSelectorTerm) -> Affinity {
-    let selector = NodeSelector { node_selector_terms: vec![nodes] };
-    Affinity { node_affinity: Some(NodeAffinity { required_during_scheduling_ignored_during_execution: Some(selector), ..NodeAffinity::default() }), ..Affinity::default() }
-}
-
 // --- [REQUIREMENTS]
 
 pub(crate) fn takes_gpus(pod: &PodSpec) -> bool { pod.containers.iter().filter_map(|container| container.resources.as_ref()?.limits.as_ref()).any(|limits| limits.contains_key(Program::GPU)) }
-
 pub(crate) fn claims(pod: &PodSpec) -> impl Iterator<Item = &str> { pod.volumes.iter().flatten().filter_map(|volume| volume.persistent_volume_claim.as_ref()).map(|source| source.claim_name.as_str()) }

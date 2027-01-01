@@ -17,10 +17,6 @@ use super::Connectivity;
 use crate::network::ingress::{Entry, entrances};
 use crate::{DeploymentError, FailureClass};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const SYSTEM_AUTHORITIES: &str = "/etc/ssl/certs";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
@@ -33,6 +29,7 @@ pub(crate) struct PrivateRoutes {
 
 impl PrivateRoutes {
     fn trusting(self, authority: &zirbana_certificates::Trust, folder: &str) -> Result<Self, DeploymentError> {
+        const SYSTEM_AUTHORITIES: &str = "/etc/ssl/certs";
         let (bundle, directory) = (shared_authority(folder), folder.trim_end_matches('/'));
         let named = authority.directory().map_err(|error| DeploymentError::reported(FailureClass::Defect, error))?;
         let named = named.into_iter().map(|(name, certificate)| (format!("{directory}/{name}"), certificate.to_owned()));
@@ -49,8 +46,6 @@ pub(crate) fn private_only<'routes>(routes: impl Iterator<Item = &'routes Addres
 }
 
 impl<'run> Connectivity<'run> {
-    // --- [READERS]
-
     pub(crate) fn read_routes(&self, program: &Address) -> impl Iterator<Item = &'run Addressed> + use<'run> {
         let links = self.placement.dependencies.links().iter().filter(|link| link.from == *program && link.relation == Relation::References);
         let stated = links.filter_map(|link| link.to.root().try_as_route_ref()).map(|hostname| self.environment.preview_routes.get(hostname).unwrap_or(hostname));
@@ -61,13 +56,6 @@ impl<'run> Connectivity<'run> {
     pub(crate) fn resolving_entrances(&self, program: &Address) -> BTreeSet<Id<{ Kind::Machine }>> {
         self.read_routes(program).find(|routed| !routed.is_published()).map_or_default(|_| self.serving_entrances())
     }
-
-    fn serving_entrances(&self) -> BTreeSet<Id<{ Kind::Machine }>> {
-        let is_serving = |entrance: &Id<{ Kind::Machine }>| self.state.entrance(entrance).is_none_or(|known| known.withdrawal.is_none());
-        entrances(self.placement, self.state).into_iter().filter(is_serving).collect()
-    }
-
-    // --- [CONNECTIONS]
 
     pub(crate) fn private_routes(&self, program: &Address, on: &ComputeTarget, authorities: &str) -> Result<PrivateRoutes, DeploymentError> {
         let read = self.read_routes(program).collect_vec();
@@ -101,5 +89,10 @@ impl<'run> Connectivity<'run> {
         let port = Port { transport: Transport::Tls(trust), hostname, number: NonZero::new(Entry::PrivateTls.port()) };
         let bindings = iter::once(Binding::Bridge { projects: [self.own.clone()].into() }).chain(self.interfaces(entrance).iter().map(Binding::from));
         Server::listening(Some(entrance.into()), bindings, &NEBTreeMap::new(Entry::PrivateTls.into_str().to_owned(), port))
+    }
+
+    fn serving_entrances(&self) -> BTreeSet<Id<{ Kind::Machine }>> {
+        let is_serving = |entrance: &Id<{ Kind::Machine }>| self.state.entrance(entrance).is_none_or(|known| known.withdrawal.is_none());
+        entrances(self.placement, self.state).into_iter().filter(is_serving).collect()
     }
 }

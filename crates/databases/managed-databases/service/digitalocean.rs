@@ -42,7 +42,6 @@ const CAPABILITIES: Capabilities = Capabilities {
 };
 
 const ADVANCED: &str = "advanced_pg";
-
 const POOL_MODE: &str = "transaction";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -158,6 +157,44 @@ impl ConnectionPool {
     }
 }
 
+#[derive(Debug)]
+struct ClusterPools<'team> {
+    team: &'team Team,
+    cluster: &'team str,
+}
+
+#[async_trait]
+impl Scope for ClusterPools<'_> {
+    fn provider(&self) -> Provider { PROVIDER }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> { self.team.account().await }
+}
+
+#[async_trait]
+impl Supplier<Pool> for ClusterPools<'_> {
+    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
+
+    fn list(&self) -> Discovery<'_, Pool> { self.team.client.rows::<ConnectionPool>(["databases", self.cluster, "pools"], []).and_then(|pool| ready(pool.observe())).boxed() }
+
+    async fn find_by_id(&self, name: &str) -> Result<Option<Observation<Pool>>, ProviderError> {
+        self.team.client.find::<ConnectionPool>(["databases", self.cluster, "pools", name]).await?.map(ConnectionPool::observe).transpose()
+    }
+
+    async fn create(&self, request: pools::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let (pools::Request { user, database, size }, name) = (request, Owner::name("pool", owner));
+        let body = json!({ "name": name, "mode": POOL_MODE, "db": database, "user": user, "size": size });
+        self.team.client.submit(Method::POST, ["databases", self.cluster, "pools"], Some(&body)).await.map(|operation| Submission::new(name, operation))
+    }
+
+    async fn apply(&self, pool: &Observation<Pool>, request: &pools::Request<'_>, _: Uuid) -> Result<Operation, ProviderError> {
+        let pools::Request { user, database, size } = request;
+        let body = json!({ "mode": POOL_MODE, "db": database, "user": user, "size": size });
+        self.team.client.submit(Method::PUT, ["databases", self.cluster, "pools", &pool.identity.id], Some(&body)).await
+    }
+
+    async fn delete(&self, pool: &Observation<Pool>, _: Uuid) -> Result<Operation, ProviderError> { self.team.client.delete(["databases", self.cluster, "pools", &pool.identity.id]).await }
+}
+
 // --- [OFFERS]
 
 #[derive(Deserialize)]
@@ -189,7 +226,7 @@ struct VersionAvailability {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [CLUSTERS]
+// --- [SUPPLIERS]
 
 impl Kind<Team> for Server {
     type Native = Cluster;
@@ -197,7 +234,6 @@ impl Kind<Team> for Server {
     const ENDPOINT: digitalocean::Endpoint = digitalocean::Endpoint { collections: &["databases"], tagged_as: Some("database"), .. };
 
     fn guarantees() -> Guarantees { Guarantees { idempotency: Idempotency::Name, .. } }
-
     fn capabilities() -> Capabilities { CAPABILITIES }
 
     async fn complete(team: &Team, cluster: Cluster) -> Result<Cluster, ProviderError> {
@@ -245,8 +281,6 @@ impl Kind<Team> for Server {
         Ok(Observation { name: cluster.name, location: Location { region: cluster.region, zone: None }, ..Observation::new(&cluster.id, &cluster.id, owner, condition, observed) })
     }
 
-    // --- [ORDERS]
-
     fn check(_: &Team, request: &Request<'_>) -> Result<(), ProviderError> {
         match (request.origin, request.sources) {
             (_, Some(sources)) => rules(sources).map(drop),
@@ -287,8 +321,6 @@ impl Kind<Team> for Server {
         team.post(&["databases"], body).await
     }
 
-    // --- [CHANGES]
-
     async fn apply(team: &Team, server: &Observation<Self>, change: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> {
         let id = &*server.identity.id;
         let update = async |setting: &str, body: Value| team.client.submit(Method::PUT, ["databases", id, setting], Some(&body)).await;
@@ -314,12 +346,6 @@ impl Kind<Team> for Server {
 
 #[async_trait]
 impl DatabaseService for Team {
-    // --- [CONNECTIONS]
-
-    async fn administrator_password(&self, server: &Observation<Server>) -> Result<Option<SecretString>, ProviderError> {
-        Ok(self.client.get::<Cluster>(["databases", &server.identity.id], &[]).await?.connection.and_then(|connection| connection.password))
-    }
-
     async fn trust(&self, server: &Observation<Server>) -> Result<Trust, ProviderError> {
         const DECODE: &str = "decode the authority of the cluster";
         let id = &server.identity.id;
@@ -334,26 +360,20 @@ impl DatabaseService for Team {
         }
     }
 
+    async fn administrator_password(&self, server: &Observation<Server>) -> Result<Option<SecretString>, ProviderError> {
+        Ok(self.client.get::<Cluster>(["databases", &server.identity.id], &[]).await?.connection.and_then(|connection| connection.password))
+    }
+
     async fn reset_administrator(&self, server: &Observation<Server>, user: &str, _: Option<&SecretString>, _: Uuid) -> Result<Operation, ProviderError> {
         self.client.submit(Method::POST, ["databases", &server.identity.id, "users", user, "reset_auth"], Some(&json!({}))).await
     }
-
-    // --- [POOLS]
 
     fn pools<'server>(&'server self, server: &'server Observation<Server>) -> Option<Box<dyn Supplier<Pool> + 'server>> {
         server.observed.runs(Engine::Postgres).then(|| Box::new(ClusterPools { team: self, cluster: &server.identity.id }) as Box<dyn Supplier<Pool> + 'server>)
     }
 
-    // --- [COPIES]
-
     fn copying(&self, _: &Observation<Server>, _: &Point) -> Result<Copying, ProviderError> {
         Ok(Copying { method: CopyMethod::Restore, billing: Billing { includes_creation: true, increment_seconds: const { NonZero::new(3_600).unwrap() }, .. }, .. })
-    }
-
-    async fn latest(&self, server: &Observation<Server>) -> Result<(Point, Timestamp), ProviderError> {
-        let newest = self.backups(&server.identity.id).await?.into_iter().filter_map(|backup| backup.created_at).max();
-        let earliest = newest.or(server.observed.created_at).ok_or_else(|| ProviderError::incomplete(PROVIDER, &server.identity.id))?;
-        Ok((Point::Latest, earliest))
     }
 
     async fn backups(&self, server: &str) -> Result<Vec<Backup>, ProviderError> {
@@ -367,7 +387,11 @@ impl DatabaseService for Team {
         Ok(backups.collect())
     }
 
-    // --- [OFFERS]
+    async fn latest(&self, server: &Observation<Server>) -> Result<(Point, Timestamp), ProviderError> {
+        let newest = self.backups(&server.identity.id).await?.into_iter().filter_map(|backup| backup.created_at).max();
+        let earliest = newest.or(server.observed.created_at).ok_or_else(|| ProviderError::incomplete(PROVIDER, &server.identity.id))?;
+        Ok((Point::Latest, earliest))
+    }
 
     async fn find_offer(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
         let (region, size, engine) = (self.region()?, terms.size, slug(terms.engine));
@@ -393,6 +417,8 @@ impl DatabaseService for Team {
     }
 }
 
+// --- [CLUSTERS]
+
 const fn slug(engine: Engine) -> &'static str {
     match engine {
         Engine::Postgres => "pg",
@@ -401,7 +427,6 @@ const fn slug(engine: Engine) -> &'static str {
 }
 
 fn expiry_tag(at: Timestamp, name: &str) -> String { format!("{}:{}:{name}", Server::EXPIRY, at.as_second()) }
-
 fn expiry_of(server: &Observation<Server>) -> Option<String> { Some(expiry_tag(server.observed.expires_at?, server.name.as_deref()?)) }
 
 fn rules(sources: &BTreeSet<Source>) -> Result<Vec<FirewallRule>, ProviderError> {
@@ -435,44 +460,4 @@ fn estimate(size: &str, [vcpus, gibibytes]: [&str; 2], products: &[Product]) -> 
 fn processor(name: &str) -> Option<String> {
     let mut words = name.split(|letter: char| !letter.is_ascii_alphanumeric()).map(str::to_ascii_lowercase);
     words.find(|word| ["amd", "intel"].iter().any(|maker| word.starts_with(maker)))
-}
-
-// --- [POOLS]
-
-#[derive(Debug)]
-struct ClusterPools<'team> {
-    team: &'team Team,
-    cluster: &'team str,
-}
-
-#[async_trait]
-impl Scope for ClusterPools<'_> {
-    fn provider(&self) -> Provider { PROVIDER }
-
-    async fn account(&self) -> Result<Option<String>, ProviderError> { self.team.account().await }
-}
-
-#[async_trait]
-impl Supplier<Pool> for ClusterPools<'_> {
-    fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
-
-    fn list(&self) -> Discovery<'_, Pool> { self.team.client.rows::<ConnectionPool>(["databases", self.cluster, "pools"], []).and_then(|pool| ready(pool.observe())).boxed() }
-
-    async fn find_by_id(&self, name: &str) -> Result<Option<Observation<Pool>>, ProviderError> {
-        self.team.client.find::<ConnectionPool>(["databases", self.cluster, "pools", name]).await?.map(ConnectionPool::observe).transpose()
-    }
-
-    async fn create(&self, request: pools::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let (pools::Request { user, database, size }, name) = (request, Owner::name("pool", owner));
-        let body = json!({ "name": name, "mode": POOL_MODE, "db": database, "user": user, "size": size });
-        self.team.client.submit(Method::POST, ["databases", self.cluster, "pools"], Some(&body)).await.map(|operation| Submission::new(name, operation))
-    }
-
-    async fn apply(&self, pool: &Observation<Pool>, request: &pools::Request<'_>, _: Uuid) -> Result<Operation, ProviderError> {
-        let pools::Request { user, database, size } = request;
-        let body = json!({ "mode": POOL_MODE, "db": database, "user": user, "size": size });
-        self.team.client.submit(Method::PUT, ["databases", self.cluster, "pools", &pool.identity.id], Some(&body)).await
-    }
-
-    async fn delete(&self, pool: &Observation<Pool>, _: Uuid) -> Result<Operation, ProviderError> { self.team.client.delete(["databases", self.cluster, "pools", &pool.identity.id]).await }
 }

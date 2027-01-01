@@ -30,7 +30,6 @@ pub struct WorkerConfig {
 
 impl WorkerConfig {
     pub(crate) fn retry_interval(&self) -> Duration { self.poll_interval.get().min(self.lease.get() / 4) }
-
     pub(crate) fn busy_interval(&self, refusals: u32) -> Duration { self.retry_interval().min(Duration::from_millis(5).saturating_mul(2_u32.saturating_pow(refusals))) }
 
     pub(crate) fn check_schedules(&self) -> Result<(), JobsError> {

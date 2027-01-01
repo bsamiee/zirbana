@@ -25,13 +25,9 @@ use crate::{BUCKET, KEY, STORE, asked, client};
 const LIMIT: u64 = 70;
 const USER: &str = "shop";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
-fn granted(bucket: &'static str, management: Option<Management>) -> Desired<'static> {
-    Desired { buckets: management.map(|management| (bucket, management)).into_iter().collect(), users: [(USER, Some(Grant { bucket, key: KEY, .. }))].into() }
-}
-
-fn given_up() -> Desired<'static> { Desired { buckets: [(BUCKET, Management::Relinquish)].into(), ..Desired::default() } }
+type Keys = Arc<Mutex<BTreeMap<String, &'static str>>>;
 
 #[derive(Clone, Copy)]
 enum Change {
@@ -39,7 +35,13 @@ enum Change {
     Revocation,
 }
 
-type Keys = Arc<Mutex<BTreeMap<String, &'static str>>>;
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn granted(bucket: &'static str, management: Option<Management>) -> Desired<'static> {
+    Desired { buckets: management.map(|management| (bucket, management)).into_iter().collect(), users: [(USER, Some(Grant { bucket, key: KEY, .. }))].into() }
+}
+
+fn given_up() -> Desired<'static> { Desired { buckets: [(BUCKET, Management::Relinquish)].into(), ..Desired::default() } }
 
 fn with_key((former, status): (&str, &'static str), refused: Option<(&'static str, Range<u64>)>) -> (Server, Keys) {
     let (keys, started) = (Arc::new(Mutex::new(BTreeMap::from([(former.to_owned(), status)]))), Instant::now());

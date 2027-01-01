@@ -49,16 +49,10 @@ pub(super) struct Lifecycle<'run> {
     pub(super) machine: &'run Machine,
 }
 
-impl<'run> Deref for Lifecycle<'run> {
-    type Target = Claimed<'run>;
-
-    fn deref(&self) -> &Claimed<'run> { &self.claimed }
-}
-
 impl Lifecycle<'_> {
     pub(super) const fn name(&self) -> &Name { self.machine.id.name() }
 
-    // --- [STAGES]
+    // --- [EXECUTION]
 
     pub(super) async fn advance(&self, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let operation = step.work::<MachineOperation>()?;
@@ -80,7 +74,6 @@ impl Lifecycle<'_> {
             return Err(Obstacle::wait(Until::NextRun, "it claims what the machine holds next"));
         }
         let next = match stage {
-            // --- [ADDITION]
             MachineStage::Installing => {
                 let down = self.install().await?;
                 down.iter().for_each(|(owner, reason)| tracing::warn!(machine = %self.machine.id, %owner, reason, "does not run on a new server yet"));
@@ -91,7 +84,7 @@ impl Lifecycle<'_> {
                 let installed = Timestamp::now();
                 MachineStage::Serving { since: installed, checked: installed, down, running: BTreeSet::new() }
             }
-            // --- [LOSS]
+
             MachineStage::Fencing | MachineStage::Starting { .. } | MachineStage::Reserving if self.answers(&state).await => {
                 self.withdraw_archives(step.request.id).await?;
                 MachineStage::returning(BTreeSet::new())
@@ -107,7 +100,7 @@ impl Lifecycle<'_> {
                 self.moving_copies(starting).await?
             }
             MachineStage::Reserving => self.moving_copies(async |_| self.reserve(step, operation).await).await?,
-            // --- [REPLACEMENT]
+
             MachineStage::Ordering => {
                 if !step.has_created::<machines::Machine>() {
                     require_replaceable(&state, self.machine, operation)?;
@@ -139,7 +132,7 @@ impl Lifecycle<'_> {
                 Box::pin(servers::dismiss(&self.accounts, capacity, successor.as_ref().map(|successor| &successor.object), step)).await?;
                 return Ok(next.map_or(Next::Undone { reason }, |next| Next::Stage(*next)));
             }
-            // --- [DEPARTURE]
+
             MachineStage::Draining => self.drain(operation, &state).await?,
             MachineStage::Stopping { since: None } => {
                 self.release_mounts(&state, self.machine).await;
@@ -174,7 +167,7 @@ impl Lifecycle<'_> {
                 self.dismiss_from_hosted_servers(self.machine).await?;
                 return Ok(reason.map_or_else(|| Next::Complete(Outputs::default()), |reason| Next::Undone { reason }));
             }
-            // --- [RETURN]
+
             MachineStage::Returning { since, mut down, running } => {
                 if !matches!(operation, MachineOperation::Loss(_)) && !self.answers(&state).await {
                     self.switch(step, Power::On).await?;
@@ -193,13 +186,9 @@ impl Lifecycle<'_> {
         };
         Ok(Next::Stage(next))
     }
-}
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+    // --- [LOSS]
 
-// --- [LOSS]
-
-impl Lifecycle<'_> {
     async fn moving_copies(&self, work: impl AsyncFnOnce(&CancellationToken) -> Result<MachineStage, Obstacle<DeploymentError>>) -> Result<MachineStage, Obstacle<DeploymentError>> {
         let (relieved, ended) = (CancellationToken::new(), CancellationToken::new());
         let working = async {
@@ -295,11 +284,9 @@ impl Lifecycle<'_> {
         self.reserve_archives(&self.machine.id, abandoned, step.request.id).await?;
         Ok(MachineStage::Replacing { former, successor: None })
     }
-}
 
-// --- [DEPARTURE]
+    // --- [DEPARTURE]
 
-impl Lifecycle<'_> {
     async fn drain(&self, operation: &MachineOperation, state: &Snapshot) -> Result<MachineStage, Obstacle<DeploymentError>> {
         let MachineOperation::Change(change) = operation else { return Err(DeploymentError::refused(self.name(), "is not on its way out of service").into()) };
         match change {
@@ -322,7 +309,6 @@ impl Lifecycle<'_> {
     }
 
     async fn relieve(&self) -> Result<(), DeploymentError> { DeploymentError::collected([self.vacate_entrance(self.machine).await, self.relieve_copies(self.machine).await]) }
-
     async fn vacate(&self) -> Result<(), DeploymentError> { DeploymentError::collected([self.relieve().await, self.vacate_node(self.machine).await, self.vacate_databases(self.machine).await]) }
 
     async fn leave(&self) -> Result<(), Obstacle<DeploymentError>> {
@@ -363,11 +349,9 @@ impl Lifecycle<'_> {
         let staying = if staying.is_empty() { String::new() } else { format!(". {subject}: {}", staying.iter().format(", ")) };
         Obstacle::wait(Until::NextRun, format_args!("it stays out of service until `zirbana machine return {} {}`{staying}", self.environment.id.name(), self.machine.id))
     }
-}
 
-// --- [RETURN]
+    // --- [RETURN]
 
-impl Lifecycle<'_> {
     async fn restore(&self, running: &BTreeSet<ServiceId>, down: &mut BTreeMap<Address, String>) -> Result<(), Obstacle<DeploymentError>> {
         let machine = self.machine;
         self.quell().await?;
@@ -449,11 +433,9 @@ impl Lifecycle<'_> {
         });
         Ok(reasons.collect())
     }
-}
 
-// --- [SERVER]
+    // --- [SERVER]
 
-impl Lifecycle<'_> {
     async fn answers(&self, state: &Snapshot) -> bool {
         let connecting = async {
             let client = self.open(self.machine, state.into()).await?;
@@ -492,7 +474,18 @@ impl Lifecycle<'_> {
     }
 }
 
-// --- [OBSTACLES]
+impl<'run> Deref for Lifecycle<'run> {
+    type Target = Claimed<'run>;
+
+    fn deref(&self) -> &Claimed<'run> { &self.claimed }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn action(reason: impl Display) -> Obstacle<DeploymentError> { Obstacle::wait(Until::Action, reason) }
+
+fn soon(reason: impl Display) -> Obstacle<DeploymentError> { Obstacle::wait(Until::After(PAUSE), reason) }
+fn reasons(failure: &DeploymentError) -> String { failure.causes().map(ToString::to_string).unique().join(", ") }
 
 fn settled(obstacle: Obstacle<DeploymentError>) -> Obstacle<DeploymentError> {
     match obstacle {
@@ -500,12 +493,6 @@ fn settled(obstacle: Obstacle<DeploymentError>) -> Obstacle<DeploymentError> {
         obstacle => obstacle,
     }
 }
-
-fn reasons(failure: &DeploymentError) -> String { failure.causes().map(ToString::to_string).unique().join(", ") }
-
-pub(super) fn action(reason: impl Display) -> Obstacle<DeploymentError> { Obstacle::wait(Until::Action, reason) }
-
-fn soon(reason: impl Display) -> Obstacle<DeploymentError> { Obstacle::wait(Until::After(PAUSE), reason) }
 
 fn barred(condition: &Condition) -> impl Iterator<Item = (&Address, &Evidence)> {
     let went_on = |(writer, Fenced { evidence, .. }): &(&Address, &Fenced)| match (writer.root(), evidence) {

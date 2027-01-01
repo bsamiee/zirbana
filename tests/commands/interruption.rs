@@ -26,12 +26,7 @@ use zirbana_deployment::{FailureClass, RunHandle, SuggestedCall, SuggestedRun};
 
 use super::{Invocation, ProcessFifo, Project, Variant, WITHIN, failure, hurried, input, module};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn declared() -> Backend {
-    let production = environment("production").machines(machine("web", ssh("127.0.0.1").port(1)));
-    backend("tools").apps(app("web", node("./web")).resources("db", postgres())).environments(production)
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn asked(docker: &UnixListener) -> io::Result<UnixStream> {
     let (mut asking, _) = docker.accept().await?;
@@ -40,15 +35,6 @@ async fn asked(docker: &UnixListener) -> io::Result<UnixStream> {
 }
 
 async fn hung_up(mut asking: UnixStream) -> Outcome { Ok(timeout(WITHIN, copy(&mut asking, &mut sink())).await?.map(drop)?) }
-
-async fn detached_run(project: &Project, docker: &UnixListener) -> Outcome<(RunHandle, UnixStream)> {
-    let mut applying = project.engine(&["apply", "--json"]).start()?;
-    let asking = applying.until(asked(docker)).await??;
-    applying.signal(Signal::INT)?;
-    let (status, Variant { value: run }) = applying.answered::<Variant<RunHandle>>().await?;
-    assert_eq!((status, run.environment.as_ref()), (ExitCode::TempFail, LOCAL), "{run}");
-    Ok((run, asking))
-}
 
 async fn report(project: &Project, action: Action, run: &RunHandle) -> Outcome<RunReport> { project.engine(&["run", &action.to_string(), &run.id.to_string()]).answer().await }
 
@@ -59,6 +45,22 @@ async fn opened(file: &Path) -> io::Result<Sender> {
             opened => return opened,
         }
     }
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn declared() -> Backend {
+    let production = environment("production").machines(machine("web", ssh("127.0.0.1").port(1)));
+    backend("tools").apps(app("web", node("./web")).resources("db", postgres())).environments(production)
+}
+
+async fn detached_run(project: &Project, docker: &UnixListener) -> Outcome<(RunHandle, UnixStream)> {
+    let mut applying = project.engine(&["apply", "--json"]).start()?;
+    let asking = applying.until(asked(docker)).await??;
+    applying.signal(Signal::INT)?;
+    let (status, Variant { value: run }) = applying.answered::<Variant<RunHandle>>().await?;
+    assert_eq!((status, run.environment.as_ref()), (ExitCode::TempFail, LOCAL), "{run}");
+    Ok((run, asking))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

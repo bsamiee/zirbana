@@ -18,7 +18,7 @@ use crate::server::{Server, execute_formatted, identifier, literal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [OWNERSHIP_COMMENTS]
+// --- [COMMENTS]
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -43,8 +43,6 @@ pub(crate) struct OwnershipComment {
 impl OwnershipComment {
     pub(crate) fn new(owner: &str) -> Self { Self { owner: Some(owner.to_owned()), ..Self::default() } }
 
-    // --- [DECODING]
-
     pub(crate) fn decode(comment: Option<&str>, owner: &str) -> (Claim, Self) {
         let fields = comment.and_then(|comment| comment.parse::<Value>().ok()).filter(Value::is_object);
         let recorded_owner = fields.as_ref().and_then(|fields| fields.get("owner")?.as_str());
@@ -55,8 +53,6 @@ impl OwnershipComment {
             (Some(_), _) => (Claim::Another, Self::default()),
         }
     }
-
-    // --- [ENCODING]
 
     pub(crate) fn statement(&self, object: &str, name: &str) -> String { format!("COMMENT ON {object} {} IS {}", identifier(name), literal(&serde_json::json!(self).to_string())) }
 }
@@ -151,7 +147,6 @@ impl Verifier {
     }
 
     pub(crate) fn literal(&self) -> String { literal(&self.0) }
-
     pub(crate) fn secret(&self) -> SecretString { self.0.clone().into() }
 }
 

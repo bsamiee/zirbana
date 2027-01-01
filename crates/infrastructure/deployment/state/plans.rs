@@ -50,8 +50,6 @@ pub struct SavedPlan {
     pub releases: BTreeSet<Uuid>,
 }
 
-zirbana::Rewrite! { Infrastructure: SavedPlan }
-
 impl SavedPlan {
     pub(crate) async fn save(self, partition: &Partition, state: &Snapshot, stop: impl Future) -> Result<(), DeploymentError> {
         let (subject, holder) = (Address::from(Segment::Plan(self.revision.id)), self.saved.clone());
@@ -82,13 +80,13 @@ impl SavedPlan {
     }
 }
 
+zirbana::Rewrite! { Infrastructure: SavedPlan }
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Snapshot {
     pub(crate) fn applicable_plans(&self) -> impl Iterator<Item = &SavedPlan> { self.plans.values().filter(|plan| plan.is_applicable(self)) }
 }
-
-// --- [SCOPES]
 
 pub(crate) fn saving_scope() -> Scope { Scope::default().reading([Address::from(Segment::Artifacts).operation()]) }
 

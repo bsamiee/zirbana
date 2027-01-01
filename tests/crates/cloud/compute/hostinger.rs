@@ -1,5 +1,4 @@
-use core::mem::discriminant;
-use core::num::NonZero;
+use core::{mem::discriminant, num::NonZero};
 
 use futures::FutureExt;
 use jiff::Timestamp;
@@ -18,13 +17,13 @@ use zirbana_compute::machines::{Machine, MachineOrder, PowerState};
 use crate::accounts::{OWNER, found, order, owned, request};
 use crate::machines::powered;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const TEMPLATE: NonZero<u64> = NonZero::new(6523).unwrap();
-
 const SCRIPT: Option<NonZero<u64>> = NonZero::new(1);
-
 const OTHER: Uuid = Uuid::from_u128(9);
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn account() -> Result<Account, ProviderError> { Ok(Account::new(hostinger::Client::connect("token")?, NonZero::new(521))) }
 

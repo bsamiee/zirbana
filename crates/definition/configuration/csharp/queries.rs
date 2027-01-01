@@ -170,8 +170,6 @@ fn enumeration(Enumeration { labels, name, .. }: &Enumeration<'_>) -> csharp::To
     }
 }
 
-// --- [METHODS]
-
 fn method(Function { query, name, parameters, columns }: &Function<'_, Npgsql>) -> csharp::Tokens {
     let file = &query.description.name;
     let (parameters, arguments): (Vec<_>, Vec<_>) = iter::zip(1.., parameters).map(|(number, value)| parameter(&format!("p{number}"), value)).unzip();

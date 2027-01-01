@@ -1,11 +1,10 @@
 use core::{convert::identity, iter};
-use std::io::{Seek, Write};
+use std::env;
+use std::ffi::OsString;
+use std::io::{self, Seek, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::{
-    env, io,
-    process::{ExitCode, Stdio},
-};
-use std::{ffi::OsString, os::unix::process::CommandExt};
+use std::process::{ExitCode, Stdio};
 
 use futures::FutureExt;
 use itertools::Itertools;
@@ -35,8 +34,6 @@ use crate::service::ServiceCommand;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ProjectOptions {
-    // --- [HOST]
-
     pub(crate) async fn host(&self) -> Result<Host, DeploymentError> {
         let root = fs_err::canonicalize(self.directory.as_deref().unwrap_or(Path::new("."))).map_err(during("resolve the project directory"))?;
         let definition = match &self.definition {
@@ -53,38 +50,7 @@ impl ProjectOptions {
         home.ok_or_else(|| DeploymentError::reported(FailureClass::Refused, "a home directory is required through `HOME` or `--home`"))
     }
 
-    // --- [INPUT]
-
-    async fn input(&self) -> Result<&[u8], DeploymentError> {
-        let reading = async || {
-            let mut bytes = Vec::new();
-            Reader::stdin()?.read_to_end(&mut bytes).await.map_err(during("read standard input"))?;
-            Ok::<_, DeploymentError>(bytes)
-        };
-        self.input.get_or_try_init(reading).await.map(Vec::as_slice)
-    }
-
-    // --- [LIFETIME]
-
     pub(crate) fn run(&self, command: &'static str) -> Result<Run, DeploymentError> { Ok(Run::new(command, self.started).with_signals()?.within(self.within)) }
-
-    #[expect(clippy::disallowed_methods, reason = "The process restarts with the arguments it was given")]
-    fn regroup(&self, error: DeploymentError) -> DeploymentError {
-        let restart = || {
-            let invocation = iter::chain([OsString::from(env::current_exe()?), format!("--started={}", self.started).into()], env::args_os().skip(1));
-            let mut command = with_group(GROUP, env::var_os("PATH").as_deref(), invocation).map_err(io::Error::other)?;
-            let replayed = self.input.get().map(|data| {
-                let mut saved = tempfile::tempfile()?;
-                saved.write_all(data)?;
-                saved.rewind()?;
-                Ok::<_, io::Error>(Stdio::from(saved))
-            });
-            Ok::<_, io::Error>(command.stdin(replayed.transpose()?.unwrap_or_else(Stdio::inherit)).exec())
-        };
-        if error.needs_group() { error.during(format!("restart under the Docker group ({})", restart().unwrap_or_else(identity))) } else { error }
-    }
-
-    // --- [TERMINAL]
 
     pub(crate) fn perform<O: Operation>(&self, operation: O, is_json: bool, filter: EnvFilter) -> Result<ExitCode, DeploymentError> {
         blocked(Runtime::Current, async {
@@ -94,8 +60,6 @@ impl ProjectOptions {
             ended.map(Into::into).map_err(|cancel| run.ended(cancel))
         })
     }
-
-    // --- [SDK]
 
     pub(crate) async fn invoke<O: Operation>(&self) -> Result<OperationResult<Value>, DeploymentError> {
         let run = match self.progress {
@@ -119,6 +83,31 @@ impl ProjectOptions {
             (Err(error), OperationResult::Failed { failure }) if error.needs_group() => OperationResult::Failed { failure: Box::new(Failure { message: self.regroup(error).to_string(), ..*failure }) },
             (_, result) => result,
         })
+    }
+
+    async fn input(&self) -> Result<&[u8], DeploymentError> {
+        let reading = async || {
+            let mut bytes = Vec::new();
+            Reader::stdin()?.read_to_end(&mut bytes).await.map_err(during("read standard input"))?;
+            Ok::<_, DeploymentError>(bytes)
+        };
+        self.input.get_or_try_init(reading).await.map(Vec::as_slice)
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "The process restarts with the arguments it was given")]
+    fn regroup(&self, error: DeploymentError) -> DeploymentError {
+        let restart = || {
+            let invocation = iter::chain([OsString::from(env::current_exe()?), format!("--started={}", self.started).into()], env::args_os().skip(1));
+            let mut command = with_group(GROUP, env::var_os("PATH").as_deref(), invocation).map_err(io::Error::other)?;
+            let replayed = self.input.get().map(|data| {
+                let mut saved = tempfile::tempfile()?;
+                saved.write_all(data)?;
+                saved.rewind()?;
+                Ok::<_, io::Error>(Stdio::from(saved))
+            });
+            Ok::<_, io::Error>(command.stdin(replayed.transpose()?.unwrap_or_else(Stdio::inherit)).exec())
+        };
+        if error.needs_group() { error.during(format!("restart under the Docker group ({})", restart().unwrap_or_else(identity))) } else { error }
     }
 }
 
@@ -150,6 +139,9 @@ pub(crate) fn execute(Arguments { command, project, verbosity, log }: Arguments)
     ended.map_err(|error| CommandFailure::Deployment { error: Box::new(project.regroup(error)), directory: project.directory, definition: project.definition })
 }
 
+pub(crate) fn blocked<T>(runtime: Runtime, work: impl Future<Output = Result<T, DeploymentError>>) -> Result<T, DeploymentError> { runtime.block_on(work).map_err(during("start a runtime"))? }
+pub(crate) fn current_engine() -> Result<Engine, DeploymentError> { env::current_exe().and_then(Engine::read).map_err(during("locate the engine executable")) }
+
 fn mcp(project: &ProjectOptions) -> Result<ExitCode, DeploymentError> {
     blocked(Runtime::Pool { shutdown: <Stop>::GRACE }, async {
         let stopped = Signals::listen([SignalKind::interrupt(), SignalKind::terminate()])?;
@@ -163,7 +155,3 @@ fn prefer_disk_for_tempfiles() {
     let is_memory = cfg!(target_os = "linux") && env::var_os("TMPDIR").is_none();
     (is_memory && rustix::fs::access(DISK, Access::WRITE_OK | Access::EXEC_OK).is_ok()).then(|| drop(tempfile::env::override_temp_dir(DISK.as_ref())));
 }
-
-pub(crate) fn blocked<T>(runtime: Runtime, work: impl Future<Output = Result<T, DeploymentError>>) -> Result<T, DeploymentError> { runtime.block_on(work).map_err(during("start a runtime"))? }
-
-pub(crate) fn current_engine() -> Result<Engine, DeploymentError> { env::current_exe().and_then(Engine::read).map_err(during("locate the engine executable")) }

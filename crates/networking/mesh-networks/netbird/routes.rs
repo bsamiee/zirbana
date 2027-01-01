@@ -15,8 +15,6 @@ use crate::peers::{Peer, Routes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [RECORDS]
-
 #[serde_with::apply(Vec => #[serde_as(as = "DefaultOnNull")] #[serde(default)])]
 #[serde_with::serde_as]
 #[derive(Debug, Deserialize)]
@@ -50,11 +48,8 @@ struct Record {
 
 impl Record {
     fn range(&self) -> Option<IpNet> { rules::range(self.address.as_deref().filter(|_| self.domains.as_ref().is_none_or(Vec::is_empty))?) }
-
     fn name(peer: &str, range: IpNet) -> String { format!("{peer}-{range}") }
 }
-
-// --- [ROUTES]
 
 #[derive(Debug)]
 struct RouteSet {
@@ -80,8 +75,6 @@ impl RouteSet {
 pub struct Routing(Vec<RouteSet>);
 
 impl Routing {
-    fn routes(&self) -> impl Iterator<Item = (IpNet, &RouteSet, &Record)> { self.0.iter().flat_map(|set| set.records.iter().filter_map(move |record| Some((record.range()?, set, record)))) }
-
     pub(super) fn through(&self, peer: &str, groups: &BTreeSet<String>) -> Routes {
         let assigned = self.routes().filter_map(|(range, set, record)| Some((range, set.is_enabled_for(peer, groups)? && record.router.enabled))).into_grouping_map().max();
         let enabled = assigned.iter().filter(|(_, is_enabled)| **is_enabled).map(|(range, _)| *range).collect();
@@ -98,11 +91,11 @@ impl Routing {
         });
         checked.collect()
     }
+
+    fn routes(&self) -> impl Iterator<Item = (IpNet, &RouteSet, &Record)> { self.0.iter().flat_map(|set| set.records.iter().filter_map(move |record| Some((record.range()?, set, record)))) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn description(peer: &str) -> String { format!("Routes for peer {peer}") }
 
 impl Client {
     pub(super) async fn routing(&self) -> Result<Routing, ProviderError> {
@@ -168,3 +161,5 @@ impl Client {
         self.api.submit(Method::PUT, path, Some(&update.collect::<Map<_, _>>())).await
     }
 }
+
+fn description(peer: &str) -> String { format!("Routes for peer {peer}") }

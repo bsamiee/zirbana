@@ -32,6 +32,35 @@ pub struct WorkloadRun {
     pub status: Status,
 }
 
+impl WorkloadRun {
+    pub(crate) fn chronology(&self) -> (Timestamp, Uuid) { (self.due.unwrap_or(self.requested), self.id) }
+}
+
+impl fmt::Display for WorkloadRun {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{} {} at {}", self.workload, self.id, self.due.unwrap_or(self.requested))?;
+        self.target.iter().try_for_each(|target| write!(out, " on {target}"))?;
+        write!(out, " · ")?;
+        match &self.status {
+            Status::Queued => write!(out, "queued"),
+            Status::Starting { sent } => write!(out, "awaiting confirmation of start at {sent}"),
+            Status::Running { began } => write!(out, "running since {began}"),
+            Status::Stopping { reason, .. } => write!(out, "stopping ({reason})"),
+            Status::Skipped { reason } => write!(out, "skipped ({reason})"),
+            Status::Unknown { reason, .. } => write!(out, "outcome unknown ({reason})"),
+            Status::Exited { ended, code, signal, timed_out, reason, .. } => {
+                write!(out, "ended at {ended}")?;
+                code.iter().try_for_each(|code| write!(out, " · exit {code}"))?;
+                signal.iter().try_for_each(|signal| write!(out, " · signal {signal}"))?;
+                timed_out.then(|| write!(out, " · timed out")).transpose()?;
+                reason.iter().try_for_each(|reason| write!(out, " · {reason}"))
+            }
+        }?;
+        writeln!(out)?;
+        self.status.output().filter(|output| !output.is_empty()).map_or(Ok(()), |output| writeln!(out, "{}", output.strip_suffix('\n').unwrap_or(output)))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Status {
@@ -67,6 +96,22 @@ pub enum Status {
     },
 }
 
+impl Status {
+    pub const fn is_pending(&self) -> bool { matches!(self, Self::Queued | Self::Starting { .. } | Self::Running { .. } | Self::Stopping { .. }) }
+
+    pub(crate) const fn has_run(&self) -> bool { matches!(self, Self::Exited { .. } | Self::Unknown { .. }) }
+
+    pub(crate) fn without_output(&self) -> Self {
+        let mut status = self.clone();
+        if let Self::Exited { output, .. } | Self::Unknown { output, .. } = &mut status {
+            *output = None;
+        }
+        status
+    }
+
+    const fn output(&self) -> Option<&String> { if let Self::Exited { output, .. } | Self::Unknown { output, .. } = self { output.as_ref() } else { None } }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[display(rename_all = "lowercase")]
 #[serde(rename_all = "camelCase")]
@@ -93,51 +138,6 @@ pub enum Withdrawal {
     Removed,
     #[display("data recovery")]
     Recovery,
-}
-
-impl Status {
-    pub const fn is_pending(&self) -> bool { matches!(self, Self::Queued | Self::Starting { .. } | Self::Running { .. } | Self::Stopping { .. }) }
-
-    pub(crate) const fn has_run(&self) -> bool { matches!(self, Self::Exited { .. } | Self::Unknown { .. }) }
-
-    const fn output(&self) -> Option<&String> { if let Self::Exited { output, .. } | Self::Unknown { output, .. } = self { output.as_ref() } else { None } }
-
-    pub(crate) fn without_output(&self) -> Self {
-        let mut status = self.clone();
-        if let Self::Exited { output, .. } | Self::Unknown { output, .. } = &mut status {
-            *output = None;
-        }
-        status
-    }
-}
-
-impl WorkloadRun {
-    pub(crate) fn chronology(&self) -> (Timestamp, Uuid) { (self.due.unwrap_or(self.requested), self.id) }
-}
-
-impl fmt::Display for WorkloadRun {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{} {} at {}", self.workload, self.id, self.due.unwrap_or(self.requested))?;
-        self.target.iter().try_for_each(|target| write!(out, " on {target}"))?;
-        write!(out, " · ")?;
-        match &self.status {
-            Status::Queued => write!(out, "queued"),
-            Status::Starting { sent } => write!(out, "awaiting confirmation of start at {sent}"),
-            Status::Running { began } => write!(out, "running since {began}"),
-            Status::Stopping { reason, .. } => write!(out, "stopping ({reason})"),
-            Status::Skipped { reason } => write!(out, "skipped ({reason})"),
-            Status::Unknown { reason, .. } => write!(out, "outcome unknown ({reason})"),
-            Status::Exited { ended, code, signal, timed_out, reason, .. } => {
-                write!(out, "ended at {ended}")?;
-                code.iter().try_for_each(|code| write!(out, " · exit {code}"))?;
-                signal.iter().try_for_each(|signal| write!(out, " · signal {signal}"))?;
-                timed_out.then(|| write!(out, " · timed out")).transpose()?;
-                reason.iter().try_for_each(|reason| write!(out, " · {reason}"))
-            }
-        }?;
-        writeln!(out)?;
-        self.status.output().filter(|output| !output.is_empty()).map_or(Ok(()), |output| writeln!(out, "{}", output.strip_suffix('\n').unwrap_or(output)))
-    }
 }
 
 // --- [TIMELINES]
@@ -215,7 +215,7 @@ impl Entry {
     }
 }
 
-// --- [LEDGER]
+// --- [STORAGE]
 
 #[derive(Debug, Clone)]
 pub(crate) struct Ledger(Partition);
@@ -232,7 +232,12 @@ impl Ledger {
 
     pub(crate) async fn claim(&self, scope: Scope, holder: &Holder) -> Result<Claim<Key, Entry>, StateFailure> { self.0.claim(scope, holder).await }
 
-    // --- [RENAMES]
+    pub(crate) async fn reset(&self, holder: &Holder) -> Result<(), StateFailure> {
+        if !self.is_initialized().await? {
+            return Ok(());
+        }
+        self.claim(Scope::everything(), holder).await?.reset().await
+    }
 
     pub(super) async fn identities(&self, pending: Option<&Renames>, renames: &Renames) -> Result<(BTreeSet<Address>, BTreeMap<Address, Address>), StateFailure> {
         let current = self.read(&Scope::everything(), pending.map_or_default(slice::from_ref)).await?;
@@ -254,15 +259,6 @@ impl Ledger {
             claim.update(|entries| *entries = next).await
         });
         moving.await
-    }
-
-    // --- [PARTITIONS]
-
-    pub(crate) async fn reset(&self, holder: &Holder) -> Result<(), StateFailure> {
-        if !self.is_initialized().await? {
-            return Ok(());
-        }
-        self.claim(Scope::everything(), holder).await?.reset().await
     }
 }
 

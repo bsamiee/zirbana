@@ -28,6 +28,8 @@ struct RouteResponse {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [ROUTE_TABLES]
+
 #[async_trait]
 impl Supplier<RouteTable> for Team {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, idempotency: Idempotency::Name } }
@@ -87,10 +89,11 @@ async fn table(team: &Team, network: &str, subnet: &str, asked: Option<(Uuid, &R
     Ok(Observation::new(subnet, subnet, owner, Condition::Ready, RouteTable { network: network.to_owned(), subnets: [subnet.to_owned()].into(), routes, inherited }))
 }
 
+// --- [IP_FORWARDING]
+
 #[async_trait]
 impl Supplier<IpForwarding> for Team {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Unrecorded, idempotency: Idempotency::Name } }
-
     fn list(&self) -> Discovery<'_, IpForwarding> { stream::empty().boxed() }
 
     async fn find_order(&self, IpForwardingRequest { network, machine, .. }: &IpForwardingRequest<'_>, _: Uuid) -> Result<Option<Observation<IpForwarding>>, ProviderError> {

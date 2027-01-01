@@ -13,21 +13,6 @@ use crate::types::{Body, Declaration, Field, Others, Shape, Type, Types, Union};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-struct Member<'record> {
-    key: &'record str,
-    description: Option<String>,
-    is_required: bool,
-    is_deprecated: bool,
-    annotation: python::Tokens,
-}
-
-impl Member<'_> {
-    fn annotation(&self) -> python::Tokens {
-        let annotation = &self.annotation;
-        if self.is_required { annotation.clone() } else { quote!($(python::import("typing", "NotRequired"))[$annotation]) }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct Spelling {
     pub json: &'static str,
@@ -115,11 +100,35 @@ impl Spelling {
     }
 }
 
+struct Member<'record> {
+    key: &'record str,
+    description: Option<String>,
+    is_required: bool,
+    is_deprecated: bool,
+    annotation: python::Tokens,
+}
+
+impl Member<'_> {
+    fn annotation(&self) -> python::Tokens {
+        let annotation = &self.annotation;
+        if self.is_required { annotation.clone() } else { quote!($(python::import("typing", "NotRequired"))[$annotation]) }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [LAYOUT]
 
 pub fn blocks(blocks: impl IntoIterator<Item = python::Tokens>) -> python::Tokens { quote!($("\n")$(for block in blocks join ($("\n\n")) => $block$['\r'])) }
+
+pub fn documentation(text: &str) -> python::Tokens {
+    let lines = text.lines().map(|line| line.trim_end().replace('\\', r"\\").replace('"', r#"\""#)).collect_vec();
+    match lines.as_slice() {
+        [] => quote!(),
+        [line] => quote!($(format!(r#""""{line}""""#))),
+        [first, rest @ ..] => quote!($(format!(r#""""{first}"#))$(for line in rest => $(if line.is_empty() { $['\n'] } else { $['\r']$line }))$['\r']$("\"\"\"")),
+    }
+}
 
 pub(crate) fn listed(open: &python::Tokens, items: &[python::Tokens], close: &str) -> python::Tokens {
     const LINE_LENGTH: usize = 120;
@@ -161,15 +170,6 @@ fn typed_dict(name: &str, parameters: &str, documented: Option<python::Tokens>, 
                 $(documentation(&iter::chain(member.is_deprecated.then_some("Deprecated."), member.description.as_deref()).join(" ")))
                 $['\r']
             )
-    }
-}
-
-pub fn documentation(text: &str) -> python::Tokens {
-    let lines = text.lines().map(|line| line.trim_end().replace('\\', r"\\").replace('"', r#"\""#)).collect_vec();
-    match lines.as_slice() {
-        [] => quote!(),
-        [line] => quote!($(format!(r#""""{line}""""#))),
-        [first, rest @ ..] => quote!($(format!(r#""""{first}"#))$(for line in rest => $(if line.is_empty() { $['\n'] } else { $['\r']$line }))$['\r']$("\"\"\"")),
     }
 }
 

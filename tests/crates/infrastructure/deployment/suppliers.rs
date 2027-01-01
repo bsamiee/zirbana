@@ -9,7 +9,7 @@ use zirbana_declarations::hostinger::{self, Order, Vps};
 
 pub(crate) const VIRTUAL_MACHINE: &str = "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Compute/virtualMachines/web";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn suppliers(stock: impl Fn(&mut Objects) + Send + Sync + 'static) -> Suppliers<7> { beside(&team(stock)) }
 

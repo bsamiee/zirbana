@@ -38,6 +38,8 @@ impl FromStr for Destination {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 choice! {
     Decision {
         Absent {

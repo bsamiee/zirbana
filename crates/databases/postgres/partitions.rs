@@ -6,36 +6,29 @@ use serde::{Deserialize, Serialize};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-cfg_select! {
-    feature = "client" => {
-        mod tables;
-
-        pub use self::tables::Refusal;
-        pub(crate) use self::tables::Table;
-    }
-    _ => {}
-}
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PRINTER: SpanPrinter = SpanPrinter::new().designator(Designator::Verbose).spacing(Spacing::BetweenUnitsAndDesignators);
+#[cfg(feature = "client")]
+mod tables;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [CALENDAR]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Length {
+    Hours(i32),
+    Months(i32),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, derive_more::Display)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(with = "String", description = "Span of the calendar in UTC, in whole hours, days and weeks or in whole months and years, such as `12 hours` or `1 \
     month`.", extend("examples" = ["1 month"])))]
 #[serde(try_from = "Span", into = "Span")]
-#[display("{}", PRINTER.span_to_string(&Span::from(*self)))]
+#[display("{}", Self::PRINTER.span_to_string(&Span::from(*self)))]
 pub struct CalendarSpan(Length);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum Length {
-    Hours(i32),
-    Months(i32),
+impl CalendarSpan {
+    const PRINTER: SpanPrinter = SpanPrinter::new().designator(Designator::Verbose).spacing(Spacing::BetweenUnitsAndDesignators);
 }
 
 impl TryFrom<Span> for CalendarSpan {
@@ -52,7 +45,7 @@ impl TryFrom<Span> for CalendarSpan {
                 months.and_then(|months| Span::new().try_months(months).ok()).filter(Span::is_positive).map(|months| Length::Months(months.get_months()))
             }
         };
-        length.map(Self).ok_or_else(|| InvalidSpan(PRINTER.span_to_string(&span)))
+        length.map(Self).ok_or_else(|| InvalidSpan(Self::PRINTER.span_to_string(&span)))
     }
 }
 
@@ -98,3 +91,10 @@ pub enum Partitioning {
         ahead: Option<NonZero<u64>>,
     },
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+#[cfg(feature = "client")]
+pub use self::tables::Refusal;
+#[cfg(feature = "client")]
+pub(crate) use self::tables::Table;

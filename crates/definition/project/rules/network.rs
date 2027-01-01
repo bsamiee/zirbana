@@ -36,6 +36,14 @@ pub(super) fn check(view: &View<'_>) -> Vec<Refusal> {
     operators.chain(overlapped).chain(shared).chain(peered).chain(installed).chain(mesh).collect()
 }
 
+impl View<'_> {
+    fn crossed(&self, at: &Site, range: &IpNet) -> Vec<Refusal> {
+        let blocks = self.rows::<Vpc>().flat_map(|(at, network)| at.rows("blocks", &network.blocks).map(move |(at, block)| (at, network, block)));
+        let crossed = blocks.filter(|(.., block)| overlap(block, range));
+        crossed.map(|(other, network, block)| at.clone().refuse(format!("`{range}` overlaps `{block}` of `{}`, which machines reach directly", network.id)).beside(other)).collect()
+    }
+}
+
 // --- [NETWORKS]
 
 impl Vpc {
@@ -108,14 +116,8 @@ impl Vpc {
 // --- [SUBNETS]
 
 impl Subnet {
-    fn attached<'document>(&self, network: &'document Vpc, view: &View<'document>) -> impl Iterator<Item = &'document Machine> {
-        view.environment.members(network, Some(self.cidr)).unique_by(|machine| machine.declaration())
-    }
-
     fn check(&self, network: &Vpc, at: &Site, view: &View<'_>) -> Vec<Refusal> {
         let (Self { cidr, machines, location, ipv6, routes, origin, .. }, provider) = (self, network.provider.as_ref());
-
-        // --- [RANGE]
 
         let outside = network.blocks.iter().all(|block| !block.contains(cidr)).then(|| format!("`{cidr}` is outside the blocks of `{}`", network.id));
         let unfit = provider.filter(|_| *origin == Origin::Create).and_then(|supplier| supplier.unfit(cidr));
@@ -129,8 +131,6 @@ impl Subnet {
             (None | Some(Provider::Azure(_) | Provider::Digitalocean(_)), _) => Some("AWS and Google Cloud alone give a subnet an IPv6 range. Leave it out".to_owned()),
         });
         let faults = at.faults([(&["cidr"], host_bits(cidr)), (&["cidr"], outside), (&["cidr"], unfit), (&["location"], misplaced), (&["ipv6"], unnumbered)]);
-
-        // --- [MEMBERS]
 
         let list = at.key("machines");
         let absent = machines.iter().filter_map(|reference| Some(list.clone().refuse(view.lacks(reference)?)));
@@ -146,8 +146,6 @@ impl Subnet {
             });
             apart.map(|reason| list.clone().refuse(reason)).into_iter().chain(duplicate)
         });
-
-        // --- [ROUTES]
 
         let rows = at.rows("routes", routes);
         let twice = repeated(rows.clone().map(|(at, route)| (route.to.trunc(), at)), |to| format!("`{to}` is routed already"));
@@ -175,6 +173,10 @@ impl Subnet {
         let routed = rows.flat_map(|(at, StaticRoute { to, via })| at.faults([(&["to"], taken(to.trunc())), (&["to"], host_bits(to)), (&["via"], unreached(via))]));
         let gateway = self.nat.iter().flat_map(|nat| nat.check(&at.key("nat"), self, network));
         faults.chain(absent).chain(members).chain(routed).chain(twice).chain(gateway).collect()
+    }
+
+    fn attached<'document>(&self, network: &'document Vpc, view: &View<'document>) -> impl Iterator<Item = &'document Machine> {
+        view.environment.members(network, Some(self.cidr)).unique_by(|machine| machine.declaration())
     }
 }
 
@@ -225,19 +227,7 @@ impl Mesh {
     }
 }
 
-impl View<'_> {
-    fn crossed(&self, at: &Site, range: &IpNet) -> Vec<Refusal> {
-        let blocks = self.rows::<Vpc>().flat_map(|(at, network)| at.rows("blocks", &network.blocks).map(move |(at, block)| (at, network, block)));
-        let crossed = blocks.filter(|(.., block)| overlap(block, range));
-        crossed.map(|(other, network, block)| at.clone().refuse(format!("`{range}` overlaps `{block}` of `{}`, which machines reach directly", network.id)).beside(other)).collect()
-    }
-}
-
 // --- [CLUSTERS]
-
-impl K3s {
-    fn sites(&self, at: &Site) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, Site)> { at.rows("servers", &self.servers).chain(at.rows("agents", &self.agents)).map(|(at, machine)| (machine, at)) }
-}
 
 impl Cluster {
     pub(crate) fn check(&self, at: &Site, view: &View<'_>) -> Vec<Refusal> {
@@ -260,4 +250,8 @@ impl Cluster {
             }
         }
     }
+}
+
+impl K3s {
+    fn sites(&self, at: &Site) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, Site)> { at.rows("servers", &self.servers).chain(at.rows("agents", &self.agents)).map(|(at, machine)| (machine, at)) }
 }

@@ -20,18 +20,33 @@ use crate::environments::{Checkout, lost, runtime};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const LOGIN: u8 = 1;
-
 const SERVED: u8 = 2;
-
 const OTHER: u8 = 3;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Refusing;
 
 impl Handler for Refusing {
     type Error = russh::Error;
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn failures(checkout: &Checkout, serving: impl Future<Output = Outcome<!>>) -> Outcome<Vec<DeploymentError>> {
+    let plan = tokio::select! {
+        planned = checkout.inspect() => planned?,
+        served = serving => match served? {},
+    };
+    Ok(plan.inventory.failures)
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+pub(crate) fn key(seed: u8) -> PrivateKey { Ed25519Keypair::from_seed(&[seed; Ed25519PrivateKey::BYTE_SIZE]).into() }
+
+fn public(seed: u8) -> String { key(seed).public_key().to_string() }
+fn served(port: u16) -> Machine { machine("web", ssh("127.0.0.1").port(port)) }
 
 async fn refuse_logins(listener: TcpListener) -> Outcome<!> {
     let mut config = Config::default();
@@ -44,12 +59,6 @@ async fn refuse_logins(listener: TcpListener) -> Outcome<!> {
     }
 }
 
-pub(crate) fn key(seed: u8) -> PrivateKey { Ed25519Keypair::from_seed(&[seed; Ed25519PrivateKey::BYTE_SIZE]).into() }
-
-fn public(seed: u8) -> String { key(seed).public_key().to_string() }
-
-fn served(port: u16) -> Machine { machine("web", ssh("127.0.0.1").port(port)) }
-
 fn dialing(declared: impl FnOnce(u16) -> Environment, run: impl AsyncFnOnce(&Checkout, TcpListener) -> Outcome) -> Outcome {
     let login = key(LOGIN).to_openssh(LineEnding::LF)?;
     let running = async {
@@ -58,14 +67,6 @@ fn dialing(declared: impl FnOnce(u16) -> Environment, run: impl AsyncFnOnce(&Che
         run(&Checkout::declaring(&backend("tools").environments(declared))?, listener).await
     };
     temp_env::with_vars(["ZIRBANA_MACHINE_WEB_KEY", "ZIRBANA_MACHINE_API_KEY"].map(|name| (name, Some(login.as_str()))), || runtime()?.block_on(running))
-}
-
-async fn failures(checkout: &Checkout, serving: impl Future<Output = Outcome<!>>) -> Outcome<Vec<DeploymentError>> {
-    let plan = tokio::select! {
-        planned = checkout.inspect() => planned?,
-        served = serving => match served? {},
-    };
-    Ok(plan.inventory.failures)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

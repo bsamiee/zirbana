@@ -69,17 +69,6 @@ pub(super) struct Order {
     status: OrderStatus,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum OrderStatus {
-    Completed,
-    #[serde(alias = "failed", alias = "cancelled", alias = "refunded", alias = "fraud_refund")]
-    Refused,
-    #[default]
-    #[serde(other)]
-    Open,
-}
-
 impl Order {
     pub(super) fn accepted(self) -> Result<Self, ProviderError> {
         match self.status {
@@ -95,6 +84,17 @@ impl Order {
             OrderStatus::Open | OrderStatus::Refused => Progress::Awaiting(format!("Hostinger order {} awaits payment. {meanwhile}", self.id)),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum OrderStatus {
+    Completed,
+    #[serde(alias = "failed", alias = "cancelled", alias = "refunded", alias = "fraud_refund")]
+    Refused,
+    #[default]
+    #[serde(other)]
+    Open,
 }
 
 #[derive(Deserialize)]
@@ -176,7 +176,30 @@ impl Compute for Account {
 }
 
 impl Account {
-    // --- [DELIVERY]
+    pub async fn subscription(&self, machine: &Observation<Machine>) -> Result<Subscription, ProviderError> {
+        let server = Machine::current(self, machine).await?;
+        let subscription = self.client.subscription(server.subscription()?).await?;
+        subscription.ok_or_else(|| PROVIDER.refuse(format_args!("the subscription of VPS {}", server.id), Refusal::Absent))
+    }
+
+    pub async fn estimate_upgrade<'order>(&self, machine: &'order Observation<Machine>, price: &'order str) -> Result<Upgrade<'order>, ProviderError> {
+        let server = Machine::current(self, machine).await?;
+        let estimate = self.client.ask(["billing", "v1", "subscriptions", server.subscription()?, "upgrade", "estimate"], &json!({ "item_price_id": price })).await?;
+        Ok(Upgrade { machine, price, estimate, from: server.plan })
+    }
+
+    pub async fn upgrade(&self, Upgrade { machine, price, from, .. }: &Upgrade<'_>, payment_method: Option<NonZero<u64>>) -> Result<Operation, ProviderError> {
+        let (id, server) = (&machine.identity.id, Machine::current(self, machine).await?);
+        (server.plan == *from).ok_or_else(|| PROVIDER.refuse(id, Refusal::State("its plan is another than the one this upgrade was estimated for")))?;
+        let body = json!({ "item_price_id": price, "payment_method_id": payment_method });
+        let order: Order = self.client.write(Method::POST, ["billing", "v1", "subscriptions", server.subscription()?, "upgrade"], &body).await?;
+        Ok(Receipt::Upgrade { order: order.accepted()?, machine: id.clone(), from: server.plan }.into())
+    }
+
+    pub(super) async fn end_renewal(&self, subscription: &str, machine: Option<&str>) -> Result<Operation, ProviderError> {
+        let subscription = self.client.set_renewal(subscription, false).await?.id;
+        Ok(machine.map_or_default(|machine| Receipt::Ending { machine: machine.to_owned(), subscription }.into()))
+    }
 
     pub(super) async fn deliver(&self, order: Option<&Order>, machine: Option<&str>, setup: &Setup) -> Result<Progress, ProviderError> {
         let paid = order.and_then(|order| order.subscription_id.as_deref());
@@ -221,32 +244,5 @@ impl Account {
             }
             (Condition::Pending, _) => Ok(Progress::Pending { after: None }),
         }
-    }
-
-    // --- [SUBSCRIPTIONS]
-
-    pub async fn subscription(&self, machine: &Observation<Machine>) -> Result<Subscription, ProviderError> {
-        let server = Machine::current(self, machine).await?;
-        let subscription = self.client.subscription(server.subscription()?).await?;
-        subscription.ok_or_else(|| PROVIDER.refuse(format_args!("the subscription of VPS {}", server.id), Refusal::Absent))
-    }
-
-    pub async fn estimate_upgrade<'order>(&self, machine: &'order Observation<Machine>, price: &'order str) -> Result<Upgrade<'order>, ProviderError> {
-        let server = Machine::current(self, machine).await?;
-        let estimate = self.client.ask(["billing", "v1", "subscriptions", server.subscription()?, "upgrade", "estimate"], &json!({ "item_price_id": price })).await?;
-        Ok(Upgrade { machine, price, estimate, from: server.plan })
-    }
-
-    pub async fn upgrade(&self, Upgrade { machine, price, from, .. }: &Upgrade<'_>, payment_method: Option<NonZero<u64>>) -> Result<Operation, ProviderError> {
-        let (id, server) = (&machine.identity.id, Machine::current(self, machine).await?);
-        (server.plan == *from).ok_or_else(|| PROVIDER.refuse(id, Refusal::State("its plan is another than the one this upgrade was estimated for")))?;
-        let body = json!({ "item_price_id": price, "payment_method_id": payment_method });
-        let order: Order = self.client.write(Method::POST, ["billing", "v1", "subscriptions", server.subscription()?, "upgrade"], &body).await?;
-        Ok(Receipt::Upgrade { order: order.accepted()?, machine: id.clone(), from: server.plan }.into())
-    }
-
-    pub(super) async fn end_renewal(&self, subscription: &str, machine: Option<&str>) -> Result<Operation, ProviderError> {
-        let subscription = self.client.set_renewal(subscription, false).await?.id;
-        Ok(machine.map_or_default(|machine| Receipt::Ending { machine: machine.to_owned(), subscription }.into()))
     }
 }

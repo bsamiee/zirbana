@@ -60,10 +60,29 @@ mod networks;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const SERVER: &str = "9cc10173-e9ea-4176-9dbc-a4cee4c4ff30";
-
 const DATABASES: &str = "instance:main/runtime";
-
 const BACKEND: &str = "the backend";
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn missing(wanted: impl IntoIterator<Item = (Secret, Subject)>, is_held: impl Fn(&str) -> bool, allow_ambient: bool) -> Vec<String> {
+    let refused = unheld(wanted, is_held, allow_ambient).err();
+    refused.into_iter().flatten().map(|refusal| refusal.at.subject.to_string()).sorted().collect()
+}
+
+impl Checkout {
+    pub(crate) fn ordered(&self) -> Outcome<MachineOrder> {
+        let environment = self.document.environments.first().ok_or("no declared environment")?;
+        let retired = environment.retire_machines.iter().map(|retired| MachineOrder { capacity: retired.capacity.clone(), origin: Origin::Create, .. });
+        Ok(environment.machines.iter().map(MachineOrder::from).chain(retired).next().ok_or("no declared machine")?)
+    }
+
+    pub(crate) async fn record_server(&self, account: Option<&str>, id: &str) -> Outcome {
+        self.place("machine:web", Request::completed(self.ordered()?, bought(object::<Machine>(account, id), ()))).await
+    }
+
+    fn next(&self, production: Environment) -> Outcome<Self> { Ok(self.beside(document(&tools(production))?)?) }
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -97,16 +116,13 @@ fn archiving() -> Backend {
 }
 
 fn scaled() -> neon::Postgres { neon::postgres("aws-eu-central-1", neon::Autoscaling::new(0.25, 2.0)) }
-
 fn main() -> zirbana_declarations::Instance { instance(ResourceKind::Postgres, "main") }
-
 fn droplet() -> digitalocean::Droplet { digitalocean::droplet("s-1vcpu-1gb").region("fra1") }
+fn hosted() -> zirbana_declarations::Instance { main().major(18).hosted(digitalocean::postgres("fra1", "db-s-1vcpu-1gb").admits("203.0.113.0/24")) }
 
 fn retiring(capacity: impl Into<Capacity> + Clone) -> Environment {
     environment("production").retire_machines(retire_machine(server("web", capacity.clone()), capacity, "7").storage(StorageDisposition::Delete))
 }
-
-fn hosted() -> zirbana_declarations::Instance { main().major(18).hosted(digitalocean::postgres("fra1", "db-s-1vcpu-1gb").admits("203.0.113.0/24")) }
 
 // --- [OBJECTS]
 
@@ -116,7 +132,6 @@ fn droplets(objects: &mut Objects) {
 }
 
 fn databases(objects: &mut Objects) { objects.stock(&format!("databases/{SERVER}"), &json!({ "version": "18", "status": "online", "region": "fra1", "tags": [owner_tag(OWNER)] })); }
-
 fn zones(objects: &mut Objects) { objects.stock("zones/shop", &json!({ "type": "internal" })); }
 
 fn at_digitalocean(stock: impl Fn(&mut Objects) + Send + Sync + 'static, run: impl AsyncFnOnce(&Shelf) -> Outcome) -> Outcome {
@@ -126,18 +141,8 @@ fn at_digitalocean(stock: impl Fn(&mut Objects) + Send + Sync + 'static, run: im
 
 // --- [RECORDS]
 
-impl Checkout {
-    fn next(&self, production: Environment) -> Outcome<Self> { Ok(self.beside(document(&tools(production))?)?) }
-
-    pub(crate) fn ordered(&self) -> Outcome<MachineOrder> {
-        let environment = self.document.environments.first().ok_or("no declared environment")?;
-        let retired = environment.retire_machines.iter().map(|retired| MachineOrder { capacity: retired.capacity.clone(), origin: Origin::Create, .. });
-        Ok(environment.machines.iter().map(MachineOrder::from).chain(retired).next().ok_or("no declared machine")?)
-    }
-
-    pub(crate) async fn record_server(&self, account: Option<&str>, id: &str) -> Outcome {
-        self.place("machine:web", Request::completed(self.ordered()?, bought(object::<Machine>(account, id), ()))).await
-    }
+pub(crate) fn serving(instance: zirbana_declarations::Instance, account: &str, id: &str) -> Outcome<Request<Infrastructure>> {
+    Ok(Request::completed(hosted_server(instance)?, bought(object::<Server>(Some(account), id), HostedDetails { .. })))
 }
 
 async fn left_by<T: Resource>(work: impl Into<Work>, supplier: &dyn Supplier<T>, ordered: T::Request<'_>, id: &str) -> Outcome<Request<Infrastructure>> {
@@ -154,19 +159,10 @@ fn hosted_server(instance: zirbana_declarations::Instance) -> Outcome<HostedServ
     Ok(HostedServer { instance: literal!(Name, "main").into(), resource: "db-0".to_owned(), provider, major, consumers: BTreeSet::new(), origin: Origin::Create, .. })
 }
 
-pub(crate) fn serving(instance: zirbana_declarations::Instance, account: &str, id: &str) -> Outcome<Request<Infrastructure>> {
-    Ok(Request::completed(hosted_server(instance)?, bought(object::<Server>(Some(account), id), HostedDetails { .. })))
-}
-
 fn copied(source: ObjectReference, method: CopyMethod, point: Point) -> CopyOrder {
     let capacity = servers::Capacity { size: "db-s-1vcpu-1gb".to_owned(), nodes: None, storage_bytes: None, .. };
     let copying = Copying { method, billing: Billing { .. }, .. };
     CopyOrder { source, point, since: Timestamp::now(), copying, capacity, network: None, sources: None, parameters: BTreeMap::new(), expires_at: None }
-}
-
-fn missing(wanted: impl IntoIterator<Item = (Secret, Subject)>, is_held: impl Fn(&str) -> bool, allow_ambient: bool) -> Vec<String> {
-    let refused = unheld(wanted, is_held, allow_ambient).err();
-    refused.into_iter().flatten().map(|refusal| refusal.at.subject.to_string()).sorted().collect()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

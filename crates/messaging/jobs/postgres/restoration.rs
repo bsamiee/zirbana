@@ -26,11 +26,25 @@ pub struct RelayProgress {
     pub outgoing: BTreeMap<String, Outgoing>,
 }
 
+impl RelayProgress {
+    fn holds(&self, queue: &str) -> bool { self.stored.contains_key(queue) || self.frozen.contains(queue) }
+    fn receipts(&self, sender: &Uuid, queue: &str) -> Option<&Receipts> { self.incoming.get(sender)?.get(queue) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 pub struct Receipts {
     pub accepted: i64,
     pub pruned: i64,
     pub positions: RangeInclusiveSet<i64>,
+}
+
+impl Receipts {
+    fn unsent_by(&self, sent: Option<&Outgoing>) -> Vec<RangeInclusive<i64>> {
+        let (last, mut known) = sent.map_or_default(|sent| (sent.last(), sent.positions.clone()));
+        known.insert(0..=sent.map_or_default(|sent| sent.pruned));
+        let received = chain!(once(last + 1..=self.pruned).filter(|positions| !positions.is_empty()), self.positions.iter().cloned());
+        received.flat_map(|positions| known.gaps(&positions).collect::<Vec<_>>()).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -42,32 +56,16 @@ pub struct Outgoing {
     pub positions: RangeInclusiveSet<i64>,
 }
 
+impl Outgoing {
+    fn last(&self) -> i64 { self.positions.last().map_or(self.pruned, |positions| self.pruned.max(*positions.end())) }
+    fn is_unused(&self) -> bool { self.last() == 0 }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SentMessage {
     pub id: Uuid,
     pub queue: String,
     pub position: i64,
-}
-
-impl RelayProgress {
-    fn holds(&self, queue: &str) -> bool { self.stored.contains_key(queue) || self.frozen.contains(queue) }
-
-    fn receipts(&self, sender: &Uuid, queue: &str) -> Option<&Receipts> { self.incoming.get(sender)?.get(queue) }
-}
-
-impl Outgoing {
-    fn last(&self) -> i64 { self.positions.last().map_or(self.pruned, |positions| self.pruned.max(*positions.end())) }
-
-    fn is_unused(&self) -> bool { self.last() == 0 }
-}
-
-impl Receipts {
-    fn unsent_by(&self, sent: Option<&Outgoing>) -> Vec<RangeInclusive<i64>> {
-        let (last, mut known) = sent.map_or_default(|sent| (sent.last(), sent.positions.clone()));
-        known.insert(0..=sent.map_or_default(|sent| sent.pruned));
-        let received = chain!(once(last + 1..=self.pruned).filter(|positions| !positions.is_empty()), self.positions.iter().cloned());
-        received.flat_map(|positions| known.gaps(&positions).collect::<Vec<_>>()).collect()
-    }
 }
 
 // --- [DATABASES]

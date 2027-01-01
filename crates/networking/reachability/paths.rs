@@ -40,10 +40,6 @@ pub enum Binding<P: Ord> {
     Internet { admits: Option<BTreeSet<IpNet>> },
 }
 
-impl<H, P: Ord> From<&Interface<H>> for Binding<P> {
-    fn from(interface: &Interface<H>) -> Self { Self::Address { address: interface.attachment, admits: None } }
-}
-
 impl<P: Ord> Binding<P> {
     fn admission<H>(&self, route: &Route<H>, project: &P) -> Option<Admission> {
         let filtered = |admits: &Option<BTreeSet<IpNet>>| match (admits, route.from.clone().map(NEBTreeSet::try_from_set)) {
@@ -64,6 +60,10 @@ impl<P: Ord> Binding<P> {
             Self::Internet { admits } => (route.carrier == Carrier::Internet).then(|| filtered(admits)),
         }
     }
+}
+
+impl<H, P: Ord> From<&Interface<H>> for Binding<P> {
+    fn from(interface: &Interface<H>) -> Self { Self::Address { address: interface.attachment, admits: None } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +237,8 @@ impl<H: fmt::Display> fmt::Display for Path<H> {
         }
     }
 }
+
+// --- [FAILURES]
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("no network connects {} with {server}", .callers.iter().format(" and "))]

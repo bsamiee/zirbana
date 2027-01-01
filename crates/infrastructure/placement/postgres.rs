@@ -20,8 +20,6 @@ pub fn installation<'request>(requests: impl IntoIterator<Item = (&'request str,
     Installation::requested(requests.into_iter().map(|(database, extensions)| (database, extensions.iter().map(Extension::name))))
 }
 
-// --- [ROLES]
-
 pub fn role_names(database: &str) -> RoleNames { RoleNames { additional: vec![engine_role(database, EngineRole::Mover)], ..RoleNames::derived(database) } }
 
 pub fn engine_role(login: &str, role: EngineRole) -> String {

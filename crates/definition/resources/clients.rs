@@ -4,8 +4,7 @@ use reqwest::{StatusCode, header::HeaderMap};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ANSWERS]
-
+pub type Cause = Box<dyn Error + Send + Sync>;
 pub type Result<T, Failure = !> = core::result::Result<T, CallError<Failure>>;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -31,10 +30,6 @@ pub struct Event<T> {
     pub id: String,
     pub data: T,
 }
-
-// --- [FAILURES]
-
-pub type Cause = Box<dyn Error + Send + Sync>;
 
 #[derive(Debug)]
 pub enum CallError<Failure = !> {

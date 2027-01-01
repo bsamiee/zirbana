@@ -26,9 +26,9 @@ impl PositiveDuration {
         }
     }
 
-    pub const fn get(self) -> Duration { self.0 }
-
     pub const fn week() -> Self { Self(Duration::from_hours(7 * 24)) }
+
+    pub const fn get(self) -> Duration { self.0 }
 }
 
 impl TryFrom<Span> for PositiveDuration {
@@ -75,17 +75,6 @@ pub struct Cron {
     text: String,
 }
 
-#[derive(Debug, Clone, thiserror::Error)]
-#[non_exhaustive]
-pub enum ScheduleError {
-    #[error("cron expression `{expression}` is refused")]
-    Expression { expression: String, source: CronError },
-    #[error("time zone `{name}` is refused")]
-    TimeZone { name: String, source: jiff::Error },
-    #[error("daylight saving rule `{0}` is not one of single-value, no-wildcard and all")]
-    DaylightSaving(String),
-}
-
 impl Cron {
     pub fn new(expression: &str, zone: TimeZone, rule: FixedTimeRule) -> Result<Self, ScheduleError> {
         let refused = |source| ScheduleError::Expression { expression: expression.to_owned(), source };
@@ -107,7 +96,6 @@ impl Cron {
     }
 
     pub fn preceding(&self, at: Timestamp) -> Option<Timestamp> { self.newest(at.checked_sub(SignedDuration::from_nanos(1)).ok()?) }
-
     pub fn following(&self, at: Timestamp) -> Option<Timestamp> { self.expression.find_next_occurrence(&at.to_zoned_datetime(self.zone.clone()), false).ok().map(|slot| slot.timestamp()) }
 
     pub fn due(&self, missed: MissedTimes, last: Option<Timestamp>, since: Timestamp, now: Timestamp) -> impl Iterator<Item = Timestamp> {
@@ -138,6 +126,17 @@ impl FromStr for Cron {
         };
         Self::new(expression, zone, rule)
     }
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
+pub enum ScheduleError {
+    #[error("cron expression `{expression}` is refused")]
+    Expression { expression: String, source: CronError },
+    #[error("time zone `{name}` is refused")]
+    TimeZone { name: String, source: jiff::Error },
+    #[error("daylight saving rule `{0}` is not one of single-value, no-wildcard and all")]
+    DaylightSaving(String),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

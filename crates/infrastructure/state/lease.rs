@@ -51,8 +51,6 @@ pub(crate) struct Term {
 impl Term {
     pub(crate) fn new(lasts: Duration) -> Self { Self { began: Moment::now(), lasts } }
 
-    fn remaining(self) -> Option<Duration> { left(self.lasts, self.began.elapsed()) }
-
     pub(crate) async fn during<T>(self, work: impl Future<Output = T>) -> Option<T> {
         let mut work = pin!(work);
         let working = poll_fn(|context| match self.remaining() {
@@ -61,6 +59,8 @@ impl Term {
         });
         timeout(self.remaining()?, working).await.ok().flatten()
     }
+
+    fn remaining(self) -> Option<Duration> { left(self.lasts, self.began.elapsed()) }
 }
 
 // --- [FENCES]
@@ -123,15 +123,9 @@ impl Fence {
         }
     }
 
-    // --- [TRANSITIONS]
-
     pub(crate) fn open(&self) { self.validity.send_modify(|validity| validity.iter_mut().for_each(|validity| validity.is_open = true)); }
-
     pub(crate) fn close(&self) { self.validity.send_modify(|validity| validity.iter_mut().for_each(|validity| validity.is_open = false)); }
-
     pub(crate) fn end(&self) { self.validity.send_replace(None); }
-
-    // --- [RENEWAL]
 
     fn remaining(&self) -> Option<Duration> { self.validity.borrow().and_then(|validity| validity.term.remaining()) }
 
@@ -173,12 +167,12 @@ pub(crate) struct LeaseGuard {
     _upkeep: JoinSet<()>,
 }
 
-impl Drop for LeaseGuard {
-    fn drop(&mut self) { self.fence.end(); }
-}
-
 impl LeaseGuard {
     pub(crate) async fn discard(&self) { drop(self.partition.store.remove(self.partition.lease_of(self.claim).path()).await); }
+}
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) { self.fence.end(); }
 }
 
 // --- [CLOCKS]
@@ -190,11 +184,6 @@ pub(crate) struct Clock {
 }
 
 impl Clock {
-    async fn now(&self) -> Result<Timestamp, StateFailure> {
-        let (shown, at) = self.shown.get_or_try_init(async || Ok::<_, StateFailure>((self.partition.time().await?, Moment::now()))).await?;
-        Ok(*shown + at.elapsed())
-    }
-
     pub(crate) async fn is_abandoned(&self, lease: &Object<Duration>) -> Result<bool, StateFailure> {
         if let Some(locks) = self.partition.store.locks() {
             return Ok(!locks.is_locked(lease.path()).await?);
@@ -202,12 +191,16 @@ impl Clock {
         let now = self.now().await?;
         Ok(lease.read().await?.is_none_or(|(stored, lasts)| left(lasts, since(stored.modified, now)).is_none()))
     }
+
+    async fn now(&self) -> Result<Timestamp, StateFailure> {
+        let (shown, at) = self.shown.get_or_try_init(async || Ok::<_, StateFailure>((self.partition.time().await?, Moment::now()))).await?;
+        Ok(*shown + at.elapsed())
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn left(lasts: Duration, elapsed: Duration) -> Option<Duration> { lasts.checked_sub(elapsed).filter(|left| !left.is_zero()) }
-
 pub(crate) fn since(earlier: Timestamp, now: Timestamp) -> Duration { now.duration_since(earlier).try_into().unwrap_or_default() }
 
 impl Partition {
@@ -222,8 +215,6 @@ impl Partition {
         Ok(removed.map(|()| now)?)
     }
 
-    pub(crate) fn clock(&self) -> Clock { Clock { partition: self.clone(), shown: OnceCell::new() } }
-
     pub async fn abandoned(&self, scope: &Scope) -> Result<(), StateFailure> {
         let (scope, clock) = (scope.clone().unwritten(), self.clock());
         loop {
@@ -235,6 +226,8 @@ impl Partition {
             sleep(self.lease / 30).await;
         }
     }
+
+    pub(crate) fn clock(&self) -> Clock { Clock { partition: self.clone(), shown: OnceCell::new() } }
 
     pub(crate) async fn acquire_lease(&self, claim: Uuid) -> Result<LeaseGuard, StateFailure> {
         let (lease, held) = (self.lease_of(claim), Term::new(self.lease));

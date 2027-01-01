@@ -16,14 +16,11 @@ use zirbana_costs::charges::google::Export;
 use zirbana_costs::charges::{Billing, Charge, ChargeCategory};
 use zirbana_costs::rates::Currency;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const BILLING_PERIOD: Range<Date> = date(2026, 11, 1)..date(2026, 12, 5);
-
 const TODAY: Timestamp = Timestamp::constant(1_796_428_800, 0);
-
 const COMPUTE: &str = "Amazon Elastic Compute Cloud - Compute";
-
 const EXPORT: &str = "shop.billing.gcp_billing_export_resource_v1_1";
 
 const AWS_COSTS: [([&str; 5], ChargeCategory, &str); 9] = [
@@ -38,11 +35,33 @@ const AWS_COSTS: [([&str; 5], ChargeCategory, &str); 9] = [
     (["2026-12-01", "AWS Marketplace", "NoRegion", "NoResourceId", "Fee"], Purchase, "100"),
 ];
 
-fn aws_charges() -> Vec<(&'static str, ChargeCategory, &'static str)> { AWS_COSTS.into_iter().map(|([day, ..], category, cost)| (day, category, cost)).collect() }
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct Moved;
+
+impl Billing for Moved {
+    fn charges(&self, _: Range<Date>, _: Timestamp) -> BoxStream<'_, Result<Charge, ProviderError>> {
+        let days = [(date(2026, 11, 2), "2"), (date(2026, 11, 1), "1")];
+        stream::iter(days.map(|(day, account)| Ok(Charge { billing_account_id: Some(account.to_owned()), ..dollars(day, Decimal::ONE) }))).boxed()
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn query_parameter<'request>(request: &'request Request<Bytes>, name: &str) -> Option<&'request str> {
     request.uri().query()?.split('&').filter_map(|pair| pair.split_once('=')).find_map(|(key, value)| (key == name).then_some(value))
 }
+
+fn billed(charges: &[Charge]) -> Vec<(String, ChargeCategory, Decimal)> { charges.iter().map(|charge| (charge.period_start.to_string(), charge.category, charge.billed_cost)).collect() }
+
+fn priced(want: &[(&str, ChargeCategory, &str)]) -> Outcome<Vec<(String, ChargeCategory, Decimal)>> {
+    want.iter().map(|&(day, category, cost)| Ok((day.to_owned(), category, cost.parse()?))).collect()
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn aws_charges() -> Vec<(&'static str, ChargeCategory, &'static str)> { AWS_COSTS.into_iter().map(|([day, ..], category, cost)| (day, category, cost)).collect() }
 
 fn digitalocean(request: &Request<Bytes>) -> Option<Value> {
     let row = |day: &str, amount: &str| {
@@ -78,7 +97,17 @@ fn azure(request: &Request<Bytes>) -> Option<Value> {
 }
 
 fn exported(day: &str, category: &str, cost: &str, project: Option<&str>) -> Value {
-    let charge = json!({ "chargePeriodStart": day, "chargeCategory": category, "billedCost": cost, "billingCurrency": "USD", "consumedQuantity": "1", "consumedUnit": "hour", "chargeDescription": "Core", "subAccountId": project, "billingAccountId": "billingAccounts/1" });
+    let charge = json!({
+        "chargePeriodStart": day,
+        "chargeCategory": category,
+        "billedCost": cost,
+        "billingCurrency": "USD",
+        "consumedQuantity": "1",
+        "consumedUnit": "hour",
+        "chargeDescription": "Core",
+        "subAccountId": project,
+        "billingAccountId": "billingAccounts/1",
+    });
     json!({ "f": [{ "v": charge.to_string() }] })
 }
 
@@ -150,12 +179,6 @@ async fn open(provider: Provider, export: Option<&str>, internet: &Internet) -> 
         Provider::Hostinger => Box::new(hostinger::Client::connect("token")?),
         _ => Box::new(Export { project: accounts::google("shop", Location::default())?, table: export.map(str::to_owned) }),
     })
-}
-
-fn billed(charges: &[Charge]) -> Vec<(String, ChargeCategory, Decimal)> { charges.iter().map(|charge| (charge.period_start.to_string(), charge.category, charge.billed_cost)).collect() }
-
-fn priced(want: &[(&str, ChargeCategory, &str)]) -> Outcome<Vec<(String, ChargeCategory, Decimal)>> {
-    want.iter().map(|&(day, category, cost)| Ok((day.to_owned(), category, cost.parse()?))).collect()
 }
 
 const fn dollars(period_start: Date, billed_cost: Decimal) -> Charge { Charge { period_start, billed_cost, billing_currency: Currency::USD, .. } }
@@ -276,16 +299,6 @@ fn aws_names_the_resources_of_the_last_14_days() -> Outcome {
         assert_eq!(named.collect::<Vec<_>>(), [(date(2026, 11, 22), "i-1")]);
         Ok(())
     })
-}
-
-#[derive(Debug)]
-struct Moved;
-
-impl Billing for Moved {
-    fn charges(&self, _: Range<Date>, _: Timestamp) -> BoxStream<'_, Result<Charge, ProviderError>> {
-        let days = [(date(2026, 11, 2), "2"), (date(2026, 11, 1), "1")];
-        stream::iter(days.map(|(day, account)| Ok(Charge { billing_account_id: Some(account.to_owned()), ..dollars(day, Decimal::ONE) }))).boxed()
-    }
 }
 
 #[test]

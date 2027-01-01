@@ -60,13 +60,6 @@ struct Fleet {
     evidence: Evidence,
 }
 
-impl From<Backend> for Fleet {
-    fn from(Backend { environment, document }: Backend) -> Self {
-        let evidence = observed(&environment);
-        Self { document, environment, evidence }
-    }
-}
-
 impl Fleet {
     fn new(declared: &zirbana_declarations::Backend) -> Result<Self, Failure> {
         let document = document(declared)?;
@@ -106,7 +99,6 @@ impl Fleet {
     }
 
     fn storing(self, workload: Address, machines: &[&str]) -> Self { self.known(workload, |known| known.stored = machines.iter().map(|machine| literal!(Id<Machine>, machine)).collect()) }
-
     fn assigned(self, workload: Address, on: Assignment) -> Self { self.known(workload, |known| known.assigned = Some(on)) }
 
     fn unlisted(mut self, owner: &Address) -> Self {
@@ -116,9 +108,7 @@ impl Fleet {
     }
 
     fn desiring(self, workload: Address, copies: usize) -> Self { self.known(workload, |known| known.desired = Some(copies)) }
-
     fn holding(self, database: Address, messages: &[&str]) -> Self { self.known(database, |known| known.messages = Some(messages.iter().map(ToString::to_string).collect())) }
-
     fn connecting(self, database: Address, most: usize) -> Self { self.known(database, |known| known.connections = Some(most)) }
 
     fn keeping(self, server: Address, (kind, engine): (ResourceKind, ServiceEngine), machine: &str) -> Self {
@@ -140,39 +130,38 @@ impl Fleet {
     // --- [PLACEMENTS]
 
     fn changed(&self, change: Change) -> Result<Placement, PlanError> { changed(&self.document, &self.environment, change, self.evidence.clone()) }
-
     fn placed(&self) -> Result<Placement, PlanError> { self.changed(Change::default()) }
-
     fn applied(&self, chosen: Address) -> Result<Placement, PlanError> { self.changed(Change { chosen: Some(nebts![chosen]), .. }) }
-
     fn admission(&self, placement: &Placement) -> Vec<PlacementConflict> { placement.admit(None, &self.evidence).result.err().into_iter().flatten().collect() }
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+impl From<Backend> for Fleet {
+    fn from(Backend { environment, document }: Backend) -> Self {
+        let evidence = observed(&environment);
+        Self { document, environment, evidence }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [DEFINITIONS]
 
 fn studio(production: zirbana_declarations::Environment) -> zirbana_declarations::Backend { backend("studio").environments(production) }
-
 fn production<const COUNT: usize>(machines: [&str; COUNT]) -> zirbana_declarations::Environment { environment("production").machines(machines.map(server)) }
-
 fn server(name: &str) -> Machine { machine(name, ssh(format!("{name}.example.net"))) }
-
 fn office<const COUNT: usize>(machines: [&str; COUNT]) -> Vpc { vpc("office", "10.30.0.0/16").subnets(subnet("10.30.1.0/24").machines(machines.map(server))) }
-
 fn program(name: &str, process: Process) -> App { app(name, node(name)).processes("web", process) }
-
 fn range() -> Autoscale { autoscale(1, 20, ScalingTarget::cpu(0.7)) }
-
 fn waking() -> Autoscale { autoscale(0, 20, ScalingTarget::queue_age("1m")) }
 
-// --- [PLACES]
+// --- [INPUTS]
 
 fn web(app: &str) -> Address { Address::from(Segment::App(literal!(Name, app))).child(Segment::Process(literal!(Name, "web"))) }
-
 fn on(places: &[(&str, usize)]) -> Assignment { places.iter().map(|&(machine, copies)| (literal!(Id<Machine>, machine), copies)).collect() }
-
 fn in_cluster(copies: usize) -> Assignment { iter::once((literal!(Id<Cluster>, "main"), copies)).collect() }
+fn hourly(amount: i64, currency: &str) -> Option<Cost> { Some(Rate { amount: amount.into(), currency: currency.parse().ok()?, per: Period::Hour }.into()) }
+
+// --- [OUTCOMES]
 
 fn copies(placement: &Placement, app: &str) -> Assignment { Assignment(placement.on(&web(app)).occupied()) }
 
@@ -182,5 +171,3 @@ fn refusals(outcome: Result<Placement, PlanError>) -> Result<Vec<PlacementConfli
         placement => Ok(placement?.refused.into_values().flatten().collect()),
     }
 }
-
-fn hourly(amount: i64, currency: &str) -> Option<Cost> { Some(Rate { amount: amount.into(), currency: currency.parse().ok()?, per: Period::Hour }.into()) }

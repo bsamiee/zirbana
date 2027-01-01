@@ -149,8 +149,9 @@ fn variant(word: &str) -> String {
 }
 
 fn local(name: &str) -> &str { split_qualified(name).1 }
-
 fn scope(module: Module<'_>) -> &'static str { module.name.map_or("", |_| "crate::") }
+fn marked(module: Module<'_>, name: &str, mark: &str) -> String { format!("{}<{}>", path(module, name), path(module, mark)) }
+fn key_name(request: &str) -> String { format!("{request}Key") }
 
 fn path(module: Module<'_>, name: &str) -> String {
     match split_qualified(name) {
@@ -159,10 +160,6 @@ fn path(module: Module<'_>, name: &str) -> String {
         (Some(owner), local) => format!("{}{}::{local}", scope(module), variable(owner)),
     }
 }
-
-fn marked(module: Module<'_>, name: &str, mark: &str) -> String { format!("{}<{}>", path(module, name), path(module, mark)) }
-
-fn key_name(request: &str) -> String { format!("{request}Key") }
 
 // --- [LAYOUT]
 
@@ -408,7 +405,7 @@ fn handle(module: Module<'_>, built: &Builder) -> (Vec<String>, Vec<String>) {
     (vec![row("", &format!("{declared} by {builder}"), [])], blocks.into_iter().flatten().chain(parts).collect())
 }
 
-// --- [FUNCTIONS]
+// --- [BUILDERS]
 
 fn function(module: Module<'_>, built: &Builder) -> String {
     let (scope, name, handle) = (scope(module), variable(&built.name()), local(&built.handle));

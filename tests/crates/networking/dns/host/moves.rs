@@ -17,12 +17,13 @@ use zirbana_docker_tests::Network;
 use crate::moves::Moving;
 use crate::publications::{InMemoryProvider, SETS, STRANGER, record, restored, values};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const APEX: &str = "shop.test";
 const FORMER: &str = "shop 900 NS ns.source.test.";
 const NEXT: &str = "shop 900 NS ns.destination.test.";
-const LOOKS: usize = 12;
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Visited {
     hierarchy: Arc<Hierarchy<2>>,
@@ -52,6 +53,7 @@ impl Visited {
     }
 
     async fn turn(&mut self) -> Outcome<Progress> {
+        const LOOKS: usize = 12;
         for _ in 0..LOOKS {
             self.serve()?;
             let (next, progress) = self.moving.client.advance(restored(&self.moving.current)?).await?;
@@ -85,6 +87,8 @@ impl Visited {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 fn obstacles(progress: Progress) -> Outcome<(bool, BTreeSet<String>)> {
     let Progress::Wait { is_blocked, reason: DnsError::Unmovable { reasons, .. }, .. } = progress else { return Err(format!("the move names no obstacle: {progress:?}").into()) };
     Ok((is_blocked, subjects(reasons)?))
@@ -99,6 +103,8 @@ fn subjects(reasons: Vec<DnsError>) -> Result<BTreeSet<String>, DnsError> {
     };
     reasons.into_iter().map(subject).collect()
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn address(text: &str) -> Result<RecordSet, DnsError> { record("www.shop.test", "A", 300, &[text]) }
 
@@ -282,7 +288,11 @@ async fn a_move_goes_on_without_a_zone_that_somebody_deleted() -> Outcome {
     visited.turn().await?;
     source.set_deleted(true);
     let progress = visited.turn().await?;
-    assert_matches!(progress, Progress::Wait { is_blocked: true, reason: DnsError::Missing { source, .. }, .. } if matches!(*source, DnsError::Undelegated { .. }), "the destination is complete, so a person can send visitors there");
+    assert_matches!(
+        progress,
+        Progress::Wait { is_blocked: true, reason: DnsError::Missing { source, .. }, .. } if matches!(*source, DnsError::Undelegated { .. }),
+        "the destination is complete, so a person can send visitors there"
+    );
     hierarchy.delegate(NEXT)?;
     let progress = visited.turn().await?;
     assert_matches!(progress, Progress::Wait { is_blocked: false, reason: DnsError::Missing { source, .. }, .. } if matches!(*source, DnsError::Held { .. }));
@@ -309,7 +319,11 @@ async fn a_source_on_the_name_servers_of_its_parent_answers_until_it_is_deleted(
     let mut visited = Visited::start(&["a.nic.test", "b.nic.test"], SETS, &[address("203.0.113.7")?]).await?;
     visited.hierarchy.delegate(NEXT)?;
     let progress = visited.turn().await?;
-    assert_matches!(progress, Progress::Wait { is_blocked: true, reason: DnsError::Refused { subject, .. }, .. } if subject == APEX, "the parent zone names the destination, and its servers never say so");
+    assert_matches!(
+        progress,
+        Progress::Wait { is_blocked: true, reason: DnsError::Refused { subject, .. }, .. } if subject == APEX,
+        "the parent zone names the destination, and its servers never say so"
+    );
     assert_eq!(visited.moving.current.stage, Stage::Delegating, "the destination is complete");
     visited.hierarchy.parent.iter().try_for_each(|server| server.forget(APEX))?;
     visited.moving.providers.source.set_deleted(true);

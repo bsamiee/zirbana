@@ -45,6 +45,30 @@ pub struct Pruned {
     pub failures: Vec<DeploymentError>,
 }
 
+impl Pruned {
+    pub(crate) fn failures(self) -> impl Iterator<Item = DeploymentError> { self.subjects.into_iter().flat_map(|subject| subject.findings).chain(self.failures) }
+}
+
+impl fmt::Display for Pruned {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let verb = if self.applied { "Deleted" } else { "Delete" };
+        self.subjects.iter().try_for_each(|PrunedSubject { store, folder, subject, expired, remaining, findings, .. }| {
+            let subject = named(subject);
+            expired.iter().try_for_each(|copy| writeln!(out, "{verb} {copy} of {subject} in {store}"))?;
+            let mut overdue = remaining.iter().filter(|remaining| !matches!(remaining.need, Need::Recent | Need::Until(_) | Need::Requested));
+            overdue.try_for_each(|RetainedCopy { copy, need }| writeln!(out, "Keep {copy} of {subject} in {store}, as {need}"))?;
+            if *folder == ArchiveFolder::Continuous && remaining.is_empty() && !expired.is_empty() {
+                writeln!(out, "{verb} the whole continuous archive of {subject} in {store}, as nothing archives there and all of it is past `keep`")?;
+            }
+            findings.iter().try_for_each(|finding| writeln!(out, "{finding}"))
+        })?;
+        self.failures.iter().try_for_each(|failure| writeln!(out, "{failure}"))?;
+        self.forgotten.iter().try_for_each(|store| writeln!(out, "{store}, which the environment left, holds no archive of it any more"))?;
+        let is_idle = self.failures.is_empty() && self.forgotten.is_empty() && self.subjects.iter().all(|subject| subject.expired.is_empty() && subject.findings.is_empty());
+        if is_idle { out.write_str("No archive is past its retention\n") } else { Ok(()) }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PrunedSubject {
@@ -73,30 +97,6 @@ pub struct RetainedCopy {
     #[serde(flatten)]
     pub copy: StoredCopy,
     pub need: Need,
-}
-
-impl Pruned {
-    pub(crate) fn failures(self) -> impl Iterator<Item = DeploymentError> { self.subjects.into_iter().flat_map(|subject| subject.findings).chain(self.failures) }
-}
-
-impl fmt::Display for Pruned {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let verb = if self.applied { "Deleted" } else { "Delete" };
-        self.subjects.iter().try_for_each(|PrunedSubject { store, folder, subject, expired, remaining, findings, .. }| {
-            let subject = named(subject);
-            expired.iter().try_for_each(|copy| writeln!(out, "{verb} {copy} of {subject} in {store}"))?;
-            let mut overdue = remaining.iter().filter(|remaining| !matches!(remaining.need, Need::Recent | Need::Until(_) | Need::Requested));
-            overdue.try_for_each(|RetainedCopy { copy, need }| writeln!(out, "Keep {copy} of {subject} in {store}, as {need}"))?;
-            if *folder == ArchiveFolder::Continuous && remaining.is_empty() && !expired.is_empty() {
-                writeln!(out, "{verb} the whole continuous archive of {subject} in {store}, as nothing archives there and all of it is past `keep`")?;
-            }
-            findings.iter().try_for_each(|finding| writeln!(out, "{finding}"))
-        })?;
-        self.failures.iter().try_for_each(|failure| writeln!(out, "{failure}"))?;
-        self.forgotten.iter().try_for_each(|store| writeln!(out, "{store}, which the environment left, holds no archive of it any more"))?;
-        let is_idle = self.failures.is_empty() && self.forgotten.is_empty() && self.subjects.iter().all(|subject| subject.expired.is_empty() && subject.findings.is_empty());
-        if is_idle { out.write_str("No archive is past its retention\n") } else { Ok(()) }
-    }
 }
 
 // --- [RUNS]
@@ -135,34 +135,6 @@ impl<Access> StoreRetention<Access> {
     pub(super) async fn try_map<Next>(self, change: impl AsyncFn(Access) -> Result<Next, DeploymentError>) -> Result<StoreRetention<Next>, DeploymentError> {
         let changing = stream::iter(self.policies).then(async |policy| Ok::<_, DeploymentError>(RetentionPolicy { store: change(policy.store).await?, ..policy }));
         Ok(StoreRetention { policies: changing.try_collect().await?, ..self })
-    }
-}
-
-impl RetentionPolicy<ArchiveAccess<Accounts>> {
-    async fn open(&self, docker: &impl AsyncFn() -> Result<ProjectClient, DeploymentError>, protected: &ProtectedArchives) -> Result<Expiring<'_>, DeploymentError> {
-        if self.folder == ArchiveFolder::Continuous {
-            return ExpiringServers::open(docker().await?, self).await.map(|servers| Expiring::Servers(Box::new(servers)));
-        }
-        let repository = self.store.folder(self.folder).await?;
-        let subjects = match &self.declared {
-            Some(declared) => declared.clone(),
-            None => repository.subjects(Versions::Current).await?,
-        };
-        let is_expiring = |subject: &Subject| self.folder != ArchiveFolder::Backups || !protected.contains(subject);
-        Ok(Expiring::Copies { policy: self, repository, subjects: subjects.into_iter().filter(is_expiring).collect() })
-    }
-
-    fn pruned(&self, subject: &Subject, pruned: Result<zirbana_backup::Pruned, RepositoryError>) -> Result<PrunedSubject, DeploymentError> {
-        let pruned = pruned.map_err(during(format_args!("prune the {} of {}", self.folder, named(subject))))?;
-        Ok(PrunedSubject {
-            store: self.store.store.clone().into(),
-            folder: self.folder,
-            subject: subject.clone(),
-            restorable_since: pruned.restorable_since(),
-            expired: pruned.expired.into_iter().map(StoredCopy::Archive).collect(),
-            remaining: pruned.remaining.into_iter().map(|RetainedArchive { archive, need }| RetainedCopy { copy: StoredCopy::Archive(archive), need }).collect(),
-            findings: pruned.findings.into_iter().map(DeploymentError::from).collect(),
-        })
     }
 }
 
@@ -210,51 +182,37 @@ impl StoreRetention<ArchiveAccess<Accounts>> {
     }
 }
 
+impl RetentionPolicy<ArchiveAccess<Accounts>> {
+    async fn open(&self, docker: &impl AsyncFn() -> Result<ProjectClient, DeploymentError>, protected: &ProtectedArchives) -> Result<Expiring<'_>, DeploymentError> {
+        if self.folder == ArchiveFolder::Continuous {
+            return ExpiringServers::open(docker().await?, self).await.map(|servers| Expiring::Servers(Box::new(servers)));
+        }
+        let repository = self.store.folder(self.folder).await?;
+        let subjects = match &self.declared {
+            Some(declared) => declared.clone(),
+            None => repository.subjects(Versions::Current).await?,
+        };
+        let is_expiring = |subject: &Subject| self.folder != ArchiveFolder::Backups || !protected.contains(subject);
+        Ok(Expiring::Copies { policy: self, repository, subjects: subjects.into_iter().filter(is_expiring).collect() })
+    }
+
+    fn pruned(&self, subject: &Subject, pruned: Result<zirbana_backup::Pruned, RepositoryError>) -> Result<PrunedSubject, DeploymentError> {
+        let pruned = pruned.map_err(during(format_args!("prune the {} of {}", self.folder, named(subject))))?;
+        Ok(PrunedSubject {
+            store: self.store.store.clone().into(),
+            folder: self.folder,
+            subject: subject.clone(),
+            restorable_since: pruned.restorable_since(),
+            expired: pruned.expired.into_iter().map(StoredCopy::Archive).collect(),
+            remaining: pruned.remaining.into_iter().map(|RetainedArchive { archive, need }| RetainedCopy { copy: StoredCopy::Archive(archive), need }).collect(),
+            findings: pruned.findings.into_iter().map(DeploymentError::from).collect(),
+        })
+    }
+}
+
 // --- [SELECTION]
 
-impl Archives<'_> {
-    fn retained(&self, instances: &[Instance<impl ServicePlacement>], state: &Snapshot) -> Result<impl Iterator<Item = RetentionPolicy<ArchiveAccess<Accounts>>>, DeploymentError> {
-        let (environment, store) = (self.operator.environment, self.deleting()?);
-        let declared = move |folder| match folder {
-            ArchiveFolder::Backups => {
-                let covered = data::declared(instances, volumes(environment)).filter(|declared| declared.data.covered(state));
-                covered.map(|declared| declared.data.subject(state)).collect()
-            }
-            ArchiveFolder::Sanitized => sanitized::subjects(&self.operator).into_iter().chain(branches::entries(environment, instances)).collect(),
-            ArchiveFolder::Continuous => archived(instances).map(|instance| archiving::subject(instance.name().as_ref())).collect(),
-        };
-        let policies = ArchiveFolder::schedules(&self.policy);
-        Ok(policies.map(move |(folder, schedule)| RetentionPolicy { store: store.clone(), folder, schedule, declared: (!self.is_former()).then(|| declared(folder)) }))
-    }
-}
-
-fn protected(state: &Snapshot, pending: &BTreeSet<Address>) -> ProtectedArchives {
-    let restoring = pending.iter().filter_map(|owner| state.services.home(owner)).map(|(instance, _)| instance).collect::<BTreeSet<_>>();
-    let is_whole = |instance: &Name| restoring.contains(instance) || removal::server_protection(state, instance).is_some();
-    let (whole, partial): (Vec<_>, Vec<_>) = state.services.instances.keys().partition(|instance| is_whole(instance));
-    let databases = partial.into_iter().flat_map(|instance| removal::databases(state, instance)).map(Selector::Database);
-    let resources = state.records.keys().chain(pending).filter(|owner| matches!(owner.kind(), Kind::Bucket | Kind::Volume)).cloned().map(Selector::Resource);
-    let is_pending = |selector: &Selector| matches!(selector, Selector::Resource(owner) if pending.contains(owner));
-    let subjects = databases.chain(resources).filter(|selector| is_pending(selector) || selector.protection(state).is_some());
-    ProtectedArchives { services: whole.into_iter().map(ToString::to_string).collect(), subjects: subjects.map(|selector| selector.subject(state)).collect() }
-}
-
 impl Operator<'_> {
-    async fn prune(&self, stores: &[Archives<'_>], state: &Snapshot, admission: Admission<'_>) -> Result<Pruned, DeploymentError> {
-        let (instances, open) = (state.intent(self)?.resources.instances, Open::<Restoration>::of(state));
-        let restored = open.iter().flat_map(|open| &open.work.entries).flat_map(|entry| &entry.owners).cloned();
-        let pending = restored.chain(lost_machine::Awaited::of(state).addresses(state)).collect();
-        let restores = state.declared.is_some().then(|| open.iter().map(|open| open.request.id).chain(lost_machine::reservations(state)).collect::<BTreeSet<_>>());
-        let retained = stream::iter(stores).then(async |archives| {
-            let retained = archives.require_separate_deletion().await.and_then(|()| Ok(archives.retained(&instances, state)?.collect::<Vec<_>>()));
-            retained.map_err(during(format_args!("prune {}", archives.policy.store)))
-        });
-        let (policies, refused): (Vec<_>, Vec<_>) = retained.collect::<Vec<_>>().await.into_iter().partition_result();
-        let retention = StoreRetention { policies: policies.into_iter().flatten().collect(), protected: protected(state, &pending) };
-        let pruned = retention.prune(self.run, async || self.local_docker().await, restores.as_ref(), admission).await?;
-        Ok(Pruned { failures: chain!(pruned.failures, refused).collect(), ..pruned })
-    }
-
     pub(crate) fn unattended_retention(&self, instances: &[Instance<impl ServicePlacement>], state: &Snapshot) -> Result<Option<StoreRetention<ArchiveAccess<Accounts>>>, DeploymentError> {
         let stores = Archives::all(self, state).filter(|archives| archives.policy.deletion.is_some()).collect::<Vec<_>>();
         let policies = stores.iter().map(|archives| archives.retained(instances, state)).flatten_ok().collect::<Result<Vec<_>, DeploymentError>>()?;
@@ -291,4 +249,46 @@ impl Operator<'_> {
         self.follow_recoverability().await;
         Ok(pruned)
     }
+
+    async fn prune(&self, stores: &[Archives<'_>], state: &Snapshot, admission: Admission<'_>) -> Result<Pruned, DeploymentError> {
+        let (instances, open) = (state.intent(self)?.resources.instances, Open::<Restoration>::of(state));
+        let restored = open.iter().flat_map(|open| &open.work.entries).flat_map(|entry| &entry.owners).cloned();
+        let pending = restored.chain(lost_machine::Awaited::of(state).addresses(state)).collect();
+        let restores = state.declared.is_some().then(|| open.iter().map(|open| open.request.id).chain(lost_machine::reservations(state)).collect::<BTreeSet<_>>());
+        let retained = stream::iter(stores).then(async |archives| {
+            let retained = archives.require_separate_deletion().await.and_then(|()| Ok(archives.retained(&instances, state)?.collect::<Vec<_>>()));
+            retained.map_err(during(format_args!("prune {}", archives.policy.store)))
+        });
+        let (policies, refused): (Vec<_>, Vec<_>) = retained.collect::<Vec<_>>().await.into_iter().partition_result();
+        let retention = StoreRetention { policies: policies.into_iter().flatten().collect(), protected: protected(state, &pending) };
+        let pruned = retention.prune(self.run, async || self.local_docker().await, restores.as_ref(), admission).await?;
+        Ok(Pruned { failures: chain!(pruned.failures, refused).collect(), ..pruned })
+    }
+}
+
+impl Archives<'_> {
+    fn retained(&self, instances: &[Instance<impl ServicePlacement>], state: &Snapshot) -> Result<impl Iterator<Item = RetentionPolicy<ArchiveAccess<Accounts>>>, DeploymentError> {
+        let (environment, store) = (self.operator.environment, self.deleting()?);
+        let declared = move |folder| match folder {
+            ArchiveFolder::Backups => {
+                let covered = data::declared(instances, volumes(environment)).filter(|declared| declared.data.covered(state));
+                covered.map(|declared| declared.data.subject(state)).collect()
+            }
+            ArchiveFolder::Sanitized => sanitized::subjects(&self.operator).into_iter().chain(branches::entries(environment, instances)).collect(),
+            ArchiveFolder::Continuous => archived(instances).map(|instance| archiving::subject(instance.name().as_ref())).collect(),
+        };
+        let policies = ArchiveFolder::schedules(&self.policy);
+        Ok(policies.map(move |(folder, schedule)| RetentionPolicy { store: store.clone(), folder, schedule, declared: (!self.is_former()).then(|| declared(folder)) }))
+    }
+}
+
+fn protected(state: &Snapshot, pending: &BTreeSet<Address>) -> ProtectedArchives {
+    let restoring = pending.iter().filter_map(|owner| state.services.home(owner)).map(|(instance, _)| instance).collect::<BTreeSet<_>>();
+    let is_whole = |instance: &Name| restoring.contains(instance) || removal::server_protection(state, instance).is_some();
+    let (whole, partial): (Vec<_>, Vec<_>) = state.services.instances.keys().partition(|instance| is_whole(instance));
+    let databases = partial.into_iter().flat_map(|instance| removal::databases(state, instance)).map(Selector::Database);
+    let resources = state.records.keys().chain(pending).filter(|owner| matches!(owner.kind(), Kind::Bucket | Kind::Volume)).cloned().map(Selector::Resource);
+    let is_pending = |selector: &Selector| matches!(selector, Selector::Resource(owner) if pending.contains(owner));
+    let subjects = databases.chain(resources).filter(|selector| is_pending(selector) || selector.protection(state).is_some());
+    ProtectedArchives { services: whole.into_iter().map(ToString::to_string).collect(), subjects: subjects.map(|selector| selector.subject(state)).collect() }
 }

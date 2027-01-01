@@ -25,14 +25,7 @@ use super::archiving::Archived;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const MEMBERS: [&str; 3] = ["postgres", "second", "third"];
-
 const PATIENCE: Duration = Duration::from_mins(2);
-
-const BROKEN_OFF: [&str; 3] = [
-    "COPY (SELECT WHERE false) TO PROGRAM ': >>timelines.passed'",
-    "SELECT pg_sleep(1) FROM pg_wal_replay_pause()",
-    "COPY (SELECT WHERE false) TO PROGRAM 'echo pg_wal/00000002.history >>timelines.passed; : >pg_wal/00000002.history'",
-];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,6 +36,18 @@ pub(super) struct Cluster {
 }
 
 impl Cluster {
+    pub(super) async fn start(own: OwnServer, archiving: Option<Archiving>) -> Result<Self, Box<dyn Error>> {
+        let cluster = Self::of(own, archiving).await?;
+        cluster.admit_members().await?;
+        for name in ["second", "third"] {
+            assert_eq!(cluster.run(name).await?, Some(Turn::Empty), "a new member before its data is copied");
+            cluster.join(name, async |_, _| Ok(())).await?;
+        }
+        cluster.run("postgres").await?;
+        cluster.streaming(&MEMBERS, "postgres").await?;
+        Ok(cluster)
+    }
+
     async fn of(own: OwnServer, archiving: Option<Archiving>) -> Result<Self, Box<dyn Error>> {
         const FORWARD: &str = "port=5000; for member; do port=$((port + 1)); nc -lk -p $port -e nc $member 5432 & done; wait";
         let (forwarder, network, members) = (unique_name("zirbana-forwarder")?, own.docker.project.network().name, MEMBERS.map(|name| own.docker.project.container_name(name)));
@@ -58,21 +63,12 @@ impl Cluster {
         Ok(Self { own, addresses, archiving })
     }
 
-    pub(super) async fn start(own: OwnServer, archiving: Option<Archiving>) -> Result<Self, Box<dyn Error>> {
-        let cluster = Self::of(own, archiving).await?;
-        cluster.admit_members().await?;
-        for name in ["second", "third"] {
-            assert_eq!(cluster.run(name).await?, Some(Turn::Empty), "a new member before its data is copied");
-            cluster.join(name, async |_, _| Ok(())).await?;
-        }
-        cluster.run("postgres").await?;
-        cluster.streaming(&MEMBERS, "postgres").await?;
-        Ok(cluster)
-    }
+    pub(super) fn address(&self, name: &str) -> Result<&(NonZero<u16>, Address), sqlx::Error> { self.addresses.get(name).ok_or_else(|| sqlx::Error::InvalidArgument(format!("no member {name}"))) }
 
-    async fn admit_members(&self) -> Result<(), PostgresError> {
-        let login = Login { user: "replicator", password: &self.own.password };
-        self.own.server().issue_service_login(ServiceLogin { service: roles::Service::Replication, login }).await
+    pub(super) fn instance<'cluster>(&'cluster self, name: &'cluster str) -> Result<Instance<'cluster>, sqlx::Error> {
+        let own = self.own.server();
+        let administrator = Connection { port: self.address(name)?.0, ..own.administrator };
+        Ok(Container { name, ..own.container() }.server(Server { administrator, ..*own }))
     }
 
     fn membership(&self, name: &str) -> Result<Membership, Box<dyn Error>> {
@@ -90,17 +86,17 @@ impl Cluster {
         })
     }
 
-    pub(super) fn address(&self, name: &str) -> Result<&(NonZero<u16>, Address), sqlx::Error> { self.addresses.get(name).ok_or_else(|| sqlx::Error::InvalidArgument(format!("no member {name}"))) }
-
-    pub(super) fn instance<'cluster>(&'cluster self, name: &'cluster str) -> Result<Instance<'cluster>, sqlx::Error> {
-        let own = self.own.server();
-        let administrator = Connection { port: self.address(name)?.0, ..own.administrator };
-        Ok(Container { name, ..own.container() }.server(Server { administrator, ..*own }))
-    }
-
     fn member(&self, name: &str) -> Result<ReplicatedServer, Box<dyn Error>> { Ok(ReplicatedServer::new(&self.instance(name)?.container(), self.membership(name)?)) }
-
     fn configuration(&self, name: &str) -> Result<Configuration, Box<dyn Error>> { Ok(Configuration { membership: Some(self.membership(name)?), ..self.own.configuration.clone() }) }
+
+    // --- [MEMBERS]
+
+    pub(super) fn kill(&self, names: &[&str]) -> Result<(), Box<dyn Error>> { Ok(names.iter().try_for_each(|name| docker(&["kill", &self.own.docker.project.container_name(name)], "").map(drop))?) }
+
+    async fn admit_members(&self) -> Result<(), PostgresError> {
+        let login = Login { user: "replicator", password: &self.own.password };
+        self.own.server().issue_service_login(ServiceLogin { service: roles::Service::Replication, login }).await
+    }
 
     async fn run(&self, name: &str) -> Result<Option<Turn>, Box<dyn Error>> { Ok(Box::pin(self.instance(name)?.run(&self.configuration(name)?)).await?) }
 
@@ -129,8 +125,6 @@ impl Cluster {
 
     // --- [SESSIONS]
 
-    async fn session(&self, name: &str) -> Result<PgConnection, sqlx::Error> { login(self.address(name)?.0, ADMINISTRATOR, &self.own.password, ADMINISTRATOR).await }
-
     pub(super) async fn execute(&self, name: &str, statements: &[&str]) -> Result<(), sqlx::Error> {
         let mut session = self.session(name).await?;
         for statement in statements {
@@ -139,12 +133,13 @@ impl Cluster {
         Ok(())
     }
 
+    async fn session(&self, name: &str) -> Result<PgConnection, sqlx::Error> { login(self.address(name)?.0, ADMINISTRATOR, &self.own.password, ADMINISTRATOR).await }
+    async fn observe(&self, name: &str) -> Result<Member, PostgresError> { Member::observe(&mut self.session(name).await?).await }
+
     async fn value<T>(&self, name: &str, query: &str) -> Result<T, sqlx::Error>
     where T: for<'row> Decode<'row, Postgres> + Type<Postgres> + Send + Unpin {
         sqlx::query_scalar(AssertSqlSafe(query.to_owned())).fetch_one(&mut self.session(name).await?).await
     }
-
-    async fn observe(&self, name: &str) -> Result<Member, PostgresError> { Member::observe(&mut self.session(name).await?).await }
 
     async fn until(&self, name: &str, query: &str, expected: &str) -> Result<(), Box<dyn Error>> {
         let is_unknown = |failure: &sqlx::Error| matches!(failure, sqlx::Error::Database(answer) if answer.code().as_deref() == Some("42P01"));
@@ -157,17 +152,16 @@ impl Cluster {
         let members = join_all(self.addresses.keys().map(|member| self.observe(member))).await;
         Err(format!("`{query}` on {name}: {pending}, beside {members:?}").into())
     }
-
-    pub(super) fn kill(&self, names: &[&str]) -> Result<(), Box<dyn Error>> { Ok(names.iter().try_for_each(|name| docker(&["kill", &self.own.docker.project.container_name(name)], "").map(drop))?) }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn are_kept(turns: &BTreeMap<&'static str, Turn>) -> bool { turns.values().all(|turn| matches!(turn, Turn::Streaming | Turn::CatchingUp | Turn::Kept(_))) }
+async fn holds_writer(session: &mut PgConnection) -> Result<bool, sqlx::Error> { sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended('writer', 0))").fetch_one(session).await }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) async fn one_server() -> Result<OwnServer, Box<dyn Error>> { OwnServer::of(Configuration { image: image("postgres")?, memory: const { NonZero::new(1 << 28) }, .. }).await }
-
-fn are_kept(turns: &BTreeMap<&'static str, Turn>) -> bool { turns.values().all(|turn| matches!(turn, Turn::Streaming | Turn::CatchingUp | Turn::Kept(_))) }
-
-async fn holds_writer(session: &mut PgConnection) -> Result<bool, sqlx::Error> { sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended('writer', 0))").fetch_one(session).await }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -388,6 +382,11 @@ async fn instants_of_an_outage_of_the_archive_stay_in_reach_after_the_loss_of_tw
 
 #[tokio::test]
 async fn a_promotion_that_broke_off_is_undone_or_keeps_off_the_timeline_of_the_lost_writer() -> Result<(), Box<dyn Error>> {
+    const BROKEN_OFF: [&str; 3] = [
+        "COPY (SELECT WHERE false) TO PROGRAM ': >>timelines.passed'",
+        "SELECT pg_sleep(1) FROM pg_wal_replay_pause()",
+        "COPY (SELECT WHERE false) TO PROGRAM 'echo pg_wal/00000002.history >>timelines.passed; : >pg_wal/00000002.history'",
+    ];
     const REPLAY: &str = "SELECT concat_ws(' ', pg_get_wal_replay_pause_state(), (pg_stat_file('pg_wal/00000002.history', true)).size IS NOT NULL)";
     const WRITER: &str = "
         SELECT concat_ws(' ', CASE WHEN NOT pg_is_in_recovery() THEN (pg_split_walfile_name(pg_walfile_name(pg_current_wal_lsn()))).timeline_id END,

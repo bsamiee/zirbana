@@ -42,7 +42,158 @@ use crate::state::work::continuity::{Data, Database, Selector};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [REVIEWS]
+struct Reviewer<'run> {
+    operator: &'run Operator<'run>,
+    state: Snapshot,
+    defaults: BTreeSet<DefaultAlert>,
+}
+
+impl<'run> Reviewer<'run> {
+    async fn open(operator: &'run Operator<'run>) -> Result<Option<Self>, DeploymentError> {
+        if !enabled(operator.environment) {
+            return Ok(None);
+        }
+        let state = operator.state().await?;
+        let has_judges = !operator.monitors(&state).judges().is_empty();
+        Ok(has_judges.then(|| Self { operator, state, defaults: operator.environment.default_alerts() }))
+    }
+
+    fn judges(&self) -> Vec<Id<{ Kind::Machine }>> { self.operator.monitors(&self.state).judges().into_iter().filter(|judge| !self.state.target(judge.name()).is_down()).cloned().collect() }
+    fn definition(&self, category: &str) -> String { format!("{}/{}/environment/{category}", self.operator.document.backend, self.operator.name()) }
+
+    fn capture_schedule(&self) -> Result<Option<CaptureSchedule>, InvalidSetting> {
+        let policy = self.operator.environment.backup.as_ref().and_then(|backups| backups.schedule);
+        let schedule = policy.map(|policy| {
+            let period = policy.every.0;
+            let weekday = TimeZone::UTC.to_datetime(Timestamp::UNIX_EPOCH).weekday().to_sunday_zero_offset();
+            let sunday = Timestamp::UNIX_EPOCH - SignedDuration::from_hours(24 * i64::from(weekday));
+            let anchor = sunday + period.offset(&UnitName::from(HostDuty::Backup).service_name(&self.operator.project));
+            CaptureSchedule::new(anchor, period.into(), policy.limit().into(), policy.keep.into())
+        });
+        schedule.transpose()
+    }
+
+    async fn ask<Answer: DeserializeOwned>(&self, judge: &Id<{ Kind::Machine }>, message: &Message) -> Result<Answer, DeploymentError> {
+        self.operator.run.renewed().bounded(async || self.operator.monitors(&self.state).ask(judge, message).await).await
+    }
+
+    async fn observe<Evidence: Serialize>(
+        &self,
+        category: &str,
+        through: Timestamp,
+        evaluation: &Evaluation<Evidence>,
+        awaited: Vec<AlertIdentity>,
+    ) -> Result<BTreeSet<AlertIdentity>, DeploymentError> {
+        let message = Message::from(Request::Observe { definition: self.definition(category), evaluation: evaluation.encode()?, through, awaited });
+        let lost = || DeploymentError::refused(&self.operator.environment.id, "every machine that evaluates its alerts is lost");
+        first_success(&self.judges(), async |judge| self.ask(judge, &message).await).await?.ok_or_else(lost)
+    }
+
+    async fn keep<Policy, Record: Value, Evidence: Serialize>(
+        &self,
+        category: &str,
+        rule: DefaultAlert,
+        policy: Option<Policy>,
+        judge: impl AsyncFnOnce(Policy, &Claim<String, Record>) -> Result<Judgement<Record, Evidence>, DeploymentError>,
+    ) -> Result<(), DeploymentError> {
+        let records = self.operator.partition().await?.child(category);
+        if policy.is_none() && records.location().await?.is_none() {
+            return self.observe(category, Timestamp::now(), &Evaluation::<()>::default(), Vec::new()).await.map(drop);
+        }
+        let holder = self.operator.host.claimant(format_args!("review {category}"));
+        let reviewing = records.claim::<String, Record>(Scope::everything(), &holder).during(async |claim| {
+            let rule = policy.as_ref().map(|_| rule);
+            let Judgement { through, subjects, unread, failures } = match policy {
+                Some(policy) => judge(policy, claim).await?,
+                None => Judgement { through: Timestamp::now(), subjects: BTreeMap::new(), .. },
+            };
+            let known = subjects.keys().cloned().collect::<BTreeSet<_>>();
+            let (alerts, reviewed): (Vec<_>, Vec<_>) = subjects.into_iter().filter_map(|(key, judged)| judged.map(|(alert, record)| (alert, (key, Some(record))))).unzip();
+            self.observe(category, through, &evaluation(&self.defaults, rule, alerts, Coverage::Except(unread)), Vec::new()).await?;
+            let recording = claim.update(|records| {
+                records.retain(|key, _| known.contains(key));
+                reviewed.into_iter().for_each(|(key, record)| records.set(key, record));
+            });
+            recording.await?;
+            DeploymentError::all(failures)
+        });
+        reviewing.await
+    }
+
+    async fn archives(&self) -> Result<Archived, DeploymentError> {
+        let Self { operator, state, .. } = self;
+        let instances = state.intent(operator)?.resources.instances;
+        let (Listing { archives, unread }, unavailable) = operator.current_backups().await.map_or_else(|error| (Listing::default(), Some(error)), |listing| (listing, None));
+        let mut copies = grouped::<_, _, Vec<_>>(archives.into_iter().map(|archive| (archive.subject.clone(), [archive])));
+        let declared = data::declared(&instances, operator.environment.volumes.iter().map(|volume| (&volume.id).into())).map(|declared| declared.data).collect::<BTreeSet<_>>();
+        let sources = declared.into_iter().filter(|data| data.covered(state)).map(|data| {
+            let subject = data.subject(state);
+            let is_complete = unavailable.is_none() && unread.iter().all(|archive| archive.subject != subject);
+            let copies = copies.remove(&subject).unwrap_or_default();
+            Ok::<_, serde_json::Error>((serde_json::to_string(&subject)?, Source { data, copies, is_complete }))
+        });
+        let sources = sources.collect::<Result<_, _>>()?;
+        let is_continuous = operator.environment.backup.as_ref().is_some_and(|policy| policy.continuous.is_some());
+        let servers = archiving::archived(&instances).filter(|_| is_continuous).map(|instance| instance.name().clone()).collect();
+        Ok(Archived { sources, servers, failures: chain!(unavailable, unread.into_iter().map(|unread| ArchiveError::from(unread).into())).collect() })
+    }
+
+    async fn scheduled_copies(&self) -> Result<(), DeploymentError> {
+        let schedule = self.capture_schedule()?.filter(|_| self.defaults.contains(&DefaultAlert::BackupLate));
+        let judging = self.keep("monitoring-captures", DefaultAlert::BackupLate, schedule, async |schedule, claim: &Claim<String, CaptureReview>| {
+            let (through, Archived { sources, failures, .. }) = (Timestamp::now(), self.archives().await?);
+            let subjects = sources.into_iter().filter(|(_, source)| !source.has_version(&self.state)).map(|(key, source)| {
+                let scheduled = source.copies.iter().filter(|archive| archive.expiry == Expiry::Scheduled);
+                let captures = source.is_complete.then(|| scheduled.map(|archive| Capture { started: archive.started(), completed: archive.captured }));
+                let review = schedule.review(claim.found().get(&key).copied(), captures, through);
+                let latest = source.latest(|expiry| expiry == Expiry::Scheduled);
+                let evidence = LastCapture { review, archive: latest.map(|archive| archive.id.clone()), captured: latest.map(|archive| archive.captured) };
+                (key, Some((raised(DefaultAlert::BackupLate, source.labels(), review.state, evidence), review)))
+            });
+            Ok(Judgement { through, subjects: subjects.collect(), failures, .. })
+        });
+        judging.await
+    }
+
+    async fn continuous_archives(&self) -> Result<(), DeploymentError> {
+        let continuous = self.operator.environment.backup.as_ref().and_then(|policy| policy.continuous.as_ref()).filter(|_| self.defaults.contains(&DefaultAlert::BackupLate));
+        let judging = self.keep(REVIEWS, DefaultAlert::BackupLate, continuous, async |_, claim: &Claim<String, ArchiveReview>| {
+            let (through, prior) = (Timestamp::now(), |instance: &Name| claim.found().get(&instance.to_string()));
+            let examined = self.operator.examine_archives(&self.state, |_| true, prior).await?;
+            let subjects = examined.iter().map(|examined| {
+                let server = examined.instance.to_string();
+                let judged = examined.reviewed(prior(&examined.instance), through).map(|(review, problems)| {
+                    let state = AlertState::from(!problems.is_empty());
+                    (raised(DefaultAlert::BackupLate, [("instance", server.clone())], state, problems), review)
+                });
+                (server, judged)
+            });
+            let subjects = subjects.collect();
+            let unread = examined.iter().filter(|server| server.archive.is_err()).map(|server| BTreeMap::from([("instance".to_owned(), server.instance.to_string())])).collect();
+            let failures = examined.into_iter().filter_map(|server| server.archive.err()).collect();
+            Ok(Judgement { through, subjects, unread, failures })
+        });
+        judging.await
+    }
+
+    async fn rehearse(&self, policy: &Rehearsals, subject: &Rehearsed, prior: Rehearsal, through: Timestamp) -> Rehearsal {
+        let run = self.operator.run.renewed().unlimited().within(policy.within.or(Some(policy.every.into())));
+        let operator = self.operator.with_run(&run);
+        match subject {
+            Rehearsed::Copy(source) => {
+                let restorable = source.latest(|expiry| source.is_complete && !matches!(expiry, Expiry::At(_)));
+                let Some(archive) = restorable.map(|archive| archive.id.clone()) else { return prior };
+                let on = policy.on.clone().or_else(|| self.judges().into_iter().next()).filter(|_| !matches!(source.data, Data::Bucket { .. }));
+                let rehearsed = Box::pin(operator.rehearse(&(&source.data).into(), &Selection::Exact(archive.clone()), on.as_ref().map(Id::name))).await;
+                prior.ended(through, Some(archive), rehearsed.map(|report| (report.trial.instant, report.trial.took)))
+            }
+            Rehearsed::Server(instance) => {
+                let replayed = Box::pin(operator.rehearse_server(instance)).await;
+                prior.ended(through, None, replayed.map(|replayed| (replayed.instant, replayed.took)))
+            }
+        }
+    }
+}
 
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 struct Judgement<Record, Evidence> {
@@ -123,178 +274,16 @@ impl Rehearsal {
         self.attempted.is_none_or(|previous| through >= previous.saturating_add(period).unwrap_or(Timestamp::MAX))
     }
 
+    fn state(&self, through: Timestamp, now: Timestamp, fresh_for: Duration) -> AlertState {
+        let age = now.duration_since(self.succeeded.or(self.began).unwrap_or(through));
+        AlertState::decided(age >= SignedDuration::try_from(fresh_for).unwrap_or(SignedDuration::MAX), self.succeeded.is_none() || age < SignedDuration::ZERO)
+    }
+
     fn ended(self, through: Timestamp, archive: Option<ArchiveId>, outcome: Result<(Timestamp, SignedDuration), DeploymentError>) -> Self {
         let attempted = Self { attempted: Some(through), archive, ..self };
         match outcome {
             Ok((instant, took)) => Self { instant: Some(instant), succeeded: Some(Timestamp::now()), took: Some(took), failure: None, ..attempted },
             Err(error) => Self { failure: Some(error.to_string()), ..attempted },
-        }
-    }
-
-    fn state(&self, through: Timestamp, now: Timestamp, fresh_for: Duration) -> AlertState {
-        let age = now.duration_since(self.succeeded.or(self.began).unwrap_or(through));
-        AlertState::decided(age >= SignedDuration::try_from(fresh_for).unwrap_or(SignedDuration::MAX), self.succeeded.is_none() || age < SignedDuration::ZERO)
-    }
-}
-
-// --- [REVIEWER]
-
-struct Reviewer<'run> {
-    operator: &'run Operator<'run>,
-    state: Snapshot,
-    defaults: BTreeSet<DefaultAlert>,
-}
-
-impl<'run> Reviewer<'run> {
-    async fn open(operator: &'run Operator<'run>) -> Result<Option<Self>, DeploymentError> {
-        if !enabled(operator.environment) {
-            return Ok(None);
-        }
-        let state = operator.state().await?;
-        let has_judges = !operator.monitors(&state).judges().is_empty();
-        Ok(has_judges.then(|| Self { operator, state, defaults: operator.environment.default_alerts() }))
-    }
-
-    // --- [MONITORS]
-
-    fn judges(&self) -> Vec<Id<{ Kind::Machine }>> { self.operator.monitors(&self.state).judges().into_iter().filter(|judge| !self.state.target(judge.name()).is_down()).cloned().collect() }
-
-    fn definition(&self, category: &str) -> String { format!("{}/{}/environment/{category}", self.operator.document.backend, self.operator.name()) }
-
-    async fn ask<Answer: DeserializeOwned>(&self, judge: &Id<{ Kind::Machine }>, message: &Message) -> Result<Answer, DeploymentError> {
-        self.operator.run.renewed().bounded(async || self.operator.monitors(&self.state).ask(judge, message).await).await
-    }
-
-    async fn observe<Evidence: Serialize>(
-        &self,
-        category: &str,
-        through: Timestamp,
-        evaluation: &Evaluation<Evidence>,
-        awaited: Vec<AlertIdentity>,
-    ) -> Result<BTreeSet<AlertIdentity>, DeploymentError> {
-        let message = Message::from(Request::Observe { definition: self.definition(category), evaluation: evaluation.encode()?, through, awaited });
-        let lost = || DeploymentError::refused(&self.operator.environment.id, "every machine that evaluates its alerts is lost");
-        first_success(&self.judges(), async |judge| self.ask(judge, &message).await).await?.ok_or_else(lost)
-    }
-
-    // --- [RECORDS]
-
-    async fn keep<Policy, Record: Value, Evidence: Serialize>(
-        &self,
-        category: &str,
-        rule: DefaultAlert,
-        policy: Option<Policy>,
-        judge: impl AsyncFnOnce(Policy, &Claim<String, Record>) -> Result<Judgement<Record, Evidence>, DeploymentError>,
-    ) -> Result<(), DeploymentError> {
-        let records = self.operator.partition().await?.child(category);
-        if policy.is_none() && records.location().await?.is_none() {
-            return self.observe(category, Timestamp::now(), &Evaluation::<()>::default(), Vec::new()).await.map(drop);
-        }
-        let holder = self.operator.host.claimant(format_args!("review {category}"));
-        let reviewing = records.claim::<String, Record>(Scope::everything(), &holder).during(async |claim| {
-            let rule = policy.as_ref().map(|_| rule);
-            let Judgement { through, subjects, unread, failures } = match policy {
-                Some(policy) => judge(policy, claim).await?,
-                None => Judgement { through: Timestamp::now(), subjects: BTreeMap::new(), .. },
-            };
-            let known = subjects.keys().cloned().collect::<BTreeSet<_>>();
-            let (alerts, reviewed): (Vec<_>, Vec<_>) = subjects.into_iter().filter_map(|(key, judged)| judged.map(|(alert, record)| (alert, (key, Some(record))))).unzip();
-            self.observe(category, through, &evaluation(&self.defaults, rule, alerts, Coverage::Except(unread)), Vec::new()).await?;
-            let recording = claim.update(|records| {
-                records.retain(|key, _| known.contains(key));
-                reviewed.into_iter().for_each(|(key, record)| records.set(key, record));
-            });
-            recording.await?;
-            DeploymentError::all(failures)
-        });
-        reviewing.await
-    }
-
-    async fn archives(&self) -> Result<Archived, DeploymentError> {
-        let Self { operator, state, .. } = self;
-        let instances = state.intent(operator)?.resources.instances;
-        let (Listing { archives, unread }, unavailable) = operator.current_backups().await.map_or_else(|error| (Listing::default(), Some(error)), |listing| (listing, None));
-        let mut copies = grouped::<_, _, Vec<_>>(archives.into_iter().map(|archive| (archive.subject.clone(), [archive])));
-        let declared = data::declared(&instances, operator.environment.volumes.iter().map(|volume| (&volume.id).into())).map(|declared| declared.data).collect::<BTreeSet<_>>();
-        let sources = declared.into_iter().filter(|data| data.covered(state)).map(|data| {
-            let subject = data.subject(state);
-            let is_complete = unavailable.is_none() && unread.iter().all(|archive| archive.subject != subject);
-            let copies = copies.remove(&subject).unwrap_or_default();
-            Ok::<_, serde_json::Error>((serde_json::to_string(&subject)?, Source { data, copies, is_complete }))
-        });
-        let sources = sources.collect::<Result<_, _>>()?;
-        let is_continuous = operator.environment.backup.as_ref().is_some_and(|policy| policy.continuous.is_some());
-        let servers = archiving::archived(&instances).filter(|_| is_continuous).map(|instance| instance.name().clone()).collect();
-        Ok(Archived { sources, servers, failures: chain!(unavailable, unread.into_iter().map(|unread| ArchiveError::from(unread).into())).collect() })
-    }
-
-    // --- [BACKUPS]
-
-    fn capture_schedule(&self) -> Result<Option<CaptureSchedule>, InvalidSetting> {
-        let policy = self.operator.environment.backup.as_ref().and_then(|backups| backups.schedule);
-        let schedule = policy.map(|policy| {
-            let period = policy.every.0;
-            let weekday = TimeZone::UTC.to_datetime(Timestamp::UNIX_EPOCH).weekday().to_sunday_zero_offset();
-            let sunday = Timestamp::UNIX_EPOCH - SignedDuration::from_hours(24 * i64::from(weekday));
-            let anchor = sunday + period.offset(&UnitName::from(HostDuty::Backup).service_name(&self.operator.project));
-            CaptureSchedule::new(anchor, period.into(), policy.limit().into(), policy.keep.into())
-        });
-        schedule.transpose()
-    }
-
-    async fn scheduled_copies(&self) -> Result<(), DeploymentError> {
-        let schedule = self.capture_schedule()?.filter(|_| self.defaults.contains(&DefaultAlert::BackupLate));
-        let judging = self.keep("monitoring-captures", DefaultAlert::BackupLate, schedule, async |schedule, claim: &Claim<String, CaptureReview>| {
-            let (through, Archived { sources, failures, .. }) = (Timestamp::now(), self.archives().await?);
-            let subjects = sources.into_iter().filter(|(_, source)| !source.has_version(&self.state)).map(|(key, source)| {
-                let scheduled = source.copies.iter().filter(|archive| archive.expiry == Expiry::Scheduled);
-                let captures = source.is_complete.then(|| scheduled.map(|archive| Capture { started: archive.started(), completed: archive.captured }));
-                let review = schedule.review(claim.found().get(&key).copied(), captures, through);
-                let latest = source.latest(|expiry| expiry == Expiry::Scheduled);
-                let evidence = LastCapture { review, archive: latest.map(|archive| archive.id.clone()), captured: latest.map(|archive| archive.captured) };
-                (key, Some((raised(DefaultAlert::BackupLate, source.labels(), review.state, evidence), review)))
-            });
-            Ok(Judgement { through, subjects: subjects.collect(), failures, .. })
-        });
-        judging.await
-    }
-
-    async fn continuous_archives(&self) -> Result<(), DeploymentError> {
-        let continuous = self.operator.environment.backup.as_ref().and_then(|policy| policy.continuous.as_ref()).filter(|_| self.defaults.contains(&DefaultAlert::BackupLate));
-        let judging = self.keep(REVIEWS, DefaultAlert::BackupLate, continuous, async |_, claim: &Claim<String, ArchiveReview>| {
-            let (through, prior) = (Timestamp::now(), |instance: &Name| claim.found().get(&instance.to_string()));
-            let examined = self.operator.examine_archives(&self.state, |_| true, prior).await?;
-            let subjects = examined.iter().map(|examined| {
-                let server = examined.instance.to_string();
-                let judged = examined.reviewed(prior(&examined.instance), through).map(|(review, problems)| {
-                    let state = AlertState::from(!problems.is_empty());
-                    (raised(DefaultAlert::BackupLate, [("instance", server.clone())], state, problems), review)
-                });
-                (server, judged)
-            });
-            let subjects = subjects.collect();
-            let unread = examined.iter().filter(|server| server.archive.is_err()).map(|server| BTreeMap::from([("instance".to_owned(), server.instance.to_string())])).collect();
-            let failures = examined.into_iter().filter_map(|server| server.archive.err()).collect();
-            Ok(Judgement { through, subjects, unread, failures })
-        });
-        judging.await
-    }
-
-    async fn rehearse(&self, policy: &Rehearsals, subject: &Rehearsed, prior: Rehearsal, through: Timestamp) -> Rehearsal {
-        let run = self.operator.run.renewed().unlimited().within(policy.within.or(Some(policy.every.into())));
-        let operator = self.operator.with_run(&run);
-        match subject {
-            Rehearsed::Copy(source) => {
-                let restorable = source.latest(|expiry| source.is_complete && !matches!(expiry, Expiry::At(_)));
-                let Some(archive) = restorable.map(|archive| archive.id.clone()) else { return prior };
-                let on = policy.on.clone().or_else(|| self.judges().into_iter().next()).filter(|_| !matches!(source.data, Data::Bucket { .. }));
-                let rehearsed = Box::pin(operator.rehearse(&(&source.data).into(), &Selection::Exact(archive.clone()), on.as_ref().map(Id::name))).await;
-                prior.ended(through, Some(archive), rehearsed.map(|report| (report.trial.instant, report.trial.took)))
-            }
-            Rehearsed::Server(instance) => {
-                let replayed = Box::pin(operator.rehearse_server(instance)).await;
-                prior.ended(through, None, replayed.map(|replayed| (replayed.instant, replayed.took)))
-            }
         }
     }
 }
@@ -311,8 +300,6 @@ impl Operator<'_> {
         let state = &reviewer.state;
         let Contacts { roster, machines, .. } = run.renewed().bounded(async || operator.contacts().await).await?;
 
-        // --- [ALERTS]
-
         let firing = |rule, subject, since, evidence| Alert { since: Some(since), ..raised(rule, [subject], AlertState::Firing, evidence) };
         let failing = health.failures.iter().map(|(duty, Failure { since, reason })| firing(DefaultAlert::DutyFailing, ("duty", duty.to_string()), *since, ControllerProblem::Reason { reason }));
         let is_silent = |machine: &Id<{ Kind::Machine }>| matches!(machines.get(machine), Some(Contact::Silent { .. }));
@@ -324,8 +311,6 @@ impl Operator<'_> {
         let rules = [DefaultAlert::DutyFailing, DefaultAlert::ControllerSilent, DefaultAlert::DemandUnmet];
         let (through, evaluation) = (health.through, evaluation(&reviewer.defaults, rules, chain!(failing, silent, unmet), Coverage::default()).encode()?);
 
-        // --- [MACHINES]
-
         let reached = machines.iter().filter(|(_, contact)| matches!(contact, Contact::Reachable { .. })).map(|(machine, _)| machine.name().clone()).collect::<BTreeSet<_>>();
         let is_off = |machine: &&Machine| {
             let is_recent = |since| Duration::try_from(through.duration_since(since)).is_ok_and(|passed| passed < START);
@@ -333,8 +318,6 @@ impl Operator<'_> {
             matches!(target.availability, Availability::Off { .. }) || !reached.contains(machine.id.name()) && target.returning_since().is_some_and(is_recent)
         };
         let off = operator.environment.machines.iter().filter(is_off).map(|machine| machine.id.name().clone()).collect();
-
-        // --- [MONITORS]
 
         let (judges, message) = (reviewer.judges(), Message::from(Request::ControllerHealth { health, reached, off }));
         let telling = each(&judges, run.parallel, async |judge| reviewer.ask::<()>(judge, &message).await);

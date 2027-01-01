@@ -3,9 +3,10 @@
 use core::{fmt::Display, marker::PhantomData, num::NonZero};
 use std::collections::BTreeSet;
 
+use proptest::bool::weighted;
+use proptest::collection::vec;
 use proptest::prelude::{Strategy, any};
 use proptest::sample::Index;
-use proptest::{bool::weighted, collection::vec};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use zirbana_provisioning::execution::{Ledger, Run};
@@ -62,12 +63,10 @@ struct Work {
     is_idle: bool = false,
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn change<R: Resources>(address: R::Address, action: Action, work: R::Work) -> Change<R> { Change { address, action, reason: Reason::Requested, work, .. } }
-
 fn run<R: Resources, E>(records: Option<&dyn Ledger<R>>) -> Run<'_, R, E> { Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records, .. } }
-
 const fn account(address: usize) -> usize { address % 2 }
 
 fn changes() -> impl Strategy<Value = Vec<Change<TestResources<usize, Work>>>> {

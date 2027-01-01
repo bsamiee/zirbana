@@ -47,26 +47,11 @@ pub struct Write<'plan> {
     pub desired: Option<RecordSet>,
 }
 
-impl RequestLimits {
-    fn after(self, writes: &[Write<'_>]) -> Option<Self> {
-        writes.iter().try_fold(self, |left, Write { current, desired, .. }| {
-            let sets = current.and_then(|row| row.observed.content.set()).into_iter().chain(desired);
-            let lengths = sets.flat_map(RecordSet::zone_values).map(|value| value.chars().count()).collect_vec();
-            Some(Self {
-                additions: left.additions.checked_sub(desired.iter().len())?,
-                deletions: left.deletions.checked_sub(current.iter().len())?,
-                values: left.values.checked_sub(lengths.len())?,
-                characters: left.characters.checked_sub(lengths.iter().sum())?,
-            })
-        })
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl ZoneClient {
-    // --- [COMPARISON]
+// --- [COMPARISON]
 
+impl ZoneClient {
     pub async fn record_sets(&self, records: &[RecordSet]) -> Result<BTreeMap<RecordKey, Result<Vec<RecordSet>, DnsError>>, DnsError> {
         if self.provider.is_none() {
             return self.served_record_sets(records).await;
@@ -78,24 +63,6 @@ impl ZoneClient {
             (key, sets.map(RecordSet::by_ttl))
         };
         Ok(rows.iter().map(|row| row.observed.key.clone()).chain(requested).map(read).collect())
-    }
-
-    async fn served_record_sets(&self, records: &[RecordSet]) -> Result<BTreeMap<RecordKey, Result<Vec<RecordSet>, DnsError>>, DnsError> {
-        let proofs = self.propagation(records.iter().cloned().map(Expectation::Published).collect()).await?;
-        let read = |proof: &Propagation, records: &RecordSet| {
-            let key = records.key();
-            match proof.answers.agreed() {
-                _ if proof.is_proven() => Ok(vec![records.clone()]),
-                Ok(Answer::Served { ttl, values }) => {
-                    let ttl = records.ttl().seconds().map_or(Ttl::Automatic, |_| Ttl::Seconds(*ttl));
-                    Ok(vec![RecordSet::new(key.name.clone(), ttl, values.iter().cloned())?])
-                }
-                Ok(Answer::Absent(_)) => Ok(Vec::new()),
-                Ok(answer @ (Answer::Flattened { .. } | Answer::Unusable(_) | Answer::Silent(_))) => Err(DnsError::protocol(format_args!("read {key}"))(answer.to_string())),
-                Err(reason) => Err(DnsError::protocol(format_args!("read {key}"))(reason)),
-            }
-        };
-        Ok(proofs.iter().zip(records).map(|(proof, records)| (records.key().clone(), read(proof, records))).collect())
     }
 
     pub async fn changes(&self, publication: &Publication) -> Result<Vec<RecordChange>, DnsError> { self.compared(&self.opened(publication.clone())?).await }
@@ -122,56 +89,24 @@ impl ZoneClient {
         single.chain(oversized).collect()
     }
 
-    // --- [WRITING]
-
-    pub(crate) async fn write(&self, publication: &Publication) -> Result<Option<Operation>, DnsError> {
-        let changes = self.compared(publication).await?;
-        if changes.is_empty() || publication.stage == Stage::Unsent {
-            return Ok(changes.is_empty().then(Operation::default));
-        }
-        let failure = match self.send(&changes, Some(publication.owner)).await {
-            Ok(operation) => return Ok(Some(operation)),
-            Err(failure) => failure,
-        };
-        match (self.compared(publication).await, failure) {
-            (Ok(left), _) if left.is_empty() => Ok(Some(Operation::default())),
-            (Ok(left), failure) if left == changes => Err(failure),
-            (Ok(_), failure) if failure.is_rejected() => Ok(None),
-            (Ok(left), failure) => {
-                let completed = changes.iter().map(|change| &change.key).filter(|key| !left.iter().any(|open| open.key == **key)).cloned().collect();
-                let source = if let DnsError::Partial { source, .. } = failure { source } else { Box::new(failure) };
-                Err(DnsError::Partial { completed, source })
+    async fn served_record_sets(&self, records: &[RecordSet]) -> Result<BTreeMap<RecordKey, Result<Vec<RecordSet>, DnsError>>, DnsError> {
+        let proofs = self.propagation(records.iter().cloned().map(Expectation::Published).collect()).await?;
+        let read = |proof: &Propagation, records: &RecordSet| {
+            let key = records.key();
+            match proof.answers.agreed() {
+                _ if proof.is_proven() => Ok(vec![records.clone()]),
+                Ok(Answer::Served { ttl, values }) => {
+                    let ttl = records.ttl().seconds().map_or(Ttl::Automatic, |_| Ttl::Seconds(*ttl));
+                    Ok(vec![RecordSet::new(key.name.clone(), ttl, values.iter().cloned())?])
+                }
+                Ok(Answer::Absent(_)) => Ok(Vec::new()),
+                Ok(answer @ (Answer::Flattened { .. } | Answer::Unusable(_) | Answer::Silent(_))) => Err(DnsError::protocol(format_args!("read {key}"))(answer.to_string())),
+                Err(reason) => Err(DnsError::protocol(format_args!("read {key}"))(reason)),
             }
-            (Err(refusal @ DnsError::Refused { .. }), failure) if failure.is_rejected() => Err(refusal),
-            (Err(_), failure) => Err(failure),
-        }
-    }
-
-    pub async fn send(&self, changes: &[RecordChange], owner: Option<Uuid>) -> Result<Operation, DnsError> {
-        let provider = self.managed()?;
-        let capabilities = provider.current_capabilities().await?;
-        self.unsupported(&capabilities, changes).into_iter().next().map_or(Ok(()), Err)?;
-        let names = by_name(changes, &capabilities);
-        let requests = match capabilities.transaction {
-            Some(limits) => vec![batches(names, limits)],
-            None => names.into_iter().map(|writes| writes.into_iter().map(|write| vec![write]).collect()).collect(),
         };
-        let sending = requests.into_iter().map(async |requests| {
-            let mut accepted = Vec::new();
-            let sent = stream::iter(requests).then(async |writes| provider.send(&self.zone, &writes, owner).await);
-            let failure = sent.map_ok(|operation| accepted.push(operation)).try_collect::<()>().await.err();
-            (accepted, failure)
-        });
-        let (accepted, failures): (Vec<_>, Vec<_>) = stream::iter(sending.collect_vec()).buffered(provider.limits().concurrency.get()).unzip().await;
-        match failures.into_iter().flatten().min_by_key(DnsError::is_rejected) {
-            None => Ok(accepted.into_iter().flatten().collect()),
-            Some(failure) if accepted.iter().all(Vec::is_empty) => Err(failure),
-            Some(failure) => Err(DnsError::Partial { completed: Vec::new(), source: Box::new(failure) }),
-        }
+        Ok(proofs.iter().zip(records).map(|(proof, records)| (records.key().clone(), read(proof, records))).collect())
     }
 }
-
-// --- [COMPARISON]
 
 fn changed(publication: &Publication, capabilities: &Capabilities, key: RecordKey, rows: &[Observation<Record>]) -> Result<Option<RecordChange>, DnsError> {
     let shares_values = publication.ownership == Ownership::Values && key.kind != RecordType::CNAME;
@@ -224,7 +159,70 @@ fn check_conflicts(capabilities: &Capabilities, apex: &Name, publication: &Publi
     conflicts.collect()
 }
 
-// --- [REQUESTS]
+// --- [WRITING]
+
+impl ZoneClient {
+    pub async fn send(&self, changes: &[RecordChange], owner: Option<Uuid>) -> Result<Operation, DnsError> {
+        let provider = self.managed()?;
+        let capabilities = provider.current_capabilities().await?;
+        self.unsupported(&capabilities, changes).into_iter().next().map_or(Ok(()), Err)?;
+        let names = by_name(changes, &capabilities);
+        let requests = match capabilities.transaction {
+            Some(limits) => vec![batches(names, limits)],
+            None => names.into_iter().map(|writes| writes.into_iter().map(|write| vec![write]).collect()).collect(),
+        };
+        let sending = requests.into_iter().map(async |requests| {
+            let mut accepted = Vec::new();
+            let sent = stream::iter(requests).then(async |writes| provider.send(&self.zone, &writes, owner).await);
+            let failure = sent.map_ok(|operation| accepted.push(operation)).try_collect::<()>().await.err();
+            (accepted, failure)
+        });
+        let (accepted, failures): (Vec<_>, Vec<_>) = stream::iter(sending.collect_vec()).buffered(provider.limits().concurrency.get()).unzip().await;
+        match failures.into_iter().flatten().min_by_key(DnsError::is_rejected) {
+            None => Ok(accepted.into_iter().flatten().collect()),
+            Some(failure) if accepted.iter().all(Vec::is_empty) => Err(failure),
+            Some(failure) => Err(DnsError::Partial { completed: Vec::new(), source: Box::new(failure) }),
+        }
+    }
+
+    pub(crate) async fn write(&self, publication: &Publication) -> Result<Option<Operation>, DnsError> {
+        let changes = self.compared(publication).await?;
+        if changes.is_empty() || publication.stage == Stage::Unsent {
+            return Ok(changes.is_empty().then(Operation::default));
+        }
+        let failure = match self.send(&changes, Some(publication.owner)).await {
+            Ok(operation) => return Ok(Some(operation)),
+            Err(failure) => failure,
+        };
+        match (self.compared(publication).await, failure) {
+            (Ok(left), _) if left.is_empty() => Ok(Some(Operation::default())),
+            (Ok(left), failure) if left == changes => Err(failure),
+            (Ok(_), failure) if failure.is_rejected() => Ok(None),
+            (Ok(left), failure) => {
+                let completed = changes.iter().map(|change| &change.key).filter(|key| !left.iter().any(|open| open.key == **key)).cloned().collect();
+                let source = if let DnsError::Partial { source, .. } = failure { source } else { Box::new(failure) };
+                Err(DnsError::Partial { completed, source })
+            }
+            (Err(refusal @ DnsError::Refused { .. }), failure) if failure.is_rejected() => Err(refusal),
+            (Err(_), failure) => Err(failure),
+        }
+    }
+}
+
+impl RequestLimits {
+    fn after(self, writes: &[Write<'_>]) -> Option<Self> {
+        writes.iter().try_fold(self, |left, Write { current, desired, .. }| {
+            let sets = current.and_then(|row| row.observed.content.set()).into_iter().chain(desired);
+            let lengths = sets.flat_map(RecordSet::zone_values).map(|value| value.chars().count()).collect_vec();
+            Some(Self {
+                additions: left.additions.checked_sub(desired.iter().len())?,
+                deletions: left.deletions.checked_sub(current.iter().len())?,
+                values: left.values.checked_sub(lengths.len())?,
+                characters: left.characters.checked_sub(lengths.iter().sum())?,
+            })
+        })
+    }
+}
 
 fn by_name<'plan>(changes: &'plan [RecordChange], capabilities: &Capabilities) -> Vec<Vec<Write<'plan>>> {
     let names = changes.iter().flat_map(|change| change.writes(capabilities)).into_group_map_by(|write| &write.key.name);

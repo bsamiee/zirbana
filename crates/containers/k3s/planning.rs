@@ -15,8 +15,6 @@ use crate::snapshots::{Recovery, Stage, Storage};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [MEMBERS]
-
 #[derive(Debug, Clone, Copy)]
 pub struct Members<'cluster> {
     pub topology: &'cluster Topology,
@@ -27,68 +25,6 @@ pub struct Members<'cluster> {
     pub recovery: Option<&'cluster Recovery> = None,
     pub policy: &'cluster Policy = const { &Policy { .. } },
 }
-
-#[derive(Debug, Clone, Default)]
-pub struct Policy {
-    pub answer: Duration = Duration::from_secs(20),
-    pub start: Duration = Duration::from_mins(10),
-    pub grace: Duration = Duration::from_secs(30),
-    pub drain: Drain = Drain { .. },
-    pub deletes: BTreeSet<Data> = BTreeSet::new(),
-}
-
-// --- [ORDER]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Progress {
-    Unsettled,
-    Outdated,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Turn {
-    Repair,
-    Enrollment,
-    Dismissal,
-    Member(Role, Progress),
-    Removal,
-}
-
-// --- [COMPARISON]
-
-#[derive(Debug, Clone, Copy)]
-struct Comparison<'view> {
-    name: &'view NodeName,
-    declared: Option<Role>,
-    status: &'view Status,
-}
-
-impl<'view> Comparison<'view> {
-    fn host(self) -> Option<&'view Host> { self.status.host() }
-
-    const fn is_unread(self) -> bool { matches!(self.status.installation, Installation::Unknown) }
-
-    const fn voter(self) -> Option<&'view EtcdMember> { if let Some(Seat::Voter { member, .. }) = &self.status.seat { Some(member) } else { None } }
-
-    fn release(self) -> Result<Option<Version>, Reason> {
-        let release = match &self.status.installation {
-            Installation::K3s(host) => host.release(),
-            Installation::Unknown => self.status.registration.as_ref().map_or(Ok(None), Registration::release),
-            Installation::None(_) => Ok(None),
-        };
-        release.map_err(|InvalidVersion(version)| Reason::Unreadable { node: self.name.clone(), version })
-    }
-}
-
-struct Situation<'view> {
-    members: Members<'view>,
-    observation: &'view Observation,
-    nodes: Vec<Comparison<'view>>,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [NEXT_ACTION]
 
 impl Members<'_> {
     pub fn plan(&self, observation: &Observation) -> Result<Option<Action>, Reason> {
@@ -109,10 +45,62 @@ impl Members<'_> {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct Policy {
+    pub answer: Duration = Duration::from_secs(20),
+    pub start: Duration = Duration::from_mins(10),
+    pub grace: Duration = Duration::from_secs(30),
+    pub drain: Drain = Drain { .. },
+    pub deletes: BTreeSet<Data> = BTreeSet::new(),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Progress {
+    Unsettled,
+    Outdated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Turn {
+    Repair,
+    Enrollment,
+    Dismissal,
+    Member(Role, Progress),
+    Removal,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Comparison<'view> {
+    name: &'view NodeName,
+    declared: Option<Role>,
+    status: &'view Status,
+}
+
+impl<'view> Comparison<'view> {
+    fn host(self) -> Option<&'view Host> { self.status.host() }
+    const fn is_unread(self) -> bool { matches!(self.status.installation, Installation::Unknown) }
+    const fn voter(self) -> Option<&'view EtcdMember> { if let Some(Seat::Voter { member, .. }) = &self.status.seat { Some(member) } else { None } }
+
+    fn release(self) -> Result<Option<Version>, Reason> {
+        let release = match &self.status.installation {
+            Installation::K3s(host) => host.release(),
+            Installation::Unknown => self.status.registration.as_ref().map_or(Ok(None), Registration::release),
+            Installation::None(_) => Ok(None),
+        };
+        release.map_err(|InvalidVersion(version)| Reason::Unreadable { node: self.name.clone(), version })
+    }
+}
+
+struct Situation<'view> {
+    members: Members<'view>,
+    observation: &'view Observation,
+    nodes: Vec<Comparison<'view>>,
+}
+
 impl<'view> Situation<'view> {
     fn hosts(&self) -> impl Iterator<Item = (&'view NodeName, &'view Host)> { self.nodes.iter().filter_map(|node| Some((node.name, node.host()?))) }
 
-    // --- [RETURN_TO_A_SNAPSHOT]
+    // --- [RECOVERY]
 
     fn halt(&self, recovery: &Recovery) -> Result<Action, Reason> {
         let silent = self.nodes.iter().filter(|node| node.is_unread() && self.members.machines.contains_key(node.name)).map(|node| node.name.clone()).collect::<BTreeSet<_>>();
@@ -307,7 +295,6 @@ impl<'view> Situation<'view> {
     // --- [ENTRANCE]
 
     fn ready(&self) -> impl Iterator<Item = Comparison<'view>> { self.nodes.iter().copied().filter(|node| node.status.votes()) }
-
     fn gateway(&self) -> Option<Comparison<'view>> { self.ready().max_by_key(|node| node.host().map(|host| (host.accepts(&self.members.tokens.declared), host.activity == Activity::Running))) }
 
     fn led(&self, act: impl FnOnce(Join) -> Action) -> Result<Action, Reason> {
@@ -359,14 +346,11 @@ impl<'view> Situation<'view> {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 const fn is_same_minor(version: Version, other: Version) -> bool { version.major == other.major && version.minor == other.minor }
 
-// --- [CONSTRUCTION]
-
 fn start(node: &NodeName, host: &Host, token: Option<&Token>) -> Action { Action::Start { node: node.clone(), expiration: host.expiration, token: token.cloned() } }
-
 fn expel(node: &NodeName, member: &EtcdMember) -> Action { Action::Expel { node: node.clone(), member: member.clone() } }
-
 fn unanswered(node: &NodeName) -> Reason { Reason::Unanswered([node.clone()].into()) }
-
 fn not_ready(node: &NodeName, host: &Host) -> Reason { Reason::NotReady([(node.clone(), host.failure.clone())].into()) }

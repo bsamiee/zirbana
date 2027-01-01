@@ -30,13 +30,12 @@ impl Places {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &Pointer> { self.paths.iter() }
+    pub(crate) fn found(&self, position: Option<&Position>) -> Option<&Pointer> { self.paths.get(usize::try_from(position?.line.get() - 1).ok()?) }
 
     pub(crate) fn map(&self) -> Result<SourceMap, Error<serde_json::Error>> {
         let rows = self.paths.iter().zip(1_u32..).map(|(path, line)| json!([path, "backend.ts", line])).collect::<Value>();
         decoding::read(rows.to_string().as_bytes())
     }
-
-    pub(crate) fn found(&self, position: Option<&Position>) -> Option<&Pointer> { self.paths.get(usize::try_from(position?.line.get() - 1).ok()?) }
 
     fn visit(&mut self, value: &Value, path: Pointer) -> Value {
         match value {

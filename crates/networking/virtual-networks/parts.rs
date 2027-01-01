@@ -33,8 +33,6 @@ pub enum Provenance {
     Recovered,
 }
 
-// --- [DECLARATIONS]
-
 #[derive(Debug)]
 enum Request<'topology> {
     Network(Option<&'topology NetworkSpec>),
@@ -79,8 +77,6 @@ pub(crate) struct Declaration<'topology> {
     is_located: bool = false,
 }
 
-// --- [PARTS]
-
 #[derive(Debug, Serialize)]
 struct Decision {
     found: Option<Observation<Resource>>,
@@ -95,7 +91,6 @@ impl zirbana_accounts::Resource for Decision {
     const KIND: &'static str = "part of a network";
 
     fn compare(part: &Observation<Self>, _: &&ResourceKey, (): ()) -> Comparison { part.observed.change.as_ref().map_or_default(|(_, comparison)| comparison.clone()) }
-
     fn remainder(part: &Observation<Self>) -> Value { json!(part.observed) }
 }
 
@@ -108,8 +103,6 @@ struct PlannedPart<'topology> {
 }
 
 impl<'topology> PlannedPart<'topology> {
-    // --- [IDENTITY]
-
     fn reference(&self) -> ObjectReference {
         let owner = self.declaration.owner;
         ObjectReference::new::<Decision>(Identity { id: self.key.to_string(), immutable: owner.to_string() }, Some(owner))
@@ -189,8 +182,6 @@ impl<'topology> PlannedPart<'topology> {
             (Goal::Absent, Origin::Adopt { .. }) if supplier.adoption(&native, owner, None) == SyncStatus::Synced => return removal(&native),
             (Goal::Released | Goal::Absent, _) => return (None, Comparison::default()),
         }
-
-        // --- [DECLARATION]
 
         let request = self.order(request);
         let compared = request.map_or_else(|| Comparison::of(SyncStatus::OutOfSync, Difference::new("dependencies", true, false)), |request| supplier.compare(&native, request));
@@ -309,20 +300,15 @@ impl<'topology> PlannedPart<'topology> {
 #[async_trait]
 impl Scope for PlannedPart<'_> {
     fn provider(&self) -> Provider { self.networks.provider() }
-
     fn location(&self) -> &Location { if self.key.part == Part::Network { self.networks.location() } else { const { &Location { .. } } } }
-
     fn limits(&self) -> Limits { self.networks.limits() }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { self.networks.account().await }
-
     async fn progress(&self, receipt: &Value) -> Result<Progress, ProviderError> { self.networks.progress(receipt).await }
 }
 
 #[async_trait]
 impl Supplier<Decision> for PlannedPart<'_> {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::ReadOnly, ..typed!(self, |supplier, _asked| supplier.guarantees()) } }
-
     fn list(&self) -> Discovery<'_, Decision> { stream::empty().boxed() }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Decision>>, ProviderError> {
@@ -348,20 +334,6 @@ impl Supplier<Decision> for PlannedPart<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn decoded<T: TryFrom<Resource>>(found: Option<&Observation<Resource>>) -> Option<Observation<T>> {
-    let found = found?.clone();
-    Some(Observation { observed: T::try_from(found.observed).ok()?, ..found })
-}
-
-fn noted(comparison: Comparison, refusal: Option<Refusal>, difference: Option<Difference>) -> Comparison {
-    Comparison { refusal: refusal.or(comparison.refusal), differences: comparison.differences.into_iter().chain(difference).collect(), ..comparison }
-}
-
-fn removal<T: zirbana_accounts::Resource>(native: &Observation<T>) -> (Option<Action>, Comparison) {
-    let status = T::removal(native);
-    ((status != SyncStatus::Synced).then_some(Action::Remove), Comparison::of(status, Difference::new("resource", Value::Null, native)))
-}
-
 pub(crate) async fn traverse<Node: Clone + Ord, Work: Future<Output = Result<Option<(ResourceKey, Observation<Resource>)>, ProviderError>>>(
     mut waiting: BTreeMap<Node, BTreeSet<Node>>,
     mut known: Observed,
@@ -384,11 +356,22 @@ pub(crate) async fn traverse<Node: Clone + Ord, Work: Future<Output = Result<Opt
     failure.map_or_else(|| Ok((known, waiting.into_keys().next())), Err)
 }
 
+fn decoded<T: TryFrom<Resource>>(found: Option<&Observation<Resource>>) -> Option<Observation<T>> {
+    let found = found?.clone();
+    Some(Observation { observed: T::try_from(found.observed).ok()?, ..found })
+}
+
+fn noted(comparison: Comparison, refusal: Option<Refusal>, difference: Option<Difference>) -> Comparison {
+    Comparison { refusal: refusal.or(comparison.refusal), differences: comparison.differences.into_iter().chain(difference).collect(), ..comparison }
+}
+
+fn removal<T: zirbana_accounts::Resource>(native: &Observation<T>) -> (Option<Action>, Comparison) {
+    let status = T::removal(native);
+    ((status != SyncStatus::Synced).then_some(Action::Remove), Comparison::of(status, Difference::new("resource", Value::Null, native)))
+}
+
 impl<Account> Topology<Account> {
-    // --- [DECLARATIONS]
-
     pub fn part(&self, key: &ResourceKey) -> Option<PartSpec> { self.declaration(key, Observed::NOTHING)?.spec }
-
     pub fn dependencies(&self, key: &ResourceKey) -> BTreeSet<ResourceKey> { self.declaration(key, Observed::NOTHING).map_or_default(|declaration| declaration.needed) }
 
     pub(crate) fn declaration<'topology>(&'topology self, key: &ResourceKey, observed: &'topology Observed) -> Option<Declaration<'topology>> {
@@ -540,14 +523,6 @@ impl Topology {
 
     pub fn changes(&self, network: &str, observed: &Observed) -> Result<Vec<(ResourceKey, Action)>, ProviderError> { self.due(Goal::Declared, self.keys_of(network), observed) }
 
-    pub(crate) fn due(&self, goal: Goal, keys: impl IntoIterator<Item = ResourceKey>, observed: &Observed) -> Result<Vec<(ResourceKey, Action)>, ProviderError> {
-        let decided = keys.into_iter().filter_map(|key| {
-            let decision = self.planned(&key, goal, observed)?.decide(observed.get(&key).cloned());
-            decision.map(|decision| Some((key, decision.change?.0))).transpose()
-        });
-        decided.collect()
-    }
-
     pub async fn check_gateways(&self, network: &str, observed: &Observed) -> Result<(), ProviderError> {
         let Some(Declared { account, spec, .. }) = self.networks.get(network) else { return Ok(()) };
         let zones = self.compare(self.keys_of(network), observed).filter(|(_, action, _)| *action == Some(Action::Create)).filter_map(|(key, ..)| {
@@ -557,6 +532,14 @@ impl Topology {
             Some(found.or_else(|| spec.subnets.get(&place)?.location.clone()))
         });
         join_all(zones.collect::<BTreeSet<_>>().iter().map(|zone| account.check_gateway_zone(zone.as_deref()))).await.into_iter().collect()
+    }
+
+    pub(crate) fn due(&self, goal: Goal, keys: impl IntoIterator<Item = ResourceKey>, observed: &Observed) -> Result<Vec<(ResourceKey, Action)>, ProviderError> {
+        let decided = keys.into_iter().filter_map(|key| {
+            let decision = self.planned(&key, goal, observed)?.decide(observed.get(&key).cloned());
+            decision.map(|decision| Some((key, decision.change?.0))).transpose()
+        });
+        decided.collect()
     }
 
     // --- [CHANGES]

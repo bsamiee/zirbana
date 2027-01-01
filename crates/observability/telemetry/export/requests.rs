@@ -33,8 +33,6 @@ pub(crate) struct Route {
     pub(crate) identify_batches: bool,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl Route {
     pub(super) async fn deliver(&self, payload: &Payload) -> Result<Acceptance, DeliveryError> {
         let body = self.encode(payload.clone()).await?;
@@ -94,8 +92,6 @@ impl Route {
             message: self.diagnostic(&partial.error_message),
         })
     }
-
-    // --- [REFUSALS]
 
     fn grpc_failure(&self, status: &Status) -> DeliveryError {
         let answer = Answer::Grpc(status.code());

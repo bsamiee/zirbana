@@ -12,9 +12,22 @@ use webpki::{ALL_VERIFICATION_ALGS, EndEntityCert, KeyUsage, anchor_from_trusted
 use x509_cert::der::Decode;
 use zirbana_certificates::{Authority, AuthorityError, Certificate, CertificateError, Domain, InvalidName, Scope, SubjectName, Trust};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const HOUR: SignedDuration = SignedDuration::from_hours(1);
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn accepts(bundle: &str, certificate: &Certificate, name: &str, at: Timestamp) -> Result<bool, Box<dyn Error>> {
+    let roots = CertificateDer::pem_slice_iter(bundle.as_bytes()).collect::<Result<Vec<_>, _>>()?;
+    let anchors = roots.iter().map(anchor_from_trusted_cert).collect::<Result<Vec<_>, _>>()?;
+    let at = UnixTime::since_unix_epoch(at.duration_since(Timestamp::UNIX_EPOCH).unsigned_abs());
+    let leaf = EndEntityCert::try_from(&certificate.leaf)?;
+    let is_trusted = leaf.verify_for_usage(ALL_VERIFICATION_ALGS, &anchors, &[], at, KeyUsage::server_auth(), None, None).is_ok();
+    Ok(is_trusted && leaf.verify_is_valid_for_subject_name(&ServerName::try_from(name)?).is_ok())
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn start() -> Result<Timestamp, jiff::Error> { "2027-01-01T00:00:00Z".parse() }
 
@@ -23,8 +36,6 @@ fn self_signed(name: &str, key: &KeyPair, (year, month, day): (i32, u8, u8)) -> 
     (contents.not_before, contents.not_after) = (date_time_ymd(2026, 1, 1), date_time_ymd(year, month, day));
     contents.self_signed(key)
 }
-
-// --- [AUTHORITIES]
 
 fn scope(parts: &[&str]) -> Result<NEBTreeSet<Scope>, Box<dyn Error>> {
     let parts = parts.iter().map(|part| part.parse().map(Scope::Range).or_else(|_| part.parse().map(Scope::Domain))).collect::<Result<BTreeSet<_>, InvalidName>>()?;
@@ -37,15 +48,6 @@ fn stolen(authority: &Authority, names: &NEBTreeSet<SubjectName>) -> Result<Auth
     let mut stored = serde_json::to_value(authority)?;
     *stored.pointer_mut("/scope").ok_or("a stored authority has its scope")? = serde_json::to_value(names.iter().map(Scope::from).collect::<Vec<_>>())?;
     Ok(serde_path_to_error::deserialize(stored)?)
-}
-
-fn accepts(bundle: &str, certificate: &Certificate, name: &str, at: Timestamp) -> Result<bool, Box<dyn Error>> {
-    let roots = CertificateDer::pem_slice_iter(bundle.as_bytes()).collect::<Result<Vec<_>, _>>()?;
-    let anchors = roots.iter().map(anchor_from_trusted_cert).collect::<Result<Vec<_>, _>>()?;
-    let at = UnixTime::since_unix_epoch(at.duration_since(Timestamp::UNIX_EPOCH).unsigned_abs());
-    let leaf = EndEntityCert::try_from(&certificate.leaf)?;
-    let is_trusted = leaf.verify_for_usage(ALL_VERIFICATION_ALGS, &anchors, &[], at, KeyUsage::server_auth(), None, None).is_ok();
-    Ok(is_trusted && leaf.verify_is_valid_for_subject_name(&ServerName::try_from(name)?).is_ok())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

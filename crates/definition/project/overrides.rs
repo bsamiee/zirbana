@@ -31,8 +31,6 @@ impl Override {
     pub fn without_rollout(&self) -> Option<Self> { (!self.settings.is_empty() || !self.resources.is_empty()).then(|| Self { rollout: None, ..self.clone() }) }
 }
 
-// --- [BINDINGS]
-
 #[record]
 #[schemars(description = "Object that satisfies a request: `existing` or `adopt` names one on the server that serves the app, `granted` one another environment grants, `endpoint` one elsewhere.")]
 pub enum Binding {

@@ -10,17 +10,14 @@ use zirbana_faults::cancel_after;
 use zirbana_fixtures::{Engine, FailureClass, FixtureError};
 use zirbana_resources::{App, AppProcess, RelationalDatabase, Request, Resource};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const DB: Resource<RelationalDatabase, Request> =
     Resource::new("shop", "ZIRBANA_DB").with_request(Request { key: "db", declaration: "{\n  \"postgres\": {}\n}", local: Some(r#"{"postgres":{"work_mem":"8MB"}}"#) });
 
 const LEDGER: Resource<RelationalDatabase, Request> = Resource::new("shop", "ZIRBANA_LEDGER").with_request(Request { key: "ledger", declaration: "{}", local: None });
 
-const GRANT: &str = concat!(
-    r#"{"handle":17,"values":{"resources":{"db":{"HOST":"127.0.0.1","PORT":"5432","USER":"shop","PASSWORD":"word","DATABASE":"shop","#,
-    r#""URL":"u","POOL_URL":"p","READ_URL":"r","TLS":"false"}},"processes":{"web":{}},"variables":{}}}"#
-);
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct StandIn {
     folder: TempDir,
@@ -28,7 +25,12 @@ struct StandIn {
 }
 
 impl StandIn {
-    fn granting(next: &str) -> io::Result<Self> { Self::answering("result", GRANT, next) }
+    const GRANT: &str = concat!(
+        r#"{"handle":17,"values":{"resources":{"db":{"HOST":"127.0.0.1","PORT":"5432","USER":"shop","PASSWORD":"word","DATABASE":"shop","#,
+        r#""URL":"u","POOL_URL":"p","READ_URL":"r","TLS":"false"}},"processes":{"web":{}},"variables":{}}}"#
+    );
+
+    fn granting(next: &str) -> io::Result<Self> { Self::answering("result", Self::GRANT, next) }
 
     fn answering(member: &str, answer: &str, next: &str) -> io::Result<Self> {
         let folder = tempfile::tempdir()?;

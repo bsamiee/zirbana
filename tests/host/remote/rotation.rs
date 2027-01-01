@@ -69,7 +69,6 @@ use crate::support::{BUSYBOX, Invocation, Running, Variant, WITHIN, succeeded};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const KEYS: &str = "/root/.ssh/authorized_keys";
-
 const EVERY_STORE: [&str; 4] = ["instance:ledger", "instance:media", "instance:rows", "--apply"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -124,6 +123,14 @@ async fn waiting<const MACHINES: usize>(shop: &Deployment<MACHINES>, options: &[
     let mut rotating = shop.rotate(options).as_json().start()?;
     rotating.until(shop.until(WITHIN / 2, async || shop.inspect().await, is_waiting)).await??;
     Ok(rotating)
+}
+
+async fn give_up(shop: &Deployment, issued: &BTreeSet<Url>, before: &Access) -> Outcome {
+    let ([web], former) = (&shop.machines, joined(&before.programs));
+    sign_in(web, &(&former | issued), &BTreeSet::new()).await.map_err(|error| format!("both logins count until one is withdrawn: {error}"))?;
+    settled(shop.rotate(&["--withdraw", "--apply"]), Phase::Withdrawn).await?;
+    assert_eq!(Access::read(shop).await?, *before, "logins of the programs, roles that can sign in, and what the backup, the monitor and the relay sign in with");
+    sign_in(web, &former, issued).await
 }
 
 // --- [MOMENTS]
@@ -246,14 +253,6 @@ async fn sampled(shop: &Deployment) -> Outcome {
         Ok(pools.any(|sample| sample.value.is_some_and(|value| value > 0.0)).ok_or_else(|| format!("the monitor does not get into the pooler: {series:?}"))?)
     };
     eventually(sampling).await
-}
-
-async fn give_up(shop: &Deployment, issued: &BTreeSet<Url>, before: &Access) -> Outcome {
-    let ([web], former) = (&shop.machines, joined(&before.programs));
-    sign_in(web, &(&former | issued), &BTreeSet::new()).await.map_err(|error| format!("both logins count until one is withdrawn: {error}"))?;
-    settled(shop.rotate(&["--withdraw", "--apply"]), Phase::Withdrawn).await?;
-    assert_eq!(Access::read(shop).await?, *before, "logins of the programs, roles that can sign in, and what the backup, the monitor and the relay sign in with");
-    sign_in(web, &former, issued).await
 }
 
 // --- [HOSTS]

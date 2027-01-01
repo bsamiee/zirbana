@@ -19,8 +19,6 @@ use crate::releases::reviews::unadmitted;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Delivery<'_> {
-    // --- [PLANS]
-
     pub(super) async fn check(&self, source: Commit) -> Result<(), DeploymentError> {
         let checking = self.at(source, async |operator| {
             let intended = operator.declared().await?;
@@ -87,6 +85,13 @@ impl Delivery<'_> {
         planning.await
     }
 
+    pub(super) async fn summarize(&self, run: &Run, markdown: &str) -> Result<(), DeploymentError> {
+        match &self.job {
+            Some(job) => run.bounded(async || Ok(job.summarize(markdown).await?)).await,
+            None => Ok(()),
+        }
+    }
+
     async fn announce(&self, journal: &Journal<'_>, job: &Context, candidate: &Candidate<'_>, plan: &Plan, approval: Option<Uuid>) -> Result<(), DeploymentError> {
         let (run, source) = (journal.operator.run, candidate.source);
         let title = format!("### Delivery plan for `{}` at `{}`\n\n[Workflow run]({})", plan.environment, source.id, job.run.url);
@@ -123,16 +128,7 @@ impl Delivery<'_> {
         }
         Ok(())
     }
-
-    pub(super) async fn summarize(&self, run: &Run, markdown: &str) -> Result<(), DeploymentError> {
-        match &self.job {
-            Some(job) => run.bounded(async || Ok(job.summarize(markdown).await?)).await,
-            None => Ok(()),
-        }
-    }
 }
-
-// --- [REPORTS]
 
 pub(super) fn preformatted(title: &str, report: impl Display, limit: usize) -> String {
     const MORE: &str = "\n\nSee the workflow run for the complete report.";

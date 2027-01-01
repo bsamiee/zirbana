@@ -18,13 +18,12 @@ use crate::reference::{Definition, Kind};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+pub const DOTNET_MEMBERS: &[&str] = &["Clone", "Deconstruct", "EqualityContract", "Equals", "Finalize", "GetHashCode", "GetType", "MemberwiseClone", "PrintMembers", "ReferenceEquals", "ToString"];
+
 pub(crate) const NAME: &str = "[a-z](?:-?[a-z0-9])*";
-
-const KEY: &str = "[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*";
-
 pub(crate) const PATH: &str = r"/(?:[^/?#\x00-\x20\x7f][^?#\x00-\x20\x7f]*)?";
 
-pub const DOTNET_MEMBERS: &[&str] = &["Clone", "Deconstruct", "EqualityContract", "Equals", "Finalize", "GetHashCode", "GetType", "MemberwiseClone", "PrintMembers", "ReferenceEquals", "ToString"];
+const KEY: &str = "[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,8 +35,6 @@ macro_rules! text {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde_with::DeserializeFromStr, serde_with::SerializeDisplay, derive_more::AsRef, derive_more::Display)]
         #[as_ref(str)]
         pub struct $name(String);
-
-        $crate::Rewrite! { $($owner:)? $name }
 
         impl $name {
             pub fn try_new(text: impl Into<String>) -> Result<Self, $crate::errors::InvalidValue> {
@@ -54,6 +51,8 @@ macro_rules! text {
             }
         }
 
+        $crate::Rewrite! { $($owner:)? $name }
+
         impl core::str::FromStr for $name {
             type Err = $crate::errors::InvalidValue;
 
@@ -66,7 +65,6 @@ macro_rules! text {
 
         impl schemars::JsonSchema for $name {
             fn inline_schema() -> bool { true }
-
             fn schema_name() -> std::borrow::Cow<'static, str> { stringify!($name).into() }
 
             fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -77,8 +75,6 @@ macro_rules! text {
         }
     )+};
 }
-
-pub(crate) use text;
 
 text! {
     Name in Definition (named "a name such as `shop-api`: a lowercase letter, then lowercase letters, digits and single hyphens between them, at most 63 characters", NAME, 63);
@@ -150,7 +146,6 @@ impl VariableName {
     pub const APP_PREFIX: &str = "ZIRBANA_APP_";
 
     pub(crate) fn scoped(app: &Name, key: &Key) -> Self { Self(format!("{}{}__{}", Self::APP_PREFIX, AsShoutySnakeCase(&app.0), AsShoutySnakeCase(&key.0))) }
-
     pub(crate) fn suffixed(&self, suffix: impl fmt::Display) -> Self { Self(format!("{self}_{suffix}")) }
 }
 
@@ -159,21 +154,20 @@ impl From<&Key> for VariableName {
 }
 
 impl Folder {
-    pub(crate) fn normalized_path(&self) -> PathBuf { self.components().filter(|&component| component != Component::CurDir).collect() }
-
     pub fn join(&self, inner: &Self) -> Self { Self([self, inner].into_iter().flat_map(|folder| folder.0.split('/')).filter(|name| !matches!(*name, "" | ".")).join("/")) }
-
     pub fn parent(&self) -> Option<Self> { Path::parent(self)?.to_str().map(|parent| Self(parent.to_owned())) }
-}
 
-impl RoutePath {
-    pub fn segments(&self) -> impl Iterator<Item = Cow<'_, [u8]>> { self.0.split('/').map(|segment| percent_decode_str(segment).into()) }
+    pub(crate) fn normalized_path(&self) -> PathBuf { self.components().filter(|&component| component != Component::CurDir).collect() }
 }
 
 impl Deref for Folder {
     type Target = Path;
 
     fn deref(&self) -> &Path { Path::new(&self.0) }
+}
+
+impl RoutePath {
+    pub fn segments(&self) -> impl Iterator<Item = Cow<'_, [u8]>> { self.0.split('/').map(|segment| percent_decode_str(segment).into()) }
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Debug, derive_more::Deref, derive_more::From, derive_more::Into)]
@@ -231,6 +225,16 @@ pub fn redacted_url(url: &Url) -> Url {
     .expect("an address")
 }
 
+#[macro_export]
+macro_rules! literal {
+    (Id < $kind:ident > , $name:expr) => {
+        $crate::reference::Id::<{ $crate::reference::Kind::$kind }>::parse_name($name).expect("a literal its kind's rule holds")
+    };
+    ($type:ident, $text:expr) => {
+        $text.parse::<$crate::names::$type>().expect("a literal its type's rule holds")
+    };
+}
+
 #[expect(clippy::expect_used, reason = "Each pattern is a literal of the engine")]
 pub(crate) fn pattern(grammar: &str) -> regex::Regex { regex::Regex::new(&format!("^(?:{grammar})$")).expect("a regular expression") }
 
@@ -246,14 +250,6 @@ pub(crate) fn domain() -> String {
 
 fn is_number(text: &str) -> bool { text.bytes().all(|byte| byte.is_ascii_digit()) }
 
-// --- [COMPOSITION] ---------------------------------------------------------------------
+// --- [EXPORTS] -------------------------------------------------------------------------
 
-#[macro_export]
-macro_rules! literal {
-    (Id < $kind:ident > , $name:expr) => {
-        $crate::reference::Id::<{ $crate::reference::Kind::$kind }>::parse_name($name).expect("a literal its kind's rule holds")
-    };
-    ($type:ident, $text:expr) => {
-        $text.parse::<$crate::names::$type>().expect("a literal its type's rule holds")
-    };
-}
+pub(crate) use text;

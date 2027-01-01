@@ -8,6 +8,8 @@ use zirbana_volumes::Throughput;
 use zirbana_volumes::filesystems::{ConnectMode, Connection, MountTarget, MountTargetRequest, Redundancy, Request, SharedFilesystem, Snapshot};
 use zirbana_volumes::offers::Offers;
 
+use self::azure::SUBNET;
+
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod aws;
@@ -15,22 +17,19 @@ mod azure;
 mod google;
 mod offers;
 
-use azure::SUBNET;
-
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const TEBIBYTE: NonZero<u64> = NonZero::new(1 << 40).unwrap();
-
 const WITHIN: Duration = Duration::from_mins(10);
 
 const EFS: Request<'static> = Request { redundancy: Redundancy::Regional, throughput: Some(Throughput::Elastic), .. };
 const AZURE_FILES: Request<'static> = Request { redundancy: Redundancy::Regional, capacity: Some(TEBIBYTE), .. };
 const FILESTORE: Request<'static> = Request { redundancy: Redundancy::Zonal, connection: Some(peered("projects/shop/global/networks/default")), capacity: Some(TEBIBYTE), .. };
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 const fn gibibytes(count: u64) -> Option<NonZero<u64>> { NonZero::new(count << 30) }
-
 fn rate(mebibytes: u32) -> Option<Throughput> { NonZero::new(mebibytes).map(Throughput::Provisioned) }
-
 const fn peered(network: &str) -> Connection<'_> { Connection { network, mode: ConnectMode::DirectPeering, .. } }
 
 async fn account(provider: Provider, internet: &Internet) -> Outcome<Box<dyn Offers>> {

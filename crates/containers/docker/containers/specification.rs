@@ -41,8 +41,6 @@ impl fmt::Debug for Body {
     }
 }
 
-fn variable(entry: &str) -> &str { entry.split_once('=').map_or(entry, |(name, _)| name) }
-
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(remote = "Self")]
 pub struct ContainerSpec {
@@ -66,12 +64,6 @@ pub struct ContainerSpec {
     pub existing_volumes: BTreeSet<String> = BTreeSet::new(),
     pub replaces: Option<String> = None,
     pub provenance: Provenance = Provenance { .. },
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub struct Provenance {
-    pub labels: BTreeMap<String, String> = BTreeMap::new(),
-    pub variables: BTreeMap<String, String> = BTreeMap::new(),
 }
 
 impl ContainerSpec {
@@ -120,8 +112,6 @@ impl ContainerSpec {
         })
     }
 
-    pub(crate) fn project(&self, project: &Project) -> Project { Project { owner: self.owner.clone(), ..project.clone() } }
-
     pub fn labels(&self, project: &Project) -> Result<HashMap<String, String>, DockerError> {
         let namespace = &project.namespace;
         let keyed = |stated: [(Label, Option<String>); 3]| namespace.keyed(stated.into_iter().filter_map(|(label, value)| Some((label, value?))));
@@ -138,12 +128,6 @@ impl ContainerSpec {
         Ok(self.provenance.labels.clone().into_iter().chain(compared).chain(uncompared).collect())
     }
 
-    pub(crate) fn request(&self) -> ContainerCreateBody { ContainerCreateBody { healthcheck: Some(self.probe.health(self.body.healthcheck.as_ref())), ..self.body.0.clone() } }
-
-    pub(crate) fn names(&self) -> impl Iterator<Item = &String> { [Some(&self.name), self.replaces.as_ref()].into_iter().flatten() }
-
-    pub(crate) fn networks(&self) -> impl Iterator<Item = (&String, &EndpointSettings)> { self.body.networking_config.iter().flat_map(|config| config.endpoints_config.iter().flatten()) }
-
     pub fn volumes(&self) -> impl Iterator<Item = &str> {
         let host = self.body.host_config.as_ref();
         let mounts = host.into_iter().flat_map(|host| host.mounts.iter().flatten()).filter(|mount| mount.typ == Some(MountType::VOLUME));
@@ -151,6 +135,10 @@ impl ContainerSpec {
         mounts.filter_map(|mount| mount.source.as_deref()).chain(binds).filter(|source| !source.is_empty()).unique()
     }
 
+    pub(crate) fn project(&self, project: &Project) -> Project { Project { owner: self.owner.clone(), ..project.clone() } }
+    pub(crate) fn request(&self) -> ContainerCreateBody { ContainerCreateBody { healthcheck: Some(self.probe.health(self.body.healthcheck.as_ref())), ..self.body.0.clone() } }
+    pub(crate) fn names(&self) -> impl Iterator<Item = &String> { [Some(&self.name), self.replaces.as_ref()].into_iter().flatten() }
+    pub(crate) fn networks(&self) -> impl Iterator<Item = (&String, &EndpointSettings)> { self.body.networking_config.iter().flat_map(|config| config.endpoints_config.iter().flatten()) }
     pub(crate) fn states_port(&self, port: NonZero<u16>) -> bool { requested(self.body.host_config.as_ref()).any(|published| published.port == Some(port)) }
 
     pub(crate) fn is_temporary(&self, namespace: &Namespace) -> bool {
@@ -160,17 +148,15 @@ impl ContainerSpec {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn unannounced(body: ContainerCreateBody) -> ContainerCreateBody {
-    let unnamed = |(network, endpoint)| (network, EndpointSettings { aliases: None, ..endpoint });
-    let networking_config = body.networking_config.map(|config| NetworkingConfig { endpoints_config: config.endpoints_config.map(|endpoints| endpoints.into_iter().map(unnamed).collect()) });
-    ContainerCreateBody { networking_config, host_config: body.host_config.map(|host| HostConfig { restart_policy: None, ..host }), ..body }
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Provenance {
+    pub labels: BTreeMap<String, String> = BTreeMap::new(),
+    pub variables: BTreeMap<String, String> = BTreeMap::new(),
 }
 
-impl ProjectClient {
-    pub(crate) fn owning(&self, spec: &ContainerSpec) -> Self { self.docker.project(&spec.project(&self.project), self.concurrency) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl ProjectClient {
     pub async fn create(&self, spec: &ContainerSpec) -> Result<String, DockerError> {
         let (client, (body, _)) = (self.owning(spec), self.container_body(spec).await?);
         let stated = volumes::stated(&client.project, spec).filter_map(|request| Some((request.name.clone().filter(|name| !spec.existing_volumes.contains(name))?, request)));
@@ -192,6 +178,8 @@ impl ProjectClient {
         DockerError::undone(completing.await, self.unfenced().remove_unless_running(&id)).await.map(|()| id)
     }
 
+    pub(crate) fn owning(&self, spec: &ContainerSpec) -> Self { self.docker.project(&spec.project(&self.project), self.concurrency) }
+
     pub(crate) async fn container_body(&self, spec: &ContainerSpec) -> Result<(ContainerCreateBody, Vec<Mount>), DockerError> {
         let (namespace, image) = (&self.project.namespace, self.acquire(&spec.image, None).await?);
         let (id, config, mut request) = (image.id.to_string(), image.config.unwrap_or_default(), spec.request());
@@ -209,6 +197,35 @@ impl ProjectClient {
         let source = || kept.as_ref().map(|_| self.project.container_name(Uuid::new_v4().simple()));
         let storage = paths.map(|path| Mount { typ: Some(MountType::VOLUME), source: source(), target: Some(path), volume_options: kept.clone(), ..Mount::default() }).collect();
         Ok((ContainerCreateBody { image: Some(id), labels: Some(labels), env, ..request }, storage))
+    }
+
+    pub(crate) async fn create_named(&self, declared: &BTreeSet<&str>, name: &str, body: ContainerCreateBody) -> Result<String, DockerError> {
+        let inherited = body
+            .host_config
+            .iter()
+            .flat_map(|host| host.mounts.iter().flatten())
+            .filter(|mount| mount.typ == Some(MountType::VOLUME) && mount.volume_options.as_ref().and_then(|options| options.no_copy) == Some(true))
+            .filter_map(|mount| mount.source.as_deref())
+            .filter(|source| !source.is_empty());
+        let checking = declared.iter().copied().chain(inherited).unique().map(async |name| match self.volume(name).await? {
+            Some(volume) if volume.labels.contains_key(ANONYMOUS_VOLUME_LABEL) && !declared.contains(name) => Ok(volume),
+            Some(volume) => Ok(Conflict::over(Resource::Volume(name.to_owned()), self.project.conflict(Some(&volume.labels), None)).map(|()| volume)?),
+            None => Err(DockerError::InputChanged { resource: Resource::Volume(name.to_owned()) }),
+        });
+        let volumes = future::join_all(checking).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let drawn = self.project.namespace.key(Label::DrawnPorts);
+        let stated = body.labels.iter().flatten().filter(|(key, _)| **key != drawn).map(|(key, value)| (key.clone(), value.clone())).collect::<HashMap<_, _>>();
+        let options = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
+        let created = self.api().create_container(Some(options), body).await;
+        let recovered = |container: &Container| {
+            let is_unstarted = matches!(container.state, State::Created | State::Refused(_));
+            let is_requested = is_unstarted && container.labels().is_some_and(|labels| stated.iter().all(|(key, value)| labels.get(key) == Some(value)));
+            is_requested.then(|| ContainerCreateResponse { id: container.id.clone(), warnings: Vec::new() })
+        };
+        let ContainerCreateResponse { id, warnings } = self.recover_request("create container", name, created, recovered).await?;
+        warn(name, warnings);
+        let unchanged = future::join_all(volumes.iter().map(|volume| self.require_volume(volume))).await.into_iter().collect::<Result<(), _>>();
+        DockerError::undone(unchanged, self.remove(&id)).await.map(|()| id)
     }
 }
 
@@ -247,33 +264,10 @@ impl Docker {
     }
 }
 
-impl ProjectClient {
-    pub(crate) async fn create_named(&self, declared: &BTreeSet<&str>, name: &str, body: ContainerCreateBody) -> Result<String, DockerError> {
-        let inherited = body
-            .host_config
-            .iter()
-            .flat_map(|host| host.mounts.iter().flatten())
-            .filter(|mount| mount.typ == Some(MountType::VOLUME) && mount.volume_options.as_ref().and_then(|options| options.no_copy) == Some(true))
-            .filter_map(|mount| mount.source.as_deref())
-            .filter(|source| !source.is_empty());
-        let checking = declared.iter().copied().chain(inherited).unique().map(async |name| match self.volume(name).await? {
-            Some(volume) if volume.labels.contains_key(ANONYMOUS_VOLUME_LABEL) && !declared.contains(name) => Ok(volume),
-            Some(volume) => Ok(Conflict::over(Resource::Volume(name.to_owned()), self.project.conflict(Some(&volume.labels), None)).map(|()| volume)?),
-            None => Err(DockerError::InputChanged { resource: Resource::Volume(name.to_owned()) }),
-        });
-        let volumes = future::join_all(checking).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        let drawn = self.project.namespace.key(Label::DrawnPorts);
-        let stated = body.labels.iter().flatten().filter(|(key, _)| **key != drawn).map(|(key, value)| (key.clone(), value.clone())).collect::<HashMap<_, _>>();
-        let options = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
-        let created = self.api().create_container(Some(options), body).await;
-        let recovered = |container: &Container| {
-            let is_unstarted = matches!(container.state, State::Created | State::Refused(_));
-            let is_requested = is_unstarted && container.labels().is_some_and(|labels| stated.iter().all(|(key, value)| labels.get(key) == Some(value)));
-            is_requested.then(|| ContainerCreateResponse { id: container.id.clone(), warnings: Vec::new() })
-        };
-        let ContainerCreateResponse { id, warnings } = self.recover_request("create container", name, created, recovered).await?;
-        warn(name, warnings);
-        let unchanged = future::join_all(volumes.iter().map(|volume| self.require_volume(volume))).await.into_iter().collect::<Result<(), _>>();
-        DockerError::undone(unchanged, self.remove(&id)).await.map(|()| id)
-    }
+pub(crate) fn unannounced(body: ContainerCreateBody) -> ContainerCreateBody {
+    let unnamed = |(network, endpoint)| (network, EndpointSettings { aliases: None, ..endpoint });
+    let networking_config = body.networking_config.map(|config| NetworkingConfig { endpoints_config: config.endpoints_config.map(|endpoints| endpoints.into_iter().map(unnamed).collect()) });
+    ContainerCreateBody { networking_config, host_config: body.host_config.map(|host| HostConfig { restart_policy: None, ..host }), ..body }
 }
+
+fn variable(entry: &str) -> &str { entry.split_once('=').map_or(entry, |(name, _)| name) }

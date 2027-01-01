@@ -32,21 +32,11 @@ pub(super) const CONTENT_DUTIES: [HostDuty; 3] = [HostDuty::Backup, HostDuty::Ba
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [WRITERS]
-
 pub(crate) struct Writers {
     pub(super) owners: BTreeSet<Address>,
     pub(super) duties: BTreeMap<Name, Vec<HostDuty>>,
     volumes: BTreeMap<Name, Vec<(Address, String)>>,
     cutover: bool,
-}
-
-impl PausedWriters {
-    fn joined(self, active: Self) -> Self {
-        Self { host_key: self.host_key, containers: self.containers.into_iter().chain(active.containers).collect(), services: active.services.into_iter().chain(self.services).collect() }
-    }
-
-    const fn is_empty(&self) -> bool { self.containers.is_empty() && self.services.is_empty() }
 }
 
 impl Writers {
@@ -82,19 +72,17 @@ impl Writers {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [OBSERVATION]
+
 impl Claimed<'_> {
-    pub(super) async fn docker_on(&self, machine: &Name, state: &Snapshot) -> Result<ProjectClient, DeploymentError> {
-        let declared = self.declared_machine(machine, state).ok_or_else(|| DeploymentError::refused(machine, "is neither declared nor recorded"))?;
-        let docker = self.docker(declared, state).await.map_err(during(format_args!("reach {}", declared.id)))?;
-        Ok(self.claim.fenced(docker))
+    pub(crate) async fn observe_writers(&self, writers: &Writers, paused: BTreeMap<Id<{ Kind::Machine }>, PausedWriters>) -> Result<BTreeMap<Id<{ Kind::Machine }>, PausedWriters>, DeploymentError> {
+        let state = &self.claim.current().await?;
+        self.withdraw_workloads(state, Some(&writers.owners), |_| false, async || Ok(())).await?;
+        let reading = stream::iter(writers.hosts(state)).map(|machine| self.active_writers(writers, machine, state)).buffered(self.run.parallel.get());
+        let active = reading.try_collect::<Vec<_>>().await?.into_iter().filter(|(_, active)| !active.is_empty());
+        let paused = paused.into_iter().filter(|(machine, paused)| self.holds(machine, paused));
+        Ok(paused.chain(active).into_grouping_map().reduce(|paused, _, active| paused.joined(active)).into_iter().collect())
     }
-
-    fn holds(&self, machine: &Id<{ Kind::Machine }>, paused: &PausedWriters) -> bool {
-        let state = self.state();
-        state.target(machine.name()).retains_work() && state.hosts.get(machine) == paused.host_key.as_ref()
-    }
-
-    // --- [OBSERVATION]
 
     pub(super) async fn require_unpaused(&self, writers: &Writers) -> Result<(), DeploymentError> {
         let state = &self.state();
@@ -105,13 +93,15 @@ impl Claimed<'_> {
         reading.buffered(self.run.parallel.get()).try_for_each(async |_| Ok(())).await
     }
 
-    pub(crate) async fn observe_writers(&self, writers: &Writers, paused: BTreeMap<Id<{ Kind::Machine }>, PausedWriters>) -> Result<BTreeMap<Id<{ Kind::Machine }>, PausedWriters>, DeploymentError> {
-        let state = &self.claim.current().await?;
-        self.withdraw_workloads(state, Some(&writers.owners), |_| false, async || Ok(())).await?;
-        let reading = stream::iter(writers.hosts(state)).map(|machine| self.active_writers(writers, machine, state)).buffered(self.run.parallel.get());
-        let active = reading.try_collect::<Vec<_>>().await?.into_iter().filter(|(_, active)| !active.is_empty());
-        let paused = paused.into_iter().filter(|(machine, paused)| self.holds(machine, paused));
-        Ok(paused.chain(active).into_grouping_map().reduce(|paused, _, active| paused.joined(active)).into_iter().collect())
+    pub(super) async fn docker_on(&self, machine: &Name, state: &Snapshot) -> Result<ProjectClient, DeploymentError> {
+        let declared = self.declared_machine(machine, state).ok_or_else(|| DeploymentError::refused(machine, "is neither declared nor recorded"))?;
+        let docker = self.docker(declared, state).await.map_err(during(format_args!("reach {}", declared.id)))?;
+        Ok(self.claim.fenced(docker))
+    }
+
+    fn holds(&self, machine: &Id<{ Kind::Machine }>, paused: &PausedWriters) -> bool {
+        let state = self.state();
+        state.target(machine.name()).retains_work() && state.hosts.get(machine) == paused.host_key.as_ref()
     }
 
     async fn occupants(&self, writers: &Writers, machine: &Name, docker: &ProjectClient) -> Result<(BTreeMap<String, Address>, BTreeMap<String, Address>), DeploymentError> {
@@ -160,9 +150,11 @@ impl Claimed<'_> {
         let (host_key, services) = (state.hosts.get(&id).cloned(), services.collect());
         Ok((id, PausedWriters { host_key, containers, services }))
     }
+}
 
-    // --- [PAUSE]
+// --- [PAUSE]
 
+impl Claimed<'_> {
     pub(crate) async fn stop_writers(&self, paused: &BTreeMap<Id<{ Kind::Machine }>, PausedWriters>) -> Result<(), DeploymentError> {
         let state = &self.state();
         let stopping = stream::iter(paused.iter().filter(|(machine, paused)| self.holds(machine, paused))).then(async |(machine, PausedWriters { containers, services, .. })| {
@@ -198,6 +190,14 @@ impl Claimed<'_> {
     }
 }
 
+impl PausedWriters {
+    const fn is_empty(&self) -> bool { self.containers.is_empty() && self.services.is_empty() }
+
+    fn joined(self, active: Self) -> Self {
+        Self { host_key: self.host_key, containers: self.containers.into_iter().chain(active.containers).collect(), services: active.services.into_iter().chain(self.services).collect() }
+    }
+}
+
 // --- [DEPENDENTS]
 
 pub(crate) fn waiting(state: &Snapshot, dependencies: &Dependencies) -> BTreeMap<Address, BTreeSet<Address>> { writers_for(state, dependencies, &lost_machine::Awaited::of(state).addresses(state)) }
@@ -206,6 +206,15 @@ pub(crate) fn users(state: &Snapshot, placement: &Placement, server: &Address) -
     let recorded = state.services.server(server).into_iter().flat_map(|(_, instance)| instance.owners());
     let declared = placement.instance(server).into_iter().flat_map(|instance| &instance.shares).flat_map(Share::sources);
     writers_for(state, &placement.dependencies, &iter::once(server).chain(recorded).chain(declared).cloned().collect()).into_keys().collect()
+}
+
+pub(crate) fn of(address: &Address) -> Option<Address> {
+    match address.segments() {
+        [owner @ (Segment::App(_) | Segment::Container(_) | Segment::Daemon(_))]
+        | [owner @ Segment::App(_), Segment::Process(_) | Segment::Release]
+        | [Segment::Machine(_), owner @ Segment::Daemon(_)] => Some(owner.clone().into()),
+        _ => None,
+    }
 }
 
 pub(super) fn writers_for(state: &Snapshot, dependencies: &Dependencies, data: &BTreeSet<Address>) -> BTreeMap<Address, BTreeSet<Address>> {
@@ -237,15 +246,6 @@ pub(super) fn writers_for(state: &Snapshot, dependencies: &Dependencies, data: &
     grouped(writers)
 }
 
-pub(crate) fn of(address: &Address) -> Option<Address> {
-    match address.segments() {
-        [owner @ (Segment::App(_) | Segment::Container(_) | Segment::Daemon(_))]
-        | [owner @ Segment::App(_), Segment::Process(_) | Segment::Release]
-        | [Segment::Machine(_), owner @ Segment::Daemon(_)] => Some(owner.clone().into()),
-        _ => None,
-    }
-}
-
 // --- [COPIES]
 
 impl Operator<'_> {
@@ -260,15 +260,6 @@ impl Operator<'_> {
 }
 
 impl Claimed<'_> {
-    pub(super) async fn end_copies(&self, writers: &Writers) -> Result<Option<String>, DeploymentError> {
-        let state = self.claim.current().await?;
-        let waiting = self.converge_copies(&state, &writers.processes(&state)).await?.waiting()?;
-        let state = self.claim.current().await?;
-        let mut left = writers.processes(&state).into_iter().filter(|process| !state.replicas_of(Address::from(process)).members.is_empty());
-        let waiting = waiting.first_key_value().map(|(process, waiting)| format!("{process} {waiting}"));
-        Ok(waiting.or_else(|| left.next().map(|process| format!("{process} still has copies"))))
-    }
-
     pub(crate) async fn pause_waiting(&self, waiting: &BTreeMap<Address, BTreeSet<Address>>) -> Result<(), DeploymentError> {
         let state = self.state();
         let serving = lost_machine::Awaited::of(&state).databases(&state).into_iter().filter_map(|database| Some(state.writing_machine(&database.instance)?.name().clone()));
@@ -279,5 +270,14 @@ impl Claimed<'_> {
         let writers = Writers { owners: waiting.keys().cloned().collect(), duties, volumes: BTreeMap::new(), cutover: false };
         DeploymentError::all(self.settle_apps(&writers.owners).await?)?;
         self.stop_writers(&self.observe_writers(&writers, BTreeMap::new()).await?).await
+    }
+
+    pub(super) async fn end_copies(&self, writers: &Writers) -> Result<Option<String>, DeploymentError> {
+        let state = self.claim.current().await?;
+        let waiting = self.converge_copies(&state, &writers.processes(&state)).await?.waiting()?;
+        let state = self.claim.current().await?;
+        let mut left = writers.processes(&state).into_iter().filter(|process| !state.replicas_of(Address::from(process)).members.is_empty());
+        let waiting = waiting.first_key_value().map(|(process, waiting)| format!("{process} {waiting}"));
+        Ok(waiting.or_else(|| left.next().map(|process| format!("{process} still has copies"))))
     }
 }

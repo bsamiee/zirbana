@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use webpki::{ALL_VERIFICATION_ALGS, EndEntityCert, KeyUsage, anchor_from_trusted_cert};
 use zirbana_reverse_proxy::traefik::{Certificate, CertificateName, Domain, HealthRequest, Host, Proxy, RouteError};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Listing {
     certificates: Vec<u8>,
@@ -22,15 +22,10 @@ struct Listing {
 #[async_trait]
 impl Host for Listing {
     async fn read(&self, _: &str) -> Result<Option<Vec<u8>>, RouteError> { Ok(None) }
-
     async fn write(&self, _: &BTreeMap<String, Option<SecretSlice<u8>>>) -> Result<(), RouteError> { Ok(()) }
-
     async fn restart_with(&self, _: &BTreeMap<String, SecretSlice<u8>>) -> Result<(), RouteError> { Ok(()) }
-
     async fn get(&self, url: &str) -> Result<Vec<u8>, RouteError> { Ok(if url.contains("/api/certificates") { &self.certificates } else { &self.configuration }.clone()) }
-
     async fn check(&self, _: &[HealthRequest]) -> Result<Vec<Result<StatusCode, String>>, RouteError> { Ok(Vec::new()) }
-
     async fn log(&self) -> Result<Vec<u8>, RouteError> { Ok(Vec::new()) }
 }
 
@@ -61,6 +56,18 @@ impl Leaf<'_> {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn valid<'text>(leaves: impl IntoIterator<Item = (&'text str, Leaf<'text>)>, hosts: &[&str], now: Timestamp) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+    let certificates = holding(leaves, &json!({}))?.certificates().await?;
+    let served = hosts.iter().map(|host| Ok((host.parse::<Domain>()?, certificates.served(&host.parse()?))));
+    let served = served.collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    let valid = served.into_iter().filter_map(|(host, certificate)| Some((host, certificate.filter(|certificate| certificate.is_valid(now))?)));
+    Ok(valid.map(|(host, certificate)| (host.to_string(), certificate.fingerprint.clone())).collect())
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
 fn filed(name: &str, fingerprint: &str) -> Value {
     let marker = json!({ "certificate": { "name": name, "fingerprint": fingerprint } });
     json!({ "loadBalancer": { "servers": [{ "address": marker.to_string() }, { "address": "0".repeat(64) }] } })
@@ -73,14 +80,6 @@ fn holding<'text>(leaves: impl IntoIterator<Item = (&'text str, Leaf<'text>)>, c
     });
     let host = Listing { certificates: serde_json::to_vec(&rows.collect::<Value>())?, configuration: serde_json::to_vec(configuration)? };
     Ok(Proxy { host, directory: "/routes".to_owned(), .. })
-}
-
-async fn valid<'text>(leaves: impl IntoIterator<Item = (&'text str, Leaf<'text>)>, hosts: &[&str], now: Timestamp) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
-    let certificates = holding(leaves, &json!({}))?.certificates().await?;
-    let served = hosts.iter().map(|host| Ok((host.parse::<Domain>()?, certificates.served(&host.parse()?))));
-    let served = served.collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-    let valid = served.into_iter().filter_map(|(host, certificate)| Some((host, certificate.filter(|certificate| certificate.is_valid(now))?)));
-    Ok(valid.map(|(host, certificate)| (host.to_string(), certificate.fingerprint.clone())).collect())
 }
 
 fn names<const HOSTS: usize>(hosts: [(&str, &str); HOSTS]) -> BTreeMap<String, String> { hosts.map(|(host, name)| (host.to_owned(), name.to_owned())).into() }

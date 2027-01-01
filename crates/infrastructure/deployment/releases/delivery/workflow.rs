@@ -19,12 +19,6 @@ use crate::accounts::credentials::{ROOT_KEY, Secret};
 use crate::definition::Language;
 use crate::requests::describe;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PLANNING: [(&str, Access); 2] = [("pull-requests", Access::Write), ("statuses", Access::Write)];
-
-const DEPLOYING: [(&str, Access); 2] = [("deployments", Access::Write), ("statuses", Access::Write)];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
@@ -58,6 +52,9 @@ pub(super) struct Pipeline<'settings> {
 }
 
 impl<'settings> Pipeline<'settings> {
+    const PLANNING: [(&'static str, Access); 2] = [("pull-requests", Access::Write), ("statuses", Access::Write)];
+    const DEPLOYING: [(&'static str, Access); 2] = [("deployments", Access::Write), ("statuses", Access::Write)];
+
     pub(super) fn new(settings: PipelineSettings, language: Language, policy: &'settings Policy, document: Option<&Document>) -> Result<Self, DeploymentError> {
         let declared = document.and_then(|document| document.delivery.as_ref()).map(|Delivery::GitHub(declared)| declared);
         let engine = declared.and_then(|declared| declared.engine.as_ref());
@@ -97,7 +94,7 @@ impl<'settings> Pipeline<'settings> {
             (None, None) => "zirbana delivery report",
             (Some(_), _) | (None, Some(_)) => "zirbana delivery drift",
         };
-        let access = iter::chain([("actions", Access::Read), ("deployments", Access::Write)], PLANNING).collect::<Vec<_>>();
+        let access = iter::chain([("actions", Access::Read), ("deployments", Access::Write)], Self::PLANNING).collect::<Vec<_>>();
         let maintenance = iter::chain(from, [environment]).map(|name| (format!("maintenance-{name}"), self.job(name, is_event("schedule"), format!("{name}-maintenance"), &access, upkeep, None)));
         let branches = vec![escape_pattern(branch.as_ref())];
         let pulls = preview.as_ref().map(|_| Filter { branches: branches.clone(), types: ["opened", "reopened", "synchronize", "edited", "closed"].map(str::to_owned).into(), .. });
@@ -131,8 +128,8 @@ impl<'settings> Pipeline<'settings> {
     fn stage(&self, environment: &Name, from: Option<&Name>, condition: Expression) -> [(String, Job); 2] {
         let [planning, promoting] = ["plan", "promote"].map(|step| format!("{step}-{environment}"));
         let basis = Expression::context(&format!("needs.{planning}.outputs.basis"));
-        let plan = self.job(environment, condition, format!("{environment}-plan"), &PLANNING, "zirbana delivery plan", None);
-        let promote = self.job(environment, basis.is_set(), environment.to_string(), &DEPLOYING, "zirbana delivery promote", Some(&basis));
+        let plan = self.job(environment, condition, format!("{environment}-plan"), &Self::PLANNING, "zirbana delivery plan", None);
+        let promote = self.job(environment, basis.is_set(), environment.to_string(), &Self::DEPLOYING, "zirbana delivery promote", Some(&basis));
         let tested = from.map(|from| [(FROM, from.to_string()), (RELEASE, Expression::context(&format!("needs.promote-{from}.outputs.release")).embedded())]);
         let tested = tested.into_iter().flatten().map(|(name, value)| (name.to_owned(), value)).collect::<Vec<_>>();
         let staged = |planned: Option<String>, job: Job| Job {
@@ -154,9 +151,9 @@ impl<'settings> Pipeline<'settings> {
             & (!is_action("edited") | context("github.event.changes.base"));
         let basis = context("needs.preview-plan.outputs.basis");
         let is_planned = context("needs.preview-plan.result").equals(&literal("success")) & basis.is_set();
-        let plan = self.job(environment, own_pull.clone() & !is_action("closed"), format!("{template}-plan"), &PLANNING, "zirbana delivery plan", None);
+        let plan = self.job(environment, own_pull.clone() & !is_action("closed"), format!("{template}-plan"), &Self::PLANNING, "zirbana delivery plan", None);
         let condition = !Expression::call("cancelled", []) & own_pull & (is_action("closed") | is_planned);
-        let access = iter::chain([("pull-requests", Access::Read)], DEPLOYING).collect::<Vec<_>>();
+        let access = iter::chain([("pull-requests", Access::Read)], Self::DEPLOYING).collect::<Vec<_>>();
         let preview = Job { needs: vec!["preview-plan".to_owned()], ..self.job(environment, condition, template.to_string(), &access, "zirbana delivery", Some(&basis)) };
         Some([("preview-plan".to_owned(), plan), ("preview".to_owned(), preview)])
     }

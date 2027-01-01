@@ -37,8 +37,6 @@ impl Table<'_> {
 }
 
 impl<'schema> Transition<'schema> {
-    // --- [STEPS]
-
     pub(super) fn steps(&self, table: &Table<'schema>, relaxed: Vec<String>) -> (Vec<Step>, Option<Step>) {
         let filled = table.links.iter().map(|link| Link { is_filled: link.is_filled || !table.leaves(&link.current), ..link.clone() }).collect_vec();
         let remaining = filled.iter().filter(|link| table.is_shared(link)).cloned().collect_vec();
@@ -61,41 +59,6 @@ impl<'schema> Transition<'schema> {
         let closing = definitions(chain!((remaining != filled).then(|| remaining.statement(table.path)), table.altered(&dropped)).collect());
         (chain!(expansion, backfill, synchronized, analyzed).collect(), closing)
     }
-
-    fn expansion(&self, table: &Table<'schema>, opened: &RenamedColumns) -> Option<Step> {
-        let Table { id, path, links, recorded, .. } = table;
-        let added = links.iter().filter(|link| !link.current.columns.has_left() && !link.is_computed()).collect_vec();
-        let is_lost = opened.body.is_some() && recorded.body.is_none();
-        if added.is_empty() && !is_lost && opened.columns == recorded.columns {
-            return None;
-        }
-        let refills = |rule: &Rule| links.iter().any(|link| !link.is_filled && link.current.columns.has_left() && rule.columns.contains(link.current.as_str()));
-        let freed = self.live.constraints(&id.path).filter(|(_, rule, _)| refills(rule)).map(|(id, ..)| table.removal(id));
-        let altered = added.iter().flat_map(|link| {
-            let Column { name, data_type, value, .. } = link.current.column();
-            let is_volatile = matches!(value, ColumnValue::Default { is_volatile: true, .. });
-            let given =
-                self.declared.own_default(&column_id(path, name)).map(|default| if is_volatile { format!(", ALTER COLUMN {name} SET DEFAULT {default}") } else { format!(" DEFAULT {default}") });
-            let retyped = self.live.held_column(&id.path, name).map(|_| format!("DROP COLUMN {name}"));
-            chain!(retyped, [format!("ADD COLUMN {name} {data_type}{}", given.unwrap_or_default())])
-        });
-        let altered = altered.collect_vec();
-        let copied = added.iter().map(|link| (link.current.as_str(), link.former.as_str())).collect_vec();
-        let copied = (!copied.is_empty()).then(|| copied_privileges(path, path, &copied));
-        let work = added.iter().filter_map(|link| self.declared.get(&column_id(path, link.current.as_str()))).map(|object| object.work).max();
-        let statements = chain!(freed, table.altered(&altered), copied, [opened.statement(path)]).collect();
-        Some(Step { mode: Mode::Transaction(work.unwrap_or_default()), statements, .. })
-    }
-
-    fn defaults(&self, table: &Table<'schema>) -> Option<String> {
-        let changed = table.names().filter(|name| !name.column().is_computed() && name.settled().value != name.column().value).map(|name| {
-            let default = self.declared.own_default(&column_id(table.path, name.as_str())).map_or_else(|| "DROP DEFAULT".to_owned(), |default| format!("SET DEFAULT {default}"));
-            format!("ALTER COLUMN {} {default}", name.as_str())
-        });
-        table.altered(&changed.collect_vec())
-    }
-
-    // --- [LIMITATIONS]
 
     pub(super) fn limitations(&self, table: &Table<'schema>) -> impl Iterator<Item = Limitation> {
         let names = table.declared_names();
@@ -135,6 +98,39 @@ impl<'schema> Transition<'schema> {
         });
         let unique = unique.map(|((former, ..), (current, ..))| Limitation::Uniqueness { former: (*former).clone(), current: (*current).clone() });
         (relaxed.map(|(id, ..)| table.removal(id)).collect(), chain!(limited, unique).collect())
+    }
+
+    fn expansion(&self, table: &Table<'schema>, opened: &RenamedColumns) -> Option<Step> {
+        let Table { id, path, links, recorded, .. } = table;
+        let added = links.iter().filter(|link| !link.current.columns.has_left() && !link.is_computed()).collect_vec();
+        let is_lost = opened.body.is_some() && recorded.body.is_none();
+        if added.is_empty() && !is_lost && opened.columns == recorded.columns {
+            return None;
+        }
+        let refills = |rule: &Rule| links.iter().any(|link| !link.is_filled && link.current.columns.has_left() && rule.columns.contains(link.current.as_str()));
+        let freed = self.live.constraints(&id.path).filter(|(_, rule, _)| refills(rule)).map(|(id, ..)| table.removal(id));
+        let altered = added.iter().flat_map(|link| {
+            let Column { name, data_type, value, .. } = link.current.column();
+            let is_volatile = matches!(value, ColumnValue::Default { is_volatile: true, .. });
+            let given =
+                self.declared.own_default(&column_id(path, name)).map(|default| if is_volatile { format!(", ALTER COLUMN {name} SET DEFAULT {default}") } else { format!(" DEFAULT {default}") });
+            let retyped = self.live.held_column(&id.path, name).map(|_| format!("DROP COLUMN {name}"));
+            chain!(retyped, [format!("ADD COLUMN {name} {data_type}{}", given.unwrap_or_default())])
+        });
+        let altered = altered.collect_vec();
+        let copied = added.iter().map(|link| (link.current.as_str(), link.former.as_str())).collect_vec();
+        let copied = (!copied.is_empty()).then(|| copied_privileges(path, path, &copied));
+        let work = added.iter().filter_map(|link| self.declared.get(&column_id(path, link.current.as_str()))).map(|object| object.work).max();
+        let statements = chain!(freed, table.altered(&altered), copied, [opened.statement(path)]).collect();
+        Some(Step { mode: Mode::Transaction(work.unwrap_or_default()), statements, .. })
+    }
+
+    fn defaults(&self, table: &Table<'schema>) -> Option<String> {
+        let changed = table.names().filter(|name| !name.column().is_computed() && name.settled().value != name.column().value).map(|name| {
+            let default = self.declared.own_default(&column_id(table.path, name.as_str())).map_or_else(|| "DROP DEFAULT".to_owned(), |default| format!("SET DEFAULT {default}"));
+            format!("ALTER COLUMN {} {default}", name.as_str())
+        });
+        table.altered(&changed.collect_vec())
     }
 }
 

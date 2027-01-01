@@ -11,11 +11,9 @@ macro_rules! product {
     };
 }
 
-pub(crate) const SESSION_NAME: &str = "session";
-
 pub const LIMA_INSTANCE: &str = product!();
-
 pub const RESOURCE_PREFIX: &str = concat!(product!(), ".");
+pub(crate) const SESSION_NAME: &str = "session";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,49 +37,7 @@ impl<'home> EngineHome<'home> {
             Self::System => Scope::System,
         }
     }
-}
 
-#[derive(Debug, Clone, Copy)]
-pub enum Location<'name> {
-    Checkout { project: &'name str },
-    CheckoutLock { project: &'name str },
-    Checkouts,
-    Controllers,
-    CurrentEngine,
-    CurrentVersion,
-    Daemons,
-    Data,
-    Deadlines,
-    Descriptions,
-    Disks,
-    DockerLock,
-    DockerReceipt,
-    Engine { version: &'name str },
-    Engines,
-    Filesystems,
-    FixtureLock { instance: &'name str },
-    Fixtures,
-    Guest,
-    InstallLock,
-    Lima,
-    LimaRelease,
-    Limactl,
-    Log { name: &'name str },
-    Logs,
-    MaintenanceLock,
-    Programs,
-    Readings,
-    Revisions { project: &'name str },
-    Sessions,
-    Settings { project: &'name str },
-    Store,
-    Volumes,
-    Workloads,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl EngineHome<'_> {
     pub fn path(self, location: Location<'_>) -> PathBuf {
         let data = |name: &str| self.path(Location::Data).join(name);
         let program = |name: &str| match self {
@@ -133,5 +89,45 @@ impl EngineHome<'_> {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy)]
+pub enum Location<'name> {
+    Checkout { project: &'name str },
+    CheckoutLock { project: &'name str },
+    Checkouts,
+    Controllers,
+    CurrentEngine,
+    CurrentVersion,
+    Daemons,
+    Data,
+    Deadlines,
+    Descriptions,
+    Disks,
+    DockerLock,
+    DockerReceipt,
+    Engine { version: &'name str },
+    Engines,
+    Filesystems,
+    FixtureLock { instance: &'name str },
+    Fixtures,
+    Guest,
+    InstallLock,
+    Lima,
+    LimaRelease,
+    Limactl,
+    Log { name: &'name str },
+    Logs,
+    MaintenanceLock,
+    Programs,
+    Readings,
+    Revisions { project: &'name str },
+    Sessions,
+    Settings { project: &'name str },
+    Store,
+    Volumes,
+    Workloads,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn path_digest(path: &Path) -> String { hex::encode(&Sha256::digest(path.as_os_str().as_encoded_bytes()).0[..6]) }

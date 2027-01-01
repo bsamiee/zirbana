@@ -14,10 +14,6 @@ use crate::builders::{Content, Module, Syntax};
 use crate::types::{Body, Case, Declaration, Type, Word};
 use crate::typescript::{self, documentation, identifier, indented, literal_key, member, object, text};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const SPELLING: typescript::Spelling = typescript::Spelling { json: "object | boolean" };
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(super) struct TypeScript;
@@ -59,9 +55,11 @@ impl Syntax for TypeScript {
 struct Spelling<'builders>(Module<'builders>);
 
 impl Spelling<'_> {
-    fn annotation(self, value: &Type) -> String { SPELLING.spelled(value, &|name| self.target(name)) }
+    const SPELLING: typescript::Spelling = typescript::Spelling { json: "object | boolean" };
 
-    fn body(self, body: &Body) -> String { SPELLING.body(&self.0.catalog.types, body, &|name| self.target(name)) }
+    fn annotation(self, value: &Type) -> String { Self::SPELLING.spelled(value, &|name| self.target(name)) }
+    fn body(self, body: &Body) -> String { Self::SPELLING.body(&self.0.catalog.types, body, &|name| self.target(name)) }
+    fn named(self, name: &str) -> String { self.0.spelled(name, "definition") }
 
     fn target(self, name: &str) -> String {
         let catalog = self.0.catalog;
@@ -73,8 +71,6 @@ impl Spelling<'_> {
             (Some(Target::Handle | Target::Tree | Target::Expression { admitted: Admitted::Named, .. }) | None, _) => self.named(name),
         }
     }
-
-    fn named(self, name: &str) -> String { self.0.spelled(name, "definition") }
 
     fn declaration(self, name: &str, Declaration { description, body, .. }: &Declaration) -> String {
         let local = split_qualified(name).1;
@@ -112,23 +108,16 @@ fn stem(module: Module<'_>, name: Option<&str>) -> String {
 fn is_recorded(module: Module<'_>, name: Option<&str>) -> bool { module.annotations.builders.iter().any(|built| built.module() == name && built.is_recorded()) }
 
 fn function_identifier(built: &Builder) -> String { identifier(built.name()) }
-
 fn argument_identifier(word: &str) -> String { identifier(word.to_lower_camel_case()) }
-
 fn generic_identifier(key: &str) -> String { identifier(key.to_upper_camel_case()) }
-
 fn applied(name: &str, arguments: &[String]) -> String { if arguments.is_empty() { name.to_owned() } else { format!("{name}<{}>", arguments.join(", ")) } }
 
-fn has_required_options(built: &Builder) -> bool { built.options.iter().any(|option| option.is_required) }
-
-fn has_options_apart(built: &Builder) -> bool { !built.options.is_empty() && (built.parts.is_empty() || has_required_options(built)) }
+// --- [HANDLES]
 
 fn interface(name: &str, description: &str, base: &str, members: &[String]) -> String {
     let members = if members.is_empty() { String::new() } else { format!("\n{}\n", indented(&members.join("\n"))) };
     format!("{}export interface {name} extends {base} {{{members}}}", documentation("", Some(description)))
 }
-
-// --- [HANDLES]
 
 fn output_members(outputs: Option<&Outputs>) -> Vec<String> {
     outputs.into_iter().flat_map(|outputs| &outputs.fields).map(|(field, encoding)| format!("readonly {}: values.Output<{}>;", literal_key(field), json!(encoding))).collect()
@@ -158,6 +147,9 @@ fn handle(module: Module<'_>, built: &Builder, keyed: &[Keyed<'_>]) -> String {
 }
 
 // --- [OPTIONS]
+
+fn has_required_options(built: &Builder) -> bool { built.options.iter().any(|option| option.is_required) }
+fn has_options_apart(built: &Builder) -> bool { !built.options.is_empty() && (built.parts.is_empty() || has_required_options(built)) }
 
 fn keyed_options<'builders>(module: Module<'builders>, built: &'builders Builder) -> Vec<Keyed<'builders>> {
     let children = module.annotations.child(built).map(|child| (child.field, "string".to_owned(), text(child.implied)));

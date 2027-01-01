@@ -8,13 +8,11 @@ use zirbana_docker_tests::Service;
 
 use crate::publications::SHOP;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const DOMAIN: &str = "example.com";
 
-fn sets(rows: &[(&str, &str, &[&str])]) -> Result<BTreeSet<RecordSet>, DnsError> {
-    rows.iter().map(|(name, kind, values)| RecordSet::parse(&format!("{name}.{DOMAIN}"), kind, Ttl::Seconds(300), values.iter().copied())).collect()
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn held(zone: &ZoneClient) -> Result<BTreeSet<RecordSet>, DnsError> { zone.contents().await?.iter().map(|row| row.observed.set().cloned()).collect() }
 
@@ -24,6 +22,12 @@ async fn replace(zone: &ZoneClient, former: &BTreeSet<RecordSet>, desired: &BTre
     let Stage::Accepted { operation } = &accepted.stage else { return Err(format!("Route 53 left the change at {:?}", accepted.stage).into()) };
     assert_ne!(zone.managed()?.status(operation).await?, Progress::Expired, "{operation} is known to the provider");
     Ok(())
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn sets(rows: &[(&str, &str, &[&str])]) -> Result<BTreeSet<RecordSet>, DnsError> {
+    rows.iter().map(|(name, kind, values)| RecordSet::parse(&format!("{name}.{DOMAIN}"), kind, Ttl::Seconds(300), values.iter().copied())).collect()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

@@ -15,9 +15,11 @@ use zirbana_service_manager::{Manager, Service, ServiceId, ServiceManager};
 
 use crate::daemons::supervised;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const ENGINES: [&str; 3] = ["1.4.2", "1.5.0", env!("CARGO_PKG_VERSION")];
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 enum Unit {

@@ -21,6 +21,8 @@ pub enum Catalog {
 }
 
 impl Catalog {
+    pub fn references(self) -> io::Result<Vec<String>> { Ok(self.read()?.into_values().flatten().collect()) }
+
     fn read(self) -> io::Result<BTreeMap<String, Vec<String>>> {
         let catalog = match self {
             Self::Engine => concat!(include_str!("../../../../crates/containers/docker/containers/images.toml"), include_str!("../../../../crates/infrastructure/placement/images.toml")),
@@ -30,16 +32,9 @@ impl Catalog {
         let references = |pinned: &Value| iter::chain([pinned], pinned.as_array().into_iter().flatten()).filter_map(Value::as_str).map(str::to_owned).collect();
         Ok(toml::from_str::<BTreeMap<String, Value>>(catalog).map_err(io::Error::other)?.into_iter().map(|(name, pinned)| (name, references(&pinned))).collect())
     }
-
-    pub fn references(self) -> io::Result<Vec<String>> { Ok(self.read()?.into_values().flatten().collect()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn reference(name: &str) -> io::Result<String> {
-    let catalogs = [Catalog::Engine, Catalog::Fixtures, Catalog::Toolchains].try_map(Catalog::read)?;
-    catalogs.into_iter().find_map(|mut catalog| catalog.remove(name)?.pop()).ok_or_else(|| io::Error::other(format!("no catalog has an image `{name}`")))
-}
 
 pub fn pull(references: &[impl AsRef<str>]) -> io::Result<()> {
     let references = || references.iter().map(AsRef::as_ref);
@@ -62,6 +57,11 @@ pub fn build_image(name: &str, definition: &str, options: &[&str]) -> io::Result
     let reference = format!("{name}:{}", digest(iter::chain([definition], options.iter().copied())));
     prepare(&reference, BUILD, iter::chain([reference.as_str(), definition], options.iter().copied()))?;
     Ok(reference)
+}
+
+pub(crate) fn reference(name: &str) -> io::Result<String> {
+    let catalogs = [Catalog::Engine, Catalog::Fixtures, Catalog::Toolchains].try_map(Catalog::read)?;
+    catalogs.into_iter().find_map(|mut catalog| catalog.remove(name)?.pop()).ok_or_else(|| io::Error::other(format!("no catalog has an image `{name}`")))
 }
 
 pub(crate) fn digest<'part>(parts: impl IntoIterator<Item = &'part str>) -> String {

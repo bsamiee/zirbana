@@ -15,11 +15,14 @@ use zirbana_postgres_tests::{PASSWORD, SharedServer, sqlstate, unique, until};
 use super::{EVENTS, MAIL, ORDERS, code, events};
 use crate::seconds;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const WAITING: &str =
     "INSERT INTO jobs.job (id, queue, message, visible_at, enqueued_at) SELECT uuidv7(), 'orders', '1', now() + interval '1 day' + n * interval '1 ms', now() FROM generate_series(1, $1) n";
+
 const BUFFERED: &str = "INSERT INTO jobs.stream_buffer (id, stream, payload, sent_at, buffered_at) SELECT uuidv7(), 'events', '1', now(), now() FROM generate_series(1, $1) n";
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn nightly() -> Result<WorkerConfig, Box<dyn Error>> { Ok(WorkerConfig { schedules: vec!["0 3 * * *".parse::<Cron>()?.into()], ..WorkerConfig::default() }) }
 

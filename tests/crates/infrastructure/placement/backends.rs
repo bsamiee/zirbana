@@ -10,25 +10,6 @@ use zirbana_declarations::{app, backend, bucket, cache, cloudflare, container, d
 use zirbana_declarations::{node, place, postgres, queue, receive, route, ssh, stream, subnet, vpc};
 use zirbana_project_tests::document;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const APPS: [&str; 4] = ["api", "blog", "desk", "shop"];
-
-const FEATURES: [Feature; 3] = [Feature::Ingress, Feature::PinnedInstance, Feature::Programs];
-
-const MACHINES: [&str; 3] = ["box", "far", "web"];
-
-const REQUESTS: [(&str, fn(Option<&'static str>) -> AppResourcesValue); 8] = [
-    ("audit", |_| postgres().into()),
-    ("cache", |_| cache().into()),
-    ("db", |_| postgres().into()),
-    ("events", |database| database.map_or_else(stream, |key| stream().database(key)).into()),
-    ("files", |_| bucket(Unnamed).into()),
-    ("jobs", |database| database.map_or_else(|| queue(Unnamed), |key| queue(Unnamed).database(key)).into()),
-    ("media", |_| bucket("media").into()),
-    ("sessions", |_| kv().into()),
-];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Clone)]
@@ -51,6 +32,21 @@ enum Feature {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn backends() -> impl Strategy<Value = Backend> {
+    const APPS: [&str; 4] = ["api", "blog", "desk", "shop"];
+    const FEATURES: [Feature; 3] = [Feature::Ingress, Feature::PinnedInstance, Feature::Programs];
+    const MACHINES: [&str; 3] = ["box", "far", "web"];
+
+    const REQUESTS: [(&str, fn(Option<&'static str>) -> AppResourcesValue); 8] = [
+        ("audit", |_| postgres().into()),
+        ("cache", |_| cache().into()),
+        ("db", |_| postgres().into()),
+        ("events", |database| database.map_or_else(stream, |key| stream().database(key)).into()),
+        ("files", |_| bucket(Unnamed).into()),
+        ("jobs", |database| database.map_or_else(|| queue(Unnamed), |key| queue(Unnamed).database(key)).into()),
+        ("media", |_| bucket("media").into()),
+        ("sessions", |_| kv().into()),
+    ];
+
     let tasks = subsequence(vec![("migrate", ProcessRun::release()), ("work", ProcessRun::continuous())], 0..=2);
     let program = (subsequence(&REQUESTS[..], 0..=REQUESTS.len()), uniform3(any::<bool>()), tasks, any::<bool>(), 1_u16..=3);
     (vec(program, 1..=APPS.len()), option::of(any::<Index>())).prop_flat_map(|(programs, receiver)| {

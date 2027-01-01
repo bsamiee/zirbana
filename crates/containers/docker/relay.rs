@@ -1,6 +1,4 @@
-use core::net::SocketAddr;
-use core::num::NonZero;
-use core::{future::ready, time::Duration};
+use core::{future::ready, net::SocketAddr, num::NonZero, time::Duration};
 use std::collections::BTreeMap;
 use std::{error::Report, io, sync::Arc};
 
@@ -82,6 +80,11 @@ impl Answering {
     }
 }
 
+struct Connection {
+    container: String,
+    forward: Forward,
+}
+
 #[derive(Debug)]
 struct Route {
     client: ProjectClient,
@@ -90,14 +93,7 @@ struct Route {
     answering: Mutex<Answering>,
 }
 
-struct Connection {
-    container: String,
-    forward: Forward,
-}
-
 impl Route {
-    // --- [NAMES]
-
     async fn take(&self, naming: impl FnOnce(&mut BTreeMap<String, EndpointSettings>)) -> Result<(), DockerError> {
         let mut answering = self.answering.lock().await;
         naming(&mut answering.names);
@@ -121,8 +117,6 @@ impl Route {
         let current = client.container(&started.id).await?.ok_or_else(|| DockerError::missing(container))?;
         DockerError::cleaned(ready.map(|()| started), client.attach_aliases(&current, &names).await)
     }
-
-    // --- [CONNECTION]
 
     async fn open(&self) -> Result<Connection, DockerError> {
         const SERVER: [&str; 8] = ["/usr/sbin/sshd", "-i", "-o", "PermitRootLogin=yes", "-o", "AllowTcpForwarding=remote", "-o", "GatewayPorts=yes"];
@@ -148,11 +142,6 @@ impl Route {
         };
         let forward = DockerError::undone(connecting.await, self.remove(&container)).await?;
         Ok(Connection { container, forward })
-    }
-
-    async fn remove(&self, container: &str) -> Result<(), DockerError> {
-        self.answering.lock().await.container = None;
-        self.client.unfenced().remove(container).await
     }
 
     async fn connect(&self, key: PrivateKey, Attached { id, input, output }: Attached) -> Result<Forward, SshError> {
@@ -188,6 +177,11 @@ impl Route {
             let Some(next) = stop.run_until_cancelled(self.reopen()).await.transpose()? else { break Ok(()) };
             serving = next;
         }
+    }
+
+    async fn remove(&self, container: &str) -> Result<(), DockerError> {
+        self.answering.lock().await.container = None;
+        self.client.unfenced().remove(container).await
     }
 }
 

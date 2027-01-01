@@ -42,8 +42,6 @@ use crate::{DeploymentError, FailureClass, during};
 
 pub(crate) const REVIEWS: &str = "monitoring-continuous-archives";
 
-const ARCHIVED_WITHIN: Duration = Duration::from_mins(1);
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [REPORTS]
@@ -106,10 +104,6 @@ pub(crate) struct Examined {
 }
 
 impl Examined {
-    fn problems<'archive>(&self, archive: &'archive Archive, now: Timestamp) -> Vec<Problem<'archive>> {
-        archive.problems(&self.policy, now).filter(|problem| self.is_expiring || !matches!(problem, Problem::Unexpired(_))).collect()
-    }
-
     pub(crate) fn reviewed(&self, prior: Option<&ArchiveReview>, now: Timestamp) -> Option<(ArchiveReview, Vec<String>)> {
         let Self { archive, policy, .. } = self;
         let archive = archive.as_ref().ok()?;
@@ -126,6 +120,10 @@ impl Examined {
         let intervals = archive?.intervals().map(RecoverableInterval::from).collect();
         Ok(ServerArchive { instance, intervals, problems })
     }
+
+    fn problems<'archive>(&self, archive: &'archive Archive, now: Timestamp) -> Vec<Problem<'archive>> {
+        archive.problems(&self.policy, now).filter(|problem| self.is_expiring || !matches!(problem, Problem::Unexpired(_))).collect()
+    }
 }
 
 // --- [EXPIRY]
@@ -137,152 +135,6 @@ pub(super) struct ExpiringServers<'policy> {
     leases: zirbana_backup::Repository,
     servers: BTreeMap<Name, Archiving>,
 }
-
-// --- [TURNS]
-
-pub(super) struct Turn {
-    pub(super) archiving: Archiving,
-}
-
-impl StanzaLock for Turn {
-    fn stanza(&self) -> &Stanza { &self.archiving.stanza }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [SERVERS]
-
-impl ArchiveAccess<Accounts> {
-    async fn archiving(&self, policy: Policy) -> Result<impl Fn(&Name) -> Result<Archiving, DeploymentError> + use<>, DeploymentError> {
-        let repository = Repository::in_bucket(&self.logins.bucket(&self.store, self.credential.as_ref()).await?, self.path(ArchiveFolder::Continuous))?;
-        Ok(move |instance: &Name| Ok::<_, DeploymentError>(Archiving { stanza: Stanza::try_from(instance.to_string())?, repository: repository.clone(), policy, .. }))
-    }
-}
-
-impl Operator<'_> {
-    pub(crate) async fn archived_servers(&self, instances: &[Instance<impl ServicePlacement>]) -> Result<BTreeMap<Name, Archiving>, DeploymentError> {
-        let mut archived = archived(instances).map(Instance::name).peekable();
-        match declared(self.environment).filter(|_| archived.peek().is_some()) {
-            Some((store, continuous)) => {
-                let archiving = self.archive_access(store, None).archiving(policy(continuous)).await?;
-                archived.map(|instance| Ok((instance.clone(), archiving(instance)?))).collect()
-            }
-            None => Ok(BTreeMap::new()),
-        }
-    }
-
-    pub(crate) async fn admitted_servers(&self, instances: &[Instance<impl ServicePlacement>]) -> Result<BTreeMap<Name, Archiving>, DeploymentError> {
-        let admitting = async || {
-            let servers = self.archived_servers(instances).await?;
-            let expiring = self.environment.backup.as_ref().and_then(|backup| Some((&backup.store, &backup.deletion.as_ref()?.credential, backup.continuous.as_ref()?)));
-            if let Some((store, credential, continuous)) = expiring.filter(|_| !servers.is_empty()) {
-                let admitting = self.archive_access(store, Some(credential)).archiving(policy(continuous)).await;
-                admitting.map(drop).map_err(during("read the login that expires continuous archives"))?;
-            }
-            Ok(servers)
-        };
-        self.run.bounded(admitting).await
-    }
-
-    pub(crate) async fn prepare_archives<'served>(&self, servers: impl IntoIterator<Item = (ServiceTarget<'served>, &'served Archiving)>) -> Result<(), DeploymentError> {
-        let servers = servers.into_iter().collect::<Vec<_>>();
-        if servers.is_empty() {
-            return Ok(());
-        }
-        let leases = Archives::open(self)?.folder(ArchiveFolder::Continuous).await?;
-        let preparing = servers.into_iter().map(async |(target, archiving)| {
-            let creating = async |turn: Turn| Ok::<_, DeploymentError>(target.postgres()?.prepare_archive(&turn).await?);
-            let prepared = in_turn(&leases, archiving, Duration::ZERO, creating).await;
-            prepared.err().map(|failure| failure.during("prepare its archive").at(target.stored.instance.address(target.stored.name)))
-        });
-        DeploymentError::all(join_all(preparing).await.into_iter().flatten())
-    }
-}
-
-fn policy(Continuous { keep, recovery_point_objective, base_backups: BaseBackups { every, full } }: &Continuous) -> Policy {
-    Policy { objective: (*recovery_point_objective).into(), every: quantities::Duration::from(*every).into(), full: (*full).into(), keep: quantities::Duration::from(*keep).into() }
-}
-
-pub(super) fn declared(named: &Environment) -> Option<(&Store, &Continuous)> { named.backup.as_ref().and_then(|backup| Some((&backup.store, backup.continuous.as_ref()?))) }
-
-pub(crate) fn archived<'placed, P: ServicePlacement + 'placed>(instances: impl IntoIterator<Item = &'placed Instance<P>>) -> impl Iterator<Item = &'placed Instance<P>> {
-    instances.into_iter().filter(|instance| instance.hosting.engine() == Some(ServiceEngine::Postgres))
-}
-
-// --- [BASE_BACKUPS]
-
-pub(super) async fn take_base_backups(
-    run: &Run,
-    docker: &ProjectClient,
-    access: &ArchiveAccess<Accounts>,
-    continuous: &Continuous,
-    record: &Record,
-) -> Result<(Vec<(Name, BaseBackup)>, Vec<DeploymentError>), DeploymentError> {
-    let opening = async || Ok::<_, DeploymentError>((access.folder(ArchiveFolder::Continuous).await?, access.archiving(policy(continuous)).await?));
-    let (leases, archiving) = &run.bounded(opening).await?;
-    let copying = stream::iter(record.instances.keys()).then(async |instance| {
-        let taking = async {
-            let server = ServiceTarget { docker, stored: record.only(instance)? }.postgres()?;
-            let copying = async |turn: Turn| {
-                let taking = run.bounded(async || Ok::<_, DeploymentError>(server.back_up(&turn.archiving, &turn, None).await?));
-                run.settling(taking, docker.finished()).await
-            };
-            run.settling(in_turn(leases, &archiving(instance)?, Terms { .. }.term, copying), docker.finished()).await.map(Option::flatten)
-        };
-        let taken = taking.await.map_err(|failure: DeploymentError| failure.during(format!("take a base backup of {instance}")));
-        taken.map(|taken| Some((instance.0.clone(), taken?))).transpose()
-    });
-    Ok(copying.filter_map(ready).collect::<Vec<_>>().await.into_iter().partition_result())
-}
-
-// --- [EXAMINATION]
-
-impl Operator<'_> {
-    pub(super) async fn examined(&self, selects: impl Fn(&Name) -> bool) -> Result<Vec<Examined>, DeploymentError> {
-        if declared(self.environment).is_none() {
-            return Ok(Vec::new());
-        }
-        let reading = async || Ok::<_, DeploymentError>(self.partition().await?.child(REVIEWS).read::<String, ArchiveReview>(&Scope::everything()).await?);
-        let (state, reviews) = (self.state().await?, self.run.bounded(reading).await?);
-        self.examine_archives(&state, selects, |instance| reviews.get(&instance.to_string())).await
-    }
-
-    pub(crate) async fn examine_archives<'review>(
-        &self,
-        state: &Snapshot,
-        selects: impl Fn(&Name) -> bool,
-        known: impl Fn(&Name) -> Option<&'review ArchiveReview>,
-    ) -> Result<Vec<Examined>, DeploymentError> {
-        let instances = state.intent(self)?.resources.instances;
-        let servers = self.run.bounded(async || self.archived_servers(&instances).await).await?;
-        let is_expiring = self.environment.backup.as_ref().is_some_and(|backup| backup.deletion.is_some());
-        let examining = servers.into_iter().filter(|(instance, _)| selects(instance)).map(async |(instance, archiving)| {
-            let unread = Archive::default();
-            let archive = self.read_archive(state, &instance, &archiving, known(&instance).map_or(&unread, |review| &review.archive)).await;
-            let archive = archive.map_err(during(format_args!("read the continuous archive of {instance}")));
-            Examined { instance, archive, policy: archiving.policy, is_expiring }
-        });
-        Ok(stream::iter(examining).buffered(self.run.parallel.get()).collect().await)
-    }
-
-    async fn read_archive(&self, state: &Snapshot, instance: &Name, archiving: &Archiving, known: &Archive) -> Result<Archive, DeploymentError> {
-        let serving = self.serve(RecordSource::Plan(state), instance, async |target| Ok(target.postgres()?.archive(&archiving.stanza, known).await?));
-        match serving.await {
-            Ok(archive) => Ok(archive),
-            Err(silent) => {
-                let reading = self.run.bounded(async || {
-                    let (docker, image) = (self.local_docker().await?, pinned(postgres_image(&Installation::default())));
-                    Ok::<_, DeploymentError>(ArchiveClient { docker: &docker, image: &image, archiving, network_mode: Some("host") }.archive(known).await?)
-                });
-                reading.await.map_err(|unread| nev![silent, unread.during("read it from this computer instead")].into())
-            }
-        }
-    }
-}
-
-pub(super) fn recoverable_since(archive: &Archive) -> Option<Timestamp> { archive.intervals().map(|interval| *interval.instants.start()).min() }
-
-// --- [EXPIRY]
 
 impl<'policy> ExpiringServers<'policy> {
     pub(super) async fn open(docker: ProjectClient, policy: &'policy RetentionPolicy<ArchiveAccess<Accounts>>) -> Result<Self, DeploymentError> {
@@ -354,10 +206,155 @@ impl<'policy> ExpiringServers<'policy> {
     }
 }
 
+// --- [TURNS]
+
+pub(super) struct Turn {
+    pub(super) archiving: Archiving,
+}
+
+impl StanzaLock for Turn {
+    fn stanza(&self) -> &Stanza { &self.archiving.stanza }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [SERVERS]
+
+impl Operator<'_> {
+    pub(crate) async fn archived_servers(&self, instances: &[Instance<impl ServicePlacement>]) -> Result<BTreeMap<Name, Archiving>, DeploymentError> {
+        let mut archived = archived(instances).map(Instance::name).peekable();
+        match declared(self.environment).filter(|_| archived.peek().is_some()) {
+            Some((store, continuous)) => {
+                let archiving = self.archive_access(store, None).archiving(policy(continuous)).await?;
+                archived.map(|instance| Ok((instance.clone(), archiving(instance)?))).collect()
+            }
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    pub(crate) async fn admitted_servers(&self, instances: &[Instance<impl ServicePlacement>]) -> Result<BTreeMap<Name, Archiving>, DeploymentError> {
+        let admitting = async || {
+            let servers = self.archived_servers(instances).await?;
+            let expiring = self.environment.backup.as_ref().and_then(|backup| Some((&backup.store, &backup.deletion.as_ref()?.credential, backup.continuous.as_ref()?)));
+            if let Some((store, credential, continuous)) = expiring.filter(|_| !servers.is_empty()) {
+                let admitting = self.archive_access(store, Some(credential)).archiving(policy(continuous)).await;
+                admitting.map(drop).map_err(during("read the login that expires continuous archives"))?;
+            }
+            Ok(servers)
+        };
+        self.run.bounded(admitting).await
+    }
+
+    pub(crate) async fn prepare_archives<'served>(&self, servers: impl IntoIterator<Item = (ServiceTarget<'served>, &'served Archiving)>) -> Result<(), DeploymentError> {
+        let servers = servers.into_iter().collect::<Vec<_>>();
+        if servers.is_empty() {
+            return Ok(());
+        }
+        let leases = Archives::open(self)?.folder(ArchiveFolder::Continuous).await?;
+        let preparing = servers.into_iter().map(async |(target, archiving)| {
+            let creating = async |turn: Turn| Ok::<_, DeploymentError>(target.postgres()?.prepare_archive(&turn).await?);
+            let prepared = in_turn(&leases, archiving, Duration::ZERO, creating).await;
+            prepared.err().map(|failure| failure.during("prepare its archive").at(target.stored.instance.address(target.stored.name)))
+        });
+        DeploymentError::all(join_all(preparing).await.into_iter().flatten())
+    }
+}
+
+impl ArchiveAccess<Accounts> {
+    async fn archiving(&self, policy: Policy) -> Result<impl Fn(&Name) -> Result<Archiving, DeploymentError> + use<>, DeploymentError> {
+        let repository = Repository::in_bucket(&self.logins.bucket(&self.store, self.credential.as_ref()).await?, self.path(ArchiveFolder::Continuous))?;
+        Ok(move |instance: &Name| Ok::<_, DeploymentError>(Archiving { stanza: Stanza::try_from(instance.to_string())?, repository: repository.clone(), policy, .. }))
+    }
+}
+
+pub(crate) fn archived<'placed, P: ServicePlacement + 'placed>(instances: impl IntoIterator<Item = &'placed Instance<P>>) -> impl Iterator<Item = &'placed Instance<P>> {
+    instances.into_iter().filter(|instance| instance.hosting.engine() == Some(ServiceEngine::Postgres))
+}
+
+pub(super) fn declared(named: &Environment) -> Option<(&Store, &Continuous)> { named.backup.as_ref().and_then(|backup| Some((&backup.store, backup.continuous.as_ref()?))) }
+
+fn policy(Continuous { keep, recovery_point_objective, base_backups: BaseBackups { every, full } }: &Continuous) -> Policy {
+    Policy { objective: (*recovery_point_objective).into(), every: quantities::Duration::from(*every).into(), full: (*full).into(), keep: quantities::Duration::from(*keep).into() }
+}
+
+// --- [BASE_BACKUPS]
+
+pub(super) async fn take_base_backups(
+    run: &Run,
+    docker: &ProjectClient,
+    access: &ArchiveAccess<Accounts>,
+    continuous: &Continuous,
+    record: &Record,
+) -> Result<(Vec<(Name, BaseBackup)>, Vec<DeploymentError>), DeploymentError> {
+    let opening = async || Ok::<_, DeploymentError>((access.folder(ArchiveFolder::Continuous).await?, access.archiving(policy(continuous)).await?));
+    let (leases, archiving) = &run.bounded(opening).await?;
+    let copying = stream::iter(record.instances.keys()).then(async |instance| {
+        let taking = async {
+            let server = ServiceTarget { docker, stored: record.only(instance)? }.postgres()?;
+            let copying = async |turn: Turn| {
+                let taking = run.bounded(async || Ok::<_, DeploymentError>(server.back_up(&turn.archiving, &turn, None).await?));
+                run.settling(taking, docker.finished()).await
+            };
+            run.settling(in_turn(leases, &archiving(instance)?, Terms { .. }.term, copying), docker.finished()).await.map(Option::flatten)
+        };
+        let taken = taking.await.map_err(|failure: DeploymentError| failure.during(format!("take a base backup of {instance}")));
+        taken.map(|taken| Some((instance.0.clone(), taken?))).transpose()
+    });
+    Ok(copying.filter_map(ready).collect::<Vec<_>>().await.into_iter().partition_result())
+}
+
+// --- [EXAMINATION]
+
+impl Operator<'_> {
+    pub(crate) async fn examine_archives<'review>(
+        &self,
+        state: &Snapshot,
+        selects: impl Fn(&Name) -> bool,
+        known: impl Fn(&Name) -> Option<&'review ArchiveReview>,
+    ) -> Result<Vec<Examined>, DeploymentError> {
+        let instances = state.intent(self)?.resources.instances;
+        let servers = self.run.bounded(async || self.archived_servers(&instances).await).await?;
+        let is_expiring = self.environment.backup.as_ref().is_some_and(|backup| backup.deletion.is_some());
+        let examining = servers.into_iter().filter(|(instance, _)| selects(instance)).map(async |(instance, archiving)| {
+            let unread = Archive::default();
+            let archive = self.read_archive(state, &instance, &archiving, known(&instance).map_or(&unread, |review| &review.archive)).await;
+            let archive = archive.map_err(during(format_args!("read the continuous archive of {instance}")));
+            Examined { instance, archive, policy: archiving.policy, is_expiring }
+        });
+        Ok(stream::iter(examining).buffered(self.run.parallel.get()).collect().await)
+    }
+
+    pub(super) async fn examined(&self, selects: impl Fn(&Name) -> bool) -> Result<Vec<Examined>, DeploymentError> {
+        if declared(self.environment).is_none() {
+            return Ok(Vec::new());
+        }
+        let reading = async || Ok::<_, DeploymentError>(self.partition().await?.child(REVIEWS).read::<String, ArchiveReview>(&Scope::everything()).await?);
+        let (state, reviews) = (self.state().await?, self.run.bounded(reading).await?);
+        self.examine_archives(&state, selects, |instance| reviews.get(&instance.to_string())).await
+    }
+
+    async fn read_archive(&self, state: &Snapshot, instance: &Name, archiving: &Archiving, known: &Archive) -> Result<Archive, DeploymentError> {
+        let serving = self.serve(RecordSource::Plan(state), instance, async |target| Ok(target.postgres()?.archive(&archiving.stanza, known).await?));
+        match serving.await {
+            Ok(archive) => Ok(archive),
+            Err(silent) => {
+                let reading = self.run.bounded(async || {
+                    let (docker, image) = (self.local_docker().await?, pinned(postgres_image(&Installation::default())));
+                    Ok::<_, DeploymentError>(ArchiveClient { docker: &docker, image: &image, archiving, network_mode: Some("host") }.archive(known).await?)
+                });
+                reading.await.map_err(|unread| nev![silent, unread.during("read it from this computer instead")].into())
+            }
+        }
+    }
+}
+
+pub(super) fn recoverable_since(archive: &Archive) -> Option<Timestamp> { archive.intervals().map(|interval| *interval.instants.start()).min() }
+
 // --- [RECOVERY]
 
 impl Operator<'_> {
     pub(super) async fn recovery(&self, state: &Snapshot, instance: &Name, target: Target) -> Result<Recovery, DeploymentError> {
+        const ARCHIVED_WITHIN: Duration = Duration::from_mins(1);
         let archiving = self.archiving(instance).await?;
         let archive = self.read_archive(state, instance, &archiving, &Archive::default()).await?;
         let archive = match (target, archive.writer) {

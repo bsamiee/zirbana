@@ -24,18 +24,7 @@ use crate::support::machines::{Machine, awaits_a_task, creates_a_component};
 use crate::support::programs::{httpd, kill_on_stop, site, site_container};
 use crate::support::{BUSYBOX, Invocation, Report, WITHIN, interrupt_worker, unique, variant};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn page(word: &str) -> App { site("web", word) }
-
-fn migrating(word: &str) -> App { page(word).processes("migrate", Process::new().entry(["sleep", "3"]).run(ProcessRun::release())) }
-
-fn routed(shop: &Deployment, app: &App) -> Backend {
-    let [web] = &shop.machines;
-    shop.backend().apps(app).environments(shop.serving(app.select("web"), web))
-}
-
-// --- [VISITORS]
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn visited<T>(web: &Machine, work: impl Future<Output = Outcome<T>>) -> Outcome<(T, BTreeSet<String>)> {
     let pages = RefCell::new(BTreeSet::new());
@@ -57,8 +46,6 @@ async fn until_alone<const COPIES: usize>(web: &Machine, copies: [&str; COPIES])
     settles(running, (expected, COPIES + 1), "what runs beside the entrance").await
 }
 
-// --- [RUNS]
-
 async fn resumed(shop: &Deployment, id: Uuid) -> Outcome<RunReport> {
     shop.run(Action::Resume, id).answer::<RunReport>().await?;
     let report: RunReport = shop.run(Action::Follow, id).answer().await?;
@@ -67,6 +54,16 @@ async fn resumed(shop: &Deployment, id: Uuid) -> Outcome<RunReport> {
 }
 
 fn order(report: &RunReport) -> Vec<(u64, u64)> { report.events.iter().map(|event| (event.attempt, event.sequence)).collect() }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn page(word: &str) -> App { site("web", word) }
+fn migrating(word: &str) -> App { page(word).processes("migrate", Process::new().entry(["sleep", "3"]).run(ProcessRun::release())) }
+
+fn routed(shop: &Deployment, app: &App) -> Backend {
+    let [web] = &shop.machines;
+    shop.backend().apps(app).environments(shop.serving(app.select("web"), web))
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

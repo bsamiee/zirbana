@@ -29,6 +29,11 @@ mod shares;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+pub trait ServicePlacement {
+    fn engine(&self) -> Option<ServiceEngine>;
+    fn provider(&self) -> Option<&HostedService>;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Instance<H = ServiceEngine> {
@@ -50,7 +55,6 @@ pub struct Instance<H = ServiceEngine> {
 
 impl<H> Instance<H> {
     pub const fn name(&self) -> &Name { &self.name }
-
     pub fn address(&self) -> Address { self.declared.as_ref().map_or_else(|| Segment::Instance(self.name.clone()).into(), Address::from) }
 
     pub(crate) fn site(&self, within: &Subject) -> Site {
@@ -86,6 +90,13 @@ impl<H: ServicePlacement> Instance<H> {
     }
 }
 
+impl Instance<Hosting> {
+    pub fn on(&self, machine: &Name) -> Option<Instance> {
+        let hosting = self.hosting.engine().filter(|_| self.hosting.runs_on(machine))?;
+        Some(Instance { hosting, ..self.clone() })
+    }
+}
+
 impl Instance<Hosting<Candidates>> {
     pub(crate) fn assigned(self, machines: impl FnOnce(&Address) -> BTreeSet<Id<{ Kind::Machine }>>) -> Option<Instance<Hosting>> {
         let address = self.address();
@@ -95,13 +106,6 @@ impl Instance<Hosting<Candidates>> {
             Hosting::Unserved(engine) => Hosting::Unserved(engine),
         };
         Some(Instance { hosting, ..self })
-    }
-}
-
-impl Instance<Hosting> {
-    pub fn on(&self, machine: &Name) -> Option<Instance> {
-        let hosting = self.hosting.engine().filter(|_| self.hosting.runs_on(machine))?;
-        Some(Instance { hosting, ..self.clone() })
     }
 }
 
@@ -132,7 +136,6 @@ impl Hosting {
     }
 
     pub fn sole_machine(&self) -> Option<&Id<{ Kind::Machine }>> { self.machines().exactly_one().ok() }
-
     pub fn runs_on(&self, machine: &Name) -> bool { self.machines().any(|on| on.name() == machine) }
 
     pub fn outside<'domains>(&self, machine: &Name, domain: impl Fn(&Name) -> Option<&'domains FailureDomain>) -> impl Iterator<Item = &Id<{ Kind::Machine }>> {
@@ -154,32 +157,6 @@ impl<Members: Located> Located for Hosting<Members> {
     }
 }
 
-impl<Members: Located> From<&Hosting<Members>> for Hosting<BTreeSet<Id<{ Kind::Machine }>>> {
-    fn from(hosting: &Hosting<Members>) -> Self {
-        match hosting {
-            Hosting::Machines { engine, on } => Self::Machines { engine: *engine, on: on.places().occupied().into_keys().filter_map(ComputeTarget::try_as_machine).collect() },
-            Hosting::Provider { offering, major } => Self::Provider { offering: offering.clone(), major: *major },
-            Hosting::Unserved(engine) => Self::Unserved(*engine),
-        }
-    }
-}
-
-impl From<&ServiceEngine> for Hosting<BTreeSet<Id<{ Kind::Machine }>>> {
-    fn from(&engine: &ServiceEngine) -> Self { Self::self_hosted(engine, BTreeSet::new()) }
-}
-
-pub trait ServicePlacement {
-    fn engine(&self) -> Option<ServiceEngine>;
-
-    fn provider(&self) -> Option<&HostedService>;
-}
-
-impl ServicePlacement for ServiceEngine {
-    fn engine(&self) -> Option<ServiceEngine> { Some(*self) }
-
-    fn provider(&self) -> Option<&HostedService> { None }
-}
-
 impl<Members> ServicePlacement for Hosting<Members> {
     fn engine(&self) -> Option<ServiceEngine> {
         match self {
@@ -196,11 +173,30 @@ impl<Members> ServicePlacement for Hosting<Members> {
     }
 }
 
+impl<Members: Located> From<&Hosting<Members>> for Hosting<BTreeSet<Id<{ Kind::Machine }>>> {
+    fn from(hosting: &Hosting<Members>) -> Self {
+        match hosting {
+            Hosting::Machines { engine, on } => Self::Machines { engine: *engine, on: on.places().occupied().into_keys().filter_map(ComputeTarget::try_as_machine).collect() },
+            Hosting::Provider { offering, major } => Self::Provider { offering: offering.clone(), major: *major },
+            Hosting::Unserved(engine) => Self::Unserved(*engine),
+        }
+    }
+}
+
+impl From<&ServiceEngine> for Hosting<BTreeSet<Id<{ Kind::Machine }>>> {
+    fn from(&engine: &ServiceEngine) -> Self { Self::self_hosted(engine, BTreeSet::new()) }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn reverse_proxy<H>(machine: Option<&Name>, hosting: impl FnOnce(ServiceEngine) -> H) -> Instance<H> {
     let name = machine.map_or_else(|| instance(ServiceKind::ReverseProxy), |machine| server_name(ServiceKind::ReverseProxy, machine.as_ref()));
     Instance { name, category: ServiceKind::ReverseProxy, hosting: hosting(ServiceEngine::Traefik), .. }
+}
+
+impl ServicePlacement for ServiceEngine {
+    fn engine(&self) -> Option<ServiceEngine> { Some(*self) }
+    fn provider(&self) -> Option<&HostedService> { None }
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

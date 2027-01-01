@@ -26,26 +26,12 @@ use super::{Backend, CONCURRENT_PARTS, DELETE, DOWNLOAD, Hold, LIST, Object, Obj
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CURRENT_VERSION: &str = "OperationNotAllowedOnRootBlob";
-const DELETE_UNAUTHORIZED: &str = "delete the archive. In a container that keeps versions its login needs the action `blobs/deleteBlobVersion/action`, which the role `Storage Blob Data Owner` has";
 const LOCK: &str = "lock the archive";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Azure {
     container: BlobContainerClient,
-}
-
-impl fmt::Debug for Azure {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_struct("Azure").field("container", &self.container.url().as_str()).finish() }
-}
-
-impl Store {
-    pub fn azure(endpoint: &str, container: &str, credential: Arc<dyn TokenCredential>) -> Result<Self, ProviderError> {
-        let endpoint = Url::parse(endpoint).map_err(ProviderError::sdk(PROVIDER, "address the archive container"))?;
-        let service = BlobServiceClient::new(endpoint, Some(credential), None).map_err(ProviderError::sdk(PROVIDER, "open the archive container"))?;
-        Ok(Self::new(Azure { container: service.blob_container_client(container) }))
-    }
 }
 
 impl Azure {
@@ -70,6 +56,10 @@ impl Azure {
             answer => deleted(answer),
         }
     }
+}
+
+impl fmt::Debug for Azure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.debug_struct("Azure").field("container", &self.container.url().as_str()).finish() }
 }
 
 #[async_trait]
@@ -136,6 +126,7 @@ impl Backend for Azure {
     }
 
     async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {
+        const CURRENT_VERSION: &str = "OperationNotAllowedOnRootBlob";
         (version != Some("")).ok_or_else(|| PROVIDER.refuse(key, Refusal::Invalid("its version is empty")))?;
         let removed = match self.delete(key, version, None).await {
             Err(refused) if error_code(&refused) == Some(CURRENT_VERSION) => {
@@ -170,6 +161,14 @@ impl Backend for Azure {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl Store {
+    pub fn azure(endpoint: &str, container: &str, credential: Arc<dyn TokenCredential>) -> Result<Self, ProviderError> {
+        let endpoint = Url::parse(endpoint).map_err(ProviderError::sdk(PROVIDER, "address the archive container"))?;
+        let service = BlobServiceClient::new(endpoint, Some(credential), None).map_err(ProviderError::sdk(PROVIDER, "open the archive container"))?;
+        Ok(Self::new(Azure { container: service.blob_container_client(container) }))
+    }
+}
+
 fn error_code(error: &Error) -> Option<&str> {
     match error.kind() {
         ErrorKind::HttpResponse { error_code, .. } => error_code.as_deref(),
@@ -178,6 +177,8 @@ fn error_code(error: &Error) -> Option<&str> {
 }
 
 fn deleted(answer: Result<(), Error>) -> Result<(), ProviderError> {
+    const DELETE_UNAUTHORIZED: &str =
+        "delete the archive. In a container that keeps versions its login needs the action `blobs/deleteBlobVersion/action`, which the role `Storage Blob Data Owner` has";
     let failed = |source: Error| {
         let operation = match error_code(&source) {
             Some(code) if code == StorageErrorCode::AuthorizationPermissionMismatch.as_ref() => DELETE_UNAUTHORIZED,
@@ -197,5 +198,4 @@ fn hold(headers: &impl BlobClientGetPropertiesResultHeaders) -> Result<Option<Ho
 }
 
 fn timestamp(date: OffsetDateTime) -> Result<Timestamp, jiff::Error> { Timestamp::from_nanosecond(date.unix_timestamp_nanos()) }
-
 fn date(until: Timestamp) -> Result<OffsetDateTime, ProviderError> { OffsetDateTime::from_unix_timestamp(until.as_second()).map_err(ProviderError::sdk(PROVIDER, LOCK)) }

@@ -65,11 +65,9 @@ mod neighbors;
 pub(crate) const APPLY: &[&str] = &["apply", "--json", "--progress", "json", "production"];
 
 pub(crate) const HOST: &str = "example.org";
-
 pub(crate) const REGISTRIES: &str = "public.ecr.aws,cloudfront.net,ghcr.io,githubusercontent.com";
 
 pub(crate) const ASSETS: &str = "ZIRBANA_ENGINE_ASSETS";
-
 pub(crate) const CHECKSUMS: &str = "SHA256SUMS";
 
 const INTERNET: [&str; 6] = ["https_proxy", "NO_PROXY", "SSL_CERT_FILE", "NETBIRD_TOKEN", "DIGITALOCEAN_TOKEN", "CLOUDFLARE_API_TOKEN"];
@@ -92,19 +90,33 @@ pub(crate) struct Deployment<const MACHINES: usize = 1> {
 
 impl Deployment {
     pub(crate) async fn start(purpose: &str) -> Outcome<Self> { Self::on(purpose, ["web"]).await }
-
     pub(crate) async fn bare(purpose: &str) -> Outcome<Self> { Self::boot(unblocked(Network::create).await?, purpose, ["web"], |_| Ok(Vec::new())).await }
 }
 
 impl<const MACHINES: usize> Deployment<MACHINES> {
     pub(crate) async fn on(purpose: &str, names: [&str; MACHINES]) -> Outcome<Self> { Self::over(unblocked(Network::create).await?, purpose, names).await }
-
     pub(crate) async fn over(network: Network, purpose: &str, names: [&str; MACHINES]) -> Outcome<Self> { Self::boot(network, purpose, names, installed_engine).await }
 
     pub(crate) async fn exporting(purpose: &str, names: [&str; MACHINES]) -> Outcome<Self> {
         const ROOT: &str = "--volume=/system";
         Self::boot(unblocked(Network::create).await?, purpose, names, |assets| Ok(installed_engine(assets)?.into_iter().chain([ROOT.to_owned()]).collect())).await
     }
+
+    pub(crate) fn with_credentials<'login>(mut self, login: impl IntoIterator<Item = (&'login str, &'login str)>) -> Self {
+        self.author.credentials.extend(login.into_iter().map(|(name, value)| (name.to_owned(), value.to_owned())));
+        self
+    }
+
+    pub(crate) fn with_registry(self) -> Outcome<(Self, Registry)> {
+        let Service { container, port, .. } = Service::registry(None)?;
+        let joined = self.network.join(&container)?;
+        let host = format!("{}:{port}", joined.address);
+        let author = Workspace { base: self.backend().registries(&host, RegistryConnection::http()), ..self.author };
+        Ok((Self { author, ..self }, Registry { host, _joined: joined }))
+    }
+
+    pub(crate) fn machine(&self, system: SystemContainer) -> Outcome<Machine> { Ok(Machine::new(system, &self.project, Arc::clone(&self.login))?) }
+    pub(crate) fn unit(&self, name: impl Display) -> String { format!("{}{name}.service", service_prefix(&self.project)) }
 
     async fn boot(network: Network, purpose: &str, names: [&str; MACHINES], engine: impl FnOnce(&Path) -> Outcome<Vec<String>>) -> Outcome<Self> {
         let (home, backend, environment) = (Arc::new(home()?), Name::try_new(unique(purpose))?, literal!(Name, "production"));
@@ -137,31 +149,11 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
         Ok(Self { author, runner, machines, network, options, sockets, login, shared: None, suppliers: nonpoison::Mutex::default() })
     }
 
-    pub(crate) fn machine(&self, system: SystemContainer) -> Outcome<Machine> { Ok(Machine::new(system, &self.project, Arc::clone(&self.login))?) }
-
-    pub(crate) fn with_credentials<'login>(mut self, login: impl IntoIterator<Item = (&'login str, &'login str)>) -> Self {
-        self.author.credentials.extend(login.into_iter().map(|(name, value)| (name.to_owned(), value.to_owned())));
-        self
-    }
-
-    pub(crate) fn with_registry(self) -> Outcome<(Self, Registry)> {
-        let Service { container, port, .. } = Service::registry(None)?;
-        let joined = self.network.join(&container)?;
-        let host = format!("{}:{port}", joined.address);
-        let author = Workspace { base: self.backend().registries(&host, RegistryConnection::http()), ..self.author };
-        Ok((Self { author, ..self }, Registry { host, _joined: joined }))
-    }
-
-    pub(crate) fn unit(&self, name: impl Display) -> String { format!("{}{name}.service", service_prefix(&self.project)) }
-
     // --- [DEFINITIONS]
 
     pub(crate) fn production(&self) -> Environment { environment("production").machines(&self.machines) }
-
     pub(crate) fn office(&self) -> Vpc { self.office_of(&self.machines) }
-
     pub(crate) fn office_of(&self, machines: impl IntoIterator<Item: Into<MachineReference>>) -> Vpc { private_network("office", &self.network, machines) }
-
     pub(crate) fn with_entrance(&self, entrance: &Machine) -> Environment { self.production().networks(self.office()).zone(external_zone(HOST)).ingress(ingress(entrance)) }
 
     pub(crate) fn serving(&self, process: impl Into<ProcessHandle>, on: &Machine) -> Environment {
@@ -183,7 +175,6 @@ impl<const MACHINES: usize> Deployment<MACHINES> {
     }
 
     pub(crate) fn run(&self, action: Action, id: Uuid) -> Command { self.elsewhere(&["run", &action.to_string(), &id.to_string(), "production"]) }
-
     pub(crate) async fn apply(&self) -> Outcome<Report> { self.applied(&mut self.engine(APPLY), WITHIN).await }
 
     pub(crate) async fn applied(&self, command: &mut Command, within: Duration) -> Outcome<Report> {
@@ -266,16 +257,16 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    fn changing(&self) -> impl Iterator<Item = &Change<Disclosed>> { self.changes.iter().flat_map(Graph::changes) }
-
     pub(crate) fn interruptions(&self) -> BTreeMap<&Address, Interruption> { self.changing().map(|change| (&change.address, change.interruption)).collect() }
-
     pub(crate) fn reasons(&self) -> BTreeMap<&Address, &Reason> { self.changing().map(|change| (&change.address, &change.reason)).collect() }
-
     pub(crate) fn differences(&self, address: &Address) -> Vec<&Field> { self.drift.differences.get(address).into_iter().flatten().collect() }
+
+    fn changing(&self) -> impl Iterator<Item = &Change<Disclosed>> { self.changes.iter().flat_map(Graph::changes) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [REPORTS]
 
 impl Workspace {
     pub(crate) async fn review(&self) -> Outcome<Plan> {
@@ -288,20 +279,9 @@ impl Workspace {
     pub(crate) async fn last_release(&self) -> Outcome<Committed> { Ok(self.state().await?.releases.history().next().ok_or("nothing was released")?) }
 }
 
-fn told<'de, D: Deserializer<'de>>(failures: D) -> Result<Vec<String>, D::Error> { Ok(Vec::<DeploymentError>::deserialize(failures)?.iter().map(ToString::to_string).collect()) }
-
-// --- [REPORTS]
-
 pub(crate) fn field<'report>(report: &'report drift::Report, address: &Address, name: &str) -> Option<&'report Field> { report.differences.get(address)?.iter().find(|item| item.name == name) }
 
-// --- [DEFINITIONS]
-
-pub(crate) fn private_network(name: &str, network: &Network, machines: impl IntoIterator<Item: Into<MachineReference>>) -> Vpc {
-    let range = network.subnet().to_string();
-    vpc(name, range.as_str()).subnets(subnet(range.as_str()).machines(machines))
-}
-
-pub(crate) fn servers() -> [Instance; 3] { [(ResourceKind::Postgres, "rows"), (ResourceKind::Kv, "keys"), (ResourceKind::Bucket, "files")].map(|(kind, name)| instance(kind, name)) }
+fn told<'de, D: Deserializer<'de>>(failures: D) -> Result<Vec<String>, D::Error> { Ok(Vec::<DeploymentError>::deserialize(failures)?.iter().map(ToString::to_string).collect()) }
 
 // --- [ENGINE]
 
@@ -312,6 +292,8 @@ pub(crate) fn asset() -> Result<&'static str, String> {
         arch => Err(format!("no Linux engine for {arch}")),
     }
 }
+
+pub(crate) fn authorities() -> OsString { env::var_os("SSL_CERT_FILE").unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into()) }
 
 fn installed_engine(assets: &Path) -> Outcome<Vec<String>> {
     let (asset, digests) = (asset()?, fs_err::read_to_string(assets.join(CHECKSUMS))?);
@@ -338,9 +320,16 @@ async fn bundle(folder: &Path) -> Outcome<Vec<String>> {
     Ok(paths.map(|path| format!("--volume={path}:{path}:ro")).collect())
 }
 
-pub(crate) fn authorities() -> OsString { env::var_os("SSL_CERT_FILE").unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into()) }
-
 fn internet() -> impl Iterator<Item = (&'static str, OsString)> { INTERNET.into_iter().filter_map(|name| Some((name, env::var_os(name)?))) }
+
+// --- [DEFINITIONS]
+
+pub(crate) fn private_network(name: &str, network: &Network, machines: impl IntoIterator<Item: Into<MachineReference>>) -> Vpc {
+    let range = network.subnet().to_string();
+    vpc(name, range.as_str()).subnets(subnet(range.as_str()).machines(machines))
+}
+
+pub(crate) fn servers() -> [Instance; 3] { [(ResourceKind::Postgres, "rows"), (ResourceKind::Kv, "keys"), (ResourceKind::Bucket, "files")].map(|(kind, name)| instance(kind, name)) }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

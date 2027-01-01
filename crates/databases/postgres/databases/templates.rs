@@ -18,8 +18,6 @@ use crate::server::{Server, execute, execute_formatted, identifier, literal};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Server<'_> {
-    // --- [COPIES]
-
     pub async fn copy(&self, spec: &ServerSpec<'_>) -> Result<(), PostgresError> {
         let server = Server { poolers: &[], ..*self };
         let copying = stream::iter(&spec.databases).map(async |database| {
@@ -67,8 +65,6 @@ impl Server<'_> {
         });
         taking.await
     }
-
-    // --- [TEMPLATES]
 
     async fn template(&self, contents: Contents<'_>, temp_files: Option<Fraction>) -> Result<String, PostgresError> {
         const PUBLISHED: &str = "SELECT EXISTS (SELECT FROM pg_catalog.pg_database WHERE datname = $1 AND datistemplate)";

@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use serde_with::DisplayFromStr;
 use url::Position;
 use zirbana_monitoring::alerts::Rule;
-pub use zirbana_monitoring::alerts::Severity;
 use zirbana_monitoring::thresholds::Threshold;
 use zirbana_telemetry::Protocol;
 
@@ -111,7 +110,6 @@ pub struct Scrape {
 
 impl Scrape {
     pub fn target(&self) -> &str { self.instance.as_ref().map_or_else(|| &self.endpoint.as_ref()[Position::BeforeHost..Position::AfterPath], AsRef::as_ref) }
-
     pub fn identity(&self) -> String { format!("{}/{}", self.service, self.target()) }
 }
 
@@ -144,6 +142,18 @@ pub struct AlertReceiver {
     pub minimum: Severity = Severity::Info,
     #[schemars(description = "Time allowed for one delivery attempt. Defaults to the monitoring timeout.")]
     pub timeout: Option<Duration> = None,
+}
+
+impl AlertReceiver {
+    pub fn variables(&self) -> impl Iterator<Item = &VariableName> {
+        let (variable, headers) = match &self.transport {
+            AlertTransport::Webhook { headers, .. } => (None, headers.as_ref()),
+            AlertTransport::Slack { url } => (Some(url), None),
+            AlertTransport::PagerDuty { routing_key, .. } => (Some(routing_key), None),
+            AlertTransport::Mail { relay, .. } => (Some(relay), None),
+        };
+        variable.into_iter().chain(headers.into_iter().flat_map(BTreeMap::values))
+    }
 }
 
 #[record]
@@ -181,14 +191,6 @@ pub enum AlertTransport {
     },
 }
 
-impl AlertReceiver {
-    pub fn variables(&self) -> impl Iterator<Item = &VariableName> {
-        let (variable, headers) = match &self.transport {
-            AlertTransport::Webhook { headers, .. } => (None, headers.as_ref()),
-            AlertTransport::Slack { url } => (Some(url), None),
-            AlertTransport::PagerDuty { routing_key, .. } => (Some(routing_key), None),
-            AlertTransport::Mail { relay, .. } => (Some(relay), None),
-        };
-        variable.into_iter().chain(headers.into_iter().flat_map(BTreeMap::values))
-    }
-}
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use zirbana_monitoring::alerts::Severity;

@@ -35,11 +35,7 @@ use crate::support::{ENGINE, Invocation, interrupt_worker, unique};
 
 const SOON: Duration = Duration::from_secs(20);
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn declare<const COUNT: usize>(trial: &Checkout, containers: [Container; COUNT]) -> io::Result<()> { trial.declare(&trial.backend().local(local().containers(containers))) }
-
-fn revised(name: &str, revision: Uuid) -> Container { idle_container(name).env("REVISION", revision.to_string()) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn serves(trial: &Checkout, revised: &str, beside: &[&str], revision: Uuid) -> Outcome {
     let declared = iter::once(&revised).chain(beside).map(|name| idle_container(name).address()).sorted().collect_vec();
@@ -48,6 +44,11 @@ async fn serves(trial: &Checkout, revised: &str, beside: &[&str], revision: Uuid
     assert_eq!(trial.docker.inside(idle_container(revised).address(), "printenv REVISION").await?, revision.to_string(), "the revision of {revised}");
     Ok(())
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn declare<const COUNT: usize>(trial: &Checkout, containers: [Container; COUNT]) -> io::Result<()> { trial.declare(&trial.backend().local(local().containers(containers))) }
+fn revised(name: &str, revision: Uuid) -> Container { idle_container(name).env("REVISION", revision.to_string()) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

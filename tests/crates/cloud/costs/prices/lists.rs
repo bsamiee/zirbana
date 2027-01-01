@@ -9,12 +9,13 @@ use zirbana_costs::rates::Period::{self, Hour, Month, Second};
 
 use super::tiers;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const TODAY: &str = "2026-12-24T00:00:00Z";
 
-fn unit(tiers: Outcome<Vec<Tier>>, measure: Option<Measure>, per: Period) -> Outcome<UnitPrice> { Ok(UnitPrice { currency: Currency::USD, measure, per: Some(per), tiers: tiers? }) }
+// --- [FIXTURES] ------------------------------------------------------------------------
 
+fn unit(tiers: Outcome<Vec<Tier>>, measure: Option<Measure>, per: Period) -> Outcome<UnitPrice> { Ok(UnitPrice { currency: Currency::USD, measure, per: Some(per), tiers: tiers? }) }
 fn usage(amount: &str, measure: Option<Measure>, per: Period) -> Outcome<UnitPrice> { unit(tiers(&[("0", amount)]), measure, per) }
 
 fn capped(from: &str, amount: &str, measure: Option<Measure>, per: Period, cap: &str) -> Outcome<UnitPrice> {

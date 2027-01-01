@@ -13,9 +13,11 @@ use zirbana_code_hosts::github::{Attempt, Check, CheckState, CommitState, Commit
 
 use crate::{COMMIT, SHOP, open, shop, with_api};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const FIRST: NonZero<u64> = NonZero::<u64>::MIN;
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn preview(release: &str, state: CheckState) -> Check { Check { name: "preview".to_owned(), external_id: release.to_owned(), state, .. } }
 

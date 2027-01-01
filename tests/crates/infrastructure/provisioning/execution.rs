@@ -1,7 +1,10 @@
 use core::cell::{Cell, RefCell};
+use core::error::Error;
+use core::fmt;
 use core::future::{pending, ready};
+use core::num::NonZero;
 use core::sync::atomic::{AtomicBool, Ordering};
-use core::{error::Error, fmt, num::NonZero, time::Duration};
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::nonpoison::Mutex;
@@ -90,9 +93,7 @@ struct Silent {
 
 impl Ledger<Machines> for Silent {
     fn admit_change(&self) -> BoxFuture<'_, io::Result<()>> { (self.admits)() }
-
     fn read(&self, _: &String) -> Option<Record<Machines>> { Some(self.record.clone()) }
-
     fn write<'write>(&'write self, _: &'write String, _: Record<Machines>) -> BoxFuture<'write, io::Result<()>> { Box::pin(pending()) }
 }
 

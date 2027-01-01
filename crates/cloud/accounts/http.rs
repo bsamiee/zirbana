@@ -157,19 +157,10 @@ impl Client {
 
     pub fn at<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Self, ProviderError> { Ok(Self { endpoint: self.url(path)?, ..self.clone() }) }
 
-    fn within(&self, address: Url) -> Result<Url, ProviderError> {
-        let is_own = address.origin() == self.endpoint.origin() && address.username().is_empty() && address.password().is_none();
-        if is_own { Ok(address) } else { Err(self.provider.refuse(address, "it leads away from the API")) }
-    }
-
-    fn linked(&self, link: &str) -> Result<Url, ProviderError> { self.endpoint.join(link).map_err(ProviderError::sdk(self.provider, "follow a link")).and_then(|address| self.within(address)) }
-
     pub fn request<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>) -> Result<RequestBuilder, ProviderError> { Ok(self.http.request(method, self.url(path)?)) }
-
     pub fn to(&self, method: Method, link: &str) -> Result<RequestBuilder, ProviderError> { Ok(self.http.request(method, self.linked(link)?)) }
 
     pub async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> { self.sent(request, Method::is_safe).await }
-
     pub async fn query(&self, request: RequestBuilder) -> Result<Response, ProviderError> { self.sent(request, |_| true).await }
 
     pub async fn change(&self, request: RequestBuilder, body: Option<&impl Serialize>) -> Result<Response, ProviderError> {
@@ -177,6 +168,13 @@ impl Client {
         let stated = if self.protocol.sends_nulls { stated } else { stated.map(omit_nulls) };
         self.send(stated.iter().fold(request, RequestBuilder::json)).await
     }
+
+    fn within(&self, address: Url) -> Result<Url, ProviderError> {
+        let is_own = address.origin() == self.endpoint.origin() && address.username().is_empty() && address.password().is_none();
+        if is_own { Ok(address) } else { Err(self.provider.refuse(address, "it leads away from the API")) }
+    }
+
+    fn linked(&self, link: &str) -> Result<Url, ProviderError> { self.endpoint.join(link).map_err(ProviderError::sdk(self.provider, "follow a link")).and_then(|address| self.within(address)) }
 
     fn sent(&self, unsent: RequestBuilder, reads: fn(&Method) -> bool) -> BoxFuture<'_, Result<Response, ProviderError>> {
         let answered = async move {
@@ -362,6 +360,8 @@ impl Response {
         parse(&self.body).map_err(|source| self.call.failed("decode the answer", source))
     }
 
+    pub(crate) fn retry_after(&self) -> Option<Duration> { retry_after(|name| self.headers.get(name)?.to_str().ok()) }
+
     pub(crate) fn secret_payload<T: DeserializeOwned>(&self, resource: impl fmt::Display) -> Result<T, ProviderError> {
         parse(&self.body).map_err(|_| ProviderError::Unusable { provider: self.call.provider, defect: "malformed secret data", resource: resource.to_string() })
     }
@@ -370,21 +370,11 @@ impl Response {
         let body = String::from_utf8_lossy(self.body.get(..4096).unwrap_or(&self.body)).into_owned();
         ProviderError::Answered { call: self.call, status: self.status, answer, codes: Vec::new(), body }
     }
-
-    pub(crate) fn retry_after(&self) -> Option<Duration> { retry_after(|name| self.headers.get(name)?.to_str().ok()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [REQUESTS]
-
-pub(crate) fn builder() -> ClientBuilder {
-    reqwest::Client::builder()
-        .user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")))
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_mins(1))
-}
 
 pub fn client() -> Result<reqwest::Client, ProviderError> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -407,6 +397,14 @@ pub fn omit_nulls(body: Value) -> Value {
     }
 }
 
+pub(crate) fn builder() -> ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")))
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_mins(1))
+}
+
 pub(crate) fn retry_after<'header>(text: impl Fn(&'static str) -> Option<&'header str>) -> Option<Duration> {
     const SECONDS: [&str; 4] = [
         "retry-after",
@@ -421,7 +419,7 @@ pub(crate) fn retry_after<'header>(text: impl Fn(&'static str) -> Option<&'heade
     milliseconds().or_else(seconds).or_else(date).filter(|asked| !asked.is_zero())
 }
 
-// --- [PAGES]
+// --- [PAGINATION]
 
 pub fn pages<'read, Cursor, Page, Fetch>(provider: Provider, first: Cursor, request: impl FnMut(Cursor) -> Fetch + 'read) -> impl Stream<Item = Result<Page::Item, ProviderError>> + 'read
 where

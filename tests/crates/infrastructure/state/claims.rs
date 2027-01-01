@@ -27,7 +27,7 @@ use crate::{begun, keeps_head_and_checkpoint, key, object_count, replaceable, va
 
 const ENDS: &[End] = &[End::Release, End::SleepBeforeRelease, End::Crash, End::TakeOver];
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn claimed(environment: &Partition, user: &str) -> Result<Claim<String, u8>, StateFailure> { environment.claim(Scope::everything(), &holder(user)).await }
 

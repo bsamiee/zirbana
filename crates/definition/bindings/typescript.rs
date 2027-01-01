@@ -92,6 +92,15 @@ impl Spelling {
 
 // --- [LAYOUT]
 
+pub fn documentation(indentation: &str, text: Option<&str>) -> String {
+    let lines = text.unwrap_or_default().lines().map(|line| line.replace("*/", r"*\/")).collect_vec();
+    match lines.as_slice() {
+        [] => String::new(),
+        [line] => format!("{indentation}/** {line} */\n"),
+        lines => format!("{indentation}/**\n{}{indentation} */\n", lines.iter().map(|line| format!("{}\n", format!("{indentation} * {line}").trim_end())).join("")),
+    }
+}
+
 pub(crate) fn object(members: &[String]) -> String {
     const LONGEST_LINE: usize = 100;
     let line = members.join("; ");
@@ -104,15 +113,6 @@ pub(crate) fn member(key: &str, description: Option<&str>, is_required: bool, va
 
 pub(crate) fn indented(text: &str) -> String { text.lines().map(|line| if line.is_empty() { String::new() } else { format!("    {line}") }).join("\n") }
 
-pub fn documentation(indentation: &str, text: Option<&str>) -> String {
-    let lines = text.unwrap_or_default().lines().map(|line| line.replace("*/", r"*\/")).collect_vec();
-    match lines.as_slice() {
-        [] => String::new(),
-        [line] => format!("{indentation}/** {line} */\n"),
-        lines => format!("{indentation}/**\n{}{indentation} */\n", lines.iter().map(|line| format!("{}\n", format!("{indentation} * {line}").trim_end())).join("")),
-    }
-}
-
 // --- [NAMES]
 
 pub fn identifier(name: String) -> String {
@@ -122,8 +122,6 @@ pub fn identifier(name: String) -> String {
 }
 
 // --- [LITERALS]
-
-fn any_text(text: &str) -> String { format!("({text} & Record<never, never>)") }
 
 pub fn text(value: &str) -> String {
     let spelled = |letter: char| match letter {
@@ -150,3 +148,5 @@ pub fn literal(value: &Value) -> String {
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => value.to_string(),
     }
 }
+
+fn any_text(text: &str) -> String { format!("({text} & Record<never, never>)") }

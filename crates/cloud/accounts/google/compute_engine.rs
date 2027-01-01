@@ -21,6 +21,34 @@ const NAME_PREFIX: &str = "resource";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[async_trait]
+pub trait Native: Clone + Send + Sync + 'static {
+    const COLLECTION: &'static str;
+    const OWNERSHIP: Ownership;
+
+    fn place<'place>(_: &'place Project, _: &'place resource::Location) -> Result<Location<&'place str>, ProviderError> { Ok(Location::Global) }
+
+    fn path<'path>(project: &'path Project, location: &'path resource::Location, id: &'path str) -> Result<Path<'path>, ProviderError> {
+        let matches_resource = |project_id: &str, collection: &str| project_id == project.id && collection == Self::COLLECTION;
+        match *resource_path(id).split('/').collect::<Vec<_>>() {
+            [name] => Ok(Path { place: Self::place(project, location)?, name }),
+            ["projects", project_id, "global", collection, name] if matches_resource(project_id, collection) => Ok(Path { place: Location::Global, name }),
+            ["projects", project_id, "regions", region, collection, name] if matches_resource(project_id, collection) => Ok(Path { place: Location::Region(region), name }),
+            ["projects", project_id, "zones", zone, collection, name] if matches_resource(project_id, collection) => Ok(Path { place: Location::Zone(zone), name }),
+            _ => Err(PROVIDER.refuse(id, "it is in another project or of another kind")),
+        }
+    }
+
+    fn at<'found, T>(project: &'found Project, found: &'found Observation<T>) -> Result<Path<'found>, ProviderError> { Self::path(project, &found.location, &found.identity.id) }
+    fn condition(&self) -> Condition { Condition::Ready }
+    fn observation<T>(&self, condition: Condition, observed: T) -> Result<Observation<T>, ProviderError>;
+    fn list(project: &Project, filter: Option<String>) -> BoxStream<'_, Result<Self, ProviderError>>;
+    async fn read(project: &Project, path: Path<'_>) -> Result<Option<Self>, ProviderError>;
+    async fn insert(self, project: &Project, path: Path<'_>) -> Result<Operation, ProviderError>;
+    async fn mark(self, project: &Project, path: Path<'_>, owner: Uuid) -> Result<Operation, ProviderError>;
+    async fn delete(project: &Project, path: Path<'_>) -> Result<Operation, ProviderError>;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Location<Place = String> {
@@ -48,40 +76,49 @@ impl Path<'_> {
     fn misplaced<T>(self) -> Result<T, ProviderError> { Err(PROVIDER.refuse(self.name, "its kind has no such place")) }
 }
 
-#[async_trait]
-pub trait Native: Clone + Send + Sync + 'static {
-    const COLLECTION: &'static str;
-    const OWNERSHIP: Ownership;
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-    fn place<'place>(_: &'place Project, _: &'place resource::Location) -> Result<Location<&'place str>, ProviderError> { Ok(Location::Global) }
+// --- [PROJECTS]
 
-    fn path<'path>(project: &'path Project, location: &'path resource::Location, id: &'path str) -> Result<Path<'path>, ProviderError> {
-        let matches_resource = |project_id: &str, collection: &str| project_id == project.id && collection == Self::COLLECTION;
-        match *resource_path(id).split('/').collect::<Vec<_>>() {
-            [name] => Ok(Path { place: Self::place(project, location)?, name }),
-            ["projects", project_id, "global", collection, name] if matches_resource(project_id, collection) => Ok(Path { place: Location::Global, name }),
-            ["projects", project_id, "regions", region, collection, name] if matches_resource(project_id, collection) => Ok(Path { place: Location::Region(region), name }),
-            ["projects", project_id, "zones", zone, collection, name] if matches_resource(project_id, collection) => Ok(Path { place: Location::Zone(zone), name }),
-            _ => Err(PROVIDER.refuse(id, "it is in another project or of another kind")),
+impl Project {
+    pub async fn insert<T: Kind<Self>, N: Native>(&self, request: &T::Request<'_>, owner: Uuid, body: N) -> Result<Submission, ProviderError>
+    where Self: Natives<T::Native> {
+        let id = T::id(self, request, owner)?.ok_or_else(|| PROVIDER.uncreatable(owner))?;
+        let operation = body.insert(self, N::path(self, &self.location, &id)?).await?;
+        Ok(Submission::new(id, operation))
+    }
+
+    pub async fn revise<N: Native, T: Sync, Sent>(&self, found: &Observation<T>, change: impl Fn(N) -> Sent + Send + Sync) -> Result<Operation, ProviderError>
+    where Sent: Future<Output = Result<Operation, ProviderError>> + Send {
+        let path = N::at(self, found)?;
+        let send = async || change(found.confirm(PROVIDER, identified::<N>(self, path).await?)?.observed).await;
+        uncontended(self.limits(), Status::Changed, send).await
+    }
+}
+
+impl<N: Native> Natives<N> for Project {
+    fn guarantees((): ()) -> Guarantees { Guarantees { ownership: N::OWNERSHIP, idempotency: Idempotency::Name } }
+    fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<N, ProviderError>> { N::list(self, None) }
+
+    async fn fetch(&self, (): (), id: &str) -> Result<Option<N>, ProviderError> {
+        match N::path(self, &self.location, id) {
+            Ok(path) => N::read(self, path).await,
+            Err(_) if !id.contains('/') => PROVIDER.unique(id, N::list(self, Some(format!("name = {id:?}"))).try_collect::<Vec<_>>().await?),
+            Err(error) => Err(error),
         }
     }
 
-    fn at<'found, T>(project: &'found Project, found: &'found Observation<T>) -> Result<Path<'found>, ProviderError> { Self::path(project, &found.location, &found.identity.id) }
+    fn id(&self, (): (), owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Owner::name(NAME_PREFIX, owner))) }
 
-    fn condition(&self) -> Condition { Condition::Ready }
+    async fn tag<T: Sync>(&self, (): (), found: &Observation<T>, owner: Uuid) -> Result<Operation, ProviderError> {
+        let path = N::at(self, found)?;
+        self.revise(found, |native: N| native.mark(self, path, owner)).await
+    }
 
-    fn observation<T>(&self, condition: Condition, observed: T) -> Result<Observation<T>, ProviderError>;
-
-    fn list(project: &Project, filter: Option<String>) -> BoxStream<'_, Result<Self, ProviderError>>;
-
-    async fn read(project: &Project, path: Path<'_>) -> Result<Option<Self>, ProviderError>;
-
-    async fn insert(self, project: &Project, path: Path<'_>) -> Result<Operation, ProviderError>;
-
-    async fn mark(self, project: &Project, path: Path<'_>, owner: Uuid) -> Result<Operation, ProviderError>;
-
-    async fn delete(project: &Project, path: Path<'_>) -> Result<Operation, ProviderError>;
+    async fn erase<T: Sync>(&self, (): (), found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { gone(N::delete(self, N::at(self, found)?).await) }
 }
+
+// --- [NATIVES]
 
 macro_rules! mutation {
     ($client:ident $module:ident ($place:ident $($field:ident)?) $($call:ident $request:ident),+) => {
@@ -229,58 +266,7 @@ implement_resources! {
     Subnetwork ReadOnly subnetwork of Subnetworks subnetworks (Region region) { Location::Region(region) => Subnetworks subnetworks (Region region) () [patch PatchRequest]; }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [PROJECTS]
-
-impl<N: Native> Natives<N> for Project {
-    fn guarantees((): ()) -> Guarantees { Guarantees { ownership: N::OWNERSHIP, idempotency: Idempotency::Name } }
-
-    fn rows(&self, (): (), _: Option<Lookup<'_>>) -> BoxStream<'_, Result<N, ProviderError>> { N::list(self, None) }
-
-    async fn fetch(&self, (): (), id: &str) -> Result<Option<N>, ProviderError> {
-        match N::path(self, &self.location, id) {
-            Ok(path) => N::read(self, path).await,
-            Err(_) if !id.contains('/') => PROVIDER.unique(id, N::list(self, Some(format!("name = {id:?}"))).try_collect::<Vec<_>>().await?),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn id(&self, (): (), owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Owner::name(NAME_PREFIX, owner))) }
-
-    async fn tag<T: Sync>(&self, (): (), found: &Observation<T>, owner: Uuid) -> Result<Operation, ProviderError> {
-        let path = N::at(self, found)?;
-        self.revise(found, |native: N| native.mark(self, path, owner)).await
-    }
-
-    async fn erase<T: Sync>(&self, (): (), found: &Observation<T>, _: Uuid) -> Result<Operation, ProviderError> { gone(N::delete(self, N::at(self, found)?).await) }
-}
-
-impl Project {
-    pub async fn insert<T: Kind<Self>, N: Native>(&self, request: &T::Request<'_>, owner: Uuid, body: N) -> Result<Submission, ProviderError>
-    where Self: Natives<T::Native> {
-        let id = T::id(self, request, owner)?.ok_or_else(|| PROVIDER.uncreatable(owner))?;
-        let operation = body.insert(self, N::path(self, &self.location, &id)?).await?;
-        Ok(Submission::new(id, operation))
-    }
-
-    pub async fn revise<N: Native, T: Sync, Sent>(&self, found: &Observation<T>, change: impl Fn(N) -> Sent + Send + Sync) -> Result<Operation, ProviderError>
-    where Sent: Future<Output = Result<Operation, ProviderError>> + Send {
-        let path = N::at(self, found)?;
-        let send = async || change(found.confirm(PROVIDER, identified::<N>(self, path).await?)?.observed).await;
-        uncontended(self.limits(), Status::Changed, send).await
-    }
-}
-
 // --- [RESOURCES]
-
-pub(super) async fn operation(client: &Client, project: String, location: Location, name: &str) -> Result<Result<model::Operation, Error>, ProviderError> {
-    Ok(match location {
-        Location::Global => client.open(client::GlobalOperations::builder()).await?.get().set_project(project).set_operation(name).send().await,
-        Location::Region(region) => client.open(client::RegionOperations::builder()).await?.get().set_project(project).set_region(region).set_operation(name).send().await,
-        Location::Zone(zone) => client.open(client::ZoneOperations::builder()).await?.get().set_project(project).set_zone(zone).set_operation(name).send().await,
-    })
-}
 
 pub fn resource_path(link: &str) -> &str {
     ["https://compute.googleapis.com/compute/v1/", "https://www.googleapis.com/compute/v1/"].into_iter().find_map(|prefix| link.strip_prefix(prefix)).unwrap_or(link)
@@ -291,7 +277,14 @@ pub async fn identified<N: Native>(project: &Project, path: Path<'_>) -> Result<
 }
 
 pub fn marks(owner: Uuid) -> [(String, String); 1] { [(Owner::KEY.to_owned(), owner.to_string())] }
+pub fn last(link: Option<&str>) -> Option<String> { link?.rsplit('/').next().filter(|name| !name.is_empty()).map(str::to_owned) }
+
+pub(super) async fn operation(client: &Client, project: String, location: Location, name: &str) -> Result<Result<model::Operation, Error>, ProviderError> {
+    Ok(match location {
+        Location::Global => client.open(client::GlobalOperations::builder()).await?.get().set_project(project).set_operation(name).send().await,
+        Location::Region(region) => client.open(client::RegionOperations::builder()).await?.get().set_project(project).set_region(region).set_operation(name).send().await,
+        Location::Zone(zone) => client.open(client::ZoneOperations::builder()).await?.get().set_project(project).set_zone(zone).set_operation(name).send().await,
+    })
+}
 
 fn described(description: Option<&str>) -> Option<Owner> { description?.parse().ok().map(Owner::Request) }
-
-pub fn last(link: Option<&str>) -> Option<String> { link?.rsplit('/').next().filter(|name| !name.is_empty()).map(str::to_owned) }

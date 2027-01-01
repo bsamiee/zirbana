@@ -21,12 +21,9 @@ pub mod google;
 #[cfg(feature = "accounts")]
 mod lists;
 
-#[cfg(feature = "accounts")]
-pub use lists::{PriceList, Query};
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [PRICES]
+// --- [ESTIMATES]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[display("{product} {charge}")]
@@ -113,29 +110,6 @@ pub enum CostError {
     Currencies(Currency, Currency),
 }
 
-impl Partial<Price> {
-    pub fn of<'list>(subject: &str, products: impl IntoIterator<Item = &'list Product>, quantity: Quantity) -> Self {
-        let prices = products.into_iter().map(|product| product.price(quantity)).collect_vec();
-        let unmatched = match prices.len() {
-            0 => Some(format!("The price list names no price for {subject}")),
-            1 => None,
-            count => Some(format!("The price list names {count} products for {subject}, and not which of them it is")),
-        };
-        prices.into_iter().collect::<Self>().omit(unmatched)
-    }
-
-    pub fn cost(&self) -> Result<Cost, CostError> {
-        let costs = self.whole()?.iter().map(|price| price.cost()?.ok_or(CostError::Metered)).collect::<Result<Vec<_>, _>>()?;
-        match Cost::totals(costs).as_slice() {
-            [] => Err(Incomplete(BTreeSet::new()).into()),
-            [cost] => Ok(*cost),
-            [first, second, ..] => Err(CostError::Currencies(first.currency, second.currency)),
-        }
-    }
-
-    pub fn fixed(&self) -> Result<Vec<Cost>, CostError> { self.whole()?.iter().filter_map(|price| price.cost().transpose()).collect::<Result<Vec<_>, _>>().map(Cost::totals) }
-}
-
 // --- [LISTS]
 
 #[derive(Debug, Clone)]
@@ -148,9 +122,7 @@ pub struct Product {
 
 impl Product {
     pub fn attribute(&self, name: &str) -> Option<&str> { self.attributes.get(name).map(String::as_str) }
-
     pub fn has(&self, attribute: &str, value: &str) -> bool { self.attribute(attribute).is_some_and(|actual| actual.eq_ignore_ascii_case(value)) }
-
     pub fn is_sold_in(&self, region: &str) -> bool { self.regions.as_ref().is_none_or(|regions| regions.contains(region)) }
 
     pub fn price(&self, quantity: Quantity) -> Partial<Price> {
@@ -170,20 +142,6 @@ pub struct UnitPrice {
     pub per: Option<Period>,
     #[schemars(description = "Amounts for a unit, in the order of the units from which they count.")]
     pub tiers: Vec<Tier>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Tier {
-    #[serde(serialize_with = "float::serialize")]
-    #[schemars(with = "f64", description = "Units from which the amount counts.")]
-    pub from: Decimal,
-    #[serde(serialize_with = "float::serialize")]
-    #[schemars(with = "f64")]
-    pub amount: Decimal,
-    #[serde(serialize_with = "float_option::serialize", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<f64>", description = "Most that a unit costs in a whole month.")]
-    pub monthly_cap: Option<Decimal> = None,
 }
 
 impl UnitPrice {
@@ -218,6 +176,20 @@ impl fmt::Display for UnitPrice {
         });
         write!(out, "{tiers}")
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Tier {
+    #[serde(serialize_with = "float::serialize")]
+    #[schemars(with = "f64", description = "Units from which the amount counts.")]
+    pub from: Decimal,
+    #[serde(serialize_with = "float::serialize")]
+    #[schemars(with = "f64")]
+    pub amount: Decimal,
+    #[serde(serialize_with = "float_option::serialize", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<f64>", description = "Most that a unit costs in a whole month.")]
+    pub monthly_cap: Option<Decimal> = None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +233,29 @@ impl Measure {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl Partial<Price> {
+    pub fn of<'list>(subject: &str, products: impl IntoIterator<Item = &'list Product>, quantity: Quantity) -> Self {
+        let prices = products.into_iter().map(|product| product.price(quantity)).collect_vec();
+        let unmatched = match prices.len() {
+            0 => Some(format!("The price list names no price for {subject}")),
+            1 => None,
+            count => Some(format!("The price list names {count} products for {subject}, and not which of them it is")),
+        };
+        prices.into_iter().collect::<Self>().omit(unmatched)
+    }
+
+    pub fn cost(&self) -> Result<Cost, CostError> {
+        let costs = self.whole()?.iter().map(|price| price.cost()?.ok_or(CostError::Metered)).collect::<Result<Vec<_>, _>>()?;
+        match Cost::totals(costs).as_slice() {
+            [] => Err(Incomplete(BTreeSet::new()).into()),
+            [cost] => Ok(*cost),
+            [first, second, ..] => Err(CostError::Currencies(first.currency, second.currency)),
+        }
+    }
+
+    pub fn fixed(&self) -> Result<Vec<Cost>, CostError> { self.whole()?.iter().filter_map(|price| price.cost().transpose()).collect::<Result<Vec<_>, _>>().map(Cost::totals) }
+}
+
 fn unit_of(text: &str, gigabyte: Measure) -> Option<(Option<Measure>, Option<Period>)> {
     let text = text.to_ascii_lowercase();
     let words = text.split(|letter: char| !letter.is_ascii_alphanumeric()).filter(|word| !matches!(*word, "" | "1" | "gibps" | "iops" | "item" | "mibps" | "per"));
@@ -281,3 +276,8 @@ fn unit_of(text: &str, gigabyte: Measure) -> Option<(Option<Measure>, Option<Per
         _ => None,
     }
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+#[cfg(feature = "accounts")]
+pub use lists::{PriceList, Query};

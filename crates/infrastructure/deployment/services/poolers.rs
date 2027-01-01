@@ -45,8 +45,6 @@ const SETTLING: Duration = Duration::from_secs(30);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ROUTERS]
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Routing {
@@ -89,20 +87,6 @@ impl Duty for Routing {
     }
 }
 
-// --- [CONSOLES]
-
-pub(super) struct Console {
-    docker: ProjectClient,
-    port: NonZero<u16>,
-    password: SecretString,
-}
-
-impl Console {
-    pub(super) fn pooler<'run>(&'run self, instance: &'run Name) -> Pooler<'run> { Container { docker: &self.docker, name: instance.as_ref(), .. }.pooler(self.port, &self.password) }
-}
-
-// --- [CONTAINERS]
-
 pub(crate) struct Opening<'run> {
     pub(crate) docker: &'run ProjectClient,
     pub(crate) stored: InstanceRecord<'run>,
@@ -125,9 +109,28 @@ impl Opening<'_> {
     }
 }
 
+pub(super) struct Console {
+    docker: ProjectClient,
+    port: NonZero<u16>,
+    password: SecretString,
+}
+
+impl Console {
+    pub(super) fn pooler<'run>(&'run self, instance: &'run Name) -> Pooler<'run> { Container { docker: &self.docker, name: instance.as_ref(), .. }.pooler(self.port, &self.password) }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [CHANGES]
+impl Claim {
+    pub(crate) async fn record_pooler(&self, instance: &Name, location: Location, container: Option<String>) -> Result<(), DeploymentError> {
+        let recording = self.update(|next| {
+            if let Some(pooler) = next.services.instances.get_mut(instance).and_then(|held| held.poolers.get_mut(&location)) {
+                pooler.container = container;
+            }
+        });
+        Ok(recording.await?)
+    }
+}
 
 impl Context<'_> {
     pub(super) async fn consoles<'record>(&self, state: &Snapshot, stored: InstanceRecord<'record>) -> Vec<(&'record Location, Result<Option<Console>, DeploymentError>)> {
@@ -142,19 +145,6 @@ impl Context<'_> {
             (location, console.await)
         });
         join_all(reading).await
-    }
-}
-
-// --- [CHECKOUTS]
-
-impl Claim {
-    pub(crate) async fn record_pooler(&self, instance: &Name, location: Location, container: Option<String>) -> Result<(), DeploymentError> {
-        let recording = self.update(|next| {
-            if let Some(pooler) = next.services.instances.get_mut(instance).and_then(|held| held.poolers.get_mut(&location)) {
-                pooler.container = container;
-            }
-        });
-        Ok(recording.await?)
     }
 }
 

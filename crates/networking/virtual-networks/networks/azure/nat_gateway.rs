@@ -51,14 +51,6 @@ impl Kind<Subscription> for NatGateway {
 
     fn capabilities() -> NatGatewayCapabilities { NatGatewayCapabilities { attaches_subnets: true, ..NatGatewayCapabilities::default() } }
 
-    fn check(_: &Subscription, wanted: &NatGatewayRequest<'_>) -> Result<(), ProviderError> {
-        let TimeoutSeconds { tcp, udp, icmp } = wanted.timeouts;
-        let is_timed = udp.or(icmp).is_none() && tcp.is_none_or(|tcp| (240..=7_200).contains(&tcp.get()) && tcp.get().is_multiple_of(60));
-        let is_supported = is_timed && wanted.size.is_none() && wanted.uplink.is_none() && wanted.addresses.len() <= 16;
-        let limits = Refusal::Unsupported("it takes neither a size nor an uplink, at most 16 addresses, and a timeout for TCP alone, of 4 to 120 whole minutes");
-        is_supported.ok_or_else(|| PROVIDER.refuse("the NAT gateway", limits))
-    }
-
     async fn related(account: &Subscription, natives: &[azure::Resource<Gateway>]) -> Result<ResourceIndex<PublicAddress>, ProviderError> {
         let addresses = natives.iter().flat_map(|native| native.properties.public_ip_addresses.iter().filter_map(|held| held.id.clone()).chain(native.properties.own_address(native)));
         account.related(PUBLIC_ADDRESSES, addresses.collect()).await
@@ -79,6 +71,14 @@ impl Kind<Subscription> for NatGateway {
             timeouts: TimeoutSeconds { tcp, ..TimeoutSeconds::default() },
         };
         observed(native, gateway.resource_guid, observation).map(|found| ready_once(!is_stale, found))
+    }
+
+    fn check(_: &Subscription, wanted: &NatGatewayRequest<'_>) -> Result<(), ProviderError> {
+        let TimeoutSeconds { tcp, udp, icmp } = wanted.timeouts;
+        let is_timed = udp.or(icmp).is_none() && tcp.is_none_or(|tcp| (240..=7_200).contains(&tcp.get()) && tcp.get().is_multiple_of(60));
+        let is_supported = is_timed && wanted.size.is_none() && wanted.uplink.is_none() && wanted.addresses.len() <= 16;
+        let limits = Refusal::Unsupported("it takes neither a size nor an uplink, at most 16 addresses, and a timeout for TCP alone, of 4 to 120 whole minutes");
+        is_supported.ok_or_else(|| PROVIDER.refuse("the NAT gateway", limits))
     }
 
     async fn create(account: &Subscription, wanted: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -138,7 +138,6 @@ impl Kind<Subscription> for NatGateway {
 }
 
 fn own_address(gateway: &str, owner: Uuid) -> String { format!("{}/{}/{}", parent_resource_id(gateway), PUBLIC_ADDRESSES.name.to_ascii_lowercase(), named(owner)) }
-
 fn minutes(timeouts: TimeoutSeconds) -> Option<NonZero<u32>> { timeouts.tcp.and_then(|tcp| NonZero::new(tcp.get() / 60)) }
 
 async fn references(account: &Subscription, addresses: &BTreeSet<Ipv4Addr>) -> Result<Vec<Reference>, ProviderError> {

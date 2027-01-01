@@ -24,14 +24,11 @@ mod versions;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const TASK: &str = "task";
-
 const WAITS_FOR_WORD: &str = "echo ran; until [ -e /tmp/word ]; do sleep 0.1; done";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn claim() -> Claim { Claim { name: "data".to_owned(), access: AccessMode::ReadWriteOnce, storage: Storage::Provisioned { class: None, bytes: const { NonZero::new(1 << 20).unwrap() } } } }
-
-// --- [TASKS]
 
 async fn prepare(namespace: &Namespace, program: &Program) -> Result<Task, KubernetesError> { namespace.prepare_task(program.workload(TASK, &BTreeMap::new())).await }
 
@@ -43,7 +40,6 @@ async fn begin(namespace: &Namespace, program: &Program) -> Result<Task, Box<dyn
 }
 
 async fn supervise(task: &Task, limit: Option<Duration>, dispatch: Dispatch) -> Result<Outcome<(), Obstacle>, KubernetesError> { task.supervise(deadline(), limit, async || Ok(dispatch)).await }
-
 async fn give_word(namespace: &Namespace, pod: &str) -> Result<(), KubernetesError> { namespace.commands(pod).exec(["touch", "/tmp/word"]).await.map(drop) }
 
 async fn finish(namespace: &Namespace, task: &Task) -> Result<String, Box<dyn Error + Send + Sync>> {

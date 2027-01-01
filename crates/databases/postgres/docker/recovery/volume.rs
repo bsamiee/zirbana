@@ -14,11 +14,12 @@ use crate::docker::programs::{Session, with_container};
 use crate::errors::PostgresError;
 use crate::pgbackrest::BaseBackup;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const ISOLATED: &str = "isolated-";
-
 // --- [TYPES] ---------------------------------------------------------------------------
+
+pub(super) struct Current {
+    pub(super) directory: String,
+    pub(super) is_running: bool,
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct DataVolume {
@@ -28,12 +29,9 @@ pub(super) struct DataVolume {
     mounts: Option<Vec<Mount>>,
 }
 
-pub(super) struct Current {
-    pub(super) directory: String,
-    pub(super) is_running: bool,
-}
-
 impl DataVolume {
+    const ISOLATED: &str = "isolated-";
+
     pub(super) async fn of(container: &Container<'_>, image: String) -> Result<Self, PostgresError> {
         let (docker, server) = (container.docker, container.primary_name());
         let mounts = match docker.container(&server).await? {
@@ -58,16 +56,16 @@ impl DataVolume {
 
     pub(super) const fn is_retained(&self) -> bool { self.mounts.is_some() }
 
+    pub(super) async fn with_directory<T>(&self, directory: &str, run: impl AsyncFnOnce(Session<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
+        with_container(&self.docker, self.body(directory), None, run).await
+    }
+
     fn name(&self) -> Option<&str> { self.mounts.iter().flatten().find_map(|mount| mount.source.as_deref()) }
 
     fn body(&self, directory: &str) -> ContainerCreateBody {
         let host = HostConfig { mounts: self.mounts.clone(), network_mode: Some(self.docker.project.network().name), ..HostConfig::default() };
         let environment = vec![format!("PGDATA={directory}"), "TZ=UTC".to_owned()];
         ContainerCreateBody { image: Some(self.image.clone()), env: Some(environment), host_config: Some(host), ..ContainerCreateBody::default() }
-    }
-
-    pub(super) async fn with_directory<T>(&self, directory: &str, run: impl AsyncFnOnce(Session<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        with_container(&self.docker, self.body(directory), None, run).await
     }
 
     // --- [CONSUMERS]
@@ -94,8 +92,12 @@ impl DataVolume {
 
     // --- [ISOLATED_DATA]
 
+    pub(super) fn is_abandoned(directory: &str, runs: &BTreeMap<String, String>) -> bool {
+        directory.rsplit('/').next().is_some_and(|name| name.starts_with(Self::ISOLATED)) && !runs.contains_key(directory)
+    }
+
     pub(super) async fn isolated<T>(&self, beside: &str, run: impl AsyncFnOnce(Session<'_>, &str) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
-        let directory = format!("{}/{ISOLATED}{}", parent(beside), Uuid::now_v7().simple());
+        let directory = format!("{}/{}{}", parent(beside), Self::ISOLATED, Uuid::now_v7().simple());
         let own = directory.clone();
         let discard = async move |docker: Docker, volume: Self| Self { docker: volume.docker.with(|_| docker), ..volume }.discard_isolated(&own).await;
         let cancelled = self.docker.guard(self.clone(), "a folder of an isolated run may stay on its volume", discard);
@@ -104,10 +106,6 @@ impl DataVolume {
         let discarded = self.discard_isolated(&directory).await;
         drop(DropGuard::dismiss(cancelled));
         PostgresError::cleaned(outcome, discarded)
-    }
-
-    pub(super) fn is_abandoned(directory: &str, runs: &BTreeMap<String, String>) -> bool {
-        directory.rsplit('/').next().is_some_and(|name| name.starts_with(ISOLATED)) && !runs.contains_key(directory)
     }
 
     async fn discard_isolated(&self, own: &str) -> Result<(), PostgresError> {
@@ -142,16 +140,16 @@ impl Container<'_> {
     }
 }
 
-fn mounted(container: &zirbana_docker::containers::Container, volume: &str) -> Option<Vec<Mount>> {
-    let target = container.inspection.mounts.iter().flatten().find(|mount| mount.name.as_deref() == Some(volume))?.destination.as_deref();
-    let mut requested = container.inspection.host_config.iter().flat_map(|host| host.mounts.iter().flatten());
-    let stated = requested.find(|mount| mount.typ == Some(MountType::VOLUME) && mount.target.as_deref() == target);
-    stated.map_or_else(|| Storage::Durable.mount(Some(volume.to_owned())), |stated| Some(vec![Mount { source: Some(volume.to_owned()), ..stated.clone() }]))
-}
-
 pub(super) fn data_directory(container: &zirbana_docker::containers::Container) -> Option<String> {
     let environment = container.inspection.config.as_ref()?.env.as_ref()?;
     environment.iter().find_map(|variable| variable.strip_prefix("PGDATA=")).map(str::to_owned)
 }
 
 pub(super) fn parent(directory: &str) -> &str { directory.rsplit_once('/').map_or("", |(parent, _)| parent) }
+
+fn mounted(container: &zirbana_docker::containers::Container, volume: &str) -> Option<Vec<Mount>> {
+    let target = container.inspection.mounts.iter().flatten().find(|mount| mount.name.as_deref() == Some(volume))?.destination.as_deref();
+    let mut requested = container.inspection.host_config.iter().flat_map(|host| host.mounts.iter().flatten());
+    let stated = requested.find(|mount| mount.typ == Some(MountType::VOLUME) && mount.target.as_deref() == target);
+    stated.map_or_else(|| Storage::Durable.mount(Some(volume.to_owned())), |stated| Some(vec![Mount { source: Some(volume.to_owned()), ..stated.clone() }]))
+}

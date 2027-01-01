@@ -54,6 +54,5 @@ impl Partition {
     }
 
     fn attachment(&self, Blob { address, writer, key }: &Blob) -> Path { self.attached_to(address).join(format!("{writer}-{}", key.fingerprint())) }
-
     fn attached_to(&self, address: &Subtree) -> Path { address.segments().fold(self.folder(ATTACHMENTS), Path::join) }
 }

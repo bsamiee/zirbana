@@ -24,13 +24,13 @@ use zirbana_provisioning::record::Request;
 use crate::environments::{Checkout, OWNER, naming};
 use crate::{closed, supplied};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const ZONE: &str = "zone:example.com";
-
 const HOST: &str = "www.example.com";
-
 const EDITED: &str = "api.example.com";
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn moved(zones: &'static [&'static str], run: impl AsyncFnOnce(&Shelf, Checkout) -> Outcome) -> Outcome {
     let zone = |id: &str| json!({ "name": "example.com", "type": "internal", "name_servers": [format!("{id}.ns.cloudflare.com")] });
@@ -39,9 +39,7 @@ fn moved(zones: &'static [&'static str], run: impl AsyncFnOnce(&Shelf, Checkout)
 }
 
 fn leads(host: &str, addresses: &[&str]) -> Result<RecordSet, DnsError> { RecordSet::parse(host, "A", Ttl::Seconds(300), addresses.iter().copied()) }
-
 fn existing(zone: &str) -> Outcome<DnsZone> { Ok(DnsZone::Cloudflare(Zone { id: ZONE.parse()?, at: cloudflare::Zone { .. }, origin: Origin::Existing(zone.to_owned()), .. })) }
-
 async fn open(zone: &str) -> Outcome<ZoneClient> { Ok(ZoneClient::open(Arc::new(Account::connect("token")?), "example.com", Some(zone)).await?) }
 
 async fn publish(zone: &ZoneClient, host: &str, addresses: &[&str]) -> Result<Publication, DnsError> {

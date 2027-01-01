@@ -69,9 +69,7 @@ pub struct Selection(pub BTreeMap<Address, Member>);
 
 impl Selection {
     pub fn role(&self, address: &Address) -> Option<Role> { self.0.get(address).map(|member| member.role) }
-
     pub fn includes(&self, address: &Address) -> bool { self.role(address) == Some(Role::Included) }
-
     pub const fn is_empty(&self) -> bool { self.0.is_empty() }
 
     pub fn affected(&self) -> impl Iterator<Item = (&Address, &BTreeSet<Reason>)> {
@@ -187,11 +185,6 @@ impl<On: Stage> Intent<On> {
 // --- [CHANGES]
 
 impl Dependencies {
-    pub(crate) fn units(&self, change: &Change) -> BTreeSet<Address> {
-        let everything = || self.roots.iter().filter(|root| !change.removed || !self.retained.contains(*root)).cloned().collect();
-        change.chosen.as_ref().map_or_else(everything, |chosen| chosen.iter().cloned().collect())
-    }
-
     pub fn select(&self, change: &Change, evidence: &Evidence) -> Result<Selection, PlanError> {
         let (declared, units) = (self.declared().collect::<BTreeSet<_>>(), self.units(change));
         require_empty(units.iter().filter(|address| !declared.contains(address)).cloned().map(PlacementConflict::Unknown)).map_err(PlanError::Conflicts)?;
@@ -211,5 +204,10 @@ impl Dependencies {
 
         let furthest = reached.iter().copied().filter(|&(address, extent)| extent != Extent::Needed || address.kind() != Kind::App).into_grouping_map().max();
         Ok(Selection(furthest.into_iter().map(|fact| (fact.0.clone(), graph.member(&reached, fact, units.contains(fact.0)))).collect()))
+    }
+
+    pub(crate) fn units(&self, change: &Change) -> BTreeSet<Address> {
+        let everything = || self.roots.iter().filter(|root| !change.removed || !self.retained.contains(*root)).cloned().collect();
+        change.chosen.as_ref().map_or_else(everything, |chosen| chosen.iter().cloned().collect())
     }
 }

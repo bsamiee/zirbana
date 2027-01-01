@@ -23,24 +23,44 @@ use crate::signals::attributes::{attribute, text};
 use crate::storage::{StoreError, TelemetryStore};
 use crate::{Estimate, Histogram, Outcomes, ServiceIdentity, Traffic};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const SESSIONS: [&str; 2] = ["websocket", "sse"];
-const SERVER_FAULTS: [&str; 6] = ["UNKNOWN", "DEADLINE_EXCEEDED", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS"];
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [REPORTS]
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RouteFilter {
     pub baseline: Option<String>,
 }
 
+impl RouteFilter {
+    pub(super) async fn page(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<RouteStatistics>, StoreError> {
+        let (baseline, arrivals) = (query.filter.baseline.as_deref(), query.after.unwrap_or_default());
+        let (mut snapshot, selection) = store.select(query, now, None).await?;
+        let series = selection.request_series(&mut snapshot).await?;
+        let measured = series.iter().map(|series| {
+            let requests = series.requests(selection.since.into()).map(|(_, increase)| increase.amount).reduce(Add::add).unwrap_or_default();
+            (series.endpoint(selection.deployment), (origin(&series.resource).deployment, series.latest_batch(), requests))
+        });
+        let arrived = measured.into_group_map().into_iter().filter(|(_, parts)| parts.iter().any(|(_, batch, _)| *batch > arrivals));
+        let records = arrived.sorted_by(|(left, _), (right, _)| left.cmp(right)).map(|((service, route, method), parts)| {
+            let latency =
+                |release: Option<&str>| parts.iter().filter(|(deployment, ..)| deployment.as_deref() == release).map(|(.., requests)| requests.clone()).reduce(Add::add).and_then(Latency::new);
+            let (latency, baseline) = (latency(service.deployment.as_deref()), baseline.and_then(|baseline| latency(Some(baseline))));
+            RouteStatistics { service, kind: "http".to_owned(), route, method, latency, baseline }
+        });
+        Ok(selection.page(records.collect(), 0))
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServiceFilter {
     pub trace: Option<Uuid>,
     pub baseline: Option<String>,
+}
+
+impl ServiceFilter {
+    pub(super) async fn page(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<RouteStatistics>, StoreError> {
+        let (mut snapshot, selection) = store.select(query, now, query.after).await?;
+        selection.page_of_rows(&sqlx::query(include_str!("services.sql")).bind(Json(&selection)).fetch_all(&mut *snapshot).await?)
+    }
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -107,8 +127,6 @@ impl fmt::Display for Latency {
     }
 }
 
-// --- [REQUESTS]
-
 #[derive(Debug, Serialize)]
 pub(in crate::storage) struct RequestRow<'batch> {
     kind: &'static str,
@@ -140,13 +158,22 @@ impl<'batch> RequestRow<'batch> {
 // --- [MEASUREMENTS]
 
 impl StoredSeries<BTreeMap<Timestamp, Measurement<Histogram>>> {
-    fn attribute_value(&self, key: &str) -> Option<&Value> { self.attributes.get(key).or_else(|| self.resource.get(key)) }
-
-    fn text(&self, key: &str) -> Option<&str> { self.attribute_value(key)?.as_str().filter(|value| !value.is_empty()) }
-
     pub(super) fn is_forwarded(&self) -> bool { self.name == HTTP_CLIENT_REQUEST_DURATION }
 
+    fn attribute_value(&self, key: &str) -> Option<&Value> { self.attributes.get(key).or_else(|| self.resource.get(key)) }
+    fn text(&self, key: &str) -> Option<&str> { self.attribute_value(key)?.as_str().filter(|value| !value.is_empty()) }
+
+    pub(super) fn requests(&self, from: Timestamp) -> impl Iterator<Item = (Timestamp, Increase<Traffic>)> {
+        const SESSIONS: [&str; 2] = ["websocket", "sse"];
+        let (judged, is_session) = (self.judgement(), self.text(NETWORK_PROTOCOL_NAME).is_some_and(|protocol| SESSIONS.contains(&protocol)));
+        self.increases(from, Histogram::growth).into_iter().map(move |(at, increase)| {
+            let amount = Traffic { outcomes: judged(increase.amount.count()), latencies: if is_session { Histogram::default() } else { increase.amount } };
+            (at, Increase { amount, ..increase })
+        })
+    }
+
     fn judgement(&self) -> fn(u64) -> Outcomes {
+        const SERVER_FAULTS: [&str; 6] = ["UNKNOWN", "DEADLINE_EXCEEDED", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE", "DATA_LOSS"];
         let call = self.text(RPC_RESPONSE_STATUS_CODE).map(|status| SERVER_FAULTS.contains(&status));
         let answer = || self.attribute_value(HTTP_RESPONSE_STATUS_CODE).and_then(Value::as_u64).map(|status| status >= 500);
         match call.or_else(answer) {
@@ -154,14 +181,6 @@ impl StoredSeries<BTreeMap<Timestamp, Measurement<Histogram>>> {
             None if self.text(RPC_SYSTEM_NAME).is_some() => |unknown| Outcomes { unknown, .. },
             Some(false) | None => |succeeded| Outcomes { succeeded, .. },
         }
-    }
-
-    pub(super) fn requests(&self, from: Timestamp) -> impl Iterator<Item = (Timestamp, Increase<Traffic>)> {
-        let (judged, is_session) = (self.judgement(), self.text(NETWORK_PROTOCOL_NAME).is_some_and(|protocol| SESSIONS.contains(&protocol)));
-        self.increases(from, Histogram::growth).into_iter().map(move |(at, increase)| {
-            let amount = Traffic { outcomes: judged(increase.amount.count()), latencies: if is_session { Histogram::default() } else { increase.amount } };
-            (at, Increase { amount, ..increase })
-        })
     }
 
     fn endpoint(&self, deployment: Option<&str>) -> (ServiceIdentity, Option<String>, Option<String>) {
@@ -201,32 +220,3 @@ pub(super) fn duration(Estimate { value, low, high }: Estimate) -> String {
 }
 
 fn seconds(value: f64) -> SignedDuration { SignedDuration::try_from_secs_f64(value).unwrap_or(SignedDuration::MAX) }
-
-// --- [QUERIES]
-
-impl ServiceFilter {
-    pub(super) async fn page(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<RouteStatistics>, StoreError> {
-        let (mut snapshot, selection) = store.select(query, now, query.after).await?;
-        selection.page_of_rows(&sqlx::query(include_str!("services.sql")).bind(Json(&selection)).fetch_all(&mut *snapshot).await?)
-    }
-}
-
-impl RouteFilter {
-    pub(super) async fn page(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<RouteStatistics>, StoreError> {
-        let (baseline, arrivals) = (query.filter.baseline.as_deref(), query.after.unwrap_or_default());
-        let (mut snapshot, selection) = store.select(query, now, None).await?;
-        let series = selection.request_series(&mut snapshot).await?;
-        let measured = series.iter().map(|series| {
-            let requests = series.requests(selection.since.into()).map(|(_, increase)| increase.amount).reduce(Add::add).unwrap_or_default();
-            (series.endpoint(selection.deployment), (origin(&series.resource).deployment, series.latest_batch(), requests))
-        });
-        let arrived = measured.into_group_map().into_iter().filter(|(_, parts)| parts.iter().any(|(_, batch, _)| *batch > arrivals));
-        let records = arrived.sorted_by(|(left, _), (right, _)| left.cmp(right)).map(|((service, route, method), parts)| {
-            let latency =
-                |release: Option<&str>| parts.iter().filter(|(deployment, ..)| deployment.as_deref() == release).map(|(.., requests)| requests.clone()).reduce(Add::add).and_then(Latency::new);
-            let (latency, baseline) = (latency(service.deployment.as_deref()), baseline.and_then(|baseline| latency(Some(baseline))));
-            RouteStatistics { service, kind: "http".to_owned(), route, method, latency, baseline }
-        });
-        Ok(selection.page(records.collect(), 0))
-    }
-}

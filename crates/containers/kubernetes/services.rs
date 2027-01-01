@@ -21,6 +21,11 @@ use crate::objects::{delete, each, succeeding, until};
 use crate::program::Protocol;
 use crate::proposal::Finding;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const SERVICE: &str = "kubernetes.io/service-name";
+const MANAGER: &str = "endpointslice.kubernetes.io/managed-by";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -108,6 +113,17 @@ impl Namespace {
         Ok(Change { slices: self.slices(name, port, backend), ..change })
     }
 
+    pub(crate) async fn point(&self, Change { slices, service, force }: Change) -> Result<Service, KubernetesError> {
+        each(slices, |slice| self.apply(slice).map_ok(drop)).await?;
+        let object = ObjectName::of::<Service>(service.name_any());
+        let params = PatchParams { force, ..PatchParams::apply(&self.owner.field_manager()).validation_strict() };
+        self.objects::<Service>().patch(&object.name, &params, &Patch::Apply(service)).await.map_err(|failure| match KubernetesError::from(failure) {
+            KubernetesError::Status(status) if status.details.iter().flat_map(|details| &details.causes).any(|cause| cause.reason == "FieldManagerConflict") =>
+                KubernetesError::Exists { object, reason: status.message },
+            failure => failure,
+        })
+    }
+
     async fn require_ports(&self, name: &str, service: &Service, backend: &Backend, selector: &BTreeMap<String, String>) -> Result<(), KubernetesError> {
         let Some(version) = backend.service() else {
             let leads = backend.sockets().is_empty() || ports(service).exactly_one().is_ok();
@@ -125,17 +141,6 @@ impl Namespace {
         };
         let unanswered = ports(service).find(|port| !is_declared(port));
         unanswered.map_or(Ok(()), |port| Err(refused(name, format!("`{version}` does not answer where its port {} leads", port.port))))
-    }
-
-    pub(crate) async fn point(&self, Change { slices, service, force }: Change) -> Result<Service, KubernetesError> {
-        each(slices, |slice| self.apply(slice).map_ok(drop)).await?;
-        let object = ObjectName::of::<Service>(service.name_any());
-        let params = PatchParams { force, ..PatchParams::apply(&self.owner.field_manager()).validation_strict() };
-        self.objects::<Service>().patch(&object.name, &params, &Patch::Apply(service)).await.map_err(|failure| match KubernetesError::from(failure) {
-            KubernetesError::Status(status) if status.details.iter().flat_map(|details| &details.causes).any(|cause| cause.reason == "FieldManagerConflict") =>
-                KubernetesError::Exists { object, reason: status.message },
-            failure => failure,
-        })
     }
 }
 
@@ -194,10 +199,16 @@ impl Namespace {
 
 // --- [ENDPOINTS]
 
-pub(crate) const SERVICE: &str = "kubernetes.io/service-name";
-const MANAGER: &str = "endpointslice.kubernetes.io/managed-by";
-
 impl Namespace {
+    pub async fn propose_external(&self, service: &str, port: NonZero<u16>) -> Result<Vec<Finding>, KubernetesError> {
+        const EXAMPLE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+        let socket = SocketAddr::from((EXAMPLE, port.get()));
+        let backend = Backend::External { sockets: BTreeSet::from([socket]), protocol: Protocol::Http1 };
+        let (selection, name) = (ListParams::default().labels(&format!("{SERVICE}={service}")), slice(service, &socket));
+        let attaching = self.slices(service, None, &backend).into_iter().map(|slice| self.rehearse(slice).boxed());
+        Finding::all(attaching.chain([self.rehearse_watch::<EndpointSlice>(&selection).boxed(), self.rehearse_end::<EndpointSlice>(&name).boxed()])).await
+    }
+
     pub(crate) async fn answering(&self, service: &str, deadline: Instant) -> Result<(), KubernetesError> {
         let pods = watcher::Config::default().labels(&format!("{SERVICE}={service},{MANAGER}!={}", self.owner.manager()));
         let slices = watcher(self.objects::<EndpointSlice>(), pods);
@@ -208,13 +219,12 @@ impl Namespace {
         .await
     }
 
-    pub async fn propose_external(&self, service: &str, port: NonZero<u16>) -> Result<Vec<Finding>, KubernetesError> {
-        const EXAMPLE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
-        let socket = SocketAddr::from((EXAMPLE, port.get()));
-        let backend = Backend::External { sockets: BTreeSet::from([socket]), protocol: Protocol::Http1 };
-        let (selection, name) = (ListParams::default().labels(&format!("{SERVICE}={service}")), slice(service, &socket));
-        let attaching = self.slices(service, None, &backend).into_iter().map(|slice| self.rehearse(slice).boxed());
-        Finding::all(attaching.chain([self.rehearse_watch::<EndpointSlice>(&selection).boxed(), self.rehearse_end::<EndpointSlice>(&name).boxed()])).await
+    pub(crate) async fn detach(&self, former: &BTreeMap<String, StableService>, next: &BTreeMap<String, StableService>) -> Result<(), KubernetesError> {
+        let attached = next.iter().flat_map(|(name, service)| service.backend.sockets().iter().map(move |socket| slice(name, socket))).collect::<BTreeSet<_>>();
+        let slices = self.list::<EndpointSlice>(&format!("{MANAGER}={}", self.owner.manager())).await?;
+        let is_published = |slice: &EndpointSlice| slice.labels().get(SERVICE).is_some_and(|service| former.contains_key(service) || next.contains_key(service));
+        let left = slices.iter().filter(|slice| is_published(slice) && !attached.contains(&slice.name_any()));
+        each(left, async |slice| delete(&self.objects::<EndpointSlice>(), &slice.name_any(), &slice.uid().unwrap_or_default()).await).await
     }
 
     fn slices(&self, service: &str, port: Option<&str>, backend: &Backend) -> Vec<EndpointSlice> {
@@ -232,20 +242,12 @@ impl Namespace {
         });
         slices.collect()
     }
-
-    pub(crate) async fn detach(&self, former: &BTreeMap<String, StableService>, next: &BTreeMap<String, StableService>) -> Result<(), KubernetesError> {
-        let attached = next.iter().flat_map(|(name, service)| service.backend.sockets().iter().map(move |socket| slice(name, socket))).collect::<BTreeSet<_>>();
-        let slices = self.list::<EndpointSlice>(&format!("{MANAGER}={}", self.owner.manager())).await?;
-        let is_published = |slice: &EndpointSlice| slice.labels().get(SERVICE).is_some_and(|service| former.contains_key(service) || next.contains_key(service));
-        let left = slices.iter().filter(|slice| is_published(slice) && !attached.contains(&slice.name_any()));
-        each(left, async |slice| delete(&self.objects::<EndpointSlice>(), &slice.name_any(), &slice.uid().unwrap_or_default()).await).await
-    }
 }
-
-fn slice(service: &str, socket: &SocketAddr) -> String { format!("{service}-{}-{}", if socket.is_ipv6() { "ipv6" } else { "ipv4" }, socket.port()) }
 
 pub(crate) fn sockets(slice: &EndpointSlice) -> impl Iterator<Item = SocketAddr> {
     let ports = slice.ports.iter().flatten().filter_map(|port| u16::try_from(port.port?).ok());
     let addresses = slice.endpoints.iter().flatten().flat_map(|endpoint| &endpoint.addresses).filter_map(|address| address.parse::<IpAddr>().ok());
     addresses.cartesian_product(ports).map(SocketAddr::from)
 }
+
+fn slice(service: &str, socket: &SocketAddr) -> String { format!("{service}-{}-{}", if socket.is_ipv6() { "ipv6" } else { "ipv4" }, socket.port()) }

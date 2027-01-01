@@ -26,14 +26,6 @@ cfg_select! {
         pub mod server;
         mod trees;
         mod versions;
-
-        pub use catalog::{Listing, Volume};
-        pub use directory::Use;
-        pub use errors::{HandshakeError, Look, MountRefusal, ServerError, VolumeError, VolumeRefusal};
-        pub use folders::{Contents, Data, Dataset, Kind, Permissions, Restored, StoredVersion, subpath};
-        pub use obstacles::Obstacle;
-        pub use trees::{Attribute, Basis, Copied, Tree, Writers};
-        pub use versions::Publication;
     }
     _ => {}
 }
@@ -45,3 +37,16 @@ pub use export::{Authentication, Export, Locality, Network, Transport, Tunnel, V
 pub use manifest::{Summary, VersionId};
 pub use throughput::Throughput;
 pub use url::Host;
+
+cfg_select! {
+    feature = "machine" => {
+        pub use catalog::{Listing, Volume};
+        pub use directory::Use;
+        pub use errors::{HandshakeError, Look, MountRefusal, ServerError, VolumeError, VolumeRefusal};
+        pub use folders::{Contents, Data, Dataset, Kind, Permissions, Restored, StoredVersion, subpath};
+        pub use obstacles::Obstacle;
+        pub use trees::{Attribute, Basis, Copied, Tree, Writers};
+        pub use versions::Publication;
+    }
+    _ => {}
+}

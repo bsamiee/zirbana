@@ -39,13 +39,6 @@ pub struct SnapshotResource {
     tags: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum ResourceType {
-    Droplet,
-    Volume,
-}
-
 impl SnapshotResource {
     fn observation<T>(&self, team: &Team, source: ResourceType, observed: T) -> Result<Observation<T>, ProviderError> {
         (self.resource_type == source).ok_or_else(|| PROVIDER.refuse(&self.id, Refusal::Unsupported("it is of another kind")))?;
@@ -60,6 +53,15 @@ impl SnapshotResource {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ResourceType {
+    Droplet,
+    Volume,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 // --- [DISKS]
 
 impl Kind<Team> for Disk {
@@ -68,7 +70,6 @@ impl Kind<Team> for Disk {
     const ENDPOINT: Endpoint = Endpoint { collections: &["volumes"], tagged_as: Some("volume"), .. };
 
     fn guarantees() -> Guarantees { Guarantees { idempotency: Idempotency::Name, .. } }
-
     fn capabilities() -> Capabilities { Capabilities { sells_rates: false, .. } }
 
     fn observe(_: &Team, volume: Volume, (): &()) -> Result<Observation<Self>, ProviderError> {

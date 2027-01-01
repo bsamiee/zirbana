@@ -31,17 +31,6 @@ pub mod incus;
 
 // --- [DISKS]
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Capabilities {
-    pub allocation_unit: NonZero<u64> = const { NonZero::new(GIB).unwrap() },
-    pub sells_rates: bool = true,
-    pub takes_over_regional_disks: bool = false,
-}
-
-impl Capabilities {
-    const fn fits(self, bytes: u64, limit: NonZero<u64>) -> bool { bytes.div_ceil(self.allocation_unit.get()) <= limit.get().div_ceil(self.allocation_unit.get()) }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Disk {
     pub bytes: Option<u64>,
@@ -60,32 +49,6 @@ impl Disk {
             Some(current) if current >= bytes.get() => SyncStatus::Synced,
             Some(_) => SyncStatus::OutOfSync,
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct Request<'input> {
-    pub bytes: NonZero<u64>,
-    pub kind: Option<&'input DiskKind>,
-    pub snapshot: Option<&'input Observation<Snapshot>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::From)]
-#[serde(rename_all = "kebab-case")]
-pub enum Change<'input> {
-    Grow(NonZero<u64>),
-    Attachment(attachments::Change<'input>),
-}
-
-impl Placement<'_> {
-    pub fn accepts(&self, disk: &Disk, identity: &Identity, location: &Location) -> Result<(), Refusal> {
-        let slots = &self.machine.observed.disks;
-        let own = slots.iter().find(|slot| slot.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&identity.id)));
-        let interface = self.interface.or_else(|| disk.default_interface.as_deref().filter(|_| own.is_none()));
-        let is_rival = |slot: &MachineDisk| own != Some(slot) && interface.zip(slot.interface.as_deref()).is_some_and(|(requested, current)| requested.eq_ignore_ascii_case(current));
-        location.contains(&self.machine.location).ok_or(Refusal::Unsupported("it is in another location than the machine"))?;
-        own.is_none_or(|slot| !slot.boot).ok_or(Refusal::Unsupported("the machine boots from it"))?;
-        (!slots.iter().any(is_rival)).ok_or(Refusal::State("the machine holds another disk at the requested interface"))
     }
 }
 
@@ -124,6 +87,31 @@ impl Resource for Disk {
     fn removal(disk: &Observation<Self>) -> SyncStatus { removal(disk, &disk.observed.attached) }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub allocation_unit: NonZero<u64> = const { NonZero::new(GIB).unwrap() },
+    pub sells_rates: bool = true,
+    pub takes_over_regional_disks: bool = false,
+}
+
+impl Capabilities {
+    const fn fits(self, bytes: u64, limit: NonZero<u64>) -> bool { bytes.div_ceil(self.allocation_unit.get()) <= limit.get().div_ceil(self.allocation_unit.get()) }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'input> {
+    pub bytes: NonZero<u64>,
+    pub kind: Option<&'input DiskKind>,
+    pub snapshot: Option<&'input Observation<Snapshot>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::From)]
+#[serde(rename_all = "kebab-case")]
+pub enum Change<'input> {
+    Grow(NonZero<u64>),
+    Attachment(attachments::Change<'input>),
+}
+
 // --- [SNAPSHOTS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -153,17 +141,6 @@ pub struct Image {
     pub created_at: Option<Timestamp>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ImageCapabilities {
-    pub captures_snapshots: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ImageRequest<'input> {
-    pub machine: &'input Observation<Machine>,
-    pub snapshot: Option<&'input str> = None,
-}
-
 impl Resource for Image {
     type Request<'input> = ImageRequest<'input>;
     type Capabilities = ImageCapabilities;
@@ -180,7 +157,30 @@ impl Resource for Image {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImageCapabilities {
+    pub captures_snapshots: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ImageRequest<'input> {
+    pub machine: &'input Observation<Machine>,
+    pub snapshot: Option<&'input str> = None,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Placement<'_> {
+    pub fn accepts(&self, disk: &Disk, identity: &Identity, location: &Location) -> Result<(), Refusal> {
+        let slots = &self.machine.observed.disks;
+        let own = slots.iter().find(|slot| slot.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&identity.id)));
+        let interface = self.interface.or_else(|| disk.default_interface.as_deref().filter(|_| own.is_none()));
+        let is_rival = |slot: &MachineDisk| own != Some(slot) && interface.zip(slot.interface.as_deref()).is_some_and(|(requested, current)| requested.eq_ignore_ascii_case(current));
+        location.contains(&self.machine.location).ok_or(Refusal::Unsupported("it is in another location than the machine"))?;
+        own.is_none_or(|slot| !slot.boot).ok_or(Refusal::Unsupported("the machine boots from it"))?;
+        (!slots.iter().any(is_rival)).ok_or(Refusal::State("the machine holds another disk at the requested interface"))
+    }
+}
 
 pub async fn mark<'work>(disks: &'work dyn Supplier<Disk>, machine: &Observation<Machine>, owner: Uuid) -> Result<Mutations<'work>, ProviderError> {
     let slots = machine.observed.disks.iter().filter(|_| machine.owner.is_some()).filter_map(|slot| Some((slot.id.as_deref()?, slot)));

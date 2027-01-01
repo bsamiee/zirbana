@@ -48,32 +48,7 @@ pub enum Batch {
 }
 
 macro_rules! batches {
-    ($($signal:ident($request:ident { $groups:ident: $group:ident { $scopes:ident: $scope:ident { $records:ident: $record:ident } } }) by $retain:ident;)+) => {$(
-        impl FromIterator<$group> for Batch {
-            fn from_iter<I: IntoIterator<Item = $group>>(resources: I) -> Self { Self::$signal($request { $groups: resources.into_iter().collect() }) }
-        }
-
-        impl From<$group> for Batch {
-            fn from(resource: $group) -> Self { Self::from_iter([resource]) }
-        }
-
-        impl Batch {
-            pub fn $records(&self) -> impl Iterator<Item = (&[KeyValue], &$record)> {
-                let groups = if let Self::$signal(request) = self { request.$groups.as_slice() } else { &[] };
-                groups.iter().flat_map(|group| {
-                    let attributes = group.resource.as_ref().map_or_default(|resource| resource.attributes.as_slice());
-                    group.$scopes.iter().flat_map(|scope| &scope.$records).map(move |record| (attributes, record))
-                })
-            }
-        }
-
-        pub fn $groups(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>, $records: Vec<$record>) -> $group {
-            let resource = Resource { attributes: Attributes::from(attributes).0, ..Resource::default() };
-            let scope = $scope { scope: Some(instrumentation_scope()), $records, schema_url: SCHEMA_URL.to_owned() };
-            $group { resource: Some(resource), $scopes: vec![scope], schema_url: SCHEMA_URL.to_owned() }
-        }
-    )+
-
+    ($($signal:ident($request:ident { $groups:ident: $group:ident { $scopes:ident { $records:ident: $record:ident } } }) by $retain:ident;)+) => {
         impl Batch {
             pub fn decode(signal: Signal, protocol: Protocol, bytes: &[u8]) -> Result<Self, Box<dyn Error + Send + Sync>> {
                 let batch = match signal { $(Signal::$signal => Self::$signal(protocol.decode(bytes)?),)+ };
@@ -82,11 +57,25 @@ macro_rules! batches {
                 Ok(batch)
             }
 
-            pub fn encode(&self, protocol: Protocol) -> serde_json::Result<Vec<u8>> { match self { $(Self::$signal(request) => protocol.encode(request),)+ } }
-
-            pub fn to_protobuf(&self) -> Vec<u8> { match self { $(Self::$signal(request) => request.encode_to_vec(),)+ } }
-
             pub const fn signal(&self) -> Signal { match self { $(Self::$signal(_) => Signal::$signal,)+ } }
+
+            $(pub fn $records(&self) -> impl Iterator<Item = (&[KeyValue], &$record)> {
+                let groups = if let Self::$signal(request) = self { request.$groups.as_slice() } else { &[] };
+                groups.iter().flat_map(|group| {
+                    let attributes = group.resource.as_ref().map_or_default(|resource| resource.attributes.as_slice());
+                    group.$scopes.iter().flat_map(|scope| &scope.$records).map(move |record| (attributes, record))
+                })
+            })+
+
+            pub fn record_count(&self) -> usize {
+                let points = self.metrics().filter_map(|(_, metric)| metric.data.as_ref()).map(|data| metric_data_points!(series = data => series.data_points.len()));
+                points.sum::<usize>() + self.log_records().count() + self.spans().count()
+            }
+
+            pub fn is_empty(&self) -> bool { self.record_count() == 0 }
+
+            pub fn encode(&self, protocol: Protocol) -> serde_json::Result<Vec<u8>> { match self { $(Self::$signal(request) => protocol.encode(request),)+ } }
+            pub fn to_protobuf(&self) -> Vec<u8> { match self { $(Self::$signal(request) => request.encode_to_vec(),)+ } }
 
             pub fn with_records(mut self, positions: &BTreeSet<usize>) -> Self {
                 let mut position = 0..;
@@ -103,25 +92,46 @@ macro_rules! batches {
                 self
             }
         }
+
+        $(impl From<$group> for Batch {
+            fn from(resource: $group) -> Self { Self::from_iter([resource]) }
+        }
+
+        impl FromIterator<$group> for Batch {
+            fn from_iter<I: IntoIterator<Item = $group>>(resources: I) -> Self { Self::$signal($request { $groups: resources.into_iter().collect() }) }
+        })+
     };
 }
 
 batches! {
-    Metrics(ExportMetricsServiceRequest { resource_metrics: ResourceMetrics { scope_metrics: ScopeMetrics { metrics: Metric } } }) by retain_points;
-    Logs(ExportLogsServiceRequest { resource_logs: ResourceLogs { scope_logs: ScopeLogs { log_records: LogRecord } } }) by retain_record;
-    Traces(ExportTraceServiceRequest { resource_spans: ResourceSpans { scope_spans: ScopeSpans { spans: Span } } }) by retain_record;
-}
-
-impl Batch {
-    pub fn record_count(&self) -> usize {
-        let points = self.metrics().filter_map(|(_, metric)| metric.data.as_ref()).map(|data| metric_data_points!(series = data => series.data_points.len()));
-        points.sum::<usize>() + self.log_records().count() + self.spans().count()
-    }
-
-    pub fn is_empty(&self) -> bool { self.record_count() == 0 }
+    Metrics(ExportMetricsServiceRequest { resource_metrics: ResourceMetrics { scope_metrics { metrics: Metric } } }) by retain_points;
+    Logs(ExportLogsServiceRequest { resource_logs: ResourceLogs { scope_logs { log_records: LogRecord } } }) by retain_record;
+    Traces(ExportTraceServiceRequest { resource_spans: ResourceSpans { scope_spans { spans: Span } } }) by retain_record;
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [BATCHES]
+
+macro_rules! resource_groups {
+    ($($groups:ident: $group:ident { $scopes:ident: $scope:ident { $records:ident: $record:ident } };)+) => {$(
+        pub fn $groups(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>, $records: Vec<$record>) -> $group {
+            let resource = Resource { attributes: Attributes::from(attributes).0, ..Resource::default() };
+            let scope = $scope { scope: Some(instrumentation_scope()), $records, schema_url: SCHEMA_URL.to_owned() };
+            $group { resource: Some(resource), $scopes: vec![scope], schema_url: SCHEMA_URL.to_owned() }
+        }
+    )+};
+}
+
+resource_groups! {
+    resource_metrics: ResourceMetrics { scope_metrics: ScopeMetrics { metrics: Metric } };
+    resource_logs: ResourceLogs { scope_logs: ScopeLogs { log_records: LogRecord } };
+    resource_spans: ResourceSpans { scope_spans: ScopeSpans { spans: Span } };
+}
+
+pub(crate) fn instrumentation_scope() -> InstrumentationScope {
+    InstrumentationScope { name: env!("CARGO_PKG_NAME").to_owned(), version: env!("CARGO_PKG_VERSION").to_owned(), ..InstrumentationScope::default() }
+}
 
 fn retain_record<R>(_: &mut R, keep: &mut dyn FnMut() -> bool) -> bool { keep() }
 
@@ -134,14 +144,9 @@ fn retain_points(metric: &mut Metric, keep: &mut dyn FnMut() -> bool) -> bool {
     })
 }
 
-pub(crate) fn instrumentation_scope() -> InstrumentationScope {
-    InstrumentationScope { name: env!("CARGO_PKG_NAME").to_owned(), version: env!("CARGO_PKG_VERSION").to_owned(), ..InstrumentationScope::default() }
-}
-
 // --- [TIME]
 
 pub fn unix_nanos(time: Timestamp) -> u64 { u64::try_from(time.as_nanosecond()).unwrap_or_default() }
-
 pub fn timestamp(nanos: u64) -> Option<Timestamp> { (nanos != 0).then(|| Timestamp::from_nanosecond(nanos.into()).ok()).flatten() }
 
 pub fn retry_delay(retry_after: &str, now: Timestamp) -> Option<Duration> {

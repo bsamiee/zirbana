@@ -17,9 +17,9 @@ use crate::open_terminal;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn socket() -> Result<[OwnedFd; 2], Box<dyn Error>> { Ok(UnixStream::pair().map(|(near, far)| [near.into(), far.into()])?) }
-
 fn pipe() -> Result<[OwnedFd; 2], Box<dyn Error>> { Ok(std::io::pipe().map(|(near, far)| [near.into(), far.into()])?) }
+fn socket() -> Result<[OwnedFd; 2], Box<dyn Error>> { Ok(UnixStream::pair().map(|(near, far)| [near.into(), far.into()])?) }
+fn terminal() -> Result<[OwnedFd; 2], Box<dyn Error>> { Ok(open_terminal().map(<[_; 2]>::from)?) }
 
 fn named_pipe() -> Result<[OwnedFd; 2], Box<dyn Error>> {
     let folder = TempDir::new()?;
@@ -28,8 +28,6 @@ fn named_pipe() -> Result<[OwnedFd; 2], Box<dyn Error>> {
     let near = open(&path, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty())?;
     Ok([near, open(&path, OFlags::WRONLY, Mode::empty())?])
 }
-
-fn terminal() -> Result<[OwnedFd; 2], Box<dyn Error>> { Ok(open_terminal().map(<[_; 2]>::from)?) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

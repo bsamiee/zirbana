@@ -110,4 +110,6 @@ pub enum UnmountStage {
     Stopping(PausedWriters),
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 zirbana::Rewrite! { Infrastructure: Export }

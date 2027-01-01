@@ -32,8 +32,6 @@ use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [INPUTS]
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct Inputs {
@@ -90,7 +88,7 @@ pub enum InputSource {
     Secret(VariableName),
 }
 
-// --- [STATES]
+// --- [RESOLUTION]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "state", rename_all = "camelCase")]
@@ -152,8 +150,6 @@ impl fmt::Display for State {
         }
     }
 }
-
-// --- [VISIBILITY]
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Visibility {

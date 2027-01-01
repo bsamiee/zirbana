@@ -19,7 +19,6 @@ use crate::replication::{Stopped, names};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PATIENCE: Duration = Duration::from_mins(1);
-
 const CRASH: &str = "COPY (SELECT) TO PROGRAM 'pg_ctl --pgdata=\"$PGDATA\" --mode=immediate --no-wait stop'";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -30,18 +29,9 @@ enum Step {
     Record(Policy),
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-async fn servers() -> Result<[PgConnection; 3], Box<dyn Error>> {
-    let ([main, standby], password) = (replicated_server()?, SecretString::from(""));
-    let session = async |port| login(port, "postgres", &password, "postgres").await;
-    let mut main = session(main).await?;
-    install(&mut main).await?;
-    Ok([main, session(standby).await?, session(standby).await?])
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn execute(connection: &mut PgConnection, statement: &'static str) -> Result<(), sqlx::Error> { sqlx::raw_sql(statement).execute(connection).await.map(drop) }
-
 async fn holds(connection: &mut PgConnection, condition: &'static str) -> Result<bool, sqlx::Error> { sqlx::query_scalar(condition).fetch_one(connection).await }
 
 async fn rows_at(connection: &mut PgConnection, position: Position, within: Duration) -> Result<Result<i64, Unreached>, sqlx::Error> {
@@ -52,6 +42,16 @@ async fn rows_at(connection: &mut PgConnection, position: Position, within: Dura
         }
         Err(reason) => Ok(Err(reason)),
     }
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+async fn servers() -> Result<[PgConnection; 3], Box<dyn Error>> {
+    let ([main, standby], password) = (replicated_server()?, SecretString::from(""));
+    let session = async |port| login(port, "postgres", &password, "postgres").await;
+    let mut main = session(main).await?;
+    install(&mut main).await?;
+    Ok([main, session(standby).await?, session(standby).await?])
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

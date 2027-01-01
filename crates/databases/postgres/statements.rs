@@ -142,6 +142,26 @@ pub struct Description {
     pub columns: Vec<Column>,
 }
 
+impl Description {
+    async fn read(connection: &mut PgConnection, name: &str, sql: &str) -> Result<Self, sqlx::Error> {
+        let mut transaction = connection.begin().await?;
+        let prepared = transaction.prepare(AssertSqlSafe(sql.to_owned()).into_sql_str()).await;
+        let statement = rolled_back(transaction, prepared).await?;
+        let tree = query_tree(&mut *connection, &statement).await?;
+        let catalog = Catalog::read(connection, &statement, tree.as_deref()).await?;
+        let query = tree.as_deref().map(Query::parse).transpose().map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+        let targets = query.iter().flat_map(|query| query.described(&catalog.definitions)).chain(iter::repeat(Target::default()));
+        let columns = iter::zip(statement.columns(), targets).map(|(column, Target { type_modifier, nullability })| {
+            let origin = || catalog.definitions.attribute(column.relation_id()?.0, column.relation_attribute_no()?)?.modifier;
+            let data_type = catalog.data_type(sqlx::Column::type_info(column), type_modifier.or_else(origin))?;
+            Ok(Column { name: sqlx::Column::name(column).to_owned(), data_type, is_nullable: nullability != Nullability::Nonnullable })
+        });
+        let columns = columns.collect::<Result<_, sqlx::Error>>()?;
+        let parameters = parameters(&statement).iter().map(|parameter| catalog.data_type(parameter, None)).collect::<Result<_, _>>()?;
+        Ok(Self { name: name.to_owned(), sql: sql.to_owned(), parameters, columns })
+    }
+}
+
 #[derive(Debug)]
 pub struct Descriptions {
     pub statements: Vec<Description>,
@@ -220,26 +240,6 @@ impl Catalog {
     }
 }
 
-impl Description {
-    async fn read(connection: &mut PgConnection, name: &str, sql: &str) -> Result<Self, sqlx::Error> {
-        let mut transaction = connection.begin().await?;
-        let prepared = transaction.prepare(AssertSqlSafe(sql.to_owned()).into_sql_str()).await;
-        let statement = rolled_back(transaction, prepared).await?;
-        let tree = query_tree(&mut *connection, &statement).await?;
-        let catalog = Catalog::read(connection, &statement, tree.as_deref()).await?;
-        let query = tree.as_deref().map(Query::parse).transpose().map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
-        let targets = query.iter().flat_map(|query| query.described(&catalog.definitions)).chain(iter::repeat(Target::default()));
-        let columns = iter::zip(statement.columns(), targets).map(|(column, Target { type_modifier, nullability })| {
-            let origin = || catalog.definitions.attribute(column.relation_id()?.0, column.relation_attribute_no()?)?.modifier;
-            let data_type = catalog.data_type(sqlx::Column::type_info(column), type_modifier.or_else(origin))?;
-            Ok(Column { name: sqlx::Column::name(column).to_owned(), data_type, is_nullable: nullability != Nullability::Nonnullable })
-        });
-        let columns = columns.collect::<Result<_, sqlx::Error>>()?;
-        let parameters = parameters(&statement).iter().map(|parameter| catalog.data_type(parameter, None)).collect::<Result<_, _>>()?;
-        Ok(Self { name: name.to_owned(), sql: sql.to_owned(), parameters, columns })
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn describe(connection: &mut PgConnection, statements: impl IntoIterator<Item = (String, String)>) -> Result<Descriptions, PostgresError> {
@@ -277,5 +277,4 @@ async fn query_tree(connection: &mut PgConnection, statement: &PgStatement) -> R
 }
 
 fn is_rejection(error: &sqlx::Error) -> bool { postgres_error(error).is_some() && matches!(kind(error), ErrorKind::InvalidInput | ErrorKind::PermissionDenied) }
-
 fn parameters(statement: &PgStatement) -> &[PgTypeInfo] { statement.parameters().and_then(Either::left).unwrap_or_default() }

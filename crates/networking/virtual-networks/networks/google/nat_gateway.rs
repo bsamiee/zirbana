@@ -27,15 +27,6 @@ impl Kind<Project> for NatGateway {
         Router::list(project, None).try_filter(|native| ready(!native.nats.is_empty())).boxed()
     }
 
-    fn check(_: &Project, wanted: &NatGatewayRequest<'_>) -> Result<(), ProviderError> {
-        let is_plain = wanted.size.is_none() && wanted.uplink.is_none();
-        is_plain.ok_or_else(|| PROVIDER.refuse("the NAT gateway", Refusal::Unsupported("Cloud NAT takes neither a size nor an uplink")))
-    }
-
-    fn id(project: &Project, wanted: &NatGatewayRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
-        Ok(Some(regional_resource_path::<Router>(project, subnet_region(project, wanted)?, owner)))
-    }
-
     async fn related(project: &Project, natives: &[Router]) -> Result<BTreeMap<String, Ipv4Addr>, ProviderError> {
         let links = natives.iter().flat_map(|native| &native.nats).flat_map(|nat| &nat.nat_ips).unique();
         let addresses = links.map(async |link| {
@@ -56,6 +47,15 @@ impl Kind<Project> for NatGateway {
         let addresses = native.nats.iter().flat_map(|nat| &nat.nat_ips).filter_map(|link| addresses.get(link)).copied().collect();
         let timeouts = native.nats.first().map_or_default(timeouts);
         native.observation(Condition::Ready, Self { integrity: Integrity::Intact, size: None, placements: placements.collect(), uplink: None, addresses, timeouts })
+    }
+
+    fn check(_: &Project, wanted: &NatGatewayRequest<'_>) -> Result<(), ProviderError> {
+        let is_plain = wanted.size.is_none() && wanted.uplink.is_none();
+        is_plain.ok_or_else(|| PROVIDER.refuse("the NAT gateway", Refusal::Unsupported("Cloud NAT takes neither a size nor an uplink")))
+    }
+
+    fn id(project: &Project, wanted: &NatGatewayRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+        Ok(Some(regional_resource_path::<Router>(project, subnet_region(project, wanted)?, owner)))
     }
 
     async fn create(project: &Project, wanted: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {

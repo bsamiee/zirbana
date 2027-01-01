@@ -20,14 +20,6 @@ struct Psycopg {
     members: HashSet<String>,
 }
 
-impl Driver for Psycopg {
-    type Codec = Adapter;
-
-    fn name(&self, file: &str) -> String { pascal(file) }
-
-    fn codec(&self, _: &Place, scalar: &Scalar<'_>) -> Result<Adapter, Vec<&'static str>> { Ok(scalar.into()) }
-}
-
 impl Psycopg {
     fn parameter(&self, name: &str, Value { scalar, form, codec: Adapter { accepted, returned, kind, .. } }: &Value<'_, Adapter>) -> (python::Tokens, python::Tokens) {
         let sent = if form.items.is_some() && returned.iter().all(|path| accepted.contains(path)) { returned } else { accepted };
@@ -49,9 +41,7 @@ impl Psycopg {
     }
 
     fn class(&self, path: &str) -> python::Tokens { class(path, &self.members) }
-
     fn array(&self, item: &python::Tokens) -> python::Tokens { quote!($(self.class("._queries.Array"))[$item]) }
-
     fn union(&self, classes: &[&str]) -> python::Tokens { quote!($(for path in classes join ($[' ']|$[' ']) => $(self.class(path)))) }
 
     fn scalar(&self, scalar: &Scalar<'_>, classes: &[&str]) -> python::Tokens {
@@ -62,6 +52,14 @@ impl Psycopg {
             Scalar::BuiltIn(_) | Scalar::Extension(_) | Scalar::Unmapped => self.union(classes),
         }
     }
+}
+
+impl Driver for Psycopg {
+    type Codec = Adapter;
+
+    fn name(&self, file: &str) -> String { pascal(file) }
+
+    fn codec(&self, _: &Place, scalar: &Scalar<'_>) -> Result<Adapter, Vec<&'static str>> { Ok(scalar.into()) }
 }
 
 struct Adapter {

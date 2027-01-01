@@ -11,10 +11,6 @@ use crate::resources::{Process, STOCK};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn item(id: &str) -> Item { Item { id: id.to_owned(), count: 0 } }
-
-// --- [TESTS] ---------------------------------------------------------------------------
-
 pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
     let secure = Process { url: std::env::var("STOCK_SECURE_URL")?, tls: true, authority: std::env::var("AUTHORITY").ok(), ..STOCK.read()? };
     let untrusted = StockClient::new(endpoint(&Process { authority: None, ..secure.clone() })?.connect_lazy()).get(item("pen")).await;
@@ -33,3 +29,5 @@ pub(crate) async fn run() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+
+fn item(id: &str) -> Item { Item { id: id.to_owned(), count: 0 } }

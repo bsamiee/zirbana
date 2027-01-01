@@ -23,6 +23,8 @@ pub(super) struct Move<'schema> {
 }
 
 impl Move<'_> {
+    const fn is_copied(&self) -> bool { matches!(self.former.kind, Kind::Routine | Kind::Aggregate | Kind::View) }
+
     fn copied(&self) -> String {
         let [source, target] = [&self.current.path, &self.former.path];
         if let Detail::View(view) = &self.object.detail {
@@ -31,8 +33,6 @@ impl Move<'_> {
             format!("CALL {}.copy_privileges({}::regprocedure, {}::regprocedure)", SCHEMA.name, literal(source), literal(target))
         }
     }
-
-    const fn is_copied(&self) -> bool { matches!(self.former.kind, Kind::Routine | Kind::Aggregate | Kind::View) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -40,8 +40,6 @@ impl Move<'_> {
 pub(super) fn current_path<'schema>(moves: &[Move<'schema>], id: &'schema Id) -> &'schema str { moves.iter().find(|moved| moved.former == id).map_or(id, |moved| moved.current).path.as_str() }
 
 impl<'schema> Transition<'schema> {
-    // --- [NAMES]
-
     pub(super) fn returning(&self) -> Vec<(String, String)> {
         let returning = self.former_views().filter(|FormerView { id, base, .. }| {
             let is_led = self.renames.target(&base.path).is_none_or(|target| target == id.path);

@@ -10,9 +10,11 @@ use tokio::sync::Semaphore;
 use tokio::time::{sleep, timeout};
 use zirbana_leases::pool::{Drain, Member, Occupancy, Pool, Shared, State};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const GRACE: Duration = Duration::from_secs(10);
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Folders {
     contents: RefCell<BTreeMap<&'static str, u32>> = RefCell::new(BTreeMap::new()),
@@ -51,13 +53,13 @@ impl Shared for &'_ Folders {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 async fn join<'pool, 'folders>(pool: &'pool Pool<&'folders Folders>, name: &'static str) -> io::Result<Member<'pool, &'folders Folders>> {
     pool.join(name, async || pool.shared().open(name).await).await
 }
 
 fn is_empty(pool: &Pool<&Folders>) -> bool { pool.shared().contents.borrow().is_empty() && pool.status().is_empty() }
-
-fn open_for_one() -> BTreeMap<&'static str, Occupancy> { BTreeMap::from([("notes", Occupancy { members: 1, state: State::Open })]) }
 
 async fn while_expiring<T>(pool: &Pool<&Folders>, work: impl Future<Output = T>) -> T {
     tokio::select! {
@@ -66,6 +68,10 @@ async fn while_expiring<T>(pool: &Pool<&Folders>, work: impl Future<Output = T>)
         never = pool.expire() => never,
     }
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn open_for_one() -> BTreeMap<&'static str, Occupancy> { BTreeMap::from([("notes", Occupancy { members: 1, state: State::Open })]) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

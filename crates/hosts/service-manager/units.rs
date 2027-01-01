@@ -5,10 +5,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use itertools::Itertools;
-use sections::Setting;
 use zbus_systemd::unit_name_escape;
 use zirbana_machine::files::Content;
 
+use self::sections::Setting;
 use crate::errors::ServiceError;
 use crate::supervision::{Field, Manager, Scope};
 
@@ -247,11 +247,10 @@ impl Declaration<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn refused(unit: &UnitName, value: String) -> ServiceError { ServiceError::Unsupported { service: unit.to_string(), field: Field::Text, manager: Manager::Systemd, value } }
-
-fn quoted(word: &str) -> String { serde_json::Value::from(word).to_string().replace('%', "%%") }
-
 pub(crate) fn command_line(words: impl IntoIterator<Item: AsRef<str>>) -> String { format!(":{}", words.into_iter().map(|word| quoted(word.as_ref())).format(" ")) }
+
+fn refused(unit: &UnitName, value: String) -> ServiceError { ServiceError::Unsupported { service: unit.to_string(), field: Field::Text, manager: Manager::Systemd, value } }
+fn quoted(word: &str) -> String { serde_json::Value::from(word).to_string().replace('%', "%%") }
 
 fn is_executable(program: &str) -> bool {
     let (folder, name) = program.rsplit_once('/').unwrap_or(("/", program));

@@ -57,12 +57,10 @@ pub(super) mod turns;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_RETENTION: Duration = Duration::from_hours(90 * 24);
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [MONITOR]
 
 #[expect(clippy::unsafe_derive_deserialize, reason = "The only unsafe code of its methods is what `tokio::join!` expands to")]
 #[derive(Debug, Deserialize, Serialize)]
@@ -101,23 +99,20 @@ impl Monitor {
         }))
     }
 
-    pub fn sampling(self, sources: Option<Sources>) -> Self { Self { collecting: self.collecting.zip(sources).map(|(collecting, sources)| Collecting { sources, ..collecting }), ..self } }
+    async fn read(path: &Path) -> Result<Self, DeploymentError> { Ok(zirbana::decoding::read(&fs_err::tokio::read(path).await?)?) }
 
-    pub(super) async fn enroll(&self, operator: &Operator<'_>, machine: &Machine) -> Result<(), DeploymentError> {
-        if self.alerting.as_ref().and_then(|alerting| alerting.heartbeat.as_ref()).is_none() {
-            return Ok(());
-        }
-        let (main, holder) = (operator.partition().await?, operator.host.claimant("configure controller heartbeat"));
-        observe_enrollment(&main, &holder, async |session, reader| {
-            reader.require_current().await?;
-            send::<()>(machine, &operator.project, &Message::Leadership(session)).await
-        })
-        .await
+    pub(super) fn project(&self) -> Project { ownership::project(&self.backend, &self.environment) }
+    pub(super) fn origin(&self) -> ServiceIdentity { ServiceIdentity { namespace: Some(self.backend.to_string()), environment: Some(self.environment.to_string()), ..ServiceIdentity::default() } }
+
+    pub(super) fn peers(&self) -> impl Iterator<Item = (String, &ObservationStore)> {
+        self.stores.iter().filter(|store| *store.on.name() != self.host).map(|store| (self.destination(store.on.name()), store))
     }
 
-    // --- [SERVICE]
+    fn is_store(&self, machine: &Name) -> bool { self.stores.iter().any(|store| store.on.name() == machine) }
+    fn judges(&self) -> bool { self.stores.is_empty() || self.is_store(&self.host) }
+    fn destination(&self, machine: &Name) -> String { format!("{}/{machine}", self.project().name) }
 
-    async fn read(path: &Path) -> Result<Self, DeploymentError> { Ok(zirbana::decoding::read(&fs_err::tokio::read(path).await?)?) }
+    pub fn sampling(self, sources: Option<Sources>) -> Self { Self { collecting: self.collecting.zip(sources).map(|(collecting, sources)| Collecting { sources, ..collecting }), ..self } }
 
     pub async fn run(self, run: &Run) -> Result<(), DeploymentError> {
         let (turns, ending) = (&Turns::new(self.host.clone()), run.cancellation.child_token());
@@ -131,27 +126,21 @@ impl Monitor {
         DeploymentError::settled(parts).await
     }
 
+    pub(super) async fn enroll(&self, operator: &Operator<'_>, machine: &Machine) -> Result<(), DeploymentError> {
+        if self.alerting.as_ref().and_then(|alerting| alerting.heartbeat.as_ref()).is_none() {
+            return Ok(());
+        }
+        let (main, holder) = (operator.partition().await?, operator.host.claimant("configure controller heartbeat"));
+        observe_enrollment(&main, &holder, async |session, reader| {
+            reader.require_current().await?;
+            send::<()>(machine, &operator.project, &Message::Leadership(session)).await
+        })
+        .await
+    }
+
     async fn evaluate(&self, run: &Run, alerting: &Alerting, turns: &Turns) -> Result<(), DeploymentError> {
         let evaluator = Evaluator::new(self, alerting);
         run.serve(async || evaluator.watch(run, turns).await).await
-    }
-
-    // --- [ORIGINS]
-
-    pub(super) fn project(&self) -> Project { ownership::project(&self.backend, &self.environment) }
-
-    pub(super) fn origin(&self) -> ServiceIdentity { ServiceIdentity { namespace: Some(self.backend.to_string()), environment: Some(self.environment.to_string()), ..ServiceIdentity::default() } }
-
-    // --- [STORES]
-
-    fn is_store(&self, machine: &Name) -> bool { self.stores.iter().any(|store| store.on.name() == machine) }
-
-    fn judges(&self) -> bool { self.stores.is_empty() || self.is_store(&self.host) }
-
-    fn destination(&self, machine: &Name) -> String { format!("{}/{machine}", self.project().name) }
-
-    pub(super) fn peers(&self) -> impl Iterator<Item = (String, &ObservationStore)> {
-        self.stores.iter().filter(|store| *store.on.name() != self.host).map(|store| (self.destination(store.on.name()), store))
     }
 }
 
@@ -161,7 +150,7 @@ impl Duty for Monitor {
     async fn perform(self, run: &Run, _: &mut Output<'_>) -> Result<(), DeploymentError> { self.run(run).await }
 }
 
-// --- [ALERTS]
+// --- [EVALUATION]
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Alerting {
@@ -218,7 +207,6 @@ impl<'settings> Evaluator<'settings> {
     }
 
     fn measured(&self) -> Option<(&'settings Work, &'settings Measurements)> { self.alerting.works.iter().find_map(|work| Some((work, work.task.try_as_evaluation_ref()?))) }
-
     fn objectives(&self) -> impl Iterator<Item = &'settings Objective> + use<'settings> { self.alerting.works.iter().filter_map(|work| work.task.try_as_objective_ref()).map(|declared| &**declared) }
 
     async fn answer(&self, request: Request, now: Timestamp) -> Result<serde_json::Value, DeploymentError> {
@@ -238,6 +226,8 @@ impl<'settings> Evaluator<'settings> {
     }
 }
 
+// --- [PROTOCOL]
+
 #[derive(Serialize, Deserialize, derive_more::From)]
 pub(crate) enum Message {
     Leadership(Option<Session>),
@@ -256,6 +246,22 @@ pub(crate) enum Request {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub async fn request(path: &Path, mut input: impl AsyncRead + Unpin, mut output: impl AsyncWrite + Unpin) -> Result<(), DeploymentError> {
+    let (mut encoded, now) = (Vec::new(), Timestamp::now());
+    input.read_to_end(&mut encoded).await?;
+    let answer = match zirbana::decoding::read(&encoded)? {
+        Message::Leadership(session) => serde_json::to_value(Leader::revise(path, move |leader| leader.told(session)).await?)?,
+        Message::Query(kind, fields) => serde_json::to_value(TelemetryStore::new(&Monitor::read(path).await?.database).read(&kind.query(fields)?, now).await?)?,
+        Message::Alerts(request) => {
+            let settings = Monitor::read(path).await?;
+            let alerting = settings.alerting.as_ref().ok_or_else(|| DeploymentError::refused(&settings.host, "evaluates no alerts"))?;
+            Evaluator::new(&settings, alerting).answer(request, now).await?
+        }
+    };
+    output.write_all(&serde_json::to_vec(&answer)?).await?;
+    Ok(output.flush().await?)
+}
 
 // --- [RULES]
 
@@ -279,7 +285,7 @@ fn evaluation<Evidence>(
     Evaluation { rules: rules.collect(), alerts: alerts.into_iter().collect(), coverage }
 }
 
-// --- [RECEIVERS]
+// --- [DELIVERY]
 
 pub(crate) fn receivers<'declared>(
     declared: impl IntoIterator<Item = &'declared AlertReceiver>,
@@ -346,24 +352,6 @@ impl Operator<'_> {
         });
         routes.collect()
     }
-}
-
-// --- [REQUESTS]
-
-pub async fn request(path: &Path, mut input: impl AsyncRead + Unpin, mut output: impl AsyncWrite + Unpin) -> Result<(), DeploymentError> {
-    let (mut encoded, now) = (Vec::new(), Timestamp::now());
-    input.read_to_end(&mut encoded).await?;
-    let answer = match zirbana::decoding::read(&encoded)? {
-        Message::Leadership(session) => serde_json::to_value(Leader::revise(path, move |leader| leader.told(session)).await?)?,
-        Message::Query(kind, fields) => serde_json::to_value(TelemetryStore::new(&Monitor::read(path).await?.database).read(&kind.query(fields)?, now).await?)?,
-        Message::Alerts(request) => {
-            let settings = Monitor::read(path).await?;
-            let alerting = settings.alerting.as_ref().ok_or_else(|| DeploymentError::refused(&settings.host, "evaluates no alerts"))?;
-            Evaluator::new(&settings, alerting).answer(request, now).await?
-        }
-    };
-    output.write_all(&serde_json::to_vec(&answer)?).await?;
-    Ok(output.flush().await?)
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

@@ -18,7 +18,17 @@ use zirbana_postgres_tests::{Database, OwnServer, PASSWORD, SharedServer, image,
 
 const PLACES: [&str; 8] = ["ali.archived", "ali.mapping", "ali.omitted", "ali.queued", "ali.role", "ali.row", "ali.setting", "ali.statistics"];
 
-const CONTENTS: &str = "
+// --- [TYPES] ---------------------------------------------------------------------------
+
+struct Shop {
+    database: Database,
+    snapshot: Snapshot,
+    archive: Vec<u8>,
+}
+
+impl Shop {
+    async fn new() -> Result<Self, Box<dyn Error>> {
+        const CONTENTS: &str = "
     CREATE EXTENSION postgres_fdw;
     CREATE EXTENSION pgmq;
     CREATE SERVER ledger FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'ledger.example.com');
@@ -44,45 +54,6 @@ const CONTENTS: &str = "
     CREATE TRIGGER announced AFTER UPDATE ON person FOR EACH ROW EXECUTE FUNCTION announce();
     SELECT lo_from_bytea(0, 'photo');
     ANALYZE;";
-
-const PEOPLE: &str = "CREATE TABLE people.person AS SELECT id, 'ali.row' AS name FROM generate_series(1, 40) id;
-    ALTER TABLE people.person ENABLE ROW LEVEL SECURITY; SELECT lo_from_bytea(0, 'photo');";
-
-const SCHEDULER: &str = "CREATE SCHEMA schedule;
-    CREATE TYPE schedule.state AS ENUM ('on', 'off');
-    CREATE DOMAIN schedule.command AS text CHECK (VALUE <> '');
-    CREATE TABLE schedule.job (id bigint PRIMARY KEY, command text);
-    ALTER TABLE schedule.job ENABLE ROW LEVEL SECURITY;
-    SELECT pg_catalog.pg_extension_config_dump('schedule.job', '');";
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn preparation(files: &[(&str, &str)], omit: &[&str]) -> Preparation {
-    let sanitize = files.iter().map(|&(name, sql)| (name.into(), sql.as_bytes().to_vec())).collect();
-    Preparation { sanitize, omit: omit.iter().map(|&pattern| pattern.to_owned()).collect(), ..Preparation::default() }
-}
-
-async fn places(server: &SharedServer, archive: &[u8]) -> Result<BTreeSet<&'static str>, Box<dyn Error>> {
-    const PRINT: &str = r#"cat "$0"/*/manifest.json && pg_restore --file=- "$0"/* && rm -r "$0""#;
-    let (docker, folder) = (server.server("tests").container().docker, format!("/tmp/{}", unique("archive")));
-    server.output(ADMINISTRATOR, &["mkdir", &folder]).await?;
-    docker.upload_archive(&server.container(), &folder, Cursor::new(archive.to_vec())).await?;
-    let text = server.output(ADMINISTRATOR, &["sh", "-c", PRINT, &folder]).await?;
-    Ok(PLACES.into_iter().filter(|place| text.contains(place)).collect())
-}
-
-async fn counted(server: &SharedServer, database: &str, counts: &str) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar(AssertSqlSafe(format!("SELECT ARRAY[{counts}]"))).fetch_one(&server.connect(database)).await
-}
-
-struct Shop {
-    database: Database,
-    snapshot: Snapshot,
-    archive: Vec<u8>,
-}
-
-impl Shop {
-    async fn new() -> Result<Self, Box<dyn Error>> {
         let database = SharedServer::of_this_run()?.database("shop").await?;
         let (name, server) = (&database.name, &database.server);
         let role = format!("CREATE ROLE {name}_reader; ALTER ROLE {name}_reader SET shop.contact = 'ali.role'; ALTER DATABASE {name} SET shop.salt = 'ali.setting'");
@@ -109,6 +80,14 @@ struct Hosted {
 impl Hosted {
     async fn new(membership: &str, before: &str) -> Result<Self, Box<dyn Error>> {
         const INSTALL: &str = r#"mkdir -p "$0/extension" && cd "$0/extension" && printf %s "$1" >scheduler--1.6.sql && printf "default_version = '1.6'\nschema = pg_catalog\n" >scheduler.control"#;
+        const PEOPLE: &str = "CREATE TABLE people.person AS SELECT id, 'ali.row' AS name FROM generate_series(1, 40) id;
+    ALTER TABLE people.person ENABLE ROW LEVEL SECURITY; SELECT lo_from_bytea(0, 'photo');";
+        const SCHEDULER: &str = "CREATE SCHEMA schedule;
+    CREATE TYPE schedule.state AS ENUM ('on', 'off');
+    CREATE DOMAIN schedule.command AS text CHECK (VALUE <> '');
+    CREATE TABLE schedule.job (id bigint PRIMARY KEY, command text);
+    ALTER TABLE schedule.job ENABLE ROW LEVEL SECURITY;
+    SELECT pg_catalog.pg_extension_config_dump('schedule.job', '');";
         let database = SharedServer::of_this_run()?.database("hosted").await?;
         let (name, server, folder) = (&database.name, &database.server, format!("/tmp/{}", unique("extensions")));
         let [administrator, owner] = ["administrator", "owner"].map(|role| format!("{name}_{role}"));
@@ -132,6 +111,28 @@ impl Hosted {
         let connection = Connection { host: &self.host, port: PORT, user: &self.administrator, password: self.database.server.password, database: &self.database.name, .. };
         ServerCopy { connection, captured: Timestamp::UNIX_EPOCH }
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn places(server: &SharedServer, archive: &[u8]) -> Result<BTreeSet<&'static str>, Box<dyn Error>> {
+    const PRINT: &str = r#"cat "$0"/*/manifest.json && pg_restore --file=- "$0"/* && rm -r "$0""#;
+    let (docker, folder) = (server.server("tests").container().docker, format!("/tmp/{}", unique("archive")));
+    server.output(ADMINISTRATOR, &["mkdir", &folder]).await?;
+    docker.upload_archive(&server.container(), &folder, Cursor::new(archive.to_vec())).await?;
+    let text = server.output(ADMINISTRATOR, &["sh", "-c", PRINT, &folder]).await?;
+    Ok(PLACES.into_iter().filter(|place| text.contains(place)).collect())
+}
+
+async fn counted(server: &SharedServer, database: &str, counts: &str) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(AssertSqlSafe(format!("SELECT ARRAY[{counts}]"))).fetch_one(&server.connect(database)).await
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn preparation(files: &[(&str, &str)], omit: &[&str]) -> Preparation {
+    let sanitize = files.iter().map(|&(name, sql)| (name.into(), sql.as_bytes().to_vec())).collect();
+    Preparation { sanitize, omit: omit.iter().map(|&pattern| pattern.to_owned()).collect(), ..Preparation::default() }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

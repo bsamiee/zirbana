@@ -1,12 +1,15 @@
 use core::{future::ready, net::Ipv4Addr, num::NonZero, slice};
+use std::collections::HashSet;
+use std::error::Report;
 use std::io::{self, ErrorKind};
-use std::{collections::HashSet, error::Report};
 
 use backon::{ExponentialBuilder, Retryable};
+use bollard::auth::DockerCredentials;
+use bollard::errors::Error;
 use bollard::models::{CreateImageInfo, ImageConfig, ImageInspect, ImageSummary};
 use bollard::query_parameters::{CreateImageOptions, ExportImageOptions, ImportImageOptions, InspectImageOptions, ListImagesOptions, RemoveImageOptions, TagImageOptions};
-use bollard::{auth::DockerCredentials, errors::Error};
-use futures::{StreamExt, TryStreamExt, future, future::OptionFuture, stream};
+use futures::future::{self, OptionFuture};
+use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
@@ -49,9 +52,7 @@ impl Image {
     }
 
     pub fn has_digest(&self, digest: &Digest) -> bool { &self.id == digest || self.manifest.as_ref() == Some(digest) }
-
     pub fn label(&self, key: &str) -> Option<&str> { self.config.as_ref()?.labels.as_ref()?.get(key).map(String::as_str) }
-
     pub fn portable(&self) -> String { self.digests.first().cloned().unwrap_or_else(|| self.id.to_string()) }
 }
 
@@ -129,14 +130,14 @@ impl Docker {
         held.map(|held| Image::read(name, platform, held)).transpose()
     }
 
-    async fn inspect_image(&self, name: &str, platform: Option<&Platform>) -> Result<Option<ImageInspect>, DockerError> {
-        let platform = platform.map(serde_json::to_string).transpose()?;
-        allow_missing(self.api().inspect_image(name, Some(InspectImageOptions { platform, ..InspectImageOptions::default() })).await)
-    }
-
     pub async fn image_of(&self, container: &str) -> Result<Image, DockerError> {
         let id = self.container(container).await?.and_then(|container| container.inspection.image).ok_or_else(|| DockerError::missing(format!("image of container {container}")))?;
         self.image(&id, None).await?.ok_or_else(|| DockerError::missing(format!("image {id}")))
+    }
+
+    async fn inspect_image(&self, name: &str, platform: Option<&Platform>) -> Result<Option<ImageInspect>, DockerError> {
+        let platform = platform.map(serde_json::to_string).transpose()?;
+        allow_missing(self.api().inspect_image(name, Some(InspectImageOptions { platform, ..InspectImageOptions::default() })).await)
     }
 }
 

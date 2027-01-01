@@ -22,9 +22,32 @@ use crate::accounts::{account, azure, order};
 
 mod google;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const TODAY: Timestamp = Timestamp::constant(1_798_070_400, 0);
+const SMALLER: Option<CurrentDisk<'static>> = Some(CurrentDisk { id: "projects/shop/regions/us-central1/disks/data", bytes: 4 << 30 });
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn assert_answer(answer: Result<(Partial<Price>, Partial<Quota>), ProviderError>, price: Option<(&str, Period)>, quotas: Option<Vec<(u64, u64, u64)>>) -> Outcome {
+    let (amount, period) = (price.map(|(amount, _)| amount.parse::<Decimal>()).transpose()?, price.map_or(Hour, |(_, period)| period));
+    let shown = format!("{answer:?}");
+    let told = match answer {
+        Err(error) if matches!(error.refusal(), Some(Refusal::Unsupported(_))) => None,
+        answer => {
+            let (estimate, limits) = answer?;
+            let amount = match estimate.whole().unwrap_or_default() {
+                [Price { charge: Charge::Metered { price }, .. }] => price.tiers.first().map(|tier| tier.amount),
+                _ => estimate.cost().ok().map(|cost| cost.over(period).round_dp(9)),
+            };
+            Some((amount, limits.items.iter().map(|quota| (quota.used, quota.limit, quota.required)).collect::<Vec<_>>()))
+        }
+    };
+    assert_eq!(told, quotas.map(|quotas| (amount, quotas)), "{shown}");
+    Ok(())
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 // --- [LISTS]
 
@@ -183,42 +206,19 @@ fn list_digitalocean(objects: &mut Objects) {
 
 // --- [ORDERS]
 
-const SMALLER: Option<CurrentDisk<'static>> = Some(CurrentDisk { id: "projects/shop/regions/us-central1/disks/data", bytes: 4 << 30 });
-
 fn disk(kind: Option<&str>, gibibytes: u64, [iops, throughput]: [u32; 2]) -> DiskOrder<'static> {
     let kind = kind.map(|name| DiskKind { name: name.to_owned(), iops: NonZero::new(iops), throughput: NonZero::new(throughput) });
     DiskOrder { bytes: NonZero::new(gibibytes << 30).unwrap_or(NonZero::<u64>::MIN), kind, .. }
 }
 
 fn ec2(image: &str, subnet: Option<&str>) -> MachineOrder { order("m7i.large", machines::aws::Launch { image: image.to_owned(), subnet: subnet.map(str::to_owned), public_ip: Some(false), .. }) }
-
 fn droplet(size: &str) -> MachineOrder { order(size, machines::digitalocean::Launch { image: "debian-13-x64".to_owned(), .. }) }
-
 fn ubuntu(version: &str) -> Image { Image::Marketplace { publisher: "canonical".to_owned(), offer: "ubuntu".to_owned(), sku: "server".to_owned(), version: version.to_owned() } }
-
 fn captured() -> Image { Image::Id("/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Compute/images/web".to_owned()) }
 
 fn virtual_machine(size: &str, image: Image, gibibytes: u64, kind: Option<&str>) -> MachineOrder {
     let boot = BootDisk { bytes: NonZero::new(gibibytes << 30), kind: kind.map(|name| DiskKind { name: name.to_owned(), .. }) };
     MachineOrder { boot, ..order(size, machines::azure::Launch { image, interface: Interface::New { public_ip: true }, .. }) }
-}
-
-fn assert_answer(answer: Result<(Partial<Price>, Partial<Quota>), ProviderError>, price: Option<(&str, Period)>, quotas: Option<Vec<(u64, u64, u64)>>) -> Outcome {
-    let (amount, period) = (price.map(|(amount, _)| amount.parse::<Decimal>()).transpose()?, price.map_or(Hour, |(_, period)| period));
-    let shown = format!("{answer:?}");
-    let told = match answer {
-        Err(error) if matches!(error.refusal(), Some(Refusal::Unsupported(_))) => None,
-        answer => {
-            let (estimate, limits) = answer?;
-            let amount = match estimate.whole().unwrap_or_default() {
-                [Price { charge: Charge::Metered { price }, .. }] => price.tiers.first().map(|tier| tier.amount),
-                _ => estimate.cost().ok().map(|cost| cost.over(period).round_dp(9)),
-            };
-            Some((amount, limits.items.iter().map(|quota| (quota.used, quota.limit, quota.required)).collect::<Vec<_>>()))
-        }
-    };
-    assert_eq!(told, quotas.map(|quotas| (amount, quotas)), "{shown}");
-    Ok(())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

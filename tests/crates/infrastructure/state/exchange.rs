@@ -27,10 +27,17 @@ const HOST: &str = "10.0.0.7";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [EXCHANGE]
-
 #[derive(Debug, Clone, PartialEq)]
 struct Databases;
+
+impl Exchange for Databases {
+    type Terms = Access;
+    type Supply = Database;
+    type Credential = String;
+
+    fn draw(server: &String, terms: &Access, generation: Uuid) -> String { format!("{terms:?} on {server} as {generation}") }
+    fn fingerprint(supply: &Database) -> Result<Fingerprint, serde_json::Error> { Fingerprint::of(&supply.url) }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum Access {
@@ -47,18 +54,6 @@ struct Database {
 impl Database {
     fn on(server: &str, members: &[&str]) -> Self { Self { url: format!("postgres://{server}/db"), members: members.iter().map(ToString::to_string).collect() } }
 }
-
-impl Exchange for Databases {
-    type Terms = Access;
-    type Supply = Database;
-    type Credential = String;
-
-    fn draw(server: &String, terms: &Access, generation: Uuid) -> String { format!("{terms:?} on {server} as {generation}") }
-
-    fn fingerprint(supply: &Database) -> Result<Fingerprint, serde_json::Error> { Fingerprint::of(&supply.url) }
-}
-
-// --- [ENVIRONMENTS]
 
 #[derive(Debug, derive_more::Display, derive_more::Error, derive_more::From)]
 enum Failure {
@@ -235,6 +230,21 @@ impl World {
         Ok(())
     }
 
+    async fn take(&self, step: Step) -> Result<(), Failure> {
+        let contract = self.contract();
+        match step {
+            Step::Apply => self.apply(&self.studio).await?,
+            Step::Deploy => drop(self.deploy(&self.shop).await?),
+            Step::InterruptedApply(polls) => drop(cancel_after(polls, self.apply(&self.studio)).await),
+            Step::InterruptedDeployment(polls) => drop(cancel_after(polls, self.deploy(&self.shop)).await),
+            Step::Rotate => self.rotate(Uuid::new_v4()),
+            Step::Move(server) => self.place(server),
+            Step::Offer(to_shop) => self.offer(Access::Read, to_shop),
+            Step::Want(program, is_wanted) => self.want(program, is_wanted.then_some(contract?)),
+        }
+        Ok(())
+    }
+
     // --- [OBSERVATIONS]
 
     async fn read(&self, shop: &Participant<Databases>) -> Reading<Databases> { shop.read([self.studio.environment.clone()]).await }
@@ -250,33 +260,12 @@ impl World {
     }
 
     fn contract(&self) -> Result<ContractId<String>, Failure> { Ok(self.wanted.borrow().get("api").cloned().ok_or(Absence::Ungranted)?) }
-
     fn issued(&self) -> BTreeSet<Uuid> { self.logins.borrow().keys().copied().collect() }
-
     fn taken(&self) -> BTreeSet<Uuid> { self.running.borrow().values().map(|(_, connection)| connection.receipt.generation).collect() }
-
     fn sources(&self) -> Vec<(String, String)> { self.leases(|consumer, lease| lease.sources().map(|(_, host)| (consumer.clone(), host.clone())).collect()) }
-
     fn holders(&self, generation: Uuid) -> Vec<String> { self.leases(|_, lease| lease.holders(generation).map(|(_, host)| host.clone()).collect()) }
-
     fn holds_former(&self) -> bool { self.leases(|_, lease| vec![lease.holds_former()]).contains(&true) }
-
     fn leases<T>(&self, read: impl Fn(&String, &Lease<Databases>) -> Vec<T>) -> Vec<T> { self.ledger.borrow().leases().flat_map(|(_, consumer, lease)| read(consumer, lease)).collect() }
-
-    async fn take(&self, step: Step) -> Result<(), Failure> {
-        let contract = self.contract();
-        match step {
-            Step::Apply => self.apply(&self.studio).await?,
-            Step::Deploy => drop(self.deploy(&self.shop).await?),
-            Step::InterruptedApply(polls) => drop(cancel_after(polls, self.apply(&self.studio)).await),
-            Step::InterruptedDeployment(polls) => drop(cancel_after(polls, self.deploy(&self.shop)).await),
-            Step::Rotate => self.rotate(Uuid::new_v4()),
-            Step::Move(server) => self.place(server),
-            Step::Offer(to_shop) => self.offer(Access::Read, to_shop),
-            Step::Want(program, is_wanted) => self.want(program, is_wanted.then_some(contract?)),
-        }
-        Ok(())
-    }
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------

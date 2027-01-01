@@ -28,8 +28,6 @@ pub struct FileChange {
     pub readers: BTreeSet<ServiceId>,
 }
 
-// --- [CLAIMS]
-
 #[serde_with::serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 struct Fingerprint {
@@ -39,22 +37,18 @@ struct Fingerprint {
     owner: Option<Owner>,
 }
 
-impl From<&File> for Fingerprint {
-    fn from(File { bytes, mode, owner, .. }: &File) -> Self { Self { content: Sha256::digest(bytes).0, mode: *mode, owner: owner.clone() } }
-}
-
 impl Fingerprint {
     fn is_at(&self, node: &Node<[u8; 32]>) -> bool { matches!(node, Node::File(file) if file.is(self.content, self.mode, self.owner.as_ref())) }
+}
+
+impl From<&File> for Fingerprint {
+    fn from(File { bytes, mode, owner, .. }: &File) -> Self { Self { content: Sha256::digest(bytes).0, mode: *mode, owner: owner.clone() } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Record {
     file: Fingerprint,
     on_change: OnChange,
-}
-
-impl From<&File> for Record {
-    fn from(file: &File) -> Self { Self { file: file.into(), on_change: file.on_change } }
 }
 
 impl Record {
@@ -69,6 +63,10 @@ impl Record {
     }
 }
 
+impl From<&File> for Record {
+    fn from(file: &File) -> Self { Self { file: file.into(), on_change: file.on_change } }
+}
+
 #[derive(Debug)]
 pub(crate) struct Claims<'observed> {
     records: BTreeMap<ServiceId, BTreeMap<PathBuf, Record>>,
@@ -78,10 +76,7 @@ pub(crate) struct Claims<'observed> {
 
 impl Claims<'_> {
     pub(crate) fn paths(&self) -> impl Iterator<Item = (Scope, &PathBuf)> { self.records.iter().flat_map(|(id, files)| files.keys().map(move |path| (id.scope, path))) }
-
     pub(crate) fn keeper(&self, id: &ServiceId) -> Scope { iter::chain(self.records.keys(), &self.unread).filter(|other| other.name == id.name).map(|other| other.scope).fold(id.scope, Ord::max) }
-
-    fn readers(&self, path: &Path) -> impl Iterator<Item = (&ServiceId, &Record)> { self.records.iter().filter_map(move |(id, files)| Some((id, files.get(path)?))) }
 
     pub(crate) fn changes(&self, id: &ServiceId, files: BTreeMap<PathBuf, File>) -> BTreeMap<PathBuf, FileChange> {
         let recorded = self.records.get(id).into_iter().flatten();
@@ -100,8 +95,6 @@ impl Claims<'_> {
         changes.collect()
     }
 
-    // --- [REFUSALS]
-
     pub(crate) fn refusals<'plan>(&self, is_changing: impl Fn(&ServiceId) -> bool, declared: impl Iterator<Item = (&'plan ServiceId, &'plan PathBuf, &'plan Content)> + Clone) -> Vec<ServiceError> {
         let declarations = grouped::<_, _, Vec<_>>(declared.clone().map(|(id, path, content)| (path, [(id, content)])));
         let contradicting = declarations.into_iter().filter_map(|(path, declarations)| {
@@ -111,6 +104,8 @@ impl Claims<'_> {
         });
         declared.filter_map(|(id, path, content)| self.refusal(&is_changing, id, path, content)).chain(contradicting).collect()
     }
+
+    fn readers(&self, path: &Path) -> impl Iterator<Item = (&ServiceId, &Record)> { self.records.iter().filter_map(move |(id, files)| Some((id, files.get(path)?))) }
 
     fn refusal(&self, is_changing: impl Fn(&ServiceId) -> bool, id: &ServiceId, path: &Path, content: &Content) -> Option<ServiceError> {
         let node = self.nodes.get(path);
@@ -123,8 +118,6 @@ impl Claims<'_> {
         let contested = holder.map(|(holder, _)| ServiceError::ContestedFile { path: path.to_owned(), services: [id.clone(), holder.clone()] });
         contested.or_else(|| is_foreign.then(|| ServiceError::ForeignFile { service: id.clone(), path: path.to_owned() }))
     }
-
-    // --- [PLACEMENTS]
 
     fn placements(&self, planned: &BTreeSet<ServiceId>, exchanged: &BTreeMap<&ServiceId, &BTreeMap<PathBuf, Content>>) -> Result<BTreeMap<PathBuf, Content>, ServiceError> {
         let files = exchanged.iter().flat_map(|(id, files)| files.iter().map(move |(path, content)| (*id, path, content)));
@@ -145,12 +138,19 @@ impl Claims<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl ServiceManager {
-    // --- [DECLARATION]
+// --- [DECLARATION]
 
+impl ServiceManager {
     pub fn files(&self, service: &Service) -> Result<BTreeMap<PathBuf, Content>, ServiceError> {
         self.refusals(service, &Observation::default(), |_| false).into_iter().next().map_or(Ok(()), Err)?;
         self.render(service)
+    }
+
+    pub fn file_path(&self, scope: Scope, path: &Path) -> PathBuf {
+        match (scope, path.strip_prefix("~")) {
+            (Scope::User, Ok(within)) => self.home.join(within),
+            (Scope::User | Scope::System, _) => path.to_owned(),
+        }
     }
 
     pub(crate) fn render(&self, service: &Service) -> Result<BTreeMap<PathBuf, Content>, ServiceError> {
@@ -168,17 +168,6 @@ impl ServiceManager {
         Ok(files.iter().map(|(path, file)| (self.file_path(id.scope, path), File { owner: file.owner.clone().or_else(|| user.clone()), ..file.clone() })).collect())
     }
 
-    pub fn file_path(&self, scope: Scope, path: &Path) -> PathBuf {
-        match (scope, path.strip_prefix("~")) {
-            (Scope::User, Ok(within)) => self.home.join(within),
-            (Scope::User | Scope::System, _) => path.to_owned(),
-        }
-    }
-
-    fn recorded(&self, id: &ServiceId, files: &BTreeMap<PathBuf, Record>) -> Result<(PathBuf, Content), ServiceError> {
-        Ok((self.record_path(id), Content::file(serde_json::to_vec(files).map_err(io::Error::from)?, 0o600)))
-    }
-
     pub(crate) fn is_placeable(&self, path: &Path) -> bool {
         let is_plain = path.is_absolute() && path.file_name().is_some() && path.components().all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
         let mut managed = Scope::ALL.into_iter().flat_map(|scope| {
@@ -188,8 +177,14 @@ impl ServiceManager {
         is_plain && path.to_str().is_some() && !managed.any(|folder| path.starts_with(&folder) || folder.starts_with(path))
     }
 
-    // --- [OBSERVATION]
+    fn recorded(&self, id: &ServiceId, files: &BTreeMap<PathBuf, Record>) -> Result<(PathBuf, Content), ServiceError> {
+        Ok((self.record_path(id), Content::file(serde_json::to_vec(files).map_err(io::Error::from)?, 0o600)))
+    }
+}
 
+// --- [OBSERVATION]
+
+impl ServiceManager {
     pub(crate) fn claims<'observed>(&self, files: impl IntoIterator<Item = (&'observed PathBuf, &'observed Content)>, nodes: &'observed BTreeMap<PathBuf, Node<[u8; 32]>>) -> Claims<'observed> {
         let records = files.into_iter().filter_map(|(path, content)| {
             let (id, _) = self.identify(path).filter(|(_, kind)| *kind == FileKind::Record)?;
@@ -206,9 +201,17 @@ impl ServiceManager {
         let records = join_all(scopes.into_iter().map(async |scope| self.machine.with_privilege(scope.into()).read_folders([&self.record_folder(scope)], "").await)).await;
         Ok((records.into_iter().flatten_ok().collect::<Result<_, _>>()?, nodes))
     }
+}
 
-    // --- [PLACEMENT]
+pub(crate) fn decode(record: &[u8]) -> serde_json::Result<BTreeMap<PathBuf, Record>> {
+    let mut reader = serde_json::Deserializer::from_slice(record);
+    let files = BTreeMap::deserialize(&mut reader)?;
+    reader.end().map(|()| files)
+}
 
+// --- [PLACEMENT]
+
+impl ServiceManager {
     pub(crate) fn record_locks(&self, scope: Scope) -> BTreeMap<Scope, PathBuf> { [Scope::User, scope].map(|scope| (scope, self.record_folder(scope).with_extension("lock"))).into() }
 
     pub(crate) async fn place_files(
@@ -233,12 +236,4 @@ impl ServiceManager {
     pub(crate) async fn write(&self, scope: Scope, placements: impl IntoIterator<Item = (PathBuf, Content)>) -> Result<(), ServiceError> {
         Ok(Box::pin(self.machine.with_privilege(scope.into()).place(placements)).await.map(drop)?)
     }
-}
-
-// --- [DECODING]
-
-pub(crate) fn decode(record: &[u8]) -> serde_json::Result<BTreeMap<PathBuf, Record>> {
-    let mut reader = serde_json::Deserializer::from_slice(record);
-    let files = BTreeMap::deserialize(&mut reader)?;
-    reader.end().map(|()| files)
 }

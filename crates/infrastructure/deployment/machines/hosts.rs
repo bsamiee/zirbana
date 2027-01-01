@@ -70,7 +70,6 @@ pub(crate) struct Connections(pub BTreeMap<Name, Reached>);
 
 impl Connections {
     pub(crate) fn engine(&self, machine: &Name) -> Option<&Engine> { self.get(machine)?.engine.as_ref() }
-
     pub(crate) fn engines(&self) -> BTreeMap<&Name, &Engine> { self.iter().filter_map(|(name, reached)| Some((name, reached.engine.as_ref()?))).collect() }
 }
 
@@ -133,146 +132,6 @@ pub struct Facts {
     pub(crate) host_key: Option<String>,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-#[serde(tag = "state", rename_all = "camelCase")]
-#[schemars(rename = "HostRuntime")]
-pub enum Runtime {
-    Answering(Box<Docker>),
-    Absent {
-        reason: DeploymentError,
-        #[serde(skip)]
-        is_installed: bool,
-    },
-    Unread {
-        reason: DeploymentError,
-    },
-    Unused,
-}
-
-impl Runtime {
-    fn answering(&self) -> Option<&Docker> { if let Self::Answering(docker) = self { Some(docker) } else { None } }
-
-    pub(crate) fn is_silent(&self) -> bool {
-        match self {
-            Self::Answering(docker) => docker.containers.is_err(),
-            Self::Unread { .. } => true,
-            Self::Absent { .. } | Self::Unused => false,
-        }
-    }
-}
-
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-struct Container {
-    id: String,
-    process: Option<ProcessReference>,
-    running: bool,
-    release: Option<uuid::Uuid>,
-}
-
-impl From<&zirbana_docker::containers::Container> for Container {
-    fn from(native: &zirbana_docker::containers::Container) -> Self {
-        let labels = native.labels();
-        let process = if let Some(Component::Process { process, .. }) = Component::read(labels) { Some(process) } else { None };
-        Self { id: native.id.clone(), process, running: native.is_running(), release: labelled(labels, WorkloadLabel::Release).and_then(|release| release.parse().ok()) }
-    }
-}
-
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct Accelerators {
-    pub assignable: u32,
-    #[serde(flatten)]
-    pub inventory: zirbana_docker::devices::Accelerators,
-}
-
-#[serde_as]
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Docker {
-    pub id: Option<String>,
-    pub name: Option<String>,
-    pub version: Option<String>,
-    #[schemars(with = "String")]
-    pub architecture: Arch,
-    pub cpus: Option<NonZero<u32>>,
-    pub memory_bytes: Option<u64>,
-    pub filesystem: Fact<Filesystem>,
-    pub missing_registries: Fact<BTreeSet<String>>,
-    #[serde_as(as = "Option<Outcome>")]
-    #[schemars(with = "Option<zirbana_machine::facts::Reading<Accelerators>>")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub accelerators: Option<Result<Accelerators, DockerError>>,
-    #[serde(serialize_with = "current_containers")]
-    #[schemars(with = "zirbana_machine::facts::Reading<BTreeMap<String, Container>>")]
-    containers: Result<Arc<projects::Observation>, DeploymentError>,
-    #[serde_as(as = "Option<Outcome>")]
-    #[schemars(with = "Option<zirbana_machine::facts::Reading<Usage>>")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Result<Usage, DeploymentError>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-}
-
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct Usage {
-    #[serde(flatten)]
-    pub memory: Memory,
-    #[serde(skip)]
-    pub listeners: BTreeSet<SocketAddr>,
-    #[serde(skip)]
-    invocations: Vec<(Address, Compute)>,
-}
-
-#[expect(clippy::struct_field_names, reason = "Programs read these numbers from JSON, where only the name can hold the unit")]
-#[derive(Debug, Default, Serialize, derive_more::Add, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Memory {
-    pub own_bytes: u64,
-    pub promised_bytes: u64,
-    #[serde(skip)]
-    reserved_bytes: u64,
-}
-
-impl Memory {
-    async fn of(engine: &ProjectClient, container: &ContainerSummary, total: Option<u64>) -> Result<(Self, Option<(Address, Compute)>), DockerError> {
-        let (id, marks) = (container.id.as_deref().unwrap_or_default(), container.labels.as_ref());
-        let memory = engine.memory(id).await?;
-        let used = memory.and_then(|memory| memory.working_set_bytes).unwrap_or_default();
-        let invocation = labelled(marks, Label::Invocation);
-        let program = invocation.filter(|name| engine.project.owns_invocation(marks, name)).and_then(|_| Component::read(marks)?.program());
-        let native = OptionFuture::from(program.as_ref().map(|_| engine.container(id))).await.transpose()?.flatten();
-        let active = program.zip(native.filter(zirbana_docker::containers::Container::is_running));
-        let active = active.map(|(program, native)| (program, requested(&native).reserve(Compute { memory: NonZero::new(used).map(Size), .. })));
-        if active.is_some() || invocation.is_none() && engine.project.owns(marks) {
-            return Ok((Self { own_bytes: used, ..Self::default() }, active));
-        }
-        let reserved_bytes = memory.and_then(|memory| memory.limit_bytes).filter(|&limit| total.is_some_and(|total| limit < total)).unwrap_or_default();
-        Ok((Self { promised_bytes: reserved_bytes.saturating_sub(used), reserved_bytes, ..Self::default() }, None))
-    }
-}
-
-impl Usage {
-    async fn observe(engine: &ProjectClient, entrance: &Project, host: &zirbana_machine::Machine, observed: &projects::Observation, total: Option<u64>) -> Result<Self, DeploymentError> {
-        let measured = async {
-            let running = engine.running_containers().await?;
-            let measuring = stream::iter(&running).map(|container| Memory::of(engine, container, total)).buffered(engine.concurrency.get());
-            let measured = measuring.try_collect::<Vec<_>>().await?;
-            let shared = running.iter().filter(|held| entrance.owns(held.labels.as_ref()) && Component::read(held.labels.as_ref()) == Some(Component::Ingress));
-            let sockets = shared.flat_map(|held| held.ports.iter().flatten()).filter_map(|port| Some(SocketAddr::new(port.ip.as_deref()?.parse().ok()?, port.public_port?)));
-            Ok::<_, DockerError>((measured, sockets.collect::<BTreeSet<_>>()))
-        };
-        let (services, prefix) = (manager(host.clone(), &EngineHome::System.path(Location::Data)), service_prefix(&engine.project));
-        let (supervised, sockets, measured) = tokio::join!(services.statuses(Scope::System, &prefix, None), Socket::observe(host), measured);
-        let supervised = supervised.inspect_err(|error| tracing::debug!(error = %Report::new(error), "the memory of this project's daemons is unknown")).ok().flatten();
-        let own_bytes = supervised.iter().flat_map(BTreeMap::values).filter_map(|status| status.memory_bytes).sum();
-        let (measured, shared) = measured?;
-        let (containers, invocations): (Vec<_>, Vec<_>) = measured.into_iter().unzip();
-        let published = observed.containers.iter().flat_map(zirbana_docker::containers::Container::served).filter_map(|port| port.socket()).chain(shared).collect::<BTreeSet<_>>();
-        let memory = containers.into_iter().fold(Memory { own_bytes, ..Memory::default() }, Memory::add);
-        let listening = sockets?.into_iter().filter(|socket| socket.peer.is_none()).map(|socket| socket.address);
-        Ok(Self { memory, listeners: listening.filter(|address| !published.contains(address)).collect(), invocations: invocations.into_iter().flatten().collect() })
-    }
-}
-
 impl Facts {
     pub(crate) fn host(machine: &Machine, reached: Option<&Self>) -> Option<String> {
         reached.map(|facts| facts.hostname.to_string()).or_else(|| if let Capacity::Ssh(ssh) = &machine.capacity { Some(ssh.host.to_string()) } else { None })
@@ -311,22 +170,18 @@ impl Facts {
         }
     }
 
-    pub(crate) fn addresses(&self) -> Option<BTreeSet<IpAddr>> { self.connectivity.0.as_ref().ok().map(|interfaces| interfaces.iter().flat_map(Interface::routable_addresses).collect()) }
-
-    fn usage(&self) -> Option<&Usage> { self.docker.answering()?.usage.as_ref()?.as_ref().ok() }
-
-    pub(crate) fn lists_containers(&self) -> bool { self.docker.answering().is_some_and(|docker| docker.containers.is_ok()) }
-
     pub(crate) fn workloads<'held>(&'held self, refreshed: Option<&'held projects::Observation>) -> impl Iterator<Item = (Address, Compute)> {
         let observed = refreshed.or_else(|| self.docker.answering()?.containers.as_deref().ok());
         observed.into_iter().flat_map(running_workloads).chain(self.usage().into_iter().flat_map(|usage| usage.invocations.iter().cloned()))
     }
 
+    pub(crate) fn addresses(&self) -> Option<BTreeSet<IpAddr>> { self.connectivity.0.as_ref().ok().map(|interfaces| interfaces.iter().flat_map(Interface::routable_addresses).collect()) }
+    pub(crate) fn lists_containers(&self) -> bool { self.docker.answering().is_some_and(|docker| docker.containers.is_ok()) }
     pub(crate) fn lacks_registries(&self) -> bool { self.docker.answering().is_none_or(|docker| docker.missing_registries.0.as_ref().map_or(true, |missing| !missing.is_empty())) }
-
     pub(crate) fn engine(&self) -> Option<&str> { self.docker.answering()?.id.as_deref() }
-
     pub(crate) fn accelerators(&self) -> Option<&Accelerators> { self.docker.answering()?.accelerators.as_ref()?.as_ref().ok() }
+
+    fn usage(&self) -> Option<&Usage> { self.docker.answering()?.usage.as_ref()?.as_ref().ok() }
 }
 
 impl fmt::Display for Facts {
@@ -361,6 +216,34 @@ impl fmt::Display for Facts {
     }
 }
 
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[serde(tag = "state", rename_all = "camelCase")]
+#[schemars(rename = "HostRuntime")]
+pub enum Runtime {
+    Answering(Box<Docker>),
+    Absent {
+        reason: DeploymentError,
+        #[serde(skip)]
+        is_installed: bool,
+    },
+    Unread {
+        reason: DeploymentError,
+    },
+    Unused,
+}
+
+impl Runtime {
+    pub(crate) fn is_silent(&self) -> bool {
+        match self {
+            Self::Answering(docker) => docker.containers.is_err(),
+            Self::Unread { .. } => true,
+            Self::Absent { .. } | Self::Unused => false,
+        }
+    }
+
+    fn answering(&self) -> Option<&Docker> { if let Self::Answering(docker) = self { Some(docker) } else { None } }
+}
+
 impl fmt::Display for Runtime {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -385,22 +268,116 @@ impl fmt::Display for Runtime {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn current<'inventory>(project: &'inventory Project, containers: &'inventory [ContainerSummary]) -> impl Iterator<Item = (&'inventory str, &'inventory ContainerSummary)> {
-    let current = containers.iter().filter_map(move |native| Some((current_name(project, native.labels.as_ref(), names(native))?, native)));
-    current.sorted_by_key(|(_, native)| native.state == Some(ContainerSummaryStateEnum::RUNNING))
+#[serde_as]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Docker {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub version: Option<String>,
+    #[schemars(with = "String")]
+    pub architecture: Arch,
+    pub cpus: Option<NonZero<u32>>,
+    pub memory_bytes: Option<u64>,
+    pub filesystem: Fact<Filesystem>,
+    pub missing_registries: Fact<BTreeSet<String>>,
+    #[serde_as(as = "Option<Outcome>")]
+    #[schemars(with = "Option<zirbana_machine::facts::Reading<Accelerators>>")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accelerators: Option<Result<Accelerators, DockerError>>,
+    #[serde(serialize_with = "current_containers")]
+    #[schemars(with = "zirbana_machine::facts::Reading<BTreeMap<String, Container>>")]
+    containers: Result<Arc<projects::Observation>, DeploymentError>,
+    #[serde_as(as = "Option<Outcome>")]
+    #[schemars(with = "Option<zirbana_machine::facts::Reading<Usage>>")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Result<Usage, DeploymentError>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
-pub(crate) fn unit<'held>(project: &Project, native: &'held zirbana_docker::containers::Container) -> Option<&'held str> {
-    current_name(project, native.labels(), core::iter::once(native.name.as_str()))
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct Accelerators {
+    pub assignable: u32,
+    #[serde(flatten)]
+    pub inventory: zirbana_docker::devices::Accelerators,
 }
 
-fn current_name<'held>(project: &Project, labels: Option<&'held HashMap<String, String>>, mut names: impl Iterator<Item = &'held str>) -> Option<&'held str> {
-    let labels = labels.filter(|&labels| project.owns(Some(labels)) && [Label::Session, Label::Invocation].into_iter().all(|label| labelled(Some(labels), label).is_none()));
-    let unit = labelled(labels, Label::Name)?;
-    let is_copy = Component::read(labels).is_some_and(|component| component.is_copy());
-    (is_copy || names.any(|name| name == unit)).then_some(unit)
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct Usage {
+    #[serde(flatten)]
+    pub memory: Memory,
+    #[serde(skip)]
+    pub listeners: BTreeSet<SocketAddr>,
+    #[serde(skip)]
+    invocations: Vec<(Address, Compute)>,
+}
+
+impl Usage {
+    async fn observe(engine: &ProjectClient, entrance: &Project, host: &zirbana_machine::Machine, observed: &projects::Observation, total: Option<u64>) -> Result<Self, DeploymentError> {
+        let measured = async {
+            let running = engine.running_containers().await?;
+            let measuring = stream::iter(&running).map(|container| Memory::of(engine, container, total)).buffered(engine.concurrency.get());
+            let measured = measuring.try_collect::<Vec<_>>().await?;
+            let shared = running.iter().filter(|held| entrance.owns(held.labels.as_ref()) && Component::read(held.labels.as_ref()) == Some(Component::Ingress));
+            let sockets = shared.flat_map(|held| held.ports.iter().flatten()).filter_map(|port| Some(SocketAddr::new(port.ip.as_deref()?.parse().ok()?, port.public_port?)));
+            Ok::<_, DockerError>((measured, sockets.collect::<BTreeSet<_>>()))
+        };
+        let (services, prefix) = (manager(host.clone(), &EngineHome::System.path(Location::Data)), service_prefix(&engine.project));
+        let (supervised, sockets, measured) = tokio::join!(services.statuses(Scope::System, &prefix, None), Socket::observe(host), measured);
+        let supervised = supervised.inspect_err(|error| tracing::debug!(error = %Report::new(error), "the memory of this project's daemons is unknown")).ok().flatten();
+        let own_bytes = supervised.iter().flat_map(BTreeMap::values).filter_map(|status| status.memory_bytes).sum();
+        let (measured, shared) = measured?;
+        let (containers, invocations): (Vec<_>, Vec<_>) = measured.into_iter().unzip();
+        let published = observed.containers.iter().flat_map(zirbana_docker::containers::Container::served).filter_map(|port| port.socket()).chain(shared).collect::<BTreeSet<_>>();
+        let memory = containers.into_iter().fold(Memory { own_bytes, ..Memory::default() }, Memory::add);
+        let listening = sockets?.into_iter().filter(|socket| socket.peer.is_none()).map(|socket| socket.address);
+        Ok(Self { memory, listeners: listening.filter(|address| !published.contains(address)).collect(), invocations: invocations.into_iter().flatten().collect() })
+    }
+}
+
+#[expect(clippy::struct_field_names, reason = "Programs read these numbers from JSON, where only the name can hold the unit")]
+#[derive(Debug, Default, Serialize, derive_more::Add, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Memory {
+    pub own_bytes: u64,
+    pub promised_bytes: u64,
+    #[serde(skip)]
+    reserved_bytes: u64,
+}
+
+impl Memory {
+    async fn of(engine: &ProjectClient, container: &ContainerSummary, total: Option<u64>) -> Result<(Self, Option<(Address, Compute)>), DockerError> {
+        let (id, marks) = (container.id.as_deref().unwrap_or_default(), container.labels.as_ref());
+        let memory = engine.memory(id).await?;
+        let used = memory.and_then(|memory| memory.working_set_bytes).unwrap_or_default();
+        let invocation = labelled(marks, Label::Invocation);
+        let program = invocation.filter(|name| engine.project.owns_invocation(marks, name)).and_then(|_| Component::read(marks)?.program());
+        let native = OptionFuture::from(program.as_ref().map(|_| engine.container(id))).await.transpose()?.flatten();
+        let active = program.zip(native.filter(zirbana_docker::containers::Container::is_running));
+        let active = active.map(|(program, native)| (program, requested(&native).reserve(Compute { memory: NonZero::new(used).map(Size), .. })));
+        if active.is_some() || invocation.is_none() && engine.project.owns(marks) {
+            return Ok((Self { own_bytes: used, ..Self::default() }, active));
+        }
+        let reserved_bytes = memory.and_then(|memory| memory.limit_bytes).filter(|&limit| total.is_some_and(|total| limit < total)).unwrap_or_default();
+        Ok((Self { promised_bytes: reserved_bytes.saturating_sub(used), reserved_bytes, ..Self::default() }, None))
+    }
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+struct Container {
+    id: String,
+    process: Option<ProcessReference>,
+    running: bool,
+    release: Option<uuid::Uuid>,
+}
+
+impl From<&zirbana_docker::containers::Container> for Container {
+    fn from(native: &zirbana_docker::containers::Container) -> Self {
+        let labels = native.labels();
+        let process = if let Some(Component::Process { process, .. }) = Component::read(labels) { Some(process) } else { None };
+        Self { id: native.id.clone(), process, running: native.is_running(), release: labelled(labels, WorkloadLabel::Release).and_then(|release| release.parse().ok()) }
+    }
 }
 
 struct Outcome;
@@ -409,38 +386,7 @@ impl<T: Serialize, E: Error> SerializeAs<Result<T, E>> for Outcome {
     fn serialize_as<S: Serializer>(outcome: &Result<T, E>, serializer: S) -> Result<S::Ok, S::Error> { zirbana_machine::facts::outcome(outcome, serializer) }
 }
 
-fn current_containers<S: Serializer>(containers: &Result<Arc<projects::Observation>, DeploymentError>, serializer: S) -> Result<S::Ok, S::Error> {
-    let current = containers.as_ref().map(|observed| {
-        let named = observed.containers.iter().filter_map(|native| Some((unit(&observed.project, native)?, Container::from(native))));
-        named.sorted_by_key(|(_, container)| container.running).collect::<BTreeMap<_, _>>()
-    });
-    Outcome::serialize_as(&current, serializer)
-}
-
-fn running_workloads(observed: &projects::Observation) -> impl Iterator<Item = (Address, Compute)> {
-    observed.containers.iter().filter(move |native| native.is_running() && unit(&observed.project, native).is_some()).filter_map(|native| {
-        let labels = native.labels();
-        let owner = match Component::read(labels)? {
-            Component::Process { process, replica: Some(_) } => Address::from(&process),
-            Component::Container(container) => Address::from(&container),
-            Component::Service { instance, role: ServiceRole::Server } if service_engine(labels) != Some(ServiceEngine::Traefik) => Segment::Instance(instance).into(),
-            Component::Process { replica: None, .. } | Component::Service { .. } | Component::Ingress | Component::Tunnel(_) => return None,
-        };
-        Some((owner, requested(native)))
-    })
-}
-
-fn requested(container: &zirbana_docker::containers::Container) -> Compute {
-    let Some(limits) = &container.inspection.host_config else { return Compute { .. } };
-    let devices = limits.device_requests.iter().flatten().flat_map(|request| request.device_ids.iter().flatten()).count();
-    let positive = |value: Option<i64>| NonZero::new(u64::try_from(value?).ok()?);
-    Compute {
-        cpus: positive(limits.nano_cpus).and_then(|nanos| Cpus::from_thousandths(u32::try_from(nanos.get().div_ceil(1_000_000)).ok()?)),
-        memory: positive(limits.memory).map(Size),
-        gpus: u16::try_from(devices).ok().and_then(NonZero::new),
-        ..
-    }
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Operator<'_> {
     pub(crate) async fn observe_host(&self, connection: zirbana_ssh::Client, requests: Option<&BTreeMap<String, NonZero<u16>>>) -> Result<(Facts, Reached), DeploymentError> {
@@ -528,6 +474,15 @@ impl Operator<'_> {
     }
 }
 
+pub(crate) fn current<'inventory>(project: &'inventory Project, containers: &'inventory [ContainerSummary]) -> impl Iterator<Item = (&'inventory str, &'inventory ContainerSummary)> {
+    let current = containers.iter().filter_map(move |native| Some((current_name(project, native.labels.as_ref(), names(native))?, native)));
+    current.sorted_by_key(|(_, native)| native.state == Some(ContainerSummaryStateEnum::RUNNING))
+}
+
+pub(crate) fn unit<'held>(project: &Project, native: &'held zirbana_docker::containers::Container) -> Option<&'held str> {
+    current_name(project, native.labels(), core::iter::once(native.name.as_str()))
+}
+
 pub(crate) fn gpu_requests<'placement, Assignment: 'placement>(project: &Project, runs: impl IntoIterator<Item = (&'placement Run<Assignment>, NonZero<usize>)>) -> BTreeMap<String, NonZero<u16>> {
     let requesting = runs.into_iter().filter_map(|(run, copies)| Some((run, copies, run.gpus?)));
     let requests = requesting.flat_map(|(run, copies, count)| {
@@ -535,6 +490,46 @@ pub(crate) fn gpu_requests<'placement, Assignment: 'placement>(project: &Project
         numbers.map(move |number| (process_name(project, &run.process, (!run.trigger.is_task()).then_some(number)), count))
     });
     requests.collect()
+}
+
+fn current_name<'held>(project: &Project, labels: Option<&'held HashMap<String, String>>, mut names: impl Iterator<Item = &'held str>) -> Option<&'held str> {
+    let labels = labels.filter(|&labels| project.owns(Some(labels)) && [Label::Session, Label::Invocation].into_iter().all(|label| labelled(Some(labels), label).is_none()));
+    let unit = labelled(labels, Label::Name)?;
+    let is_copy = Component::read(labels).is_some_and(|component| component.is_copy());
+    (is_copy || names.any(|name| name == unit)).then_some(unit)
+}
+
+fn current_containers<S: Serializer>(containers: &Result<Arc<projects::Observation>, DeploymentError>, serializer: S) -> Result<S::Ok, S::Error> {
+    let current = containers.as_ref().map(|observed| {
+        let named = observed.containers.iter().filter_map(|native| Some((unit(&observed.project, native)?, Container::from(native))));
+        named.sorted_by_key(|(_, container)| container.running).collect::<BTreeMap<_, _>>()
+    });
+    Outcome::serialize_as(&current, serializer)
+}
+
+fn running_workloads(observed: &projects::Observation) -> impl Iterator<Item = (Address, Compute)> {
+    observed.containers.iter().filter(move |native| native.is_running() && unit(&observed.project, native).is_some()).filter_map(|native| {
+        let labels = native.labels();
+        let owner = match Component::read(labels)? {
+            Component::Process { process, replica: Some(_) } => Address::from(&process),
+            Component::Container(container) => Address::from(&container),
+            Component::Service { instance, role: ServiceRole::Server } if service_engine(labels) != Some(ServiceEngine::Traefik) => Segment::Instance(instance).into(),
+            Component::Process { replica: None, .. } | Component::Service { .. } | Component::Ingress | Component::Tunnel(_) => return None,
+        };
+        Some((owner, requested(native)))
+    })
+}
+
+fn requested(container: &zirbana_docker::containers::Container) -> Compute {
+    let Some(limits) = &container.inspection.host_config else { return Compute { .. } };
+    let devices = limits.device_requests.iter().flatten().flat_map(|request| request.device_ids.iter().flatten()).count();
+    let positive = |value: Option<i64>| NonZero::new(u64::try_from(value?).ok()?);
+    Compute {
+        cpus: positive(limits.nano_cpus).and_then(|nanos| Cpus::from_thousandths(u32::try_from(nanos.get().div_ceil(1_000_000)).ok()?)),
+        memory: positive(limits.memory).map(Size),
+        gpus: u16::try_from(devices).ok().and_then(NonZero::new),
+        ..
+    }
 }
 
 fn known<T, E: Error>(out: &mut fmt::Formatter<'_>, subject: &str, reading: &Result<T, E>, show: impl FnOnce(&mut fmt::Formatter<'_>, &T) -> fmt::Result) -> fmt::Result {

@@ -17,8 +17,6 @@ use crate::zones::{Record, Visibility, Zone, ZoneClient};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [STAGES]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Ownership {
@@ -40,8 +38,6 @@ pub struct Cached {
     pub records: RecordSet,
     pub until: Timestamp,
 }
-
-// --- [PUBLICATIONS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,38 +62,6 @@ impl Publication {
     }
 
     pub fn beside_others(self) -> Self { Self { ownership: Ownership::Values, ..self } }
-
-    // --- [TRANSITIONS]
-
-    pub fn revised(self, records: impl IntoIterator<Item = RecordSet>) -> Self {
-        let records = records.into_iter().collect::<BTreeSet<_>>();
-        let stage = match self.stage {
-            current @ (Stage::Sent | Stage::Accepted { .. }) if records == self.records => current,
-            Stage::Unsent | Stage::Sent | Stage::Accepted { .. } | Stage::Served => Stage::Unsent,
-        };
-        Self { records, stage, ..self }
-    }
-
-    pub fn carried(self, zone: &Observation<Zone>) -> Self {
-        if Zone::is_same(&self.zone, zone) {
-            return self;
-        }
-        let records = self.records.iter().map(RecordSet::with_explicit_ttl).collect();
-        Self { zone: zone.clone(), records, stage: Stage::Unsent, ..self.copied() }
-    }
-
-    fn copied(self) -> Self {
-        let sent = iter::chain(&self.former, self.attempted.iter().flatten()).flat_map(|set| [set.clone(), set.with_explicit_ttl()]).collect_vec();
-        let alike = sent.iter().cartesian_product(&sent).filter(|(set, other)| set.key() == other.key());
-        let former = alike.filter_map(|(set, other)| set.clone().with_ttl(other.ttl()).ok()).collect();
-        Self { former, ..self }
-    }
-
-    fn served(self, at: Timestamp) -> Self {
-        let expiring = self.sets().into_iter().filter(|old| !self.records.contains(*old)).map(|old| Cached { records: old.clone(), until: at + old.ttl().lifetime() + Duration::from_mins(1) });
-        let cached = self.cached.iter().filter(|entry| entry.until > at).cloned().chain(expiring).collect();
-        Self { former: self.records.clone(), attempted: None, stage: Stage::Served, cached, ..self }
-    }
 
     // --- [QUESTIONS]
 
@@ -141,9 +105,39 @@ impl Publication {
         });
         self.records.iter().cloned().map(published).chain(withdrawn).sorted().dedup().collect()
     }
-}
 
-// --- [PROGRESS]
+    // --- [TRANSITIONS]
+
+    pub fn revised(self, records: impl IntoIterator<Item = RecordSet>) -> Self {
+        let records = records.into_iter().collect::<BTreeSet<_>>();
+        let stage = match self.stage {
+            current @ (Stage::Sent | Stage::Accepted { .. }) if records == self.records => current,
+            Stage::Unsent | Stage::Sent | Stage::Accepted { .. } | Stage::Served => Stage::Unsent,
+        };
+        Self { records, stage, ..self }
+    }
+
+    pub fn carried(self, zone: &Observation<Zone>) -> Self {
+        if Zone::is_same(&self.zone, zone) {
+            return self;
+        }
+        let records = self.records.iter().map(RecordSet::with_explicit_ttl).collect();
+        Self { zone: zone.clone(), records, stage: Stage::Unsent, ..self.copied() }
+    }
+
+    fn copied(self) -> Self {
+        let sent = iter::chain(&self.former, self.attempted.iter().flatten()).flat_map(|set| [set.clone(), set.with_explicit_ttl()]).collect_vec();
+        let alike = sent.iter().cartesian_product(&sent).filter(|(set, other)| set.key() == other.key());
+        let former = alike.filter_map(|(set, other)| set.clone().with_ttl(other.ttl()).ok()).collect();
+        Self { former, ..self }
+    }
+
+    fn served(self, at: Timestamp) -> Self {
+        let expiring = self.sets().into_iter().filter(|old| !self.records.contains(*old)).map(|old| Cached { records: old.clone(), until: at + old.ttl().lifetime() + Duration::from_mins(1) });
+        let cached = self.cached.iter().filter(|entry| entry.until > at).cloned().chain(expiring).collect();
+        Self { former: self.records.clone(), attempted: None, stage: Stage::Served, cached, ..self }
+    }
+}
 
 #[derive(Debug)]
 pub enum Progress {
@@ -179,7 +173,11 @@ impl fmt::Display for Convergence {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ZoneClient {
-    // --- [COPIES]
+    pub fn holds(&self, publication: &Publication, row: &Observation<Record>) -> bool {
+        let Publication { owner, records, .. } = self.written(publication.clone());
+        let is_ours = if row.owner.is_some() { row.is_owned_by(owner) } else { row.observed.content.set().is_some_and(|set| set.is_part_of(&records)) };
+        is_ours && records.iter().any(|set| *set.key() == row.observed.key)
+    }
 
     pub(crate) fn copies(&self) -> impl Iterator<Item = &Self> { iter::chain([self], self.beside.as_deref()) }
 
@@ -198,12 +196,6 @@ impl ZoneClient {
         }
         let explicit = |sets: BTreeSet<RecordSet>| sets.iter().map(RecordSet::with_explicit_ttl).collect::<BTreeSet<_>>();
         Publication { records: explicit(publication.records), former: explicit(publication.former), attempted: publication.attempted.map(explicit), ..publication }
-    }
-
-    pub fn holds(&self, publication: &Publication, row: &Observation<Record>) -> bool {
-        let Publication { owner, records, .. } = self.written(publication.clone());
-        let is_ours = if row.owner.is_some() { row.is_owned_by(owner) } else { row.observed.content.set().is_some_and(|set| set.is_part_of(&records)) };
-        is_ours && records.iter().any(|set| *set.key() == row.observed.key)
     }
 
     // --- [STAGES]
@@ -237,6 +229,10 @@ impl ZoneClient {
                 Progress::Done => return Ok(current),
             }
         }
+    }
+
+    pub(crate) fn unconfirmed(&self, unproven: Vec<Propagation>, source: Option<DnsError>) -> DnsError {
+        DnsError::Unconfirmed { zone: self.zone.observed.domain.clone(), unproven, source: source.map(Box::new) }
     }
 
     async fn turn(&self, current: &Publication) -> Result<(Publication, Progress), DnsError> {
@@ -294,10 +290,6 @@ impl ZoneClient {
             Err(refusal @ DnsError::Refused { .. }) => Err(refusal),
             changes => Ok(Some((changes.is_ok_and(|changes| !changes.is_empty()), reason))),
         }
-    }
-
-    pub(crate) fn unconfirmed(&self, unproven: Vec<Propagation>, source: Option<DnsError>) -> DnsError {
-        DnsError::Unconfirmed { zone: self.zone.observed.domain.clone(), unproven, source: source.map(Box::new) }
     }
 
     // --- [CONVERGENCE]

@@ -52,8 +52,6 @@ const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VE
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [REPORT]
-
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Collection {
     namespace: Name,
@@ -65,11 +63,11 @@ pub struct Collection {
 impl Collection {
     pub fn has_failures(&self) -> bool { self.batches().flatten().any(|reading| reading.failure.is_some()) }
 
+    fn batches(&self) -> impl Iterator<Item = &[Reading]> { self.machines.values().map(Vec::as_slice).chain(self.prometheus.chunks(1)) }
+
     pub(super) async fn retain(&self, recorder: Recorder<'_>, received: Timestamp) -> Result<(), DeploymentError> {
         DeploymentError::settled(self.batches().map(|readings| retain(readings, recorder, received))).await
     }
-
-    fn batches(&self) -> impl Iterator<Item = &[Reading]> { self.machines.values().map(Vec::as_slice).chain(self.prometheus.chunks(1)) }
 }
 
 impl fmt::Display for Collection {
@@ -78,8 +76,6 @@ impl fmt::Display for Collection {
         write!(out, "{}", self.prometheus.iter().format(""))
     }
 }
-
-// --- [READINGS]
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 struct Subject {
@@ -95,6 +91,8 @@ struct Subject {
 impl Subject {
     fn new(identity: ServiceIdentity, attributes: impl IntoIterator<Item = KeyValue>) -> Self { Self { identity, attributes: attributes.into_iter().collect(), observed: Timestamp::now() } }
 
+    fn resource(&self) -> impl Iterator<Item = KeyValue> { self.identity.attributes().chain(self.attributes.iter().cloned()) }
+
     fn reading<S, E>(&self, source: Source, outcome: Result<S, E>) -> Reading
     where
         Sample: From<S>,
@@ -104,14 +102,11 @@ impl Subject {
     }
 
     fn measured(&self, source: Source, sample: impl Into<Sample>) -> Reading { Reading { subject: self.clone(), source, sample: Some(sample.into()), failure: None } }
-
     fn failed(&self, source: Source, error: impl Into<DeploymentError>) -> Reading { Reading { subject: self.clone(), source, sample: None, failure: Some(error.into()) } }
 
     fn metrics(&self, readings: impl IntoIterator<Item = (&'static str, &'static str, Instrument, Option<Value>)>) -> Vec<Metric> {
         metrics(Observation { time: self.observed, start: None }.points([], readings))
     }
-
-    fn resource(&self) -> impl Iterator<Item = KeyValue> { self.identity.attributes().chain(self.attributes.iter().cloned()) }
 }
 
 #[skip_serializing_none]
@@ -188,8 +183,6 @@ impl Sample {
     }
 }
 
-// --- [SAMPLING]
-
 struct Sampler<'run> {
     machine: Machine,
     project: &'run Project,
@@ -241,39 +234,6 @@ impl Sampler<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [RECORDS]
-
-async fn retain(readings: &[Reading], recorder: Recorder<'_>, received: Timestamp) -> Result<(), DeploymentError> {
-    let stored = recorder.record(&readings.iter().flat_map(Reading::metrics).collect(), received).await;
-    let lost = readings.first().zip(stored.err()).map(|(Reading { subject, source, .. }, error)| {
-        let retaining = format!("retain the {source} sample of {}", subject.identity);
-        subject.failed(*source, error.during(retaining))
-    });
-    let marked = recorder.record(&lost.iter().flat_map(Reading::metrics).collect(), received).await;
-    let logged = recorder.record(&readings.iter().chain(&lost).filter_map(Reading::log).collect(), received).await;
-    DeploymentError::all(chain!(lost.and_then(|reading| reading.failure), marked.err(), logged.err()))
-}
-
-fn failures(errors: impl IntoIterator<Item = impl Error>) -> Option<DeploymentError> {
-    DeploymentError::all(errors.into_iter().map(|error| DeploymentError::reported(FailureClass::Unavailable, Report::new(error).to_string()))).err()
-}
-
-fn attributes<S: Serializer>(attributes: &[KeyValue], serializer: S) -> Result<S::Ok, S::Error> { Attributes::from(attributes.iter().cloned()).0.serialize(serializer) }
-
-#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "A number of bytes is whole and above zero")]
-fn listed(metrics: &[Metric]) -> impl fmt::Display {
-    fmt::from_fn(move |out| {
-        metrics.iter().flat_map(points).flat_map(Point::readings).try_for_each(|reading| {
-            let labels = reading.point.attributes.iter().filter_map(|attribute| text(reading.point.attributes, &attribute.key)).map(str::to_owned);
-            let (value, unit) = match (reading.value, reading.unit) {
-                (Some(bytes), "By") => (ByteSize(bytes as u64).to_string(), None),
-                (value, unit) => (value.map_or_else(|| "unknown".to_owned(), |value| value.to_string()), Some(unit.to_owned()).filter(|unit| unit != "1")),
-            };
-            writeln!(out, "  {} {}", reading.name, chain!(labels, [value], unit).format(" "))
-        })
-    })
-}
-
 // --- [COLLECTION]
 
 impl Context<'_> {
@@ -319,6 +279,39 @@ impl Context<'_> {
         let unplaced = state.as_ref().err().map(|failure| attempted.failed(Source::Placements, failure.clone()));
         chain!(sampler.sample(docker, &sources).await, unread, unplaced).collect()
     }
+}
+
+// --- [RECORDS]
+
+async fn retain(readings: &[Reading], recorder: Recorder<'_>, received: Timestamp) -> Result<(), DeploymentError> {
+    let stored = recorder.record(&readings.iter().flat_map(Reading::metrics).collect(), received).await;
+    let lost = readings.first().zip(stored.err()).map(|(Reading { subject, source, .. }, error)| {
+        let retaining = format!("retain the {source} sample of {}", subject.identity);
+        subject.failed(*source, error.during(retaining))
+    });
+    let marked = recorder.record(&lost.iter().flat_map(Reading::metrics).collect(), received).await;
+    let logged = recorder.record(&readings.iter().chain(&lost).filter_map(Reading::log).collect(), received).await;
+    DeploymentError::all(chain!(lost.and_then(|reading| reading.failure), marked.err(), logged.err()))
+}
+
+fn failures(errors: impl IntoIterator<Item = impl Error>) -> Option<DeploymentError> {
+    DeploymentError::all(errors.into_iter().map(|error| DeploymentError::reported(FailureClass::Unavailable, Report::new(error).to_string()))).err()
+}
+
+fn attributes<S: Serializer>(attributes: &[KeyValue], serializer: S) -> Result<S::Ok, S::Error> { Attributes::from(attributes.iter().cloned()).0.serialize(serializer) }
+
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "A number of bytes is whole and above zero")]
+fn listed(metrics: &[Metric]) -> impl fmt::Display {
+    fmt::from_fn(move |out| {
+        metrics.iter().flat_map(points).flat_map(Point::readings).try_for_each(|reading| {
+            let labels = reading.point.attributes.iter().filter_map(|attribute| text(reading.point.attributes, &attribute.key)).map(str::to_owned);
+            let (value, unit) = match (reading.value, reading.unit) {
+                (Some(bytes), "By") => (ByteSize(bytes as u64).to_string(), None),
+                (value, unit) => (value.map_or_else(|| "unknown".to_owned(), |value| value.to_string()), Some(unit.to_owned()).filter(|unit| unit != "1")),
+            };
+            writeln!(out, "  {} {}", reading.name, chain!(labels, [value], unit).format(" "))
+        })
+    })
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

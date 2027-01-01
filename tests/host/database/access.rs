@@ -22,27 +22,6 @@ use crate::support::services::{credential, database_server, recorded_port};
 use crate::support::stores::{self, Answer, Bucket, Tenant, call, holding};
 use crate::support::{BUSYBOX, Invocation, succeeded};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const DATABASES: [&str; 4] = ["api_archive", "api_db", "media_store", "postgres"];
-
-const IDENTITY: &str = "SELECT session_user || '/' || current_user || '@' || current_database()";
-
-const LOGINS: [(&str, &str, &str, &str); 9] = [
-    ("api", "ARCHIVE", "api_archive", "api_archive"),
-    ("api", "DB", "api_db", "api_db"),
-    ("api", "OUTGOING", "api_db", "api_db"),
-    ("api", "TASKS", "api_db", "api_db"),
-    ("media", "INBOX", "media_store", "media_store"),
-    ("media", "RETURNS", "media_store", "media_store"),
-    ("media", "STORE", "media_store", "media_store"),
-    ("notify", "OUTGOING", "notify_outgoing", "media_store"),
-    ("shop", "REFUNDS", "shop_refunds", "media_store"),
-];
-
-const READERS: [(&str, &str, &str, &str); 3] =
-    [("api", "ARCHIVE_READ", "api_archive_read", "api_archive"), ("api", "DB_READ", "api_db_read", "api_db"), ("media", "STORE_READ", "media_store_read", "media_store")];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Connections(BTreeMap<String, String>);
@@ -64,12 +43,7 @@ impl Connections {
     }
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn sharing(engines: &[SelfHostedService]) -> Local {
-    let servers = [(ResourceKind::Postgres, "main"), (ResourceKind::Kv, "kv"), (ResourceKind::Bucket, "bucket")].map(|(kind, name)| instance(kind, name));
-    local().self_hosted(engines.iter().copied()).instances(servers)
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn answer(login: &PgConnectOptions, statement: &str) -> Outcome<String> {
     let answered = async { sqlx::query_scalar::<_, String>(AssertSqlSafe(statement)).fetch_all(&mut PgConnection::connect_with(login).await?).await };
@@ -79,12 +53,34 @@ async fn answer(login: &PgConnectOptions, statement: &str) -> Outcome<String> {
     }
 }
 
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn sharing(engines: &[SelfHostedService]) -> Local {
+    let servers = [(ResourceKind::Postgres, "main"), (ResourceKind::Kv, "kv"), (ResourceKind::Bucket, "bucket")].map(|(kind, name)| instance(kind, name));
+    local().self_hosted(engines.iter().copied()).instances(servers)
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [CONNECTIONS]
 
 #[tokio::test]
 async fn each_app_enters_its_own_databases_and_queues_alone_directly_through_the_pooler_and_as_a_reader() -> Outcome {
+    const DATABASES: [&str; 4] = ["api_archive", "api_db", "media_store", "postgres"];
+    const IDENTITY: &str = "SELECT session_user || '/' || current_user || '@' || current_database()";
+    const LOGINS: [(&str, &str, &str, &str); 9] = [
+        ("api", "ARCHIVE", "api_archive", "api_archive"),
+        ("api", "DB", "api_db", "api_db"),
+        ("api", "OUTGOING", "api_db", "api_db"),
+        ("api", "TASKS", "api_db", "api_db"),
+        ("media", "INBOX", "media_store", "media_store"),
+        ("media", "RETURNS", "media_store", "media_store"),
+        ("media", "STORE", "media_store", "media_store"),
+        ("notify", "OUTGOING", "notify_outgoing", "media_store"),
+        ("shop", "REFUNDS", "shop_refunds", "media_store"),
+    ];
+    const READERS: [(&str, &str, &str, &str); 3] =
+        [("api", "ARCHIVE_READ", "api_archive_read", "api_archive"), ("api", "DB_READ", "api_db_read", "api_db"), ("media", "STORE_READ", "media_store_read", "media_store")];
     const REFUSED: &str = "42501";
     const NO_ROUTE: &str = "08P01";
     let (trial, uploads, refunds) = (Checkout::new("access").await?, queue("uploads"), queue("refunds"));

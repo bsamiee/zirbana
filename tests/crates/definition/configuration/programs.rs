@@ -13,53 +13,6 @@ use zirbana_project_tests::document;
 
 pub(crate) const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 
-const TYPESCRIPT: [(&str, &str); 2] = [
-    ("shop/package.json", r#"{ "type": "module" }"#),
-    (
-        "shop/tsconfig.json",
-        concat!(
-            r#"{ "extends": ""#,
-            env!("CARGO_MANIFEST_DIR"),
-            r#"/../../../tests/fixtures/tsconfig.json", "compilerOptions": { "allowJs": true, "checkJs": true, "skipLibCheck": true, "types": ["node"] } }"#
-        ),
-    ),
-];
-
-const RUST: [(&str, &str); 2] = [
-    ("shop/Cargo.lock", include_str!("../../../../Cargo.lock")),
-    (
-        "shop/Cargo.toml",
-        concat!(
-            r#"[workspace]
-
-[package]
-name = "shop"
-edition = "2024"
-
-[[bin]]
-name = "shop"
-path = "main.rs"
-
-[dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-zirbana-resources.path = ""#,
-            env!("CARGO_MANIFEST_DIR"),
-            "/../resources\"\n"
-        ),
-    ),
-];
-
-const CSHARP: [(&str, &str); 1] = [(
-    "shop/Shop.csproj",
-    concat!(
-        r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework><OutputType>Exe</OutputType>
-<ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><NuGetAudit>false</NuGetAudit></PropertyGroup><ItemGroup><ProjectReference Include=""#,
-        env!("CARGO_MANIFEST_DIR"),
-        r#"/../../../sdks/dotnet/Zirbana/Zirbana.csproj" /></ItemGroup></Project>"#
-    ),
-)];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
@@ -80,22 +33,67 @@ pub(crate) enum Failure {
     Unplaced { project: PathBuf },
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
 pub(crate) struct Project {
     checkout: TempDir,
     language: Language,
 }
 
 impl Project {
+    const TYPESCRIPT: [(&str, &str); 2] = [
+        ("shop/package.json", r#"{ "type": "module" }"#),
+        (
+            "shop/tsconfig.json",
+            concat!(
+                r#"{ "extends": ""#,
+                env!("CARGO_MANIFEST_DIR"),
+                r#"/../../../tests/fixtures/tsconfig.json", "compilerOptions": { "allowJs": true, "checkJs": true, "skipLibCheck": true, "types": ["node"] } }"#
+            ),
+        ),
+    ];
+
+    const RUST: [(&str, &str); 2] = [
+        ("shop/Cargo.lock", include_str!("../../../../Cargo.lock")),
+        (
+            "shop/Cargo.toml",
+            concat!(
+                r#"[workspace]
+
+[package]
+name = "shop"
+edition = "2024"
+
+[[bin]]
+name = "shop"
+path = "main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zirbana-resources.path = ""#,
+                env!("CARGO_MANIFEST_DIR"),
+                "/../resources\"\n"
+            ),
+        ),
+    ];
+
+    const CSHARP: [(&str, &str); 1] = [(
+        "shop/Shop.csproj",
+        concat!(
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net11.0</TargetFramework><OutputType>Exe</OutputType>
+<ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><NuGetAudit>false</NuGetAudit></PropertyGroup><ItemGroup><ProjectReference Include=""#,
+            env!("CARGO_MANIFEST_DIR"),
+            r#"/../../../sdks/dotnet/Zirbana/Zirbana.csproj" /></ItemGroup></Project>"#
+        ),
+    )];
+
     pub(crate) fn new<'file>(language: Language, files: impl IntoIterator<Item = (&'file str, &'file str)>) -> io::Result<Self> {
         let project = Self { checkout: TempDir::new()?, language };
         ["node_modules", ".venv"].into_iter().try_for_each(|packages| fs_err::os::unix::fs::symlink(Path::new(ROOT).join(packages), project.path(packages)))?;
         let defaults: &[_] = match language {
-            Language::TypeScript | Language::JavaScript => &TYPESCRIPT,
+            Language::TypeScript | Language::JavaScript => &Self::TYPESCRIPT,
             Language::Python => &[],
-            Language::Rust => &RUST,
-            Language::CSharp => &CSHARP,
+            Language::Rust => &Self::RUST,
+            Language::CSharp => &Self::CSHARP,
         };
         project.write(defaults.iter().copied())?;
         project.write(files)?;
@@ -103,9 +101,7 @@ impl Project {
     }
 
     pub(crate) fn path(&self, inside: &str) -> PathBuf { self.checkout.path().join(inside) }
-
     pub(crate) fn tree(&self) -> SourceTree<'_> { SourceTree { root: self.checkout.path(), .. } }
-
     pub(crate) fn write(&self, files: impl IntoIterator<Item = (impl AsRef<Path>, impl AsRef<[u8]>)>) -> io::Result<()> { write(self.checkout.path(), files) }
 
     pub(crate) async fn generate(&self, reader: &Reader, backend: &Backend, queries: &[Query<'_>]) -> Result<(), Failure> {

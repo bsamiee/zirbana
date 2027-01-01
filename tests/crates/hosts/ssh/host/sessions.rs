@@ -24,7 +24,7 @@ use zirbana_terminal::raw_mode::Terminal;
 use super::{DEADLINE, read};
 use crate::authentication::start_agent;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn is_running(container: &Container, command: &str) -> bool { container.exec(&["pgrep", "--exact", "--full", command]).is_ok() }
 
@@ -33,6 +33,8 @@ async fn wait_until_running(container: &Container, command: &str) {
         sleep(Duration::from_millis(100)).await;
     }
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn open_terminal() -> io::Result<(OwnedFd, OwnedFd)> {
     let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;

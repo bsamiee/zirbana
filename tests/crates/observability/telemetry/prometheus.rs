@@ -20,6 +20,10 @@ use zirbana_telemetry::{Batch, metrics::points};
 
 use crate::fixtures::{Failure, at, attributes};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const OPENMETRICS: Option<&str> = Some("application/openmetrics-text; version=1.0.0; charset=utf-8");
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Clone, PartialEq, Message)]
@@ -62,34 +66,10 @@ struct ClassicBucket(#[prost(uint64, tag = "1")] u64, #[prost(double, tag = "2")
 #[derive(Clone, PartialEq, Message)]
 struct BucketSpan(#[prost(sint32, tag = "1")] i32, #[prost(uint32, tag = "2")] u32);
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const OPENMETRICS: Option<&str> = Some("application/openmetrics-text; version=1.0.0; charset=utf-8");
-
-const PROTOBUF: Option<&str> = Some("application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited");
-
-static SCRAPER: Scraper = Scraper::new("prometheus");
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn offers(headers: &HeaderMap) -> impl Iterator<Item = &str> { headers.get(ACCEPT).and_then(|held| held.to_str().ok()).into_iter().flat_map(|held| held.split(',')) }
-
-fn answering(media: Option<&'static str>, exposition: Vec<u8>) -> Router {
-    let is_known = |offer: &str, format: &str| format.split("; ").filter(|part| !part.starts_with("charset")).all(|part| offer.split(';').contains(&part));
-    Router::new().fallback(async move |headers: HeaderMap| {
-        let is_offered = media.is_none_or(|media| offers(&headers).any(|offer| is_known(offer, media)));
-        is_offered.then(|| (media.map(|media| [(CONTENT_TYPE, media)]), Body::from(exposition))).ok_or(StatusCode::NOT_ACCEPTABLE)
-    })
-}
-
-async fn asked(answer: Router, described: &[(&'static str, &str)], limit: u64) -> Result<(String, Result<Scrape, ScrapeError>), Failure> {
-    let (endpoint, _serving) = served(answer).await?;
-    let resource = Resource { attributes: attributes(described), ..Resource::default() };
-    let read = SCRAPER.scrape(&endpoint.parse()?, Duration::from_secs(8), NonZero::new(limit).ok_or("a limit")?, Target { resource, honor_labels: true }).await;
-    Ok((endpoint, read))
-}
-
 fn parsed(format: Exposition, exposition: impl AsRef<[u8]>) -> Scrape { format.parse(exposition.as_ref(), at(1), &Target::default()) }
-
-fn family(native: NativeHistogram) -> Vec<u8> { MetricFamily("wait_seconds".to_owned(), 4, vec![MetricSample(Some(native))]).encode_length_delimited_to_vec() }
 
 fn exponential(read: &Scrape) -> Option<ExponentialHistogramDataPoint> {
     read.batch.metrics().find_map(|(_, metric)| if let Data::ExponentialHistogram(held) = metric.data.as_ref()? { held.data_points.first().cloned() } else { None })
@@ -107,6 +87,24 @@ fn readings(metric: &Metric) -> impl Iterator<Item = String> {
 }
 
 fn read_as(read: &Scrape) -> Vec<String> { read.batch.metrics().flat_map(|(_, metric)| readings(metric)).collect() }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn answering(media: Option<&'static str>, exposition: Vec<u8>) -> Router {
+    let is_known = |offer: &str, format: &str| format.split("; ").filter(|part| !part.starts_with("charset")).all(|part| offer.split(';').contains(&part));
+    Router::new().fallback(async move |headers: HeaderMap| {
+        let is_offered = media.is_none_or(|media| offers(&headers).any(|offer| is_known(offer, media)));
+        is_offered.then(|| (media.map(|media| [(CONTENT_TYPE, media)]), Body::from(exposition))).ok_or(StatusCode::NOT_ACCEPTABLE)
+    })
+}
+
+async fn asked(answer: Router, described: &[(&'static str, &str)], limit: u64) -> Result<(String, Result<Scrape, ScrapeError>), Failure> {
+    static SCRAPER: Scraper = Scraper::new("prometheus");
+    let (endpoint, _serving) = served(answer).await?;
+    let resource = Resource { attributes: attributes(described), ..Resource::default() };
+    let read = SCRAPER.scrape(&endpoint.parse()?, Duration::from_secs(8), NonZero::new(limit).ok_or("a limit")?, Target { resource, honor_labels: true }).await;
+    Ok((endpoint, read))
+}
 
 fn layouts() -> impl Strategy<Value = (i32, i32, [BTreeMap<i32, u64>; 2])> {
     (-4..=8_i32).prop_flat_map(|schema| {
@@ -135,6 +133,7 @@ fn sparse(held: &BTreeMap<i32, u64>, filled: i32, is_split: bool) -> (Vec<Bucket
     (spans, counts.iter().tuple_windows().map(|(before, count)| count - before).collect())
 }
 
+fn family(native: NativeHistogram) -> Vec<u8> { MetricFamily("wait_seconds".to_owned(), 4, vec![MetricSample(Some(native))]).encode_length_delimited_to_vec() }
 fn classic_histogram() -> NativeHistogram { NativeHistogram { count: 2, sum: Some(3.5), bucket: vec![ClassicBucket(2, 4.0)], ..NativeHistogram::default() } }
 
 fn native_histogram(count: u64, schema: i32, positive_span: Vec<BucketSpan>, positive_delta: Vec<i64>) -> NativeHistogram {
@@ -219,6 +218,7 @@ async fn an_endpoint_that_knows_every_format_answers_in_the_one_with_native_hist
 #[case::protobuf_alone(None, &["wait_seconds_count{} Counter 2", "wait_seconds_sum{} Counter 3.5"], 1)]
 #[tokio::test]
 async fn a_protobuf_answer_that_lacks_its_zero_gives_way_to_the_text_of_the_endpoint(#[case] text: Option<&'static str>, #[case] want: &[&str], #[case] refused: usize) -> Result<(), Failure> {
+    const PROTOBUF: Option<&str> = Some("application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited");
     let answer = async move |headers: HeaderMap| {
         let without_its_zero = MetricFamily("jobs_total".to_owned(), 0, vec![MetricSample(None)]).encode_length_delimited_to_vec();
         let is_first = offers(&headers).any(|offer| offer.contains("protobuf"));

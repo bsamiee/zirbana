@@ -9,6 +9,12 @@ use super::Observed;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn read<Item: Copy + Default, const COUNT: usize>(call: impl FnOnce(*mut c_void, c_int) -> c_int) -> impl Iterator<Item = Item> {
+    let mut items = [Item::default(); COUNT];
+    let written = call(items.as_mut_ptr().cast(), size_of_val(&items).try_into().unwrap_or(c_int::MAX));
+    items.into_iter().take(usize::try_from(written).unwrap_or_default() / size_of::<Item>())
+}
+
 // --- [DESCENDANTS]
 
 pub(super) fn join(requests: &OwnedFd, _: Pid) -> io::Result<()> { Ok(fcntl_setfd(requests, FdFlags::empty())?) }
@@ -46,10 +52,4 @@ fn socket(process: Pid, descriptor: RawFd) -> Option<u64> {
     #[expect(unsafe_code, reason = "The kernel writes one `socket_fdinfo` of 792 bytes, whose bytes 160 to 168 identify the socket")]
     let mut information = read::<u64, 99>(|buffer, size| unsafe { libc::proc_pidfdinfo(process.as_raw_pid(), descriptor, PROC_PIDFDSOCKETINFO, buffer, size) });
     information.nth(20)
-}
-
-fn read<Item: Copy + Default, const COUNT: usize>(call: impl FnOnce(*mut c_void, c_int) -> c_int) -> impl Iterator<Item = Item> {
-    let mut items = [Item::default(); COUNT];
-    let written = call(items.as_mut_ptr().cast(), size_of_val(&items).try_into().unwrap_or(c_int::MAX));
-    items.into_iter().take(usize::try_from(written).unwrap_or_default() / size_of::<Item>())
 }

@@ -21,6 +21,8 @@ use zirbana_accounts_tests::Outcome;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [RESOURCES]
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 struct Disk {
     gigabytes: u32,
@@ -40,7 +42,7 @@ impl Resource for Disk {
     }
 }
 
-// --- [SUPPLIER]
+// --- [SUPPLIERS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, VariantArray)]
 enum Loss {
@@ -74,18 +76,16 @@ impl Harbor {
 
     fn showing_after(self, lag: Duration) -> Self { Self { shown: self.shown + lag, ..self } }
 
+    fn label(&self, owner: Uuid) -> Option<Owner> { (self.guarantees.ownership != Ownership::Unrecorded).then_some(Owner::Request(owner)) }
+    fn written(&self) -> usize { self.written.load(Ordering::Relaxed) }
+    fn disks(&self) -> &dyn Supplier<Disk> { self }
+
     fn hold(&self, owner: Option<Uuid>) -> ObjectReference {
         let found = Observation::new("data", "7", owner.and_then(|owner| self.label(owner)), Condition::Ready, ORDERED);
         let reference = ObjectReference::new::<Disk>(found.identity.clone(), owner);
         self.objects.lock().push(found);
         reference
     }
-
-    fn label(&self, owner: Uuid) -> Option<Owner> { (self.guarantees.ownership != Ownership::Unrecorded).then_some(Owner::Request(owner)) }
-
-    fn written(&self) -> usize { self.written.load(Ordering::Relaxed) }
-
-    fn disks(&self) -> &dyn Supplier<Disk> { self }
 
     async fn follow(&self, intent: Intent<'_, '_, Disk>, mut order: Order, evidence: Option<Evidence<'_>>, notes: &mut Notes) -> Result<Conclusion<Disk>, ()> {
         self.disks().reconcile(intent, &mut order, evidence, notes).await
@@ -112,7 +112,6 @@ impl Harbor {
 #[async_trait]
 impl Scope for Harbor {
     fn provider(&self) -> Provider { HARBOR }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some("dock".to_owned())) }
 }
 
@@ -153,7 +152,7 @@ impl Supplier<Disk> for Harbor {
     }
 }
 
-// --- [JOURNAL]
+// --- [JOURNALS]
 
 #[derive(Default)]
 struct Notes {
@@ -184,7 +183,7 @@ impl Journal<Disk> for Notes {
     }
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const HARBOR: Provider = Provider::Other("Harbor");
 const UNNAMED: Refusal = Refusal::Unsupported("nothing goes by that name");
@@ -195,6 +194,8 @@ const HOUR: Duration = Duration::from_hours(1);
 const MINUTE: Duration = Duration::from_mins(1);
 const ORDERED: Disk = Disk { gigabytes: 10, iops: 3_000 };
 const LARGER: Disk = Disk { gigabytes: 20, iops: 6_000 };
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn outcome(Guarantees { ownership, idempotency }: Guarantees, is_held: bool, sent: Option<Duration>, losses: [Loss; 2]) -> Result<usize, (bool, usize)> {
     let is_repeatable = match idempotency {

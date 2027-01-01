@@ -22,18 +22,6 @@ pub enum Source {
     File(PathBuf),
 }
 
-impl PartialEq for Source {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Bytes(bytes), Self::Bytes(other)) => bytes.expose_secret() == other.expose_secret(),
-            (Self::File(path), Self::File(other)) => path == other,
-            (Self::Bytes(_), Self::File(_)) | (Self::File(_), Self::Bytes(_)) => false,
-        }
-    }
-}
-
-impl Eq for Source {}
-
 impl Source {
     pub fn length(&self) -> io::Result<u64> {
         match self {
@@ -56,6 +44,18 @@ impl Source {
         }
     }
 }
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bytes(bytes), Self::Bytes(other)) => bytes.expose_secret() == other.expose_secret(),
+            (Self::File(path), Self::File(other)) => path == other,
+            (Self::Bytes(_), Self::File(_)) | (Self::File(_), Self::Bytes(_)) => false,
+        }
+    }
+}
+
+impl Eq for Source {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
@@ -224,19 +224,11 @@ fn replacement_error<E: Into<io::Error>>(path: &Path) -> impl FnOnce(E) -> io::E
     }
 }
 
-fn has_same_bytes(staged: &Path, current: &Path) -> io::Result<bool> {
-    let open = |path: &Path| match fs_err::File::open(path) {
-        Err(unreadable) if unreadable.kind() == ErrorKind::PermissionDenied => Ok(None),
-        file => file.map(|file| Some(BufReader::new(file).bytes())),
-    };
-    let Some((staged, current)) = open(staged)?.zip(open(current)?) else { return Ok(false) };
-    let mut pairs = iter::zip(staged, current).map(|(left, right)| Ok::<_, io::Error>(left? == right?));
-    Ok(pairs.find(|is_same| !matches!(is_same, Ok(true))).transpose()?.is_none())
-}
-
 fn preserve_owner(destination: &Path, metadata: &Metadata) -> io::Result<()> {
     chown(destination, Some(metadata.uid()), Some(metadata.gid())).or_else(|error| (error.kind() == ErrorKind::PermissionDenied).ok_or(error))
 }
+
+fn exchange(staged: &Path, path: &Path) -> io::Result<()> { renameat_with(CWD, staged, CWD, path, RenameFlags::EXCHANGE).map_err(replacement_error(path)) }
 
 // --- [FILES]
 
@@ -277,7 +269,23 @@ pub fn place(files: impl IntoIterator<Item = (impl Into<PathBuf>, Content)>) -> 
     Ok(batch.placements(&changed))
 }
 
-fn exchange(staged: &Path, path: &Path) -> io::Result<()> { renameat_with(CWD, staged, CWD, path, RenameFlags::EXCHANGE).map_err(replacement_error(path)) }
+pub(super) fn clear(path: &Path) -> io::Result<()> {
+    match existing(fs_err::symlink_metadata(path))? {
+        None => Ok(()),
+        Some(metadata) if metadata.is_dir() => fs_err::remove_dir_all(path),
+        Some(_) => fs_err::remove_file(path),
+    }
+}
+
+fn has_same_bytes(staged: &Path, current: &Path) -> io::Result<bool> {
+    let open = |path: &Path| match fs_err::File::open(path) {
+        Err(unreadable) if unreadable.kind() == ErrorKind::PermissionDenied => Ok(None),
+        file => file.map(|file| Some(BufReader::new(file).bytes())),
+    };
+    let Some((staged, current)) = open(staged)?.zip(open(current)?) else { return Ok(false) };
+    let mut pairs = iter::zip(staged, current).map(|(left, right)| Ok::<_, io::Error>(left? == right?));
+    Ok(pairs.find(|is_same| !matches!(is_same, Ok(true))).transpose()?.is_none())
+}
 
 fn copy_entry(source: &Path, metadata: &Metadata, destination: &Path, batch: &str) -> io::Result<()> {
     let finish = || preserve_owner(destination, metadata).and_then(|()| fs_err::set_permissions(destination, metadata.permissions())).and_then(|()| sync(destination));
@@ -297,14 +305,6 @@ fn copy_entry(source: &Path, metadata: &Metadata, destination: &Path, batch: &st
         _ if fs_err::hard_link(source, destination).is_ok() => Ok(()),
         kind if kind.is_symlink() => symlink(fs_err::read_link(source)?, destination),
         _ => Err(ErrorKind::Unsupported).map_err(replacement_error(source)),
-    }
-}
-
-pub(super) fn clear(path: &Path) -> io::Result<()> {
-    match existing(fs_err::symlink_metadata(path))? {
-        None => Ok(()),
-        Some(metadata) if metadata.is_dir() => fs_err::remove_dir_all(path),
-        Some(_) => fs_err::remove_file(path),
     }
 }
 
@@ -351,5 +351,4 @@ pub(super) fn prepare_parent(file: &Path) -> io::Result<PathBuf> {
 }
 
 pub(super) fn sync(path: &Path) -> io::Result<()> { fs_err::File::open(path)?.sync_all() }
-
 pub(super) fn parent(path: &Path) -> &Path { path.parent().unwrap_or(path) }

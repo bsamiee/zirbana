@@ -7,11 +7,12 @@ use rstest::rstest;
 use uuid::Uuid;
 use zirbana_firewall::{Change, HostPolicy, IngressRule, Owners, Policy, Protocol, Source};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const OWN: Uuid = Uuid::from_u128(1);
-
 const NEIGHBOR: Uuid = Uuid::from_u128(2);
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn operated(range: &str) -> Result<Policy, ipnet::AddrParseError> {
     let ssh = const { NonZero::new(22).unwrap() };

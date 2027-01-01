@@ -14,24 +14,6 @@ use crate::s3::ObjectStorage;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
-#[strum(serialize_all = "kebab-case")]
-pub(super) enum ManagedRule {
-    #[strum(to_string = "PublicRead")]
-    PublicRead,
-    Expiration,
-    BrowserAccess,
-    Retention,
-}
-
-impl ManagedRule {
-    pub(super) fn id(self) -> &'static str { self.into() }
-
-    pub(super) fn names(self, id: Option<&str>) -> bool { id == Some(self.id()) }
-}
-
-// --- [LIFECYCLE]
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Expiration {
     pub(super) days: Option<NonZero<i32>>,
@@ -39,23 +21,11 @@ pub(crate) struct Expiration {
     pub(super) unfinished_days: Option<NonZero<i32>>,
 }
 
-impl From<&LifecycleRule> for Expiration {
-    fn from(rule: &LifecycleRule) -> Self {
-        Self {
-            days: rule.expiration().and_then(LifecycleExpiration::days).and_then(NonZero::new),
-            replaced_days: rule.noncurrent_version_expiration().and_then(NoncurrentVersionExpiration::noncurrent_days).and_then(NonZero::new),
-            unfinished_days: rule.abort_incomplete_multipart_upload().and_then(AbortIncompleteMultipartUpload::days_after_initiation).and_then(NonZero::new),
-        }
-    }
-}
-
 impl Expiration {
     pub(super) const RELEASED_DAYS: NonZero<i32> = NonZero::new(1).unwrap();
 
     pub(super) const fn is_for_objects(self) -> bool { self.days.is_some() || self.replaced_days.is_some() }
-
     pub(super) fn is_release(self) -> bool { self.replaced_days == Some(Self::RELEASED_DAYS) && self.days != Some(Self::RELEASED_DAYS) }
-
     pub(super) fn stated(self) -> Option<Self> { (self != Self::default()).then_some(self) }
 
     pub(super) fn rule(self, id: Option<&str>, prefix: &str) -> Result<LifecycleRule, BuildError> {
@@ -74,6 +44,16 @@ impl Expiration {
     }
 }
 
+impl From<&LifecycleRule> for Expiration {
+    fn from(rule: &LifecycleRule) -> Self {
+        Self {
+            days: rule.expiration().and_then(LifecycleExpiration::days).and_then(NonZero::new),
+            replaced_days: rule.noncurrent_version_expiration().and_then(NoncurrentVersionExpiration::noncurrent_days).and_then(NonZero::new),
+            unfinished_days: rule.abort_incomplete_multipart_upload().and_then(AbortIncompleteMultipartUpload::days_after_initiation).and_then(NonZero::new),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct Lifecycle {
     pub(super) rules: Vec<LifecycleRule>,
@@ -82,11 +62,6 @@ pub(crate) struct Lifecycle {
 
 impl Lifecycle {
     pub(super) fn managed(&self) -> Option<Expiration> { self.rules.iter().find(|rule| ManagedRule::Expiration.names(rule.id())).map(Expiration::from) }
-
-    fn ends_uploads_within(&self, days: NonZero<i32>) -> bool {
-        let covering = |rule: &&LifecycleRule| rule.status() == &ExpirationStatus::Enabled && !ManagedRule::Expiration.names(rule.id()) && rule.filter().is_some_and(covers_bucket);
-        self.rules.iter().filter(covering).filter_map(|rule| Expiration::from(rule).unfinished_days).any(|end| end <= days)
-    }
 
     pub(super) fn expiration_days(&self) -> (BTreeSet<u32>, BTreeSet<&'static str>) {
         let enabled = self.rules.iter().filter(|rule| rule.status() == &ExpirationStatus::Enabled);
@@ -104,6 +79,43 @@ impl Lifecycle {
             })
             .partition_result()
     }
+
+    fn ends_uploads_within(&self, days: NonZero<i32>) -> bool {
+        let covering = |rule: &&LifecycleRule| rule.status() == &ExpirationStatus::Enabled && !ManagedRule::Expiration.names(rule.id()) && rule.filter().is_some_and(covers_bucket);
+        self.rules.iter().filter(covering).filter_map(|rule| Expiration::from(rule).unfinished_days).any(|end| end <= days)
+    }
+}
+
+impl Document<ObjectStorage> for Lifecycle {
+    async fn read(store: &ObjectStorage, bucket: &str) -> Result<Self, ProviderError> {
+        let answer = store.read(store.s3.get_bucket_lifecycle_configuration().bucket(bucket).send()).await?;
+        let (rules, smallest_transition) = answer.map_or_default(|answer| (answer.rules.unwrap_or_default(), answer.transition_default_minimum_object_size));
+        Ok(Self { rules, smallest_transition })
+    }
+
+    async fn write(self, store: &ObjectStorage, bucket: &str) -> Result<(), ProviderError> {
+        if self.rules.is_empty() {
+            return store.write(store.s3.delete_bucket_lifecycle().bucket(bucket).send()).await;
+        }
+        let configuration = BucketLifecycleConfiguration::builder().set_rules(Some(self.rules)).build().map_err(|_| store.provider.refuse(bucket, UNREPRESENTABLE))?;
+        let request = store.s3.put_bucket_lifecycle_configuration().bucket(bucket).lifecycle_configuration(configuration);
+        store.write(request.set_transition_default_minimum_object_size(self.smallest_transition).send()).await
+    }
+}
+
+#[derive(Debug, Clone, Copy, strum::IntoStaticStr)]
+#[strum(serialize_all = "kebab-case")]
+pub(super) enum ManagedRule {
+    #[strum(to_string = "PublicRead")]
+    PublicRead,
+    Expiration,
+    BrowserAccess,
+    Retention,
+}
+
+impl ManagedRule {
+    pub(super) fn id(self) -> &'static str { self.into() }
+    pub(super) fn names(self, id: Option<&str>) -> bool { id == Some(self.id()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -126,23 +138,6 @@ fn is_same_expiration(actual: &LifecycleRule, expected: &LifecycleRule) -> bool 
 
 fn covers_bucket(filter: &LifecycleRuleFilter) -> bool {
     filter.prefix().is_none_or(str::is_empty) && filter.tag().is_none() && filter.and().is_none() && filter.object_size_less_than().is_none() && filter.object_size_greater_than().is_none()
-}
-
-impl Document<ObjectStorage> for Lifecycle {
-    async fn read(store: &ObjectStorage, bucket: &str) -> Result<Self, ProviderError> {
-        let answer = store.read(store.s3.get_bucket_lifecycle_configuration().bucket(bucket).send()).await?;
-        let (rules, smallest_transition) = answer.map_or_default(|answer| (answer.rules.unwrap_or_default(), answer.transition_default_minimum_object_size));
-        Ok(Self { rules, smallest_transition })
-    }
-
-    async fn write(self, store: &ObjectStorage, bucket: &str) -> Result<(), ProviderError> {
-        if self.rules.is_empty() {
-            return store.write(store.s3.delete_bucket_lifecycle().bucket(bucket).send()).await;
-        }
-        let configuration = BucketLifecycleConfiguration::builder().set_rules(Some(self.rules)).build().map_err(|_| store.provider.refuse(bucket, UNREPRESENTABLE))?;
-        let request = store.s3.put_bucket_lifecycle_configuration().bucket(bucket).lifecycle_configuration(configuration);
-        store.write(request.set_transition_default_minimum_object_size(self.smallest_transition).send()).await
-    }
 }
 
 // --- [WEB_ORIGINS]

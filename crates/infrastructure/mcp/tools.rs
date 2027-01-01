@@ -56,8 +56,6 @@ fn route<Input: clap::Args + DeserializeOwned + JsonSchema + 'static>(
     })
 }
 
-// --- [SCHEMAS]
-
 fn tool<O: Operation>() -> Tool {
     let annotations = ToolAnnotations::new()
         .read_only(O::EFFECT == Effect::Read)

@@ -8,7 +8,7 @@ use serde_json::Value;
 use zirbana_accounts::{Provider, ProviderError, http::Client};
 use zirbana_accounts_tests::{Answers, Cloud, Outcome, reply};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn in_turn(answers: impl IntoIterator<Item = (u16, Value)>) -> impl Cloud + 'static {
     let left = Mutex::new(answers.into_iter().collect::<VecDeque<_>>());
@@ -16,12 +16,6 @@ pub(crate) fn in_turn(answers: impl IntoIterator<Item = (u16, Value)>) -> impl C
         let (status, body) = left.lock().pop_front().unwrap_or((500, Value::Null));
         Some(reply(status.try_into().unwrap_or_default(), if body.is_null() { String::new() } else { body.to_string() }))
     })
-}
-
-fn client(address: SocketAddr) -> Result<Client, ProviderError> {
-    let http = reqwest::Client::builder().redirect(Policy::none()).build().map_err(ProviderError::sdk(Provider::Digitalocean, "open a client"))?;
-    let endpoint = Url::parse(&format!("http://{address}/v2/")).map_err(ProviderError::sdk(Provider::Digitalocean, "address the API"))?;
-    Client::new(Provider::Digitalocean, http, endpoint)
 }
 
 pub(crate) fn unreachable() -> Result<Client, ProviderError> { client(SocketAddr::from(([127, 0, 0, 1], 0))) }
@@ -43,3 +37,9 @@ pub(crate) fn serve(answers: impl IntoIterator<Item = String> + Send + 'static) 
 }
 
 pub(crate) fn answer(head: &str, body: &str) -> String { format!("HTTP/1.1 {head}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()) }
+
+fn client(address: SocketAddr) -> Result<Client, ProviderError> {
+    let http = reqwest::Client::builder().redirect(Policy::none()).build().map_err(ProviderError::sdk(Provider::Digitalocean, "open a client"))?;
+    let endpoint = Url::parse(&format!("http://{address}/v2/")).map_err(ProviderError::sdk(Provider::Digitalocean, "address the API"))?;
+    Client::new(Provider::Digitalocean, http, endpoint)
+}

@@ -17,12 +17,6 @@ use crate::machine::Machine;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct Request {
-    words: Vec<u8>,
-    reply: oneshot::Sender<CommandOutput>,
-}
-
-#[derive(Debug)]
 pub struct ShellSession {
     machine: Machine,
     requests: mpsc::Sender<Request>,
@@ -36,6 +30,12 @@ impl ShellSession {
         self.requests.send(Request { words, reply }).await.map_err(|_| lost())?;
         self.machine.require_success(answer.await.map_err(|_| lost())?, line(&command))
     }
+}
+
+#[derive(Debug)]
+struct Request {
+    words: Vec<u8>,
+    reply: oneshot::Sender<CommandOutput>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

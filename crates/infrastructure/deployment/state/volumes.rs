@@ -57,6 +57,77 @@ pub struct StoredVolume {
     pub on: BTreeSet<ComputeTarget> = BTreeSet::new(),
 }
 
+impl StoredVolume {
+    pub const fn in_docker(volume: String, created: Option<Timestamp>) -> Self { Self { volume, place: Place::Docker { created }, .. } }
+
+    pub fn source(&self) -> VolumeSource {
+        let has_versions = matches!(self.layout(), Some(Layout::Versions { .. }));
+        let folder = self.folder().or_else(|| has_versions.then(Uuid::nil));
+        VolumeSource { volume: self.volume.clone(), subpath: folder.map(|folder| zirbana_volumes::subpath(folder).display().to_string()), read_only: has_versions }
+    }
+
+    pub(crate) const fn is_local(&self) -> bool { matches!(self.place, Place::Docker { .. }) }
+    pub(crate) const fn created(&self) -> Option<Timestamp> { if let Place::Docker { created } = self.place { created } else { None } }
+    pub(crate) const fn directory(&self) -> Option<(&Storage, Uuid)> { if let Place::Directory { storage, id, .. } = &self.place { Some((storage, *id)) } else { None } }
+    pub(crate) fn storage(&self) -> Option<&Storage> { self.directory().map(|(storage, _)| storage) }
+    pub(crate) fn disk(&self) -> Option<&Id<{ Kind::Disk }>> { self.storage()?.try_as_disk_ref() }
+    pub(crate) fn shared_filesystem(&self) -> Option<&Id<{ Kind::SharedFilesystem }>> { self.storage()?.try_as_filesystem_ref() }
+    pub(crate) const fn layout(&self) -> Option<Layout> { if let Place::Directory { layout, .. } = self.place { Some(layout) } else { None } }
+    pub(crate) const fn published(&self) -> Option<Published> { if let Some(Layout::Versions { published }) = self.layout() { published } else { None } }
+    pub(crate) const fn awaits_version(&self) -> bool { matches!(self.layout(), Some(Layout::Versions { published: None })) }
+    pub(crate) const fn takes_several(&self) -> bool { matches!(self.layout(), Some(Layout::Files { several: true, .. } | Layout::Versions { .. })) }
+
+    pub(crate) fn filesystem(&self) -> Option<Address> {
+        self.storage().map(|storage| match storage {
+            Storage::Disk(disk) => disk.into(),
+            Storage::Filesystem(filesystem) => filesystem.into(),
+        })
+    }
+
+    pub(crate) fn claim(&self) -> Option<(&Id<{ Kind::Cluster }>, &str)> {
+        let Place::Claim { uid } = &self.place else { return None };
+        Some((self.on.iter().find_map(ComputeTarget::try_as_cluster_ref)?, uid))
+    }
+
+    pub(crate) fn folder(&self) -> Option<Uuid> {
+        match self.layout()? {
+            Layout::Files { folder, .. } => Some(folder),
+            Layout::Versions { published } => published.map(|published| published.folder),
+        }
+    }
+
+    pub(crate) const fn publish(&mut self, version: Option<Published>) {
+        if let Place::Directory { layout: Layout::Versions { published }, .. } = &mut self.place {
+            *published = version;
+        }
+    }
+
+    pub(crate) fn join(&mut self, on: ComputeTarget) {
+        if !self.takes_several() {
+            self.on.clear();
+        }
+        self.on.insert(on);
+    }
+
+    pub(crate) fn leave(&mut self, machine: &Name) {
+        if self.shared_filesystem().is_some() {
+            self.on.retain(|on| on.try_as_machine_ref().is_none_or(|on| on.name() != machine));
+        }
+    }
+
+    pub(crate) fn mounted_on(mut self, machine: Id<{ Kind::Machine }>, volume: &Volume) -> Option<Self> {
+        self.volume.clone_from(&volume.name);
+        self.join(machine.into());
+        match self.place {
+            Place::Docker { .. } => Some(Self { place: Place::Docker { created: Some(created(volume)?) }, ..self }),
+            Place::Claim { .. } => None,
+            Place::Directory { .. } => Some(self),
+        }
+    }
+
+    fn at(&self, path: String) -> Mount { Mount { typ: Some(MountType::VOLUME), source: Some(self.volume.clone()), target: Some(path), ..Mount::default() } }
+}
+
 #[stored(schemars::JsonSchema)]
 #[schemars(rename = "VolumePlace")]
 pub enum Place {
@@ -85,92 +156,6 @@ pub enum Layout {
 pub struct Published {
     pub version: VersionId,
     pub folder: Uuid,
-}
-
-impl StoredVolume {
-    pub const fn in_docker(volume: String, created: Option<Timestamp>) -> Self { Self { volume, place: Place::Docker { created }, .. } }
-
-    pub fn source(&self) -> VolumeSource {
-        let has_versions = matches!(self.layout(), Some(Layout::Versions { .. }));
-        let folder = self.folder().or_else(|| has_versions.then(Uuid::nil));
-        VolumeSource { volume: self.volume.clone(), subpath: folder.map(|folder| zirbana_volumes::subpath(folder).display().to_string()), read_only: has_versions }
-    }
-
-    fn at(&self, path: String) -> Mount { Mount { typ: Some(MountType::VOLUME), source: Some(self.volume.clone()), target: Some(path), ..Mount::default() } }
-
-    // --- [STORAGE]
-
-    pub(crate) const fn is_local(&self) -> bool { matches!(self.place, Place::Docker { .. }) }
-
-    pub(crate) const fn created(&self) -> Option<Timestamp> { if let Place::Docker { created } = self.place { created } else { None } }
-
-    pub(crate) const fn directory(&self) -> Option<(&Storage, Uuid)> { if let Place::Directory { storage, id, .. } = &self.place { Some((storage, *id)) } else { None } }
-
-    pub(crate) fn storage(&self) -> Option<&Storage> { self.directory().map(|(storage, _)| storage) }
-
-    pub(crate) fn filesystem(&self) -> Option<Address> {
-        self.storage().map(|storage| match storage {
-            Storage::Disk(disk) => disk.into(),
-            Storage::Filesystem(filesystem) => filesystem.into(),
-        })
-    }
-
-    pub(crate) fn disk(&self) -> Option<&Id<{ Kind::Disk }>> { self.storage()?.try_as_disk_ref() }
-
-    pub(crate) fn shared_filesystem(&self) -> Option<&Id<{ Kind::SharedFilesystem }>> { self.storage()?.try_as_filesystem_ref() }
-
-    pub(crate) fn claim(&self) -> Option<(&Id<{ Kind::Cluster }>, &str)> {
-        let Place::Claim { uid } = &self.place else { return None };
-        Some((self.on.iter().find_map(ComputeTarget::try_as_cluster_ref)?, uid))
-    }
-
-    // --- [LAYOUT]
-
-    pub(crate) const fn layout(&self) -> Option<Layout> { if let Place::Directory { layout, .. } = self.place { Some(layout) } else { None } }
-
-    pub(crate) fn folder(&self) -> Option<Uuid> {
-        match self.layout()? {
-            Layout::Files { folder, .. } => Some(folder),
-            Layout::Versions { published } => published.map(|published| published.folder),
-        }
-    }
-
-    pub(crate) const fn published(&self) -> Option<Published> { if let Some(Layout::Versions { published }) = self.layout() { published } else { None } }
-
-    pub(crate) const fn awaits_version(&self) -> bool { matches!(self.layout(), Some(Layout::Versions { published: None })) }
-
-    pub(crate) const fn publish(&mut self, version: Option<Published>) {
-        if let Place::Directory { layout: Layout::Versions { published }, .. } = &mut self.place {
-            *published = version;
-        }
-    }
-
-    // --- [MOUNTS]
-
-    pub(crate) const fn takes_several(&self) -> bool { matches!(self.layout(), Some(Layout::Files { several: true, .. } | Layout::Versions { .. })) }
-
-    pub(crate) fn join(&mut self, on: ComputeTarget) {
-        if !self.takes_several() {
-            self.on.clear();
-        }
-        self.on.insert(on);
-    }
-
-    pub(crate) fn leave(&mut self, machine: &Name) {
-        if self.shared_filesystem().is_some() {
-            self.on.retain(|on| on.try_as_machine_ref().is_none_or(|on| on.name() != machine));
-        }
-    }
-
-    pub(crate) fn mounted_on(mut self, machine: Id<{ Kind::Machine }>, volume: &Volume) -> Option<Self> {
-        self.volume.clone_from(&volume.name);
-        self.join(machine.into());
-        match self.place {
-            Place::Docker { .. } => Some(Self { place: Place::Docker { created: Some(created(volume)?) }, ..self }),
-            Place::Claim { .. } => None,
-            Place::Directory { .. } => Some(self),
-        }
-    }
 }
 
 #[stored(schemars::JsonSchema)]
@@ -207,17 +192,6 @@ pub struct Move {
     pub stage: MoveStage,
 }
 
-#[stored(Copy, schemars::JsonSchema)]
-#[schemars(rename = "VolumeMoveStage")]
-pub enum MoveStage {
-    Copying,
-    Following,
-    Moved {
-        #[schemars(with = "String")]
-        at: Timestamp,
-    },
-}
-
 impl fmt::Display for Move {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         const OPEN: &str = "`zirbana volume move` with `--apply` finishes that, and with `--withdraw --apply` takes it back";
@@ -228,6 +202,17 @@ impl fmt::Display for Move {
             MoveStage::Moved { at } => write!(out, "moved from {beside} at {at}, and its versions are still there as well. `zirbana volume move` with `--forget --apply` deletes them"),
         }
     }
+}
+
+#[stored(Copy, schemars::JsonSchema)]
+#[schemars(rename = "VolumeMoveStage")]
+pub enum MoveStage {
+    Copying,
+    Following,
+    Moved {
+        #[schemars(with = "String")]
+        at: Timestamp,
+    },
 }
 
 // --- [ENTRIES]
@@ -241,9 +226,7 @@ pub(crate) struct VolumeEntry<'state> {
 
 impl<'state> VolumeEntry<'state> {
     pub(crate) fn owner(self) -> Address { self.key.into() }
-
     pub(crate) const fn id(self) -> Option<&'state Id<{ Kind::Volume }>> { self.key.try_as_declared_ref() }
-
     pub(crate) const fn name(self) -> &'state str { self.stored.volume.as_str() }
 
     pub(crate) fn is_selected(self, address: &Address) -> bool {
@@ -253,20 +236,14 @@ impl<'state> VolumeEntry<'state> {
         }
     }
 
-    // --- [MOUNTS]
-
     pub(crate) fn machines(self) -> impl Iterator<Item = &'state Name> {
         let own = self.key.try_as_image_ref().and_then(|point| point.replica.target.as_ref());
         own.into_iter().chain(&self.stored.on).filter_map(ComputeTarget::try_as_machine_ref).map(Id::name)
     }
 
     pub(crate) fn machine(self) -> Option<&'state Name> { self.machines().next().filter(|_| !self.takes_several()) }
-
     pub(crate) fn host(self) -> Option<&'state Name> { self.machine().filter(|_| self.shared_filesystem().is_none()) }
-
     pub(crate) fn local_machine(self) -> Option<&'state Name> { self.machine().filter(|_| self.is_local()) }
-
-    // --- [LOSS]
 
     pub(crate) fn refusal(self, observed: Option<&Volume>) -> Option<String> {
         let name = self.name();
@@ -306,7 +283,7 @@ impl Loss {
     }
 }
 
-// --- [VOLUMES]
+// --- [RECORDS]
 
 #[stored(Default, schemars::JsonSchema)]
 pub struct Volumes {
@@ -318,44 +295,38 @@ pub struct Volumes {
     pub moves: BTreeMap<VolumeKey, Move> = BTreeMap::new(),
 }
 
-impl<'state> FromIterator<VolumeEntry<'state>> for Volumes {
-    fn from_iter<T: IntoIterator<Item = VolumeEntry<'state>>>(entries: T) -> Self {
-        Self { stored: entries.into_iter().map(|VolumeEntry { key, stored }| (key.clone(), stored.clone())).collect(), ..Self::default() }
-    }
-}
-
 impl Volumes {
     pub const fn is_empty(&self) -> bool { self.stored.is_empty() && self.moves.is_empty() }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = VolumeEntry<'_>> { self.stored.iter().map(VolumeEntry::from) }
-
-    pub(crate) fn places(&self) -> impl Iterator<Item = VolumeEntry<'_>> { self.iter().chain(self.moves.iter().map(|(key, moving)| VolumeEntry { key, stored: &moving.beside })) }
-
-    fn images(&self) -> impl Iterator<Item = (&MountPoint, VolumeEntry<'_>)> { self.iter().filter_map(|volume| Some((volume.key.try_as_image_ref()?, volume))) }
-
-    // --- [LOOKUPS]
-
     pub fn declared(&self, id: &Id<{ Kind::Volume }>) -> Option<&StoredVolume> { self.stored.get(&VolumeKey::Declared(id.clone())) }
 
+    pub(crate) fn iter(&self) -> impl Iterator<Item = VolumeEntry<'_>> { self.stored.iter().map(VolumeEntry::from) }
+    pub(crate) fn places(&self) -> impl Iterator<Item = VolumeEntry<'_>> { self.iter().chain(self.moves.iter().map(|(key, moving)| VolumeEntry { key, stored: &moving.beside })) }
     pub(crate) fn at(&self, address: &Address) -> Option<VolumeEntry<'_>> { self.stored.get_key_value(&VolumeKey::Declared(Id::try_from(address).ok()?)).map(VolumeEntry::from) }
-
     pub(crate) fn find(&self, name: &str) -> Option<VolumeEntry<'_>> { self.places().find(|volume| volume.name() == name) }
+    pub(crate) fn selected<'state>(&'state self, address: &Address) -> impl Iterator<Item = VolumeEntry<'state>> { self.iter().filter(move |volume| volume.is_selected(address)) }
+    pub(crate) fn on<'state>(&'state self, machine: &Name) -> impl Iterator<Item = VolumeEntry<'state>> { self.places().filter(move |volume| volume.machines().any(|on| on == machine)) }
+    pub(crate) fn stored_on<'state>(&'state self, machine: &Name) -> impl Iterator<Item = VolumeEntry<'state>> { self.iter().filter(move |volume| volume.host() == Some(machine)) }
+    pub(crate) fn local_to<'state>(&'state self, machine: &Name) -> impl Iterator<Item = VolumeEntry<'state>> { self.iter().filter(move |volume| volume.local_machine() == Some(machine)) }
+    pub(crate) fn owners_on(&self, machine: &Name) -> BTreeSet<Address> { self.local_to(machine).map(VolumeEntry::owner).collect() }
 
     pub(crate) fn mounted_by(&self, owner: impl Borrow<Address>) -> impl Iterator<Item = (&MountPoint, VolumeEntry<'_>)> {
         self.images().filter(move |(point, _)| point.replica.owner == *owner.borrow())
     }
 
-    pub(crate) fn selected<'state>(&'state self, address: &Address) -> impl Iterator<Item = VolumeEntry<'state>> { self.iter().filter(move |volume| volume.is_selected(address)) }
+    pub(crate) fn mounted(&self, replica: &Replica, path: &str) -> Option<Mount> {
+        let (_, volume) = self.images().find(|(point, _)| point.replica == *replica && point.path == path)?;
+        Some(volume.at(path.to_owned()))
+    }
 
-    pub(crate) fn on<'state>(&'state self, machine: &Name) -> impl Iterator<Item = VolumeEntry<'state>> { self.places().filter(move |volume| volume.machines().any(|on| on == machine)) }
-
-    pub(crate) fn stored_on<'state>(&'state self, machine: &Name) -> impl Iterator<Item = VolumeEntry<'state>> { self.iter().filter(move |volume| volume.host() == Some(machine)) }
-
-    pub(crate) fn local_to<'state>(&'state self, machine: &Name) -> impl Iterator<Item = VolumeEntry<'state>> { self.iter().filter(move |volume| volume.local_machine() == Some(machine)) }
-
-    pub(crate) fn owners_on(&self, machine: &Name) -> BTreeSet<Address> { self.local_to(machine).map(VolumeEntry::owner).collect() }
-
-    // --- [CHANGES]
+    pub(crate) fn stranded<'state>(&'state self, placed: &'state BTreeSet<Replica>, runs: impl Fn(&Replica) -> bool) -> impl Iterator<Item = (&'state Address, String)> {
+        let is_empty = |replica: &&Replica| !self.images().any(|(point, _)| point.replica == **replica);
+        let running = self.images().filter(move |(MountPoint { replica, .. }, _)| !placed.contains(replica) && runs(replica));
+        running.unique_by(|(point, _)| &point.replica.owner).filter_map(move |(point, volume)| {
+            let owner = &point.replica.owner;
+            let to = placed.iter().filter(|replica| replica.owner == *owner).find(is_empty)?.target.as_ref()?;
+            Some((owner, format!("volume {} holds {point}. Moving it to {to} requires a volume transfer", volume.name())))
+        })
+    }
 
     pub(crate) fn require_exclusive(&self) -> Result<(), StateFailure> {
         let volumes = self.iter().map(|volume| (Either::Left(volume.name()), volume.owner()));
@@ -370,6 +341,14 @@ impl Volumes {
 
     pub(crate) fn adopt<'other>(&mut self, volumes: impl IntoIterator<Item = VolumeEntry<'other>>) {
         volumes.into_iter().for_each(|VolumeEntry { key, stored }| _ = self.stored.entry(key.clone()).or_insert_with(|| stored.clone()));
+    }
+
+    pub(crate) fn mount(&mut self, project: &Project, replica: &Replica, paths: impl IntoIterator<Item = String>) -> Vec<Mount> {
+        let mounted = paths.into_iter().map(|path| {
+            let point = MountPoint { replica: replica.clone(), path: path.clone() };
+            self.stored.entry(point.into()).or_insert_with(|| StoredVolume::in_docker(project.container_name(Uuid::new_v4().simple()), None)).at(path)
+        });
+        mounted.collect()
     }
 
     pub(crate) fn switch(&mut self, key: &VolumeKey, published: Option<Published>, stage: MoveStage) {
@@ -392,35 +371,18 @@ impl Volumes {
         self.stored.values_mut().chain(moving).for_each(|volume| volume.leave(machine));
     }
 
-    // --- [IMAGES]
+    fn images(&self) -> impl Iterator<Item = (&MountPoint, VolumeEntry<'_>)> { self.iter().filter_map(|volume| Some((volume.key.try_as_image_ref()?, volume))) }
+}
 
-    pub(crate) fn mount(&mut self, project: &Project, replica: &Replica, paths: impl IntoIterator<Item = String>) -> Vec<Mount> {
-        let mounted = paths.into_iter().map(|path| {
-            let point = MountPoint { replica: replica.clone(), path: path.clone() };
-            self.stored.entry(point.into()).or_insert_with(|| StoredVolume::in_docker(project.container_name(Uuid::new_v4().simple()), None)).at(path)
-        });
-        mounted.collect()
-    }
-
-    pub(crate) fn mounted(&self, replica: &Replica, path: &str) -> Option<Mount> {
-        let (_, volume) = self.images().find(|(point, _)| point.replica == *replica && point.path == path)?;
-        Some(volume.at(path.to_owned()))
-    }
-
-    pub(crate) fn stranded<'state>(&'state self, placed: &'state BTreeSet<Replica>, runs: impl Fn(&Replica) -> bool) -> impl Iterator<Item = (&'state Address, String)> {
-        let is_empty = |replica: &&Replica| !self.images().any(|(point, _)| point.replica == **replica);
-        let running = self.images().filter(move |(MountPoint { replica, .. }, _)| !placed.contains(replica) && runs(replica));
-        running.unique_by(|(point, _)| &point.replica.owner).filter_map(move |(point, volume)| {
-            let owner = &point.replica.owner;
-            let to = placed.iter().filter(|replica| replica.owner == *owner).find(is_empty)?.target.as_ref()?;
-            Some((owner, format!("volume {} holds {point}. Moving it to {to} requires a volume transfer", volume.name())))
-        })
+impl<'state> FromIterator<VolumeEntry<'state>> for Volumes {
+    fn from_iter<T: IntoIterator<Item = VolumeEntry<'state>>>(entries: T) -> Self {
+        Self { stored: entries.into_iter().map(|VolumeEntry { key, stored }| (key.clone(), stored.clone())).collect(), ..Self::default() }
     }
 }
 
-zirbana::Rewrite! { Infrastructure: VersionId }
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+zirbana::Rewrite! { Infrastructure: VersionId }
 
 pub(crate) fn created(volume: &Volume) -> Option<Timestamp> { volume.created_at.as_deref()?.parse().ok() }
 

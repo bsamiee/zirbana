@@ -46,14 +46,6 @@ impl<'network> Device<'network> {
 
     // --- [KEYS]
 
-    pub(super) async fn register(&self, name: &str, request: Uuid) -> Result<(), MachineError> {
-        if self.registered().await?.is_none_or(|registration| registration.request != request) {
-            self.prepare_key().await?;
-            self.switch_key().await?;
-        }
-        self.machine.place([(self.folder.join("member"), Content::file(format!("{request} {name}\n"), 0o600))]).await.map(drop)
-    }
-
     pub(super) async fn registered(&self) -> Result<Option<Registration>, MachineError> {
         const READ: &str = r#"
             test ! -e "$1/member" || {
@@ -67,6 +59,14 @@ impl<'network> Device<'network> {
             Some(Some(Registration { name: name.to_owned(), request: request.parse().ok()?, keys: NEVec::try_from_vec(keys)? }))
         };
         self.read("membership in WireGuard", READ, &self.folder, parse).await
+    }
+
+    pub(super) async fn register(&self, name: &str, request: Uuid) -> Result<(), MachineError> {
+        if self.registered().await?.is_none_or(|registration| registration.request != request) {
+            self.prepare_key().await?;
+            self.switch_key().await?;
+        }
+        self.machine.place([(self.folder.join("member"), Content::file(format!("{request} {name}\n"), 0o600))]).await.map(drop)
     }
 
     pub(super) async fn prepare_key(&self) -> Result<(), MachineError> {
@@ -85,69 +85,6 @@ impl<'network> Device<'network> {
     }
 
     // --- [INTERFACE]
-
-    pub(super) async fn start(&self, settings: impl IntoIterator<Item = String>, connections: impl IntoIterator<Item = (&'static str, String)>) -> Result<(), MeshError> {
-        let files = connections.into_iter().chain([("interface.sh", include_str!("interface.sh").to_owned())]);
-        self.machine.place(files.map(|(name, text)| (self.folder.join(name), Content::file(text, 0o600)))).await?;
-        let start = self.command("start", settings);
-        self.machine.exec(&start).await?;
-        let (units, unit) = (self.units().await?, self.unit(start));
-        units.install(slice::from_ref(&unit)).await?;
-        Ok(units.start([&unit]).await?)
-    }
-
-    pub(super) async fn remove(&self) -> Result<(), MeshError> {
-        const FORGET: &str = r#"
-            test ! -e "$2" || sh "$2" stop || exit
-            test ! -e "$1" || find "$1" -mindepth 1 ! -name member -delete && rm -rf -- "$1""#;
-        self.units().await?.remove([self.unit_name()]).await?;
-        self.machine.exec(shell(FORGET).args([&self.folder, &self.script()])).await?;
-        Ok(())
-    }
-
-    pub(super) fn relay(&self, relayed: &BTreeSet<Ipv4Addr>) -> String {
-        let (family, interface) = (Family::Netdev, self.interface);
-        let table = relayed.first().map(|_| {
-            let forward = format!(r#"ip daddr {{ {} }} fwd ip to ip daddr device "{interface}""#, relayed.iter().format(", "));
-            Table { family, name: interface.to_owned(), body: format!("chain ingress {{\ntype filter hook ingress device \"{interface}\" priority filter;\n{forward}\n}}") }
-        });
-        format!("add table {family} {interface}\ndelete table {family} {interface}\n{}", table.iter().format(""))
-    }
-
-    fn script(&self) -> PathBuf { self.folder.join("interface.sh") }
-
-    fn command(&self, action: &str, settings: impl IntoIterator<Item = String>) -> NEVec<String> {
-        let words = [self.script().display().to_string(), action.to_owned()];
-        NEVec::from(("sh".to_owned(), words.into_iter().chain(settings).collect()))
-    }
-
-    // --- [BOOT]
-
-    fn units(&self) -> BoxFuture<'_, Result<Units, ServiceError>> { Box::pin(Units::connect(&self.machine, Scope::System)) }
-
-    fn unit_name(&self) -> UnitName { UnitName::new(&format!("wireguard-{}", self.interface), UnitType::Service) }
-
-    fn unit(&self, start: NEVec<String>) -> Unit {
-        let target = |name: &str| UnitName::new(name, UnitType::Target);
-        let service = ServiceUnit {
-            name: self.unit_name().prefix,
-            r#type: ServiceType::Oneshot,
-            remain_after_exit: Some(true),
-            exec_start: vec![Exec::from(start)],
-            exec_stop: vec![Exec::from(self.command("stop", []))],
-            ..
-        };
-        let options = UnitOptions {
-            description: Some(format!("WireGuard interface {}", self.interface)),
-            wants: [target("network")].into(),
-            after: [target("network-pre")].into(),
-            before: [target("network"), UnitName::new("docker", UnitType::Service)].into(),
-            ..
-        };
-        Unit { definition: service.into(), options, wanted_by: [target("multi-user")].into() }
-    }
-
-    // --- [CONTACTS]
 
     pub(super) async fn contacts(&self) -> Result<BTreeMap<PublicKey, Contact>, MachineError> {
         const READ: &str = r#"peers=$(wg show "$1" dump) && date +%s && printf '%s\n' "$peers" | tail -n +2"#;
@@ -168,5 +105,65 @@ impl<'network> Device<'network> {
             contacts.collect()
         };
         self.read("peers of WireGuard", READ, self.interface, parse).await
+    }
+
+    pub(super) async fn start(&self, settings: impl IntoIterator<Item = String>, connections: impl IntoIterator<Item = (&'static str, String)>) -> Result<(), MeshError> {
+        let files = connections.into_iter().chain([("interface.sh", include_str!("interface.sh").to_owned())]);
+        self.machine.place(files.map(|(name, text)| (self.folder.join(name), Content::file(text, 0o600)))).await?;
+        let start = self.command("start", settings);
+        self.machine.exec(&start).await?;
+        let (units, unit) = (self.units().await?, self.unit(start));
+        units.install(slice::from_ref(&unit)).await?;
+        Ok(units.start([&unit]).await?)
+    }
+
+    pub(super) fn relay(&self, relayed: &BTreeSet<Ipv4Addr>) -> String {
+        let (family, interface) = (Family::Netdev, self.interface);
+        let table = relayed.first().map(|_| {
+            let forward = format!(r#"ip daddr {{ {} }} fwd ip to ip daddr device "{interface}""#, relayed.iter().format(", "));
+            Table { family, name: interface.to_owned(), body: format!("chain ingress {{\ntype filter hook ingress device \"{interface}\" priority filter;\n{forward}\n}}") }
+        });
+        format!("add table {family} {interface}\ndelete table {family} {interface}\n{}", table.iter().format(""))
+    }
+
+    pub(super) async fn remove(&self) -> Result<(), MeshError> {
+        const FORGET: &str = r#"
+            test ! -e "$2" || sh "$2" stop || exit
+            test ! -e "$1" || find "$1" -mindepth 1 ! -name member -delete && rm -rf -- "$1""#;
+        self.units().await?.remove([self.unit_name()]).await?;
+        self.machine.exec(shell(FORGET).args([&self.folder, &self.script()])).await?;
+        Ok(())
+    }
+
+    fn script(&self) -> PathBuf { self.folder.join("interface.sh") }
+
+    fn command(&self, action: &str, settings: impl IntoIterator<Item = String>) -> NEVec<String> {
+        let words = [self.script().display().to_string(), action.to_owned()];
+        NEVec::from(("sh".to_owned(), words.into_iter().chain(settings).collect()))
+    }
+
+    // --- [BOOT]
+
+    fn units(&self) -> BoxFuture<'_, Result<Units, ServiceError>> { Box::pin(Units::connect(&self.machine, Scope::System)) }
+    fn unit_name(&self) -> UnitName { UnitName::new(&format!("wireguard-{}", self.interface), UnitType::Service) }
+
+    fn unit(&self, start: NEVec<String>) -> Unit {
+        let target = |name: &str| UnitName::new(name, UnitType::Target);
+        let service = ServiceUnit {
+            name: self.unit_name().prefix,
+            r#type: ServiceType::Oneshot,
+            remain_after_exit: Some(true),
+            exec_start: vec![Exec::from(start)],
+            exec_stop: vec![Exec::from(self.command("stop", []))],
+            ..
+        };
+        let options = UnitOptions {
+            description: Some(format!("WireGuard interface {}", self.interface)),
+            wants: [target("network")].into(),
+            after: [target("network-pre")].into(),
+            before: [target("network"), UnitName::new("docker", UnitType::Service)].into(),
+            ..
+        };
+        Unit { definition: service.into(), options, wanted_by: [target("multi-user")].into() }
     }
 }

@@ -38,6 +38,8 @@ use crate::schema::{Annotation, group, record};
 
 pub const LOCAL: &str = "local";
 
+const ADDRESS: &str = "an address: `<kind>:<name>` parts joined by `/`, such as `app:shop/database:db`";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [ADDRESSES]
@@ -86,8 +88,6 @@ macro_rules! segments {
     };
 }
 
-const ADDRESS: &str = "an address: `<kind>:<name>` parts joined by `/`, such as `app:shop/database:db`";
-
 segments! {
     named {
         App(Name) as Id, Process(Name), Replica(NonZero<usize>),
@@ -103,42 +103,40 @@ impl fmt::Display for Segment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}{}", Kind::from(self), prefixed(":", self.name())) }
 }
 
+impl Kind {
+    pub const fn reserved(self) -> Option<&'static str> {
+        match self {
+            Self::Environment => Some(LOCAL),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn spans_environments(self) -> bool { matches!(self, Self::App | Self::Environment | Self::Machine | Self::MachinePool) }
+
+    fn refused(self, found: impl Into<String>) -> InvalidValue { InvalidValue::new(format!("an identity written `{self}:<name>`{}", self.exception()), found) }
+    const fn extent(self) -> &'static str { if self.spans_environments() { "the backend" } else { "its environment" } }
+    fn exception(self) -> impl fmt::Display { prefixed(" other than ", self.reserved().map(|word| format!("`{word}`"))) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(with = "String", description = "Logical address of a declaration or of what an environment records for it, such as `app:shop/database:db` or `network:main/subnet:10.0.1.0/24`.")]
 #[display("{}", self.segments().iter().format("/"))]
 pub struct Address(NEVec<Segment>);
 
 impl Address {
-    pub fn segments(&self) -> &[Segment] { self.0.as_ref() }
-
-    pub fn kind(&self) -> Kind { self.0.last().into() }
-
-    pub fn operation(&self) -> Self { Self::from(Segment::Operation).join(self.segments().iter().cloned()) }
-
-    fn path(&self) -> &[Segment] { self.segments().strip_prefix(&[Segment::Operation]).unwrap_or(self.segments()) }
-
-    pub fn subject(&self) -> Self { NEVec::try_from_slice(self.path()).map_or_else(|| self.clone(), Self) }
-
-    pub fn root(&self) -> &Segment { self.path().first().unwrap_or(self.0.first()) }
-
-    pub fn owner(&self) -> Self { self.root().clone().into() }
-
-    pub(crate) fn identity(&self, kind: Kind) -> Option<&Name> {
-        match self.segments() {
-            [only] if Kind::from(only) == kind => only.id(),
-            _ => None,
-        }
-    }
-
-    pub fn join(&self, below: impl IntoIterator<Item = Segment>) -> Self { Self(self.0.nonempty_iter().cloned().chain(below).collect()) }
-
-    pub fn child(&self, segment: Segment) -> Self { self.join([segment]) }
-
     pub fn peering(local: &Name, peer: &Name) -> Self { Self::from(Segment::Network(local.min(peer).clone())).child(Segment::Peering(local.max(peer).clone())) }
 
+    pub fn segments(&self) -> &[Segment] { self.0.as_ref() }
+    pub fn kind(&self) -> Kind { self.0.last().into() }
+    pub fn operation(&self) -> Self { Self::from(Segment::Operation).join(self.segments().iter().cloned()) }
+    pub fn subject(&self) -> Self { NEVec::try_from_slice(self.path()).map_or_else(|| self.clone(), Self) }
+    pub fn root(&self) -> &Segment { self.path().first().unwrap_or(self.0.first()) }
+    pub fn owner(&self) -> Self { self.root().clone().into() }
+    pub fn join(&self, below: impl IntoIterator<Item = Segment>) -> Self { Self(self.0.nonempty_iter().cloned().chain(below).collect()) }
+    pub fn child(&self, segment: Segment) -> Self { self.join([segment]) }
     pub fn parent(&self) -> Option<Self> { self.segments().split_last().and_then(|(_, above)| NEVec::try_from_slice(above)).map(Self) }
-
     pub fn ancestors(&self) -> impl Iterator<Item = Self> + use<> { iter::successors(Some(self.clone()), Self::parent) }
+    pub fn contains(&self, other: &Self) -> bool { [other.segments(), other.path()].iter().any(|path| path.starts_with(self.segments())) }
 
     pub fn order(&self) -> Option<(Self, Uuid)> {
         match self.segments() {
@@ -154,7 +152,12 @@ impl Address {
         }
     }
 
-    pub fn contains(&self, other: &Self) -> bool { [other.segments(), other.path()].iter().any(|path| path.starts_with(self.segments())) }
+    pub(crate) fn identity(&self, kind: Kind) -> Option<&Name> {
+        match self.segments() {
+            [only] if Kind::from(only) == kind => only.id(),
+            _ => None,
+        }
+    }
 
     pub(crate) fn invalid_alias(&self, former: &Self) -> Option<String> {
         let form = |address: &Self| match address.segments() {
@@ -167,6 +170,8 @@ impl Address {
             kind => (form(former) != form(self)).then(|| format!("`{former}` is no address of the kind {kind}, which is written like `{self}`")),
         }
     }
+
+    fn path(&self) -> &[Segment] { self.segments().strip_prefix(&[Segment::Operation]).unwrap_or(self.segments()) }
 }
 
 impl From<Segment> for Address {
@@ -194,6 +199,8 @@ impl FromStr for Address {
 #[serde(transparent)]
 pub struct FormerAddress(pub Address);
 
+crate::Rewrite! { FormerAddress }
+
 // --- [RENAMES]
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,9 +211,7 @@ pub struct Renames {
 
 impl Renames {
     pub const fn is_empty(&self) -> bool { self.aliases.is_empty() }
-
     pub fn affects(&self, kinds: &[Kind]) -> bool { self.aliases.keys().any(|address| kinds.contains(&address.kind())) }
-
     pub fn current(&self, recorded: &Address) -> Address { Renaming { renames: self, .. }.current(recorded) }
 
     pub fn changes_owner(&self, former: &Address) -> bool {
@@ -252,9 +257,7 @@ impl Renaming<'_> {
 
 impl Rewriter for Renaming<'_> {
     fn address(&mut self, address: Address) -> Address { self.current(&address) }
-
     fn changes_owner(&self, former: &Address) -> bool { self.renames.changes_owner(former) }
-
     fn collided(&mut self, key: &impl fmt::Display) { _ = self.collision.get_or_insert_with(|| Collision { key: key.to_string() }); }
 }
 
@@ -265,9 +268,6 @@ pub struct Collision {
 }
 
 // --- [REWRITES]
-
-#[derive(Debug)]
-pub struct Definition;
 
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not say which addresses and private values it holds",
@@ -280,17 +280,15 @@ pub trait Rewrite<Owner = Definition>: Sized {
 
 pub trait Rewriter {
     fn address(&mut self, address: Address) -> Address { address }
-
     fn text(&mut self, text: String) -> String { text }
-
     fn url(&mut self, url: Url) -> Url { url }
-
     fn private(&mut self, text: String) -> String { text }
-
     fn changes_owner(&self, _: &Address) -> bool { false }
-
     fn collided(&mut self, _: &impl fmt::Display) {}
 }
+
+#[derive(Debug)]
+pub struct Definition;
 
 #[macro_export]
 macro_rules! Rewrite {
@@ -327,23 +325,6 @@ macro_rules! Rewrite {
 
 // --- [IDENTITIES]
 
-impl Kind {
-    pub const fn reserved(self) -> Option<&'static str> {
-        match self {
-            Self::Environment => Some(LOCAL),
-            _ => None,
-        }
-    }
-
-    pub(crate) const fn spans_environments(self) -> bool { matches!(self, Self::App | Self::Environment | Self::Machine | Self::MachinePool) }
-
-    fn refused(self, found: impl Into<String>) -> InvalidValue { InvalidValue::new(format!("an identity written `{self}:<name>`{}", self.exception()), found) }
-
-    const fn extent(self) -> &'static str { if self.spans_environments() { "the backend" } else { "its environment" } }
-
-    fn exception(self) -> impl fmt::Display { prefixed(" other than ", self.reserved().map(|word| format!("`{word}`"))) }
-}
-
 macro_rules! field {
     ($type:ty, $field:ident) => {{
         _ = core::mem::offset_of!($type, $field);
@@ -361,12 +342,12 @@ pub struct Id<const KIND: Kind> {
 }
 
 impl<const KIND: Kind> Id<KIND> {
-    pub const fn name(&self) -> &Name { &self.name }
-
     pub fn parse_name(name: &str) -> Result<Self, InvalidValue> {
         (KIND.reserved() != Some(name)).ok_or_else(|| KIND.refused(format!("{KIND}:{name}")))?;
         Name::try_new(name).map(Self::from)
     }
+
+    pub const fn name(&self) -> &Name { &self.name }
 }
 
 impl<const KIND: Kind> core::borrow::Borrow<Name> for Id<KIND> {
@@ -415,6 +396,8 @@ pub struct ZoneId {
 impl ZoneId {
     pub const fn domain(&self) -> &Domain { &self.domain }
 }
+
+crate::Rewrite! { ZoneId }
 
 #[expect(clippy::module_name_repetitions, reason = "`Process` is the process itself")]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, crate::Rewrite)]
@@ -496,6 +479,8 @@ impl core::borrow::Borrow<Name> for RecordedName {
     fn borrow(&self) -> &Name { &self.0 }
 }
 
+crate::Rewrite! { RecordedName }
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(with = "String", description = "Environment of a backend, such as `shop/production`.")]
 #[display("{backend}/{}", environment.name())]
@@ -512,6 +497,8 @@ impl FromStr for EnvironmentAddress {
         Ok(Self { backend: backend.parse()?, environment: Id::parse_name(environment)? })
     }
 }
+
+crate::Rewrite! { EnvironmentAddress }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(
@@ -540,6 +527,8 @@ impl FromStr for RecordedAddress {
         Ok(Self { producer, address, revision })
     }
 }
+
+crate::Rewrite! { RecordedAddress }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, derive_more::From, crate::Rewrite)]
 #[schemars(with = "String", description = "Object that supplies values: an address of this backend, or one another environment grants, written `<backend>/<environment>/<address>@<revision>`.")]
@@ -581,8 +570,6 @@ pub enum Origin {
 }
 
 impl Origin {
-    pub fn observing(&self) -> Self { self.id().map_or(Self::Create, |id| Self::Existing(id.to_owned())) }
-
     pub const fn id(&self) -> Option<&str> {
         match self {
             Self::Create => None,
@@ -591,6 +578,7 @@ impl Origin {
     }
 
     pub const fn mark(&self) -> Option<Uuid> { if let Self::Adopt { mark, .. } = self { *mark } else { None } }
+    pub fn observing(&self) -> Self { self.id().map_or(Self::Create, |id| Self::Existing(id.to_owned())) }
 }
 
 #[record]
@@ -690,5 +678,4 @@ Rewrite! {
     Attempts, Cron, Currency, HazardKind, Limits<Size>, Logs<Size>, MissedTimes, OnChange, Policy<Duration>, Protocol, Rate, Reload, Restart, Rule<Threshold>, Scope, ServiceReload, Severity,
     Start, Stop<Duration>, Strategy<Duration>, Throughput,
     ComputeUnits, Cpus, Days, Duration, Interval, Size,
-    EnvironmentAddress, FormerAddress, RecordedAddress, RecordedName, ZoneId,
 }

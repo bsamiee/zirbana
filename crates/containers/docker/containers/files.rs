@@ -2,9 +2,11 @@ use std::collections::BTreeSet;
 use std::io::{self, ErrorKind, Read};
 use std::path::Path;
 
+use bollard::body_try_stream;
+use bollard::container::PathStatResponse;
+use bollard::errors::Error;
 use bollard::models::{ExecConfig, HostConfig};
 use bollard::query_parameters::{ContainerArchiveInfoOptions, DownloadFromContainerOptions, UploadToContainerOptions};
-use bollard::{body_try_stream, container::PathStatResponse, errors::Error};
 use futures::{FutureExt, StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -97,17 +99,21 @@ impl FileUpdate {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn absolute(path: &str) -> String { format!("/{}", path.trim_matches('/')) }
+
 // --- [ENCODING]
 
 pub(super) fn serialize<S: Serializer>(uploads: &[Upload], serializer: S) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
     struct Exposed<'upload>(#[serde(serialize_with = "Upload::serialize")] &'upload Upload);
+
     serializer.collect_seq(uploads.iter().map(Exposed))
 }
 
 pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Upload>, D::Error> {
     #[derive(Deserialize)]
     struct Stored(#[serde(deserialize_with = "Upload::deserialize")] Upload);
+
     Vec::<Stored>::deserialize(deserializer).map(|uploads| uploads.into_iter().map(|Stored(upload)| upload).collect())
 }
 
@@ -131,20 +137,6 @@ impl Docker {
         self.finishing(Box::pin(restarting)).await
     }
 
-    pub(crate) async fn copy_files(&self, from: &str, to: &str, folders: &[&str], paths: &[&str]) -> Result<(), DockerError> {
-        for folder in folders {
-            let mut start = Vec::new();
-            self.archive(from, folder).take(ARCHIVE_BUFFER as u64).read_to_end(&mut start).await?;
-            self.upload_archive(to, "/", io::Cursor::new(folder_alone(folder, &start)?)).await?;
-        }
-        for path in paths {
-            self.upload_archive(to, &format!("{}/", path.rsplit_once('/').unwrap_or_default().0), self.archive(from, path)).await?;
-        }
-        Ok(())
-    }
-
-    // --- [ARCHIVES]
-
     pub async fn upload_file(&self, container: &str, path: &str, mut file: File) -> Result<(), DockerError> {
         file.rewind().await?;
         let bytes = file.metadata().await?.len();
@@ -161,6 +153,24 @@ impl Docker {
 
     pub async fn upload_archive(&self, container: &str, root: &str, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<(), DockerError> {
         self.extract(container, UploadToContainerOptions { path: root.to_owned(), ..UploadToContainerOptions::default() }, archive).await
+    }
+
+    pub(crate) async fn copy_files(&self, from: &str, to: &str, folders: &[&str], paths: &[&str]) -> Result<(), DockerError> {
+        for folder in folders {
+            let mut start = Vec::new();
+            self.archive(from, folder).take(ARCHIVE_BUFFER as u64).read_to_end(&mut start).await?;
+            self.upload_archive(to, "/", io::Cursor::new(folder_alone(folder, &start)?)).await?;
+        }
+        for path in paths {
+            self.upload_archive(to, &format!("{}/", path.rsplit_once('/').unwrap_or_default().0), self.archive(from, path)).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn extract(&self, container: &str, options: UploadToContainerOptions, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<(), DockerError> {
+        let options = UploadToContainerOptions { no_overwrite_dir_non_dir: Some("true".to_owned()), ..options };
+        let body = body_try_stream(ReaderStream::with_capacity(archive, ARCHIVE_BUFFER));
+        self.api().upload_to_container(container, Some(options), body).await.map_err(DockerError::operation("upload files to container", container))
     }
 
     async fn archives<'upload>(&self, container: &str, uploads: impl IntoIterator<Item = (String, &'upload Upload)>) -> Result<Vec<(UploadToContainerOptions, Vec<u8>)>, DockerError> {
@@ -213,12 +223,6 @@ impl Docker {
     async fn extract_each(&self, container: &str, archives: Vec<(UploadToContainerOptions, Vec<u8>)>) -> Result<(), DockerError> {
         stream::iter(archives).map(Ok).try_for_each(async |(options, archive)| self.extract(container, options, io::Cursor::new(archive)).await).await
     }
-
-    pub(super) async fn extract(&self, container: &str, options: UploadToContainerOptions, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<(), DockerError> {
-        let options = UploadToContainerOptions { no_overwrite_dir_non_dir: Some("true".to_owned()), ..options };
-        let body = body_try_stream(ReaderStream::with_capacity(archive, ARCHIVE_BUFFER));
-        self.api().upload_to_container(container, Some(options), body).await.map_err(DockerError::operation("upload files to container", container))
-    }
 }
 
 fn account<'table>(table: &'table str, key: &str) -> Option<(&'table str, &'table str)> {
@@ -227,11 +231,40 @@ fn account<'table>(table: &'table str, key: &str) -> Option<(&'table str, &'tabl
     row.map(|[_, _, id, group]| (id, group))
 }
 
+fn folder_alone(path: &str, archive: &[u8]) -> io::Result<Vec<u8>> {
+    let mut source = Archive::new(archive);
+    let folder = source.entries()?.next().ok_or(ErrorKind::UnexpectedEof)??;
+    let mut copy = Builder::new(Vec::new());
+    copy.append_data(&mut folder.header().clone(), path.trim_matches('/'), io::empty())?;
+    copy.into_inner()
+}
+
 // --- [READING]
 
 impl Docker {
     pub async fn file_status(&self, container: &str, path: &str) -> Result<Option<PathStatResponse>, DockerError> {
         allow_missing(self.api().get_container_archive_info(container, Some(ContainerArchiveInfoOptions { path: path.to_owned() })).await)
+    }
+
+    pub async fn download_archive(&self, container: &str, path: &str, output: &mut (impl AsyncWrite + Unpin)) -> Result<u64, DockerError> {
+        Ok(copy_buf(&mut self.archive(container, path), output).await?)
+    }
+
+    pub(crate) async fn read_archived(&self, container: &str, path: &str) -> Result<Option<Vec<u8>>, DockerError> {
+        let mut archive = Vec::new();
+        let mut download = self.archive(container, path).take(LARGEST_FILE + ARCHIVE_BUFFER as u64);
+        match within(RESPONSE_LIMIT, container, download.read_to_end(&mut archive)).await {
+            Err(absent) if absent.status() == Some(404) => return Ok(None),
+            Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 500, message })) if message.starts_with("RWLayer of container ") => {
+                return self.wait_removed(container).await.map(|()| None);
+            }
+            downloaded => downloaded?,
+        };
+        regular_file(&archive).map(Some).map_err(|source| DockerError::malformed(format!("file `{path}` of container {container}"), source))
+    }
+
+    fn archive(&self, container: &str, path: &str) -> impl AsyncBufRead + Unpin + Send + use<> {
+        StreamReader::new(self.api().download_from_container(container, Some(DownloadFromContainerOptions { path: path.to_owned() })).map_err(io::Error::other))
     }
 }
 
@@ -251,54 +284,6 @@ impl ProjectClient {
     }
 }
 
-impl Docker {
-    pub(crate) async fn read_archived(&self, container: &str, path: &str) -> Result<Option<Vec<u8>>, DockerError> {
-        let mut archive = Vec::new();
-        let mut download = self.archive(container, path).take(LARGEST_FILE + ARCHIVE_BUFFER as u64);
-        match within(RESPONSE_LIMIT, container, download.read_to_end(&mut archive)).await {
-            Err(absent) if absent.status() == Some(404) => return Ok(None),
-            Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 500, message })) if message.starts_with("RWLayer of container ") => {
-                return self.wait_removed(container).await.map(|()| None);
-            }
-            downloaded => downloaded?,
-        };
-        regular_file(&archive).map(Some).map_err(|source| DockerError::malformed(format!("file `{path}` of container {container}"), source))
-    }
-
-    pub async fn download_archive(&self, container: &str, path: &str, output: &mut (impl AsyncWrite + Unpin)) -> Result<u64, DockerError> {
-        Ok(copy_buf(&mut self.archive(container, path), output).await?)
-    }
-
-    fn archive(&self, container: &str, path: &str) -> impl AsyncBufRead + Unpin + Send + use<> {
-        StreamReader::new(self.api().download_from_container(container, Some(DownloadFromContainerOptions { path: path.to_owned() })).map_err(io::Error::other))
-    }
-}
-
-// --- [COMMANDS]
-
-impl ProjectClient {
-    async fn run_within(&self, container: &str, command: &[&str], paths: &[impl AsRef<str>]) -> Result<Vec<u8>, DockerError> {
-        let config = ExecConfig { user: Some("0".to_owned()), privileged: Some(true), ..ExecConfig::default() };
-        match self.commands(container).with(config).exec(words(command, "", paths)).await {
-            Err(DockerError::Exited { source: CommandError { status: ExitStatus::Exited(126 | 127), .. }, .. }) => {
-                let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), ..HostConfig::default() };
-                self.run_beside(container, host, &words(command, "/proc/1/root", paths)).await
-            }
-            ran => ran,
-        }
-    }
-
-    pub(super) async fn run_beside(&self, container: &str, host: HostConfig, command: &[impl AsRef<str>]) -> Result<Vec<u8>, DockerError> {
-        let started = temporary::Container::with_curl(self, host).await?;
-        let output = started.scoped(async |helper| helper.commands().run(command).await).await?;
-        output.success(line(command.iter().map(AsRef::as_ref))).map_err(DockerError::exited(container))
-    }
-}
-
-fn words(command: &[&str], root: &str, paths: &[impl AsRef<str>]) -> Vec<String> {
-    command.iter().map(|&word| word.to_owned()).chain(paths.iter().map(|path| format!("{root}{}", path.as_ref()))).collect()
-}
-
 fn regular_file(archive: &[u8]) -> io::Result<Vec<u8>> {
     let mut archive = Archive::new(archive);
     let mut file = archive.entries()?.next().ok_or(ErrorKind::UnexpectedEof)??;
@@ -310,15 +295,30 @@ fn regular_file(archive: &[u8]) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn folder_alone(path: &str, archive: &[u8]) -> io::Result<Vec<u8>> {
-    let mut source = Archive::new(archive);
-    let folder = source.entries()?.next().ok_or(ErrorKind::UnexpectedEof)??;
-    let mut copy = Builder::new(Vec::new());
-    copy.append_data(&mut folder.header().clone(), path.trim_matches('/'), io::empty())?;
-    copy.into_inner()
+// --- [COMMANDS]
+
+impl ProjectClient {
+    pub(super) async fn run_beside(&self, container: &str, host: HostConfig, command: &[impl AsRef<str>]) -> Result<Vec<u8>, DockerError> {
+        let started = temporary::Container::with_curl(self, host).await?;
+        let output = started.scoped(async |helper| helper.commands().run(command).await).await?;
+        output.success(line(command.iter().map(AsRef::as_ref))).map_err(DockerError::exited(container))
+    }
+
+    async fn run_within(&self, container: &str, command: &[&str], paths: &[impl AsRef<str>]) -> Result<Vec<u8>, DockerError> {
+        let config = ExecConfig { user: Some("0".to_owned()), privileged: Some(true), ..ExecConfig::default() };
+        match self.commands(container).with(config).exec(words(command, "", paths)).await {
+            Err(DockerError::Exited { source: CommandError { status: ExitStatus::Exited(126 | 127), .. }, .. }) => {
+                let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), ..HostConfig::default() };
+                self.run_beside(container, host, &words(command, "/proc/1/root", paths)).await
+            }
+            ran => ran,
+        }
+    }
 }
 
-fn absolute(path: &str) -> String { format!("/{}", path.trim_matches('/')) }
+fn words(command: &[&str], root: &str, paths: &[impl AsRef<str>]) -> Vec<String> {
+    command.iter().map(|&word| word.to_owned()).chain(paths.iter().map(|path| format!("{root}{}", path.as_ref()))).collect()
+}
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 

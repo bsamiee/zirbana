@@ -32,15 +32,10 @@ pub enum Observed {
     Undeclared(BTreeMap<String, Storage>),
 }
 
-impl From<Schema> for Observed {
-    fn from(schema: Schema) -> Self { Self::Database(Database { schema: Some(schema), ..Database::default() }) }
-}
-
 impl Observed {
     pub(crate) fn unread(reason: impl Into<String>) -> Self { Self::Unread { unresolved: reason.into() } }
 
     pub(crate) fn native_fields(&self) -> Value { json!(if let Self::HostedServer { sources } = self { BTreeMap::from([("sources", sources)]) } else { BTreeMap::new() }) }
-
     pub(crate) const fn schema(&self) -> Option<&Schema> { if let Self::Database(database) = self { database.schema.as_ref() } else { None } }
 
     pub(crate) fn remains_of(&self, reviewed: &Self) -> bool {
@@ -50,6 +45,10 @@ impl Observed {
             _ => self == reviewed,
         }
     }
+}
+
+impl From<Schema> for Observed {
+    fn from(schema: Schema) -> Self { Self::Database(Database { schema: Some(schema), ..Database::default() }) }
 }
 
 // --- [DATABASES]
@@ -127,8 +126,6 @@ impl Schema {
     }
 }
 
-zirbana::Rewrite! { Infrastructure: Compatibility, Preview, Proposal }
-
 // --- [QUEUES]
 
 #[stored]
@@ -137,12 +134,6 @@ pub struct QueueMove {
     pub to: continuity::Database,
     pub senders: BTreeSet<continuity::Database>,
     pub contents: Option<QueueContents>,
-}
-
-#[stored]
-pub enum QueueContents {
-    Unread(String),
-    Counted(Preview),
 }
 
 impl QueueMove {
@@ -162,6 +153,12 @@ impl QueueMove {
     }
 }
 
+#[stored]
+pub enum QueueContents {
+    Unread(String),
+    Counted(Preview),
+}
+
 // --- [HOSTS]
 
 #[stored(Default)]
@@ -179,6 +176,8 @@ pub struct Storage {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+zirbana::Rewrite! { Infrastructure: Compatibility, Preview, Proposal }
 
 pub(crate) fn permitted_loss(structure: Option<&Structure>) -> DataEffect {
     let may_lose = structure.is_some_and(|structure| structure.allow.keys().any(|&hazard| loss(hazard).is_some()));

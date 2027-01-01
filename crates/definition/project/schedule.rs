@@ -2,6 +2,8 @@ use zirbana_jobs::{Cron, MissedTimes};
 
 use crate::schema::record;
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
 #[record]
 #[schemars(description = "A calendar command, with rules for runs missed during downtime and runs due while another is still active.")]
 pub struct Schedule {

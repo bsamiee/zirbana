@@ -23,28 +23,6 @@ pub(super) struct Workflow {
     has_diverged: bool = false,
 }
 
-#[derive(Debug)]
-struct OpenOperation {
-    within: Option<u32>,
-    step: StepRequest,
-    progress: Progress,
-    reply: Option<Reply> = None,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Progress {
-    Opening,
-    Running,
-    Prepared,
-    Closing,
-    Recording,
-    Answered,
-}
-
-impl OpenOperation {
-    fn unfinished(&self, reason: Option<String>) -> JobsError { JobsError::UnfinishedStep { step: self.step.operation.name().to_owned(), reason } }
-}
-
 impl Workflow {
     pub(super) const fn new(lease: Lease) -> Self { Self { lease, .. } }
 
@@ -64,6 +42,22 @@ impl Workflow {
                 None
             }
         }
+    }
+
+    pub(super) fn end(&mut self, request: u32, failure: Option<Failure>) -> ControlFlow<()> {
+        let Some(open) = self.operations.get_mut(&request) else { return ControlFlow::Continue(()) };
+        let progress = open.progress;
+        let ended = match (failure, progress, &open.step.operation) {
+            (None, Progress::Prepared | Progress::Answered, Operation::Completion) => ControlFlow::Break(()),
+            (None, Progress::Answered, _) => ControlFlow::Continue(()),
+            (failure, ..) => {
+                open.reply = None;
+                self.fail(request, failure.unwrap_or_default());
+                ControlFlow::Continue(())
+            }
+        };
+        (progress != Progress::Recording).then(|| self.operations.remove(&request));
+        ended
     }
 
     fn open(&mut self, request: u32, within: Option<u32>, branch: &str, operation: Operation) -> Result<Option<Answer>, JobsError> {
@@ -116,22 +110,6 @@ impl Workflow {
         Ok(None)
     }
 
-    pub(super) fn end(&mut self, request: u32, failure: Option<Failure>) -> ControlFlow<()> {
-        let Some(open) = self.operations.get_mut(&request) else { return ControlFlow::Continue(()) };
-        let progress = open.progress;
-        let ended = match (failure, progress, &open.step.operation) {
-            (None, Progress::Prepared | Progress::Answered, Operation::Completion) => ControlFlow::Break(()),
-            (None, Progress::Answered, _) => ControlFlow::Continue(()),
-            (failure, ..) => {
-                open.reply = None;
-                self.fail(request, failure.unwrap_or_default());
-                ControlFlow::Continue(())
-            }
-        };
-        (progress != Progress::Recording).then(|| self.operations.remove(&request));
-        ended
-    }
-
     fn fail(&mut self, request: u32, Failure { reason, code }: Failure) {
         self.has_diverged |= code == Some(ErrorCode::NonDeterministic);
         if let Some(open) = self.operations.get(&request) {
@@ -140,6 +118,8 @@ impl Workflow {
     }
 
     // --- [RECORDS]
+
+    pub(super) fn recording(&self) -> usize { self.operations.values().filter(|open| open.progress == Progress::Recording).count() }
 
     pub(super) fn turns(&mut self) -> impl Iterator<Item = Command> {
         iter::from_fn(|| {
@@ -152,6 +132,25 @@ impl Workflow {
                 Err(refusal) => self.recorded(request, Err(refusal)),
             }
         })
+    }
+
+    pub(super) fn recorded(&mut self, request: u32, answer: Result<Answer, JobsError>) -> Option<Command> {
+        let open = self.operations.get_mut(&request)?;
+        match (answer, open.reply.take()) {
+            (Ok(answer), Some(reply)) => {
+                open.progress = match &answer {
+                    Answer::Opened(_) => Progress::Running,
+                    Answer::Recorded(_) => Progress::Answered,
+                };
+                Some(Command::Answer(reply, Ok(answer)))
+            }
+            (answer, reply) => {
+                let refusal = answer.err();
+                self.fail(request, refusal.as_ref().map_or_default(Failure::from));
+                self.operations.remove(&request);
+                Some(Command::Answer(reply?, Err(refusal?)))
+            }
+        }
     }
 
     fn turn(&self, request: u32, open: &OpenOperation) -> Poll<Result<(), JobsError>> {
@@ -175,33 +174,7 @@ impl Workflow {
         Some(Command::Record { request, step: StepRequest { result, receipt, ..open.step.clone() } })
     }
 
-    pub(super) fn recorded(&mut self, request: u32, answer: Result<Answer, JobsError>) -> Option<Command> {
-        let open = self.operations.get_mut(&request)?;
-        match (answer, open.reply.take()) {
-            (Ok(answer), Some(reply)) => {
-                open.progress = match &answer {
-                    Answer::Opened(_) => Progress::Running,
-                    Answer::Recorded(_) => Progress::Answered,
-                };
-                Some(Command::Answer(reply, Ok(answer)))
-            }
-            (answer, reply) => {
-                let refusal = answer.err();
-                self.fail(request, refusal.as_ref().map_or_default(Failure::from));
-                self.operations.remove(&request);
-                Some(Command::Answer(reply?, Err(refusal?)))
-            }
-        }
-    }
-
-    pub(super) fn recording(&self) -> usize { self.operations.values().filter(|open| open.progress == Progress::Recording).count() }
-
     // --- [CONCLUSION]
-
-    fn finished(&self, within: Option<u32>) -> Result<(), JobsError> {
-        let unfinished = || self.operations.values().find(|open| open.within == within).map(|open| open.unfinished(None));
-        self.failures.get(&within).cloned().or_else(unfinished).map_or(Ok(()), Err)
-    }
 
     pub(super) fn conclude(&self, outcome: Option<Outcome>, explanation: Option<String>) -> (Outcome, Result<Answer, JobsError>) {
         let (outcome, refusal) = match (self.has_diverged, outcome, self.finished(None)) {
@@ -216,4 +189,31 @@ impl Workflow {
         };
         (outcome, refusal.map_or_else(|| Ok(Answer::null()), Err))
     }
+
+    fn finished(&self, within: Option<u32>) -> Result<(), JobsError> {
+        let unfinished = || self.operations.values().find(|open| open.within == within).map(|open| open.unfinished(None));
+        self.failures.get(&within).cloned().or_else(unfinished).map_or(Ok(()), Err)
+    }
+}
+
+#[derive(Debug)]
+struct OpenOperation {
+    within: Option<u32>,
+    step: StepRequest,
+    progress: Progress,
+    reply: Option<Reply> = None,
+}
+
+impl OpenOperation {
+    fn unfinished(&self, reason: Option<String>) -> JobsError { JobsError::UnfinishedStep { step: self.step.operation.name().to_owned(), reason } }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    Opening,
+    Running,
+    Prepared,
+    Closing,
+    Recording,
+    Answered,
 }

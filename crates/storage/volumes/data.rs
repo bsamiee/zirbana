@@ -21,9 +21,7 @@ use crate::trees::{Attribute, Basis, Copied, Depth, Tree, Writers};
 
 impl Volume<Data> {
     pub fn path(&self) -> PathBuf { self.directory.files(self.contents.current) }
-
     pub fn tree(&self) -> Tree { self.directory.tree(self.contents.current) }
-
     pub async fn uses(&self) -> Result<BTreeSet<Use>, VolumeError> { self.directory.uses(&self.path()).await }
 
     // --- [CAPTURE]
@@ -155,15 +153,15 @@ impl Volume<Data> {
         installed.and(settled).map(|()| self.path())
     }
 
-    async fn settle(&mut self, is_required: impl Fn(&Uuid) -> bool) -> Result<(), VolumeError> {
-        self.edit(async |directory: &Directory, record: &mut Record<Data>| directory.settle(&record.contents, is_required).await).await.map(drop)
-    }
-
     pub fn former(&self, id: Uuid) -> Option<PathBuf> {
         match self.contents.restorations.get(&id)? {
             Restored::Installed { former } => Some(self.directory.files(*former)),
             Restored::Copied { .. } | Restored::Staged(_) => None,
         }
+    }
+
+    async fn settle(&mut self, is_required: impl Fn(&Uuid) -> bool) -> Result<(), VolumeError> {
+        self.edit(async |directory: &Directory, record: &mut Record<Data>| directory.settle(&record.contents, is_required).await).await.map(drop)
     }
 
     // --- [RETENTION]
@@ -204,6 +202,19 @@ impl Volume<Data> {
     }
 }
 
+impl Mount {
+    pub async fn while_assigned<T>(&self, machine: &Machine, volume: Uuid, within: Duration, work: impl Future<Output = T>) -> Result<Option<T>, VolumeError> {
+        let machine = machine.root();
+        let own = identity(&machine).await?;
+        let working = async |ledger: Ledger| match ledger.open::<Data>()?.contents.machine {
+            Some(assigned) if assigned == own => Ok(Some(work.await)),
+            Some(_) | None => Ok(None),
+        };
+        let assigned = async { self.locate(&machine, volume).await?.while_locked(Access::Read, working).await };
+        timeout(within, assigned).await.map_err(|_| MachineError::Timeout { host: machine.host().into_owned(), operation: format!("the use of volume {volume}") })?
+    }
+}
+
 impl Directory {
     fn aside(&self, data: &Data, id: Uuid) -> PathBuf { self.files(data.current).with_file_name(id.to_string()) }
 
@@ -228,18 +239,5 @@ impl Directory {
             self.machine.exec(shell(SETTLE).args([&aside, &place, &displaced])).await?;
         }
         Ok(())
-    }
-}
-
-impl Mount {
-    pub async fn while_assigned<T>(&self, machine: &Machine, volume: Uuid, within: Duration, work: impl Future<Output = T>) -> Result<Option<T>, VolumeError> {
-        let machine = machine.root();
-        let own = identity(&machine).await?;
-        let working = async |ledger: Ledger| match ledger.open::<Data>()?.contents.machine {
-            Some(assigned) if assigned == own => Ok(Some(work.await)),
-            Some(_) | None => Ok(None),
-        };
-        let assigned = async { self.locate(&machine, volume).await?.while_locked(Access::Read, working).await };
-        timeout(within, assigned).await.map_err(|_| MachineError::Timeout { host: machine.host().into_owned(), operation: format!("the use of volume {volume}") })?
     }
 }

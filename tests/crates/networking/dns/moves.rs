@@ -14,9 +14,7 @@ use zirbana_dns::{DnsError, ZoneProvider};
 
 use crate::publications::{Fault, HOST, InMemoryProvider, KINDS, OURS, OWNED_RECORDS, OWNED_SETS, PROOFS, Publisher, RECORDS, SETS, SHOP, THEIRS, record, record_sets, restored, values};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const LOOKS: usize = 10;
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub(crate) struct Moving {
@@ -39,6 +37,7 @@ impl Moving {
     pub(crate) fn publisher(&self, held: impl IntoIterator<Item = RecordSet>) -> Publisher { Publisher::new(self.client.publisher(&self.current), held) }
 
     pub(crate) async fn settle(&mut self) -> Result<Vec<DnsError>, DnsError> {
+        const LOOKS: usize = 10;
         for _ in 0..LOOKS {
             let comparison = self.client.compare(&self.current).await?;
             let is_stored = comparison.record == self.current;

@@ -19,20 +19,6 @@ use crate::services::{Hosting, Instance, ServicePlacement, Share};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DEMANDS]
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct Demand {
-    pub targets: BTreeMap<ComputeTarget, Range> = BTreeMap::new(),
-    pub copies: Range = Range::exactly(0),
-    pub scale: Option<Scale> = None,
-    pub declared: Compute = Compute { .. },
-    pub reserved: Compute = Compute { .. },
-    pub ports: BTreeSet<NonZero<u16>> = BTreeSet::new(),
-    pub load: Load = Load::Fixed,
-    pub is_proxied: bool = false,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Scale {
     pub desired: u32,
@@ -48,7 +34,33 @@ pub(super) enum Load {
     Divided(Size),
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Demand {
+    pub targets: BTreeMap<ComputeTarget, Range> = BTreeMap::new(),
+    pub copies: Range = Range::exactly(0),
+    pub scale: Option<Scale> = None,
+    pub declared: Compute = Compute { .. },
+    pub reserved: Compute = Compute { .. },
+    pub ports: BTreeSet<NonZero<u16>> = BTreeSet::new(),
+    pub load: Load = Load::Fixed,
+    pub is_proxied: bool = false,
+}
+
 impl Demand {
+    pub(super) fn server(category: ServiceKind, engine: ServiceEngine, declared: Compute) -> Self {
+        let default = engine.memory(category).filter(|_| declared.memory.is_none());
+        let load = match (engine, default.filter(|_| engine.fixed_memory(category).is_none())) {
+            (_, None) => Load::Fixed,
+            (ServiceEngine::Postgres, Some(least)) => Load::Divided(least),
+            (_, Some(least)) => Load::Elastic(least),
+        };
+        let logs = log_bytes(Logs::default()).saturating_mul(engine.ports().len() as u64);
+        let reserved = Compute { memory: declared.memory.or(default), disk_bytes: logs, ..declared };
+        Self { declared, reserved, load, is_proxied: interface(category).is_proxied, .. }
+    }
+
+    pub(super) fn proxy() -> Self { Self { load: Load::Fixed, ..Self::server(ServiceKind::ReverseProxy, ServiceEngine::Traefik, Compute { .. }) } }
+
     fn new(on: &Candidates, desired: Option<usize>, is_left_out: impl Fn(&ComputeTarget) -> bool) -> Self {
         let any = Range::up_to(whole(on.copies.per_target().get()));
         let targets = |range: &dyn Fn(&ComputeTarget) -> Range| on.targets.iter().map(|target| (target.clone(), range(target))).collect::<BTreeMap<_, _>>();
@@ -72,24 +84,8 @@ impl Demand {
         }
     }
 
-    pub(super) fn server(category: ServiceKind, engine: ServiceEngine, declared: Compute) -> Self {
-        let default = engine.memory(category).filter(|_| declared.memory.is_none());
-        let load = match (engine, default.filter(|_| engine.fixed_memory(category).is_none())) {
-            (_, None) => Load::Fixed,
-            (ServiceEngine::Postgres, Some(least)) => Load::Divided(least),
-            (_, Some(least)) => Load::Elastic(least),
-        };
-        let logs = log_bytes(Logs::default()).saturating_mul(engine.ports().len() as u64);
-        let reserved = Compute { memory: declared.memory.or(default), disk_bytes: logs, ..declared };
-        Self { declared, reserved, load, is_proxied: interface(category).is_proxied, .. }
-    }
-
-    pub(super) fn proxy() -> Self { Self { load: Load::Fixed, ..Self::server(ServiceKind::ReverseProxy, ServiceEngine::Traefik, Compute { .. }) } }
-
     pub(super) const fn is_asleep(&self) -> bool { matches!(self.scale, Some(Scale { desired: 0, .. })) }
-
     pub(super) const fn seated(&self) -> Range { if self.is_asleep() { Range::exactly(1) } else { self.copies } }
-
     pub(super) const fn is_task(&self) -> bool { matches!(self.load, Load::Task) }
 
     pub(super) const fn elastic(&self) -> Option<Size> {
@@ -110,8 +106,6 @@ impl Demand {
     pub(super) fn running(&self, observed: Option<Compute>) -> Compute { Compute { disk_bytes: 0, ..self.reserved.reserve(observed.unwrap_or_default()) } }
 }
 
-// --- [PREREQUISITES]
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Prerequisite {
     pub link: Link,
@@ -120,11 +114,8 @@ pub(super) struct Prerequisite {
 
 impl Prerequisite {
     pub(super) fn is_local(&self) -> bool { matches!(self.link.to.kind(), Kind::Volume | Kind::Container) }
-
     pub(super) fn is_entry(&self) -> bool { self.link.relation == Relation::Serves }
 }
-
-// --- [WORKLOADS]
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Workloads {
@@ -138,7 +129,6 @@ pub(super) struct Workloads {
 
 impl Workloads {
     pub(super) fn get(&self, workload: &Address) -> Option<&Demand> { self.requested.get(workload).or_else(|| self.others.get(workload)) }
-
     pub(super) fn calls(&self) -> impl Iterator<Item = [&Address; 2]> { self.uses.iter().filter(|(_, called)| called.kind() == Kind::Process).map(|(caller, called)| [caller, called]) }
 
     pub(super) fn beside(&self, process: &Address, successor: &Address, demand: Demand) -> Self {

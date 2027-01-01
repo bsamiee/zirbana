@@ -11,7 +11,6 @@ use backon::{ExponentialBuilder, Retryable};
 use futures::future::{FutureExt, LocalBoxFuture};
 use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::sleep;
 
@@ -25,19 +24,14 @@ pub trait Shared {
     type Error: core::error::Error;
 
     fn recycle(&self, value: &Self::Value) -> impl Future<Output = Result<Option<Self::Value>, Self::Error>> { ready(Ok(Some(value.clone()))) }
-
     fn close(&self, _: &Self::Key, _: Option<&Self::Value>) -> impl Future<Output = Result<(), Self::Error>> { ready(Ok(())) }
 }
 
 pub impl(self) trait Drain<Error> {
     fn is_settled(&self) -> bool;
-
     fn expire(&self) -> LocalBoxFuture<'_, !>;
-
     fn drain(&self) -> LocalBoxFuture<'_, Vec<Error>>;
 }
-
-// --- [STATUS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Occupancy {
@@ -52,23 +46,6 @@ pub enum State {
     Open,
     Unclosed(Option<String>),
 }
-
-// --- [PLACES]
-
-#[derive(Debug)]
-enum Slot<V> {
-    Closed,
-    Open(V),
-    Unclosed(Option<V>, Option<String>),
-}
-
-#[derive(Debug, Clone)]
-struct Place<V> {
-    members: Weak<()>,
-    slot: Arc<AsyncMutex<Slot<V>>>,
-}
-
-// --- [POOL]
 
 #[derive(Debug)]
 pub struct Pool<S: Shared> {
@@ -86,6 +63,15 @@ impl<S: Shared> Pool<S> {
     }
 
     pub const fn shared(&self) -> &S { &self.shared }
+
+    pub fn status(&self) -> BTreeMap<S::Key, Occupancy> {
+        let state = |place: &Place<S::Value>| match place.slot.try_lock().as_deref() {
+            Err(_) | Ok(Slot::Closed) => State::Changing,
+            Ok(Slot::Open(_)) => State::Open,
+            Ok(Slot::Unclosed(_, reason)) => State::Unclosed(reason.clone()),
+        };
+        self.places.lock().iter().map(|(key, place)| (key.clone(), Occupancy { members: place.members.strong_count(), state: state(place) })).collect()
+    }
 
     pub async fn join(&self, key: S::Key, open: impl AsyncFnOnce() -> Result<S::Value, S::Error>) -> Result<Member<'_, S>, S::Error> {
         let (membership, slot) = self.enter(key);
@@ -106,15 +92,13 @@ impl<S: Shared> Pool<S> {
         Ok(Member { membership, value })
     }
 
-    fn enter(&self, key: S::Key) -> (Membership<'_, S>, Arc<AsyncMutex<Slot<S::Value>>>) {
+    fn enter(&self, key: S::Key) -> (Membership<'_, S>, Arc<tokio::sync::Mutex<Slot<S::Value>>>) {
         let mut places = self.places.lock();
-        let place = places.entry(key.clone()).or_insert_with(|| Place { members: Weak::new(), slot: Arc::new(AsyncMutex::new(Slot::Closed)) });
+        let place = places.entry(key.clone()).or_insert_with(|| Place { members: Weak::new(), slot: Arc::new(tokio::sync::Mutex::new(Slot::Closed)) });
         let members = place.members.upgrade().unwrap_or_default();
         place.members = Arc::downgrade(&members);
         (Membership { pool: self, key, members }, Arc::clone(&place.slot))
     }
-
-    // --- [CLOSING]
 
     async fn close_vacant(&self, key: &S::Key, Place { members, slot }: &Place<S::Value>) -> Result<(), S::Error> {
         let mut slot = slot.lock().await;
@@ -137,17 +121,6 @@ impl<S: Shared> Pool<S> {
         self.places.lock().extract_if(key..=key, |_, place| place.members.strong_count() == 0).for_each(drop);
         Ok(())
     }
-
-    // --- [STATUS]
-
-    pub fn status(&self) -> BTreeMap<S::Key, Occupancy> {
-        let state = |place: &Place<S::Value>| match place.slot.try_lock().as_deref() {
-            Err(_) | Ok(Slot::Closed) => State::Changing,
-            Ok(Slot::Open(_)) => State::Open,
-            Ok(Slot::Unclosed(_, reason)) => State::Unclosed(reason.clone()),
-        };
-        self.places.lock().iter().map(|(key, place)| (key.clone(), Occupancy { members: place.members.strong_count(), state: state(place) })).collect()
-    }
 }
 
 impl<S: Shared> Drain<S::Error> for Pool<S> {
@@ -167,26 +140,6 @@ impl<S: Shared> Drain<S::Error> for Pool<S> {
         let places = self.places.lock().iter().map(|(key, place)| (key.clone(), Arc::clone(&place.slot))).collect::<Vec<_>>();
         let closing = stream::iter(places).map(async |(key, slot)| self.close(&key, &mut *slot.lock().await).await.err());
         closing.buffer_unordered(usize::MAX).filter_map(ready).collect().boxed_local()
-    }
-}
-
-// --- [MEMBERS]
-
-#[derive(derive_more::Debug)]
-struct Membership<'pool, S: Shared> {
-    #[debug(skip)]
-    pool: &'pool Pool<S>,
-    key: S::Key,
-    members: Arc<()>,
-}
-
-impl<S: Shared> Drop for Membership<'_, S> {
-    fn drop(&mut self) {
-        let Self { pool, key, members } = self;
-        let places = pool.places.lock();
-        drop(mem::take(members));
-        let vacated = places.get(key).filter(|place| place.members.strong_count() == 0);
-        vacated.into_iter().for_each(|place| drop(pool.vacated.send((key.clone(), place.clone()))));
     }
 }
 
@@ -221,6 +174,36 @@ impl<S: Shared> Resource for Member<'_, S> {
     type Error = S::Error;
 
     async fn perform(&mut self, action: !) -> Result<(), S::Error> { match action {} }
-
     async fn release(self) -> Result<(), Unreleased<Self, S::Error>> { Ok(()) }
+}
+
+#[derive(Debug)]
+enum Slot<V> {
+    Closed,
+    Open(V),
+    Unclosed(Option<V>, Option<String>),
+}
+
+#[derive(Debug, Clone)]
+struct Place<V> {
+    members: Weak<()>,
+    slot: Arc<tokio::sync::Mutex<Slot<V>>>,
+}
+
+#[derive(derive_more::Debug)]
+struct Membership<'pool, S: Shared> {
+    #[debug(skip)]
+    pool: &'pool Pool<S>,
+    key: S::Key,
+    members: Arc<()>,
+}
+
+impl<S: Shared> Drop for Membership<'_, S> {
+    fn drop(&mut self) {
+        let Self { pool, key, members } = self;
+        let places = pool.places.lock();
+        drop(mem::take(members));
+        let vacated = places.get(key).filter(|place| place.members.strong_count() == 0);
+        vacated.into_iter().for_each(|place| drop(pool.vacated.send((key.clone(), place.clone()))));
+    }
 }

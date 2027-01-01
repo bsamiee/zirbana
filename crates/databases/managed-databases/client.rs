@@ -88,15 +88,6 @@ impl ServerClient {
         client.administrator(route, password).await
     }
 
-    pub(crate) fn named_administrator(&self) -> Result<&AdministratorLogin, ProviderError> {
-        let login = self.server.observed.administrator.as_ref();
-        login.ok_or_else(|| self.refuse("its supplier names no administrator. The credential in use needs the right to read the connection of the server"))
-    }
-
-    fn unsigned(&self) -> ProviderError {
-        self.refuse("no password of its administrator is at hand. Pass the one you hold, or sign in to the account with the right to read the credentials of databases")
-    }
-
     pub async fn administer<T, E: From<ProviderError>>(
         &self,
         tasks: &TaskTracker,
@@ -109,6 +100,15 @@ impl ServerClient {
             Ok(administrator) => self.reach(tasks, &administrator.endpoint, None, within, async || work(&administrator).await).await,
             Err(error) => (Err(error.into()), Ok(())),
         }
+    }
+
+    pub(crate) fn named_administrator(&self) -> Result<&AdministratorLogin, ProviderError> {
+        let login = self.server.observed.administrator.as_ref();
+        login.ok_or_else(|| self.refuse("its supplier names no administrator. The credential in use needs the right to read the connection of the server"))
+    }
+
+    fn unsigned(&self) -> ProviderError {
+        self.refuse("no password of its administrator is at hand. Pass the one you hold, or sign in to the account with the right to read the credentials of databases")
     }
 
     // --- [ADMISSION]
@@ -180,14 +180,14 @@ pub struct Administrator {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn addresses(host: String) -> BTreeSet<IpAddr> { lookup_host((host, 0)).await.into_iter().flatten().map(|address| address.ip()).collect() }
-
 pub async fn public_address() -> Result<IpNet, ProviderError> {
     let client = http::Client::hosted(Provider::Aws, "https://checkip.amazonaws.com")?;
     let answer = client.send(client.request(Method::GET, [])?).await?;
     let address = str::from_utf8(&answer.body).ok().and_then(|text| text.trim().parse::<Ipv4Addr>().ok());
     address.map(|address| IpNet::from(IpAddr::V4(address))).ok_or_else(|| ProviderError::incomplete(Provider::Aws, "the public address of this computer"))
 }
+
+async fn addresses(host: String) -> BTreeSet<IpAddr> { lookup_host((host, 0)).await.into_iter().flatten().map(|address| address.ip()).collect() }
 
 async fn answers(provider: Provider, Endpoint { host, port, .. }: &Endpoint, own: IpNet, deadline: Deadline) -> Result<(), ProviderError> {
     let dial = async || -> io::Result<TcpStream> { timeout(Duration::from_secs(5), TcpStream::connect(format!("{host}:{port}"))).await? };

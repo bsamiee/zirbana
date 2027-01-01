@@ -151,10 +151,6 @@ pub(super) struct SessionScope<'home> {
 impl<'home> SessionScope<'home> {
     const BYTES: usize = 8;
 
-    fn digest(hash: Sha256) -> String { hex::encode(&hash.finalize().0[..Self::BYTES]) }
-
-    fn prefix(daemon: &str) -> String { Self::digest(Sha256::new().chain_update(daemon)) }
-
     fn new(home: EngineHome<'home>, engine: &Engine, CheckoutDocker { daemon, socket }: &CheckoutDocker) -> io::Result<Self> {
         let own = Sha256::new().chain_update(&engine.version).chain_update([0]).chain_update(socket.as_os_str().as_encoded_bytes());
         Ok(Self { home, identity: home_identity(home)?, name: format!("{}{}", Self::prefix(daemon), Self::digest(own)) })
@@ -171,25 +167,36 @@ impl<'home> SessionScope<'home> {
         Ok(names.unique().filter_map(|name| Self::parse(home, &identity, name)).collect())
     }
 
-    // --- [FILES]
-
-    fn path(&self, kind: &str) -> PathBuf { self.home.path(Location::Sessions).join(format!("{}.{kind}", self.name)) }
-
-    fn endpoint(&self) -> Endpoint { Endpoint { socket: self.path("sock") } }
-
-    async fn remember(&self, docker: &Path) -> io::Result<()> {
-        let recorded = fs_err::tokio::symlink(docker, self.path("docker")).await;
-        recorded.or_else(|error| (error.kind() == io::ErrorKind::AlreadyExists).ok_or(error))
-    }
-
     pub(super) async fn docker_sockets(home: EngineHome<'home>) -> io::Result<BTreeSet<PathBuf>> {
         let reading = Self::recorded(home).await?.into_iter().map(async |scope| existing(fs_err::tokio::read_link(scope.path("docker")).await));
         join_all(reading).await.into_iter().filter_map(Result::transpose).collect()
     }
 
-    // --- [REMOVAL]
+    pub(super) async fn clear_ended(home: EngineHome<'home>, engines: &BTreeMap<String, Docker>) -> Result<(), DeploymentError> {
+        let identity = home_identity(home)?;
+        let listing = join_all(engines.values().map(|docker| docker.engines(const { &NAMESPACE }, &identity)));
+        let (recorded, listed) = join(Self::recorded(home), listing).await;
+        let (labelled, unread): (Vec<_>, Vec<_>) = listed.into_iter().partition_result();
+        let labelled = labelled.into_iter().flatten().filter_map(|name| Self::parse(home, &identity, &name));
+        let clearing = recorded?.into_iter().chain(labelled).unique_by(|scope| scope.name.clone()).map(async |scope| {
+            let Some(_reclaimed) = scope.endpoint().try_reclaim()? else { return Ok(()) };
+            let engine = engines.iter().find(|(daemon, _)| scope.name.starts_with(&Self::prefix(daemon)));
+            OptionFuture::from(engine.map(|(_, docker)| scope.clear(docker))).await.unwrap_or(Ok(()))
+        });
+        let cleared = join_all(clearing).await;
+        DeploymentError::all(unread.into_iter().map(DeploymentError::from).chain(cleared.into_iter().filter_map(Result::err)))
+    }
 
+    fn digest(hash: Sha256) -> String { hex::encode(&hash.finalize().0[..Self::BYTES]) }
+    fn prefix(daemon: &str) -> String { Self::digest(Sha256::new().chain_update(daemon)) }
+    fn path(&self, kind: &str) -> PathBuf { self.home.path(Location::Sessions).join(format!("{}.{kind}", self.name)) }
+    fn endpoint(&self) -> Endpoint { Endpoint { socket: self.path("sock") } }
     fn objects<'scope>(&'scope self, session: Option<&'scope str>) -> Scope<'scope> { Scope { namespace: const { &NAMESPACE }, home: &self.identity, engine: &self.name, session } }
+
+    async fn remember(&self, docker: &Path) -> io::Result<()> {
+        let recorded = fs_err::tokio::symlink(docker, self.path("docker")).await;
+        recorded.or_else(|error| (error.kind() == io::ErrorKind::AlreadyExists).ok_or(error))
+    }
 
     async fn discard_app(&self, docker: &Docker, app: &str) -> Result<(), DeploymentError> {
         discard_builds(&docker.project(&Project::new(NAMESPACE, app), processors()), self.home).await?;
@@ -207,21 +214,6 @@ impl<'home> SessionScope<'home> {
         docker.remove_scope(self.objects(None), processors()).await?;
         self.discard_apps(docker).await?;
         Ok(existing(fs_err::tokio::remove_file(self.path("docker")).await).map(drop)?)
-    }
-
-    pub(super) async fn clear_ended(home: EngineHome<'home>, engines: &BTreeMap<String, Docker>) -> Result<(), DeploymentError> {
-        let identity = home_identity(home)?;
-        let listing = join_all(engines.values().map(|docker| docker.engines(const { &NAMESPACE }, &identity)));
-        let (recorded, listed) = join(Self::recorded(home), listing).await;
-        let (labelled, unread): (Vec<_>, Vec<_>) = listed.into_iter().partition_result();
-        let labelled = labelled.into_iter().flatten().filter_map(|name| Self::parse(home, &identity, &name));
-        let clearing = recorded?.into_iter().chain(labelled).unique_by(|scope| scope.name.clone()).map(async |scope| {
-            let Some(_reclaimed) = scope.endpoint().try_reclaim()? else { return Ok(()) };
-            let engine = engines.iter().find(|(daemon, _)| scope.name.starts_with(&Self::prefix(daemon)));
-            OptionFuture::from(engine.map(|(_, docker)| scope.clear(docker))).await.unwrap_or(Ok(()))
-        });
-        let cleared = join_all(clearing).await;
-        DeploymentError::all(unread.into_iter().map(DeploymentError::from).chain(cleared.into_iter().filter_map(Result::err)))
     }
 }
 
@@ -245,13 +237,7 @@ impl<'engine> SessionProcess<'engine> {
         Ok(Self::new(home, engine, CheckoutDocker::reached(docker, docker.daemon_id().await?)?)?)
     }
 
-    async fn require(&self, docker: &Docker) -> Result<(), DeploymentError> {
-        let (observed, CheckoutDocker { daemon, socket }) = (docker.daemon_id().await?, &self.docker);
-        (*daemon == observed).ok_or_else(|| DeploymentError::reported(FailureClass::Retry, format!("Docker socket `{}` now reaches daemon `{observed}`, expected `{daemon}`", socket.display())))
-    }
-
     pub fn endpoint(&self) -> Endpoint { self.scope.endpoint() }
-
     pub fn owner(&self, session: &str) -> Owner { Owner { home: self.scope.identity.clone(), engine: self.scope.name.clone(), session: session.to_owned() } }
 
     pub(super) fn project(&self, session: &SessionKey) -> Project {
@@ -275,11 +261,71 @@ impl<'engine> SessionProcess<'engine> {
         self.endpoint().connect_or_start(Ready::within().into(), server).await.map_err(during("start the session process"))
     }
 
+    pub async fn session(&self, session: SessionKey) -> Result<(Held<UnixStream>, SessionValues), DeploymentError> { self.lease(&LeaseRequest::Session(session), "hold the session").await }
+
+    pub async fn serve(&self, grace: Duration, idle: Duration, reaper: Option<Duration>, mut report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {
+        let Self { scope, docker: CheckoutDocker { daemon, socket }, .. } = self;
+        let listening = async {
+            let docker = Docker::connect(zirbana_docker::Host::socket(socket))?;
+            self.require(&docker).await?;
+            let claim = scope.endpoint().claim().map_err(during("serve sessions"))?;
+            scope.remember(socket).await?;
+            let engines = BTreeMap::from([(daemon.clone(), docker.clone())]);
+            let (emptied, others) = join(docker.remove_scope(scope.objects(None), processors()), SessionScope::clear_ended(scope.home, &engines)).await;
+            emptied?;
+            let discarded = DeploymentError::cleaned(others, scope.discard_apps(&docker).await);
+            discarded.unwrap_or_else(|failure| tracing::warn!(error = %failure, "could not remove all that ended sessions left"));
+            let reaper = OptionFuture::from(reaper.map(|patience| docker.reaper(scope.objects(None), patience))).await.transpose().unwrap_or_else(|refused| {
+                tracing::warn!(error = %Report::new(refused), "Docker runs no session reaper, so the objects of a killed session process stay until the next session or `prune`");
+                None
+            });
+            let receiver = Receiver::listen(scope.home)?;
+            Ok::<_, DeploymentError>((claim.bind(&mut report).map_err(during("serve sessions"))?, receiver, docker, reaper))
+        };
+        let listening = listening.await.inspect_err(|failure| {
+            let reported = report_failure(&mut report, refusal(failure));
+            reported.unwrap_or_else(|unreported| tracing::warn!(error = %Report::new(unreported), "could not report why the session process did not start"));
+        });
+        let (listener, (receiver, incoming), docker, mut reaper) = listening?;
+        let routes = Routes::default();
+        let (store, ended) = (TelemetryStore::new(&receiver.history), CancellationToken::new());
+        let receiving = TelemetryServer::new(store.clone(), Limits::default(), Forwarding::default()).serve(incoming, ended.clone().cancelled_owned());
+        let receiving = AbortOnDropHandle::new(tokio::spawn(receiving));
+        let stopped = async {
+            tokio::select! {
+                () = shutdown => (),
+                Some(lost) = OptionFuture::from(reaper.as_mut().map(Reaper::lost)) => tracing::warn!(error = %Report::new(lost), "the session reaper ended, so its sessions end with it"),
+            }
+        };
+        let sessions = Pool::new(Sessions { process: self, docker: &docker, receiver, store }, grace);
+        let components = Pool::new(Components { process: self, docker: &docker, routes: &routes }, grace);
+        let servers = Pool::new(Servers { docker: docker.project(&self.project(&SessionKey::Fixtures), processors()), home: scope.home, .. }, grace);
+        let listeners = Pool::new(routes.clone(), grace);
+        let broker = SessionBroker { sessions: &sessions, components: &components, listeners: &listeners, servers: &servers };
+        let _claim = listener.serve(&broker, idle, stopped).await;
+        let unclosed = timeout(Ready::within().into(), async {
+            docker.finished().await;
+            broker.drain().await
+        });
+        let unclosed = unclosed.await.unwrap_or_default();
+        let clearing = async {
+            self.require(&docker).await?;
+            scope.clear(&docker).await
+        };
+        let cleared = clearing.await;
+        ended.cancel();
+        let received = receiving.await.map_err(io::Error::other).flatten().map_err(DeploymentError::from);
+        DeploymentError::all(unclosed.into_iter().chain(cleared.err()).chain(received.err()))
+    }
+
     pub(super) async fn lease<V: DeserializeOwned>(&self, request: &LeaseRequest, operation: &'static str) -> Result<(Held<UnixStream>, V), DeploymentError> {
         self.client().await?.lease(request).await.map_err(during(operation))
     }
 
-    pub async fn session(&self, session: SessionKey) -> Result<(Held<UnixStream>, SessionValues), DeploymentError> { self.lease(&LeaseRequest::Session(session), "hold the session").await }
+    async fn require(&self, docker: &Docker) -> Result<(), DeploymentError> {
+        let (observed, CheckoutDocker { daemon, socket }) = (docker.daemon_id().await?, &self.docker);
+        (*daemon == observed).ok_or_else(|| DeploymentError::reported(FailureClass::Retry, format!("Docker socket `{}` now reaches daemon `{observed}`, expected `{daemon}`", socket.display())))
+    }
 }
 
 // --- [SERVER]
@@ -610,13 +656,27 @@ impl Broker for SessionBroker<'_, '_> {
     }
 
     fn status(&self) -> Self::Status { self.sessions.status().into_iter().collect() }
-
     fn pools(&self) -> Vec<&dyn Drain<DeploymentError>> { vec![self.listeners, self.components, self.servers, self.sessions] }
-
     fn refusal(error: &DeploymentError) -> Refusal { refusal(error) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn refusal(error: &DeploymentError) -> Refusal { Refusal::new(error, &RefusedClass { class: error.class() }) }
+
+pub(super) async fn members(home: EngineHome<'_>, checkout: &str) -> Result<Option<usize>, DeploymentError> {
+    let asking = SessionScope::recorded(home).await?.into_iter().map(async |scope| scope.endpoint().status::<Vec<(SessionKey, Occupancy)>>().await);
+    let answers = join_all(asking).await.into_iter().collect::<Result<Vec<_>, _>>();
+    let answers = answers.map_err(during("ask the session process for its sessions"))?;
+    let sessions = answers.into_iter().flatten().flatten();
+    Ok(sessions.filter(|(session, _)| matches!(session, SessionKey::Checkout(project) if project == checkout)).map(|(_, occupancy)| occupancy.members).reduce(usize::saturating_add))
+}
+
+impl Host {
+    pub(super) fn sessions(&self, docker: &Docker, daemon: &Daemon) -> Result<SessionProcess<'_>, DockerError> {
+        Ok(SessionProcess::new(&self.home, &self.engine, CheckoutDocker::reached(docker, daemon.id.clone())?)?)
+    }
+}
 
 async fn join_missing<'server, S: Shared<Key = ComponentKey, Error = DeploymentError>, Stated>(
     pool: &'server Pool<S>,
@@ -632,77 +692,4 @@ async fn join_missing<'server, S: Shared<Key = ComponentKey, Error = DeploymentE
     let joined = DeploymentError::settled::<_, Vec<_>>(joining).await?;
     held.extend(joined);
     Ok(())
-}
-
-impl Host {
-    pub(super) fn sessions(&self, docker: &Docker, daemon: &Daemon) -> Result<SessionProcess<'_>, DockerError> {
-        Ok(SessionProcess::new(&self.home, &self.engine, CheckoutDocker::reached(docker, daemon.id.clone())?)?)
-    }
-}
-
-impl SessionProcess<'_> {
-    pub async fn serve(&self, grace: Duration, idle: Duration, reaper: Option<Duration>, mut report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {
-        let Self { scope, docker: CheckoutDocker { daemon, socket }, .. } = self;
-        let listening = async {
-            let docker = Docker::connect(zirbana_docker::Host::socket(socket))?;
-            self.require(&docker).await?;
-            let claim = scope.endpoint().claim().map_err(during("serve sessions"))?;
-            scope.remember(socket).await?;
-            let engines = BTreeMap::from([(daemon.clone(), docker.clone())]);
-            let (emptied, others) = join(docker.remove_scope(scope.objects(None), processors()), SessionScope::clear_ended(scope.home, &engines)).await;
-            emptied?;
-            let discarded = DeploymentError::cleaned(others, scope.discard_apps(&docker).await);
-            discarded.unwrap_or_else(|failure| tracing::warn!(error = %failure, "could not remove all that ended sessions left"));
-            let reaper = OptionFuture::from(reaper.map(|patience| docker.reaper(scope.objects(None), patience))).await.transpose().unwrap_or_else(|refused| {
-                tracing::warn!(error = %Report::new(refused), "Docker runs no session reaper, so the objects of a killed session process stay until the next session or `prune`");
-                None
-            });
-            let receiver = Receiver::listen(scope.home)?;
-            Ok::<_, DeploymentError>((claim.bind(&mut report).map_err(during("serve sessions"))?, receiver, docker, reaper))
-        };
-        let listening = listening.await.inspect_err(|failure| {
-            let reported = report_failure(&mut report, refusal(failure));
-            reported.unwrap_or_else(|unreported| tracing::warn!(error = %Report::new(unreported), "could not report why the session process did not start"));
-        });
-        let (listener, (receiver, incoming), docker, mut reaper) = listening?;
-        let routes = Routes::default();
-        let (store, ended) = (TelemetryStore::new(&receiver.history), CancellationToken::new());
-        let receiving = TelemetryServer::new(store.clone(), Limits::default(), Forwarding::default()).serve(incoming, ended.clone().cancelled_owned());
-        let receiving = AbortOnDropHandle::new(tokio::spawn(receiving));
-        let stopped = async {
-            tokio::select! {
-                () = shutdown => (),
-                Some(lost) = OptionFuture::from(reaper.as_mut().map(Reaper::lost)) => tracing::warn!(error = %Report::new(lost), "the session reaper ended, so its sessions end with it"),
-            }
-        };
-        let sessions = Pool::new(Sessions { process: self, docker: &docker, receiver, store }, grace);
-        let components = Pool::new(Components { process: self, docker: &docker, routes: &routes }, grace);
-        let servers = Pool::new(Servers { docker: docker.project(&self.project(&SessionKey::Fixtures), processors()), home: scope.home, .. }, grace);
-        let listeners = Pool::new(routes.clone(), grace);
-        let broker = SessionBroker { sessions: &sessions, components: &components, listeners: &listeners, servers: &servers };
-        let _claim = listener.serve(&broker, idle, stopped).await;
-        let unclosed = timeout(Ready::within().into(), async {
-            docker.finished().await;
-            broker.drain().await
-        });
-        let unclosed = unclosed.await.unwrap_or_default();
-        let clearing = async {
-            self.require(&docker).await?;
-            scope.clear(&docker).await
-        };
-        let cleared = clearing.await;
-        ended.cancel();
-        let received = receiving.await.map_err(io::Error::other).flatten().map_err(DeploymentError::from);
-        DeploymentError::all(unclosed.into_iter().chain(cleared.err()).chain(received.err()))
-    }
-}
-
-pub(super) fn refusal(error: &DeploymentError) -> Refusal { Refusal::new(error, &RefusedClass { class: error.class() }) }
-
-pub(super) async fn members(home: EngineHome<'_>, checkout: &str) -> Result<Option<usize>, DeploymentError> {
-    let asking = SessionScope::recorded(home).await?.into_iter().map(async |scope| scope.endpoint().status::<Vec<(SessionKey, Occupancy)>>().await);
-    let answers = join_all(asking).await.into_iter().collect::<Result<Vec<_>, _>>();
-    let answers = answers.map_err(during("ask the session process for its sessions"))?;
-    let sessions = answers.into_iter().flatten().flatten();
-    Ok(sessions.filter(|(session, _)| matches!(session, SessionKey::Checkout(project) if project == checkout)).map(|(_, occupancy)| occupancy.members).reduce(usize::saturating_add))
 }

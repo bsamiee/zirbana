@@ -14,18 +14,21 @@ use zirbana_deployment::{DeploymentError, Failure, FailureClass};
 use zirbana_docker::progress::{Event, Step};
 use zirbana_provisioning::graph::Wait;
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn after<'event>(events: impl IntoIterator<Item = &'event Progress>) -> (Session, Vec<Option<String>>) {
+    let mut session = Session::default();
+    let lines = events.into_iter().zip(0..).map(|(event, second)| session.apply(event, at(second))).collect();
+    (session, lines)
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn process(app: Name) -> Address { Address::from(Segment::App(app)).child(Segment::Process(literal!(Name, "web"))) }
-
 fn web() -> Address { process(literal!(Name, "api")) }
-
 const fn at(second: i64) -> Timestamp { Timestamp::constant(second, 0) }
-
 fn change(phase: Phase) -> Progress { Progress::Change { address: web(), phase } }
-
 fn current(current: Current) -> Progress { Progress::Current { address: web(), current } }
-
 fn failure(message: &str) -> Failure<()> { DeploymentError::reported(FailureClass::Refused, message).into() }
 
 fn recorded(sequence: u64, second: i64, phase: Phase) -> Progress {
@@ -34,15 +37,10 @@ fn recorded(sequence: u64, second: i64, phase: Phase) -> Progress {
 }
 
 fn failed(message: &str) -> Progress { change(Phase::Failed { failure: failure(message) }) }
-
 fn started() -> Progress { change(Phase::Started { request: Uuid::nil(), resumed: false }) }
-
 fn held() -> Progress { change(Phase::Waiting { needs: BTreeMap::new(), reason: Some("another session holds rows".to_owned()), retry_in: None }) }
-
 fn waiting() -> Progress { change(Phase::Waiting { needs: BTreeMap::from([(Producer::Declared(Segment::Instance(literal!(Name, "primary")).into()), Wait::Success)]), reason: None, retry_in: None }) }
-
 fn serving(container: &str) -> Progress { current(Current::Serving(Serving { source: None, container: Some(container.to_owned()), ports: Vec::new(), restarts: 0 })) }
-
 fn exited() -> Progress { current(Current::Exited { source: None, status: Some(1), cause: None, output: Vec::new(), at: at(0) }) }
 
 fn activity(step: &str, transfer: Option<(u64, u64)>, since: i64) -> Activity {
@@ -51,24 +49,14 @@ fn activity(step: &str, transfer: Option<(u64, u64)>, since: i64) -> Activity {
 }
 
 fn filling(done_bytes: u64) -> Progress { recorded(0, 0, Phase::Advanced { activity: Some(activity("2 of 3: fill", Some((done_bytes, 1_000)), 0)) }) }
-
 fn altering() -> Progress { recorded(0, 0, Phase::Advanced { activity: Some(activity("1 of 3: alter", None, 0)) }) }
-
 fn revision(name: &str) -> Progress { Progress::Revision { revision: Some(name.to_owned()) } }
-
 fn refused() -> Progress { Progress::Failed { failure: failure("no backend") } }
-
 fn written() -> Progress { Progress::Written { address: web(), path: PathBuf::from("api/zirbana.ts") } }
 
 fn raised(kind: &str, trace: &str) -> Progress {
     let exception = Exception { kind: Some(kind.to_owned()), message: None, place: None, at: at(0), trace: trace.parse().ok() };
     Progress::Exception { address: web(), exception }
-}
-
-fn after<'event>(events: impl IntoIterator<Item = &'event Progress>) -> (Session, Vec<Option<String>>) {
-    let mut session = Session::default();
-    let lines = events.into_iter().zip(0..).map(|(event, second)| session.apply(event, at(second))).collect();
-    (session, lines)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

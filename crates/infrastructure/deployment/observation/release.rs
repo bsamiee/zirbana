@@ -42,15 +42,6 @@ pub struct Import {
     pub exported: BTreeMap<String, Export<DeploymentError>>,
 }
 
-#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Deployment {
-    pub revision: Revision,
-    #[schemars(with = "Option<String>")]
-    pub ended: Option<Timestamp>,
-    #[schemars(description = "Records that the history lacked before this import.")]
-    pub added: usize,
-}
-
 impl fmt::Display for Import {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(out, "{} · {} releases", self.environment, self.releases.len())?;
@@ -68,6 +59,15 @@ impl fmt::Display for Import {
             failures.iter().try_for_each(|(signal, failure)| writeln!(out, "  {signal} waiting · {failure}"))
         })
     }
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Deployment {
+    pub revision: Revision,
+    #[schemars(with = "Option<String>")]
+    pub ended: Option<Timestamp>,
+    #[schemars(description = "Records that the history lacked before this import.")]
+    pub added: usize,
 }
 
 struct Release<'state> {
@@ -132,14 +132,6 @@ impl<'state> Operation<'state> {
     }
 }
 
-fn span_id(request: Uuid) -> Vec<u8> { request.as_u64_pair().1.to_be_bytes().to_vec() }
-
-fn identity(event: &Batch) -> Option<Uuid> {
-    let logs = event.log_records().map(|(_, log)| (&log.attributes, log.event_name.as_str()));
-    let (attributes, name) = logs.chain(event.spans().map(|(_, span)| (&span.attributes, ""))).next()?;
-    Some(Uuid::new_v5(&text(attributes, ACTION)?.parse().ok()?, name.as_bytes()))
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Operator<'_> {
@@ -190,3 +182,11 @@ fn releases(state: &Snapshot) -> Vec<Release<'_>> {
     });
     recorded.into_iter().chain(unrecorded).sorted_by_key(|release| release.revision).collect()
 }
+
+fn identity(event: &Batch) -> Option<Uuid> {
+    let logs = event.log_records().map(|(_, log)| (&log.attributes, log.event_name.as_str()));
+    let (attributes, name) = logs.chain(event.spans().map(|(_, span)| (&span.attributes, ""))).next()?;
+    Some(Uuid::new_v5(&text(attributes, ACTION)?.parse().ok()?, name.as_bytes()))
+}
+
+fn span_id(request: Uuid) -> Vec<u8> { request.as_u64_pair().1.to_be_bytes().to_vec() }

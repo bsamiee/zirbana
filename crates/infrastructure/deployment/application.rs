@@ -58,7 +58,95 @@ pub(crate) mod workloads;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [VERSIONS]
+#[async_trait(?Send)]
+pub(crate) trait Attempts {
+    async fn supervise(&self, attempt: &str, limit: Option<Duration>, before_start: LocalBoxFuture<'_, Result<Dispatch, DeploymentError>>) -> Result<Outcome, DeploymentError>;
+    async fn outcome(&self, attempt: &str) -> Result<Option<Outcome>, DeploymentError>;
+    async fn output(&self, attempt: &str, lines: usize) -> Result<Option<String>, DeploymentError>;
+    async fn discard(&self, attempt: &str) -> Result<(), DeploymentError>;
+}
+
+#[async_trait(?Send)]
+pub(crate) trait Runtime {
+    fn target(&self) -> Option<ComputeTarget>;
+    fn attempts(&self) -> &dyn Attempts;
+    fn probe(&self) -> Probe<'_>;
+    async fn image(&self, release: &ReleaseVersion<'_>) -> Result<Option<Runnable>, DeploymentError>;
+    async fn create(&self, version: &Version, copy: Option<(&str, &Member)>) -> Result<String, DeploymentError>;
+    fn draw(&self, run: &Run<()>, release: Uuid, copies: usize, occupied: &BTreeSet<NonZero<u16>>, state: &Snapshot) -> Vec<(String, Member)>;
+    async fn occupied_ports(&self) -> Result<BTreeSet<NonZero<u16>>, DeploymentError> { Ok(BTreeSet::new()) }
+    async fn reserve(&self, _: &Version, _: usize) -> Result<(), DeploymentError> { Ok(()) }
+    async fn room(&self, _: Option<&String>, _: &Run<()>, _: &ReleaseVersion<'_>) -> Result<Option<usize>, DeploymentError> { Ok(None) }
+    async fn find(&self, copy: &str) -> Result<Option<Presence>, DeploymentError>;
+    async fn is_ready(&self, copy: &str) -> Result<bool, DeploymentError> { Ok(self.find(copy).await?.is_some_and(|found| found.is_active)) }
+    async fn resume(&self, copy: &str, member: &Member, until: Option<Timestamp>) -> Result<Resumed, DeploymentError>;
+    async fn adopt(&self, version: &Version, name: &str, member: &Member, applies: bool) -> Result<bool, DeploymentError>;
+    async fn backend(&self, copy: &str, listener: (NonZero<u16>, Protocol), places: &BTreeSet<ComputeTarget>, connectivity: &Connectivity<'_>) -> Result<Backend, DeploymentError>;
+    async fn stop(&self, copy: &str) -> Result<(), DeploymentError> { self.discard(copy).await }
+    async fn discard(&self, copy: &str) -> Result<(), DeploymentError>;
+}
+
+pub(crate) trait Platform {
+    fn operator(&self) -> &Operator<'_>;
+    fn placement(&self) -> &Placement;
+    fn evidence(&self, state: &Snapshot) -> Evidence;
+    fn reports(&self) -> Reports<'_>;
+    fn addresses(&self) -> BTreeMap<Id<{ Kind::Machine }>, String>;
+    fn container_host(&self, machine: &Id<{ Kind::Machine }>) -> Result<ContainerHost<'_>, DeploymentError>;
+    fn is_placed(&self, app: &Id<{ Kind::App }>, release: &ReleaseVersion<'_>) -> bool;
+    fn holds(&self, server: &Address) -> bool;
+    async fn sources(&self, state: &Snapshot) -> Result<(&Secrets, &Grants), DeploymentError>;
+
+    fn connectivity<'held>(&'held self, state: &'held Snapshot) -> Connectivity<'held> { self.operator().connectivity(self.placement(), state, self.reports()) }
+    fn host_of(&self, on: &ComputeTarget) -> Option<ContainerHost<'_>> { self.container_host(on.try_as_machine_ref()?).ok() }
+
+    fn relocations<'held>(&self, state: &Snapshot, copies: impl IntoIterator<Item = &'held Replicas>) -> BTreeMap<String, Relocation> {
+        let connectivity = self.connectivity(state);
+        let members = copies.into_iter().flat_map(|replicas| &replicas.members);
+        members.filter_map(|(name, member)| Some((name.clone(), connectivity.relocation(member, |machine| self.container_host(machine).is_ok())?))).collect()
+    }
+
+    fn docker_runtime<'held>(&'held self, machine: &Id<{ Kind::Machine }>, claim: &'held Claim) -> Result<DockerRuntime<'held>, DeploymentError> {
+        let ContainerHost { machine, docker, daemon, observed, devices, .. } = self.container_host(machine)?;
+        let (docker, origin, addresses) = (claim.fenced(docker.clone()), self.operator().origin(), self.connectivity(&claim.state()).addresses(machine));
+        Ok(DockerRuntime { docker, daemon, observed, claim, origin, machine: Some(machine), devices: Some(devices), addresses, .. })
+    }
+
+    async fn runtime<'held>(&'held self, on: &ComputeTarget, claim: &'held Claim) -> Result<Box<dyn Runtime + 'held>, DeploymentError> {
+        let state = claim.state();
+        match on {
+            ComputeTarget::Cluster(cluster) => Ok(Box::new(Claimed::new(self.operator(), claim).pods(cluster, &self.connectivity(&state)).await?)),
+            ComputeTarget::Machine(machine) => Ok(Box::new(self.docker_runtime(machine, claim)?)),
+        }
+    }
+
+    async fn supply(&self, state: &Snapshot, runtime: &dyn Runtime, on: &ComputeTarget, reference: &ProcessReference, release: &ReleaseVersion<'_>) -> Result<Supply, DeploymentError> {
+        let id = &reference.app;
+        let (document, serving, planned);
+        let (operator, placement) = if self.is_placed(id, release) {
+            (self.operator(), self.placement())
+        } else {
+            document = self.operator().serving_document(state, Some((id, release)))?;
+            serving = self.operator().with_document(&document)?;
+            let change = Change { chosen: Some(NEBTreeSet::new(id.into())), .. };
+            planned = serving.place(&state.intent(&serving)?, change, self.evidence(state)).await?;
+            (&serving, &planned)
+        };
+        let image = runtime.image(release).await?.ok_or_else(|| DeploymentError::unsupplied(Address::from(id).child(Segment::Artifacts).into(), "image"))?;
+        let (secrets, grants) = self.sources(state).await?;
+        let (values, connectivity) = (Values { secrets: &secrets.names, ..operator.values() }, operator.connectivity(placement, state, self.reports()));
+        let surroundings = Surroundings { values, connectivity: &connectivity, grants, addresses: self.addresses() };
+        let app = operator.require::<App>(id)?;
+        let process = app.process(&reference.process).ok_or_else(|| DeploymentError::unplanned(&reference.process))?;
+        let run = Run::of(app, reference.clone(), &operator.environment.sized(reference, process));
+        let program = values.process(app, &reference.process);
+        let used = app.resources.keys().map(|key| (app, key)).chain(program.connections());
+        let read = |connected: &Connected<'_>| Version::new(values, app, run, image, Origin::Release(release.release), connected, on.try_as_machine_ref());
+        let (version, paths) = surroundings.connect(on, &runtime.probe(), program.owner(), used, None, read).await?;
+        let version = Version { is_routed: placement.is_routed(&reference.into()), ..version };
+        Ok(Supply { version, paths, credentials: state.app_generations(values, app, &placement.resources.instances) })
+    }
+}
 
 pub(crate) struct Version {
     pub app: App,
@@ -96,8 +184,6 @@ impl Version {
     }
 }
 
-// --- [COPIES]
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Presence {
     pub is_active: bool,
@@ -112,60 +198,6 @@ pub(crate) struct Resumed {
     pub is_ready: bool,
 }
 
-// --- [ATTEMPTS]
-
-#[async_trait(?Send)]
-pub(crate) trait Attempts {
-    async fn supervise(&self, attempt: &str, limit: Option<Duration>, before_start: LocalBoxFuture<'_, Result<Dispatch, DeploymentError>>) -> Result<Outcome, DeploymentError>;
-
-    async fn outcome(&self, attempt: &str) -> Result<Option<Outcome>, DeploymentError>;
-
-    async fn output(&self, attempt: &str, lines: usize) -> Result<Option<String>, DeploymentError>;
-
-    async fn discard(&self, attempt: &str) -> Result<(), DeploymentError>;
-}
-
-// --- [RUNTIMES]
-
-#[async_trait(?Send)]
-pub(crate) trait Runtime {
-    fn target(&self) -> Option<ComputeTarget>;
-
-    fn attempts(&self) -> &dyn Attempts;
-
-    fn probe(&self) -> Probe<'_>;
-
-    async fn image(&self, release: &ReleaseVersion<'_>) -> Result<Option<Runnable>, DeploymentError>;
-
-    async fn create(&self, version: &Version, copy: Option<(&str, &Member)>) -> Result<String, DeploymentError>;
-
-    // --- [COPIES]
-
-    fn draw(&self, run: &Run<()>, release: Uuid, copies: usize, occupied: &BTreeSet<NonZero<u16>>, state: &Snapshot) -> Vec<(String, Member)>;
-
-    async fn occupied_ports(&self) -> Result<BTreeSet<NonZero<u16>>, DeploymentError> { Ok(BTreeSet::new()) }
-
-    async fn reserve(&self, _: &Version, _: usize) -> Result<(), DeploymentError> { Ok(()) }
-
-    async fn room(&self, _: Option<&String>, _: &Run<()>, _: &ReleaseVersion<'_>) -> Result<Option<usize>, DeploymentError> { Ok(None) }
-
-    async fn find(&self, copy: &str) -> Result<Option<Presence>, DeploymentError>;
-
-    async fn is_ready(&self, copy: &str) -> Result<bool, DeploymentError> { Ok(self.find(copy).await?.is_some_and(|found| found.is_active)) }
-
-    async fn resume(&self, copy: &str, member: &Member, until: Option<Timestamp>) -> Result<Resumed, DeploymentError>;
-
-    async fn adopt(&self, version: &Version, name: &str, member: &Member, applies: bool) -> Result<bool, DeploymentError>;
-
-    async fn backend(&self, copy: &str, listener: (NonZero<u16>, Protocol), places: &BTreeSet<ComputeTarget>, connectivity: &Connectivity<'_>) -> Result<Backend, DeploymentError>;
-
-    async fn stop(&self, copy: &str) -> Result<(), DeploymentError> { self.discard(copy).await }
-
-    async fn discard(&self, copy: &str) -> Result<(), DeploymentError>;
-}
-
-// --- [PLATFORMS]
-
 pub(crate) struct Supply {
     pub version: Version,
     pub paths: BTreeMap<Address, Path<Address>>,
@@ -179,81 +211,6 @@ pub(crate) struct ContainerHost<'run> {
     pub observed: &'run Observation,
     pub devices: &'run BTreeMap<String, DeviceRequest>,
     pub facts: Option<&'run Facts>,
-}
-
-pub(crate) trait Platform {
-    fn operator(&self) -> &Operator<'_>;
-
-    fn placement(&self) -> &Placement;
-
-    fn evidence(&self, state: &Snapshot) -> Evidence;
-
-    fn reports(&self) -> Reports<'_>;
-
-    fn addresses(&self) -> BTreeMap<Id<{ Kind::Machine }>, String>;
-
-    fn container_host(&self, machine: &Id<{ Kind::Machine }>) -> Result<ContainerHost<'_>, DeploymentError>;
-
-    fn is_placed(&self, app: &Id<{ Kind::App }>, release: &ReleaseVersion<'_>) -> bool;
-
-    fn holds(&self, server: &Address) -> bool;
-
-    async fn sources(&self, state: &Snapshot) -> Result<(&Secrets, &Grants), DeploymentError>;
-
-    // --- [HOSTS]
-
-    fn connectivity<'held>(&'held self, state: &'held Snapshot) -> Connectivity<'held> { self.operator().connectivity(self.placement(), state, self.reports()) }
-
-    fn host_of(&self, on: &ComputeTarget) -> Option<ContainerHost<'_>> { self.container_host(on.try_as_machine_ref()?).ok() }
-
-    fn relocations<'held>(&self, state: &Snapshot, copies: impl IntoIterator<Item = &'held Replicas>) -> BTreeMap<String, Relocation> {
-        let connectivity = self.connectivity(state);
-        let members = copies.into_iter().flat_map(|replicas| &replicas.members);
-        members.filter_map(|(name, member)| Some((name.clone(), connectivity.relocation(member, |machine| self.container_host(machine).is_ok())?))).collect()
-    }
-
-    fn docker_runtime<'held>(&'held self, machine: &Id<{ Kind::Machine }>, claim: &'held Claim) -> Result<DockerRuntime<'held>, DeploymentError> {
-        let ContainerHost { machine, docker, daemon, observed, devices, .. } = self.container_host(machine)?;
-        let (docker, origin, addresses) = (claim.fenced(docker.clone()), self.operator().origin(), self.connectivity(&claim.state()).addresses(machine));
-        Ok(DockerRuntime { docker, daemon, observed, claim, origin, machine: Some(machine), devices: Some(devices), addresses, .. })
-    }
-
-    async fn runtime<'held>(&'held self, on: &ComputeTarget, claim: &'held Claim) -> Result<Box<dyn Runtime + 'held>, DeploymentError> {
-        let state = claim.state();
-        match on {
-            ComputeTarget::Cluster(cluster) => Ok(Box::new(Claimed::new(self.operator(), claim).pods(cluster, &self.connectivity(&state)).await?)),
-            ComputeTarget::Machine(machine) => Ok(Box::new(self.docker_runtime(machine, claim)?)),
-        }
-    }
-
-    // --- [RELEASES]
-
-    async fn supply(&self, state: &Snapshot, runtime: &dyn Runtime, on: &ComputeTarget, reference: &ProcessReference, release: &ReleaseVersion<'_>) -> Result<Supply, DeploymentError> {
-        let id = &reference.app;
-        let (document, serving, planned);
-        let (operator, placement) = if self.is_placed(id, release) {
-            (self.operator(), self.placement())
-        } else {
-            document = self.operator().serving_document(state, Some((id, release)))?;
-            serving = self.operator().with_document(&document)?;
-            let change = Change { chosen: Some(NEBTreeSet::new(id.into())), .. };
-            planned = serving.place(&state.intent(&serving)?, change, self.evidence(state)).await?;
-            (&serving, &planned)
-        };
-        let image = runtime.image(release).await?.ok_or_else(|| DeploymentError::unsupplied(Address::from(id).child(Segment::Artifacts).into(), "image"))?;
-        let (secrets, grants) = self.sources(state).await?;
-        let (values, connectivity) = (Values { secrets: &secrets.names, ..operator.values() }, operator.connectivity(placement, state, self.reports()));
-        let surroundings = Surroundings { values, connectivity: &connectivity, grants, addresses: self.addresses() };
-        let app = operator.require::<App>(id)?;
-        let process = app.process(&reference.process).ok_or_else(|| DeploymentError::unplanned(&reference.process))?;
-        let run = Run::of(app, reference.clone(), &operator.environment.sized(reference, process));
-        let program = values.process(app, &reference.process);
-        let used = app.resources.keys().map(|key| (app, key)).chain(program.connections());
-        let read = |connected: &Connected<'_>| Version::new(values, app, run, image, Origin::Release(release.release), connected, on.try_as_machine_ref());
-        let (version, paths) = surroundings.connect(on, &runtime.probe(), program.owner(), used, None, read).await?;
-        let version = Version { is_routed: placement.is_routed(&reference.into()), ..version };
-        Ok(Supply { version, paths, credentials: state.app_generations(values, app, &placement.resources.instances) })
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

@@ -1,5 +1,11 @@
-use core::sync::atomic::{AtomicBool, Ordering};
-use core::{assert_matches, error::Error, future::pending, num::NonZero, time::Duration};
+use core::{
+    assert_matches,
+    error::Error,
+    future::pending,
+    num::NonZero,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{io, sync::Arc};
 
@@ -18,13 +24,15 @@ use zirbana_docker::containers::{Container, StartFailure};
 use zirbana_docker::{ConnectionError, Docker, DockerError, Host, Label, Namespace, Project};
 use zirbana_docker_tests::serve;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 pub(super) struct Daemon {
     pub(super) docker: Docker,
     _home: TempDir,
     _serving: AbortOnDropHandle<io::Result<()>>,
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) fn daemon(router: Router) -> Result<Daemon, Box<dyn Error>> {
     let home = TempDir::new_in("/tmp")?;

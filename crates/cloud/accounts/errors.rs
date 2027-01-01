@@ -15,6 +15,8 @@ use crate::provider::Provider;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [FAILURES]
+
 #[derive(Debug, Clone, derive_more::Display)]
 #[display("{provider}'s request {method} {endpoint}")]
 pub struct Call {
@@ -110,7 +112,6 @@ impl ProviderError {
     }
 
     pub fn incomplete(provider: Provider, resource: impl fmt::Display) -> Self { Self::Unusable { provider, defect: "incomplete identity or address data", resource: resource.to_string() } }
-
     pub fn unread(location: impl fmt::Display) -> impl Fn(Self) -> Self { move |source| Self::Unread { location: location.to_string(), source: Box::new(source) } }
 
     pub fn about(subject: impl fmt::Display) -> impl Fn(Self) -> Self {
@@ -122,8 +123,13 @@ impl ProviderError {
     }
 
     pub const fn is_rejected(&self) -> bool { !matches!(self, Self::Unconfirmed(_)) }
-
     pub fn is_final(&self) -> bool { self.is_rejected() && self.status().is_final() }
+    pub fn signed_out(&self) -> Option<Provider> { if let Some(Self::SignedOut { provider, .. }) = Self::shared(self) { Some(provider) } else { None } }
+    pub fn kind(&self) -> ErrorKind { if let Self::NotSent(failure) = self.origin() { failure.kind() } else { self.status().kind() } }
+    pub fn status(&self) -> Status { self.answer().status }
+    pub fn retry_after(&self) -> Option<Duration> { self.answer().after }
+    pub fn codes(&self) -> &[u64] { if let Self::Answered { codes, .. } = self.origin() { codes } else { &[] } }
+    pub fn refusal(&self) -> Option<Refusal> { if let Self::Refused { refusal, .. } = self.origin() { Some(*refusal) } else { None } }
 
     pub fn unconfirmed(self) -> Self {
         match self {
@@ -134,17 +140,7 @@ impl ProviderError {
 
     pub fn mutation(self) -> Self { if self.status().is_open() { self.unconfirmed() } else { self } }
 
-    pub fn signed_out(&self) -> Option<Provider> { if let Some(Self::SignedOut { provider, .. }) = Self::shared(self) { Some(provider) } else { None } }
-
-    pub fn kind(&self) -> ErrorKind { if let Self::NotSent(failure) = self.origin() { failure.kind() } else { self.status().kind() } }
-
-    pub fn status(&self) -> Status { self.answer().status }
-
-    pub fn retry_after(&self) -> Option<Duration> { self.answer().after }
-
-    pub fn codes(&self) -> &[u64] { if let Self::Answered { codes, .. } = self.origin() { codes } else { &[] } }
-
-    pub fn refusal(&self) -> Option<Refusal> { if let Self::Refused { refusal, .. } = self.origin() { Some(*refusal) } else { None } }
+    pub(crate) fn transport(&self) -> Option<&reqwest::Error> { if let Self::Sdk { source, .. } = self { source.downcast_ref() } else { None } }
 
     fn answer(&self) -> Answer {
         match self {
@@ -158,8 +154,6 @@ impl ProviderError {
             Self::Unusable { .. } => Status::Unreadable.into(),
         }
     }
-
-    pub(crate) fn transport(&self) -> Option<&reqwest::Error> { if let Self::Sdk { source, .. } = self { source.downcast_ref() } else { None } }
 
     fn origin(&self) -> &Self { if let Self::Unconfirmed(source) | Self::Unread { source, .. } = self { source.origin() } else { self } }
 }
@@ -200,7 +194,6 @@ impl Status {
     }
 
     pub const fn is_open(self) -> bool { matches!(self, Self::Unreadable | Self::TimedOut | Self::Unknown) }
-
     pub const fn is_final(self) -> bool { matches!(self, Self::Unauthenticated | Self::Forbidden | Self::Absent | Self::Unsupported | Self::Invalid) }
 }
 
@@ -241,19 +234,7 @@ pub struct Answer {
     pub remedy: Option<&'static str> = None,
 }
 
-impl From<Status> for Answer {
-    fn from(status: Status) -> Self { Self { status, .. } }
-}
-
 impl Answer {
-    pub fn error(self, provider: Provider, operation: impl Into<Cow<'static, str>>, source: impl Into<Box<dyn Error + Send + Sync>>) -> ProviderError {
-        let source = source.into();
-        ProviderError::shared(source.as_ref()).unwrap_or_else(|| match self.remedy {
-            Some(remedy) => ProviderError::SignedOut { provider, remedy, source: source.into() },
-            None => ProviderError::Sdk { provider, operation: operation.into(), answer: self, source },
-        })
-    }
-
     pub fn of(source: &(dyn Error + 'static)) -> Self {
         let readers: [fn(&(dyn Error + 'static)) -> Option<Self>; _] = [
             Self::exchanged,
@@ -272,6 +253,14 @@ impl Answer {
         causes(source).find_map(|cause| readers.iter().find_map(|read| read(cause))).unwrap_or_default()
     }
 
+    pub fn error(self, provider: Provider, operation: impl Into<Cow<'static, str>>, source: impl Into<Box<dyn Error + Send + Sync>>) -> ProviderError {
+        let source = source.into();
+        ProviderError::shared(source.as_ref()).unwrap_or_else(|| match self.remedy {
+            Some(remedy) => ProviderError::SignedOut { provider, remedy, source: source.into() },
+            None => ProviderError::Sdk { provider, operation: operation.into(), answer: self, source },
+        })
+    }
+
     fn exchanged(cause: &(dyn Error + 'static)) -> Option<Self> {
         let status = match cause.downcast_ref::<reqwest::Error>() {
             Some(request) if request.is_builder() => Status::Invalid,
@@ -287,18 +276,16 @@ impl Answer {
     fn told(cause: &(dyn Error + 'static)) -> Option<Self> { cause.downcast_ref().map(ProviderError::answer).filter(|told| told.status != Status::Unknown || told.after.is_some()) }
 }
 
+impl From<Status> for Answer {
+    fn from(status: Status) -> Self { Self { status, .. } }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Provider {
     pub fn refuse(self, resource: impl fmt::Display, refusal: impl Into<Refusal>) -> ProviderError {
         ProviderError::Refused { provider: self, resource: resource.to_string(), refusal: refusal.into() }
     }
-
-    pub(crate) fn unchangeable(self, id: &str) -> ProviderError { self.refuse(id, Refusal::Unsupported("the provider has no change for it")) }
-
-    pub(crate) fn uncreatable(self, owner: Uuid) -> ProviderError { self.refuse(format_args!("the resource of {owner}"), Refusal::Unsupported("the provider makes it with what holds it")) }
-
-    pub(crate) fn unmarkable(self, id: &str) -> ProviderError { self.refuse(id, Refusal::Unsupported("the provider records no owner on it")) }
 
     pub fn decode<'wire, T>(self, value: impl Deserializer<'wire, Error = serde_json::Error>) -> Result<T, ProviderError>
     where T: Deserialize<'wire> {
@@ -310,19 +297,20 @@ impl Provider {
         bytes.get().div_ceil(1 << 30).try_into().map_err(ProviderError::sdk(self, "represent the size in GiB"))
     }
 
+    pub fn unique<T>(self, resource: impl fmt::Display, found: impl IntoIterator<Item = T>) -> Result<Option<T>, ProviderError> {
+        found.into_iter().at_most_one().map_err(|_| ProviderError::Unusable { provider: self, defect: "more than one resource", resource: resource.to_string() })
+    }
+
+    pub(crate) fn unchangeable(self, id: &str) -> ProviderError { self.refuse(id, Refusal::Unsupported("the provider has no change for it")) }
+    pub(crate) fn uncreatable(self, owner: Uuid) -> ProviderError { self.refuse(format_args!("the resource of {owner}"), Refusal::Unsupported("the provider makes it with what holds it")) }
+    pub(crate) fn unmarkable(self, id: &str) -> ProviderError { self.refuse(id, Refusal::Unsupported("the provider records no owner on it")) }
+
     pub(crate) fn sole<T: fmt::Display>(self, reachable: &str, listed: Vec<T>, is_selected: impl Fn(&T) -> bool) -> Result<T, ProviderError> {
         let names = listed.iter().format(", ").to_string();
         let selected = listed.into_iter().filter(is_selected).exactly_one();
         selected.map_err(|_| self.refuse(format_args!("{reachable} [{names}]"), "the request needs one of them. State its ID"))
     }
-
-    pub fn unique<T>(self, resource: impl fmt::Display, found: impl IntoIterator<Item = T>) -> Result<Option<T>, ProviderError> {
-        found.into_iter().at_most_one().map_err(|_| ProviderError::Unusable { provider: self, defect: "more than one resource", resource: resource.to_string() })
-    }
 }
-
-#[cfg(any(feature = "aws-sdk", feature = "google"))]
-pub(crate) fn completion<T>(suffix: &str) -> String { format!("complete {}", type_name::<T>().rsplit("::").next().unwrap_or_default().trim_end_matches(suffix)) }
 
 pub fn present<T>(answer: Result<T, ProviderError>) -> Result<Option<T>, ProviderError> {
     match answer {
@@ -331,6 +319,8 @@ pub fn present<T>(answer: Result<T, ProviderError>) -> Result<Option<T>, Provide
     }
 }
 
-pub(crate) fn is_unconnected(cause: &(dyn Error + 'static)) -> bool { cause.downcast_ref().is_some_and(legacy::Error::is_connect) }
+#[cfg(any(feature = "aws-sdk", feature = "google"))]
+pub(crate) fn completion<T>(suffix: &str) -> String { format!("complete {}", type_name::<T>().rsplit("::").next().unwrap_or_default().trim_end_matches(suffix)) }
 
+pub(crate) fn is_unconnected(cause: &(dyn Error + 'static)) -> bool { cause.downcast_ref().is_some_and(legacy::Error::is_connect) }
 pub(crate) fn causes<'chain>(source: &'chain (dyn Error + 'static)) -> impl Iterator<Item = &'chain (dyn Error + 'static)> { iter::successors(Some(source), |&cause| cause.source()) }

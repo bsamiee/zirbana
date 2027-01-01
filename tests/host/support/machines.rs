@@ -35,7 +35,6 @@ use crate::support::{Invocation, Report, Running, WITHIN, interrupt_worker};
 pub(crate) const EXPORTS: &str = "/var/lib/rancher/exports";
 
 pub(crate) const DIRECT: &str = "$ZIRBANA_DB_URL";
-
 pub(crate) const POOLED: &str = "$ZIRBANA_DB_POOL_URL";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -60,21 +59,12 @@ impl Machine {
     }
 
     pub(crate) fn name(&self) -> &str { &self.system.hostname }
-
     pub(crate) const fn address(&self) -> Ipv4Addr { self.system.address }
-
     pub(crate) fn handle(&self) -> zirbana_declarations::Machine { self.called(self.name()) }
-
     pub(crate) fn called(&self, name: &str) -> zirbana_declarations::Machine { machine(name, ssh(self.address().to_string())).connection(self.connection()) }
-
     pub(crate) fn impatient(&self) -> zirbana_declarations::Machine { self.supplied(ssh(self.address().to_string())) }
-
     pub(crate) fn supplied(&self, capacity: impl Into<Capacity>) -> zirbana_declarations::Machine { machine(self.name(), capacity).connection(self.connection().timeout("3s")) }
-
     pub(crate) fn entrance(&self) -> Entrance { entrance(self, self.address().to_string()) }
-
-    fn connection(&self) -> MachineConnection { MachineConnection::new().host(HostIdentity::host_key(&self.host_key)) }
-
     pub(crate) fn exec(&self, command: &[&str]) -> io::Result<String> { self.system.exec(command, "") }
 
     pub(crate) async fn place(&self, path: &'static str, content: String) -> io::Result<()> {
@@ -98,6 +88,8 @@ impl Machine {
         self.exec(&["sh", "-c", PASSED, "sh", &records.display().to_string(), &programs.to_string()]).map(drop)
     }
 
+    fn connection(&self) -> MachineConnection { MachineConnection::new().host(HostIdentity::host_key(&self.host_key)) }
+
     // --- [CONNECTIONS]
 
     pub(crate) async fn connect(&self) -> Outcome<Client> {
@@ -114,6 +106,7 @@ impl Machine {
     }
 
     pub(crate) async fn reach(&self, port: NonZero<u16>) -> Outcome<NonZero<u16>> { self.forward(self.server(port).await?.1).await }
+    pub(crate) async fn publish(&self, listener: SocketAddr) -> Outcome<Forward> { Ok(zirbana_machine::Machine::from(self.connect().await?).expose(listener).await?) }
 
     async fn server(&self, port: NonZero<u16>) -> Outcome<(String, NonZero<u16>)> {
         let published = self.summaries().await?.into_iter().find_map(|container| {
@@ -122,8 +115,6 @@ impl Machine {
         });
         published.ok_or_else(|| format!("no container of {} publishes port {port}", self.project).into())
     }
-
-    pub(crate) async fn publish(&self, listener: SocketAddr) -> Outcome<Forward> { Ok(zirbana_machine::Machine::from(self.connect().await?).expose(listener).await?) }
 
     // --- [INTERCEPTION]
 
@@ -186,7 +177,6 @@ impl Machine {
     }
 
     pub(crate) async fn until(&self, database: &str, condition: &str) -> Outcome { eventually(async || self.holds(database, condition).await).await }
-
     pub(crate) async fn read(&self, container: &str, path: &str) -> Outcome<String> { self.run(container, &["cat", path]).await }
 
     pub(crate) fn reaches(&self, address: impl Display) -> bool {
@@ -249,6 +239,8 @@ impl Interrupted {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [OBSERVATIONS]
+
 pub(crate) async fn copies(machines: &[&Machine], process: &str) -> Outcome<Vec<usize>> {
     let process = process.parse::<Address>()?;
     let counting = stream::iter(machines).then(async |machine| Ok(machine.components().await?.keys().filter(|component| process.contains(component)).count()));
@@ -260,16 +252,13 @@ pub(crate) fn private_url(host: &str, path: &str) -> String { format!("https://{
 // --- [MOMENTS]
 
 pub(crate) const fn awaits_a_task(call: &Call) -> bool { matches!(call, Call::Wait { is_removal: false, .. }) }
-
 pub(crate) const fn creates_a_component(call: &Call) -> bool { matches!(call, Call::Create { name: Some(_) }) }
 
-// --- [KERNEL]
+// --- [HOST]
+
+pub(crate) async fn unblocked<T: Send + 'static>(work: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> { spawn_blocking(work).await.map_err(io::Error::other).flatten() }
 
 pub(super) fn load_module(name: &str) -> io::Result<()> {
     let image = machine_image()?;
     docker(&["run", "--rm", "--privileged", "--pid=host", "--entrypoint=nsenter", &image, "--target=1", "--mount", "--", "modprobe", name], "").map(drop)
 }
-
-// --- [RELAYS]
-
-pub(crate) async fn unblocked<T: Send + 'static>(work: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> { spawn_blocking(work).await.map_err(io::Error::other).flatten() }

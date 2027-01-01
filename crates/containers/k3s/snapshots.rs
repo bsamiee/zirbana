@@ -22,8 +22,6 @@ use crate::members::{BootstrapKey, DATA, RECORDS, SNAPSHOTS};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SNAPSHOTS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Storage {
@@ -52,6 +50,21 @@ impl Snapshot {
     pub fn is_complete(&self) -> bool { self.files.iter().any(|file| file.failure.is_none()) }
 }
 
+impl From<Object<Spec, State>> for Snapshot {
+    fn from(Object { metadata, spec, status, .. }: Object<Spec, State>) -> Self {
+        let State { creation_time, ready_to_use, size, error } = status.unwrap_or_default();
+        let storage = match spec.s3 {
+            Some(_) => Storage::Bucket(spec.location),
+            None => Storage::Server(NodeName::from(spec.node_name.as_str())),
+        };
+        let bytes = size.and_then(|size| size.parse::<ByteSize>().ok()).map(|size| size.as_u64());
+        let failure = (ready_to_use != Some(true)).then(|| error.and_then(|failure| failure.message).unwrap_or_default());
+        let token = metadata.annotations.and_then(|annotations| annotations.get("etcd.k3s.cattle.io/snapshot-token-hash").cloned()).map(TokenHash::from);
+        let taken = creation_time.or_else(|| metadata.creation_timestamp.and_then(|created| Timestamp::new(created.0.as_second(), created.0.subsec_nanosecond()).ok())).unwrap_or_default();
+        Self { name: spec.snapshot_name, taken, token, files: vec![File { storage, bytes, failure }] }
+    }
+}
+
 // --- [RECOVERY]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,19 +74,19 @@ pub struct Recovery {
     pub stage: Stage,
 }
 
+impl Recovery {
+    pub fn new(snapshot: Snapshot, recorded: Option<&Self>) -> Self {
+        let stage = recorded.filter(|recorded| recorded.stage == Stage::Begun || recorded.snapshot.name == snapshot.name).map_or(Stage::Asked, |recorded| recorded.stage);
+        Self { snapshot, stage }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Stage {
     Asked,
     Begun,
     Restored,
-}
-
-impl Recovery {
-    pub fn new(snapshot: Snapshot, recorded: Option<&Self>) -> Self {
-        let stage = recorded.filter(|recorded| recorded.stage == Stage::Begun || recorded.snapshot.name == snapshot.name).map_or(Stage::Asked, |recorded| recorded.stage);
-        Self { snapshot, stage }
-    }
 }
 
 // --- [RECORDS]
@@ -152,21 +165,6 @@ pub(crate) fn joined(snapshots: impl IntoIterator<Item = Snapshot>) -> Vec<Snaps
 }
 
 fn suffix(name: &str) -> Option<i64> { name.trim_end_matches(".zip").rsplit_once('-')?.1.parse().ok() }
-
-impl From<Object<Spec, State>> for Snapshot {
-    fn from(Object { metadata, spec, status, .. }: Object<Spec, State>) -> Self {
-        let State { creation_time, ready_to_use, size, error } = status.unwrap_or_default();
-        let storage = match spec.s3 {
-            Some(_) => Storage::Bucket(spec.location),
-            None => Storage::Server(NodeName::from(spec.node_name.as_str())),
-        };
-        let bytes = size.and_then(|size| size.parse::<ByteSize>().ok()).map(|size| size.as_u64());
-        let failure = (ready_to_use != Some(true)).then(|| error.and_then(|failure| failure.message).unwrap_or_default());
-        let token = metadata.annotations.and_then(|annotations| annotations.get("etcd.k3s.cattle.io/snapshot-token-hash").cloned()).map(TokenHash::from);
-        let taken = creation_time.or_else(|| metadata.creation_timestamp.and_then(|created| Timestamp::new(created.0.as_second(), created.0.subsec_nanosecond()).ok())).unwrap_or_default();
-        Self { name: spec.snapshot_name, taken, token, files: vec![File { storage, bytes, failure }] }
-    }
-}
 
 // --- [TRANSFER]
 

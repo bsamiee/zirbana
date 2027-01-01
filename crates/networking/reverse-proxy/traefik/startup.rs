@@ -45,11 +45,11 @@ pub struct Shutdown {
 }
 
 impl Shutdown {
+    const fn total(self) -> Duration { self.accepts_for.saturating_add(self.finishes_within) }
+
     fn options(self) -> [String; 2] {
         [format!("transport.lifeCycle.requestAcceptGraceTimeout={}ns", self.accepts_for.as_nanos()), format!("transport.lifeCycle.graceTimeOut={}ns", self.finishes_within.as_nanos())]
     }
-
-    const fn total(self) -> Duration { self.accepts_for.saturating_add(self.finishes_within) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,18 +70,6 @@ pub struct EntryPoint<'name> {
 }
 
 impl EntryPoint<'_> {
-    const UNVOUCHED: [&str; 9] = [
-        "X-Forwarded-Host",
-        "X-Forwarded-Method",
-        "X-Forwarded-Prefix",
-        "X-Forwarded-Scheme",
-        "X-Forwarded-Tls-Client-Cert",
-        "X-Forwarded-Tls-Client-Cert-Info",
-        "X-Forwarded-Uri",
-        "X-Real-Ip",
-        "X-Scheme",
-    ];
-
     pub const fn scheme(&self) -> &'static str {
         match self.tls {
             Tls::Terminated => "https",
@@ -90,8 +78,19 @@ impl EntryPoint<'_> {
     }
 
     pub(super) fn dropped_headers(&self) -> impl Iterator<Item = &str> {
+        const UNVOUCHED: [&str; 9] = [
+            "X-Forwarded-Host",
+            "X-Forwarded-Method",
+            "X-Forwarded-Prefix",
+            "X-Forwarded-Scheme",
+            "X-Forwarded-Tls-Client-Cert",
+            "X-Forwarded-Tls-Client-Cert-Info",
+            "X-Forwarded-Uri",
+            "X-Real-Ip",
+            "X-Scheme",
+        ];
         let unvouched = match (self.trusted_headers, self.requires_proxy, self.forwarded_headers) {
-            (TrustedHeaders::Connection, true, _) | (TrustedHeaders::Connection, false, [_, ..]) => Self::UNVOUCHED.as_slice(),
+            (TrustedHeaders::Connection, true, _) | (TrustedHeaders::Connection, false, [_, ..]) => UNVOUCHED.as_slice(),
             (TrustedHeaders::Connection, false, []) | (TrustedHeaders::Every, ..) => &[],
         };
         self.removed_headers.iter().chain(unvouched).copied()
@@ -119,14 +118,6 @@ impl EntryPoint<'_> {
 // --- [ORDERS]
 
 #[derive(Debug, Clone, Copy)]
-pub struct Resolver<'names> {
-    pub email: &'names str,
-    pub http: EntryPoint<'names>,
-    pub authority: Option<Authority<'names>> = None,
-    pub profile: Option<Profile<'names>> = None,
-}
-
-#[derive(Debug, Clone, Copy)]
 pub struct Authority<'names> {
     pub directory: &'names str,
     pub external_account: Option<&'names ExternalAccountKey> = None,
@@ -138,15 +129,23 @@ pub struct Profile<'names> {
     pub lifetime: Duration,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Resolver<'names> {
+    pub email: &'names str,
+    pub http: EntryPoint<'names>,
+    pub authority: Option<Authority<'names>> = None,
+    pub profile: Option<Profile<'names>> = None,
+}
+
 impl Resolver<'_> {
     pub(super) const NAME: &str = "acme";
     pub(super) const STORAGE: &str = "acme.json";
-    const PROVES_AFTER: Duration = Duration::from_secs(2);
 
     fn arguments(&self, folder: &str) -> impl Iterator<Item = String> {
+        const PROVES_AFTER: Duration = Duration::from_secs(2);
         let Self { email, http, authority, profile } = *self;
         let account = [format!("storage={folder}/{}", Self::STORAGE), format!("email={email}")];
-        let proof = [format!("httpChallenge.entryPoint={}", http.name), format!("httpChallenge.delay={}s", Self::PROVES_AFTER.as_secs())];
+        let proof = [format!("httpChallenge.entryPoint={}", http.name), format!("httpChallenge.delay={}s", PROVES_AFTER.as_secs())];
         let authority = authority.into_iter().flat_map(|Authority { directory, external_account }| {
             let binding = external_account.map(|ExternalAccountKey { id, key }| [format!("eab.kid={id}"), format!("eab.hmacEncoded={}", key.expose_secret())]);
             iter::once(format!("caServer={directory}")).chain(binding.into_iter().flatten())
@@ -156,7 +155,7 @@ impl Resolver<'_> {
     }
 }
 
-// --- [METRICS]
+// --- [TELEMETRY]
 
 #[derive(Debug, Clone, Copy)]
 pub struct Metrics<'bounds> {
@@ -164,9 +163,6 @@ pub struct Metrics<'bounds> {
 }
 
 impl Metrics<'_> {
-    const SHORTEST: f64 = 1.0 / 1024.0;
-    const LONGEST: f64 = 64.0;
-
     fn arguments(self) -> [String; 4] {
         [
             "--metrics.prometheus=true".to_owned(),
@@ -177,10 +173,12 @@ impl Metrics<'_> {
     }
 
     fn seconds(self) -> impl Iterator<Item = f64> {
+        const SHORTEST: f64 = 1.0 / 1024.0;
+        const LONGEST: f64 = 64.0;
         let quarter = SQRT_2.sqrt();
-        let doublings = iter::successors(Some(Self::SHORTEST), |bound| Some(bound * 2.0));
+        let doublings = iter::successors(Some(SHORTEST), |bound| Some(bound * 2.0));
         match self.bounds {
-            [] => Either::Left(doublings.flat_map(move |bound| [1.0, quarter, SQRT_2, SQRT_2 * quarter].map(|step| bound * step)).take_while(|bound| *bound <= Self::LONGEST)),
+            [] => Either::Left(doublings.flat_map(move |bound| [1.0, quarter, SQRT_2, SQRT_2 * quarter].map(|step| bound * step)).take_while(|bound| *bound <= LONGEST)),
             bounds => Either::Right(bounds.iter().sorted_unstable().dedup().map(Duration::as_secs_f64)),
         }
     }
@@ -202,7 +200,6 @@ pub struct Startup<'names> {
 
 impl Startup<'_> {
     pub fn command(&self) -> NEVec<String> { NEVec::from(("traefik".to_owned(), self.arguments().collect())) }
-
     pub fn healthcheck(&self) -> NEVec<String> { NEVec::from(("traefik".to_owned(), iter::once("healthcheck".to_owned()).chain(self.management_arguments()).collect())) }
 
     pub fn arguments(&self) -> impl Iterator<Item = String> {

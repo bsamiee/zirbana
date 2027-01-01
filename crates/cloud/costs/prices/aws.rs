@@ -27,6 +27,18 @@ struct Entry {
     terms: Terms,
 }
 
+impl From<Entry> for Product {
+    fn from(Entry { product: Description { sku, attributes }, terms }: Entry) -> Self {
+        let dimensions = terms.on_demand.into_values().flat_map(|term| term.dimensions).collect_vec();
+        let name = dimensions.first().map_or(sku, |(code, dimension)| format!("{} ({code})", dimension.description));
+        let rows = dimensions.iter().flat_map(|(_, Dimension { unit, begin_range, price_per_unit, .. })| {
+            price_per_unit.iter().map(move |(currency, &amount)| (Tier { from: *begin_range, amount, .. }, currency.as_str(), unit.as_str()))
+        });
+        let regions = attributes.get("regionCode").map(|region| [region.clone()].into());
+        Self { name, attributes, regions, unit_price: UnitPrice::listed(Measure::Gibibyte, rows) }
+    }
+}
+
 #[derive(Deserialize)]
 struct Description {
     #[serde(default)]
@@ -74,17 +86,5 @@ impl PriceList for Account {
         let decoded = |entry: String| ready(parse::<Entry>(entry.as_bytes()).map(Product::from).map_err(ProviderError::sdk(Provider::Aws, "decode a price list product")));
         let listed = listed.and_then(decoded);
         listed.try_filter(|product| ready(product.attribute("marketoption").is_none_or(|market| market == "OnDemand"))).try_collect().await
-    }
-}
-
-impl From<Entry> for Product {
-    fn from(Entry { product: Description { sku, attributes }, terms }: Entry) -> Self {
-        let dimensions = terms.on_demand.into_values().flat_map(|term| term.dimensions).collect_vec();
-        let name = dimensions.first().map_or(sku, |(code, dimension)| format!("{} ({code})", dimension.description));
-        let rows = dimensions.iter().flat_map(|(_, Dimension { unit, begin_range, price_per_unit, .. })| {
-            price_per_unit.iter().map(move |(currency, &amount)| (Tier { from: *begin_range, amount, .. }, currency.as_str(), unit.as_str()))
-        });
-        let regions = attributes.get("regionCode").map(|region| [region.clone()].into());
-        Self { name, attributes, regions, unit_price: UnitPrice::listed(Measure::Gibibyte, rows) }
     }
 }

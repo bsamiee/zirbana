@@ -16,8 +16,6 @@ use zirbana_ssh_tests::with_host;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CONTROL_PLANES]
-
 #[derive(Clone, Copy)]
 pub(crate) struct ControlPlane {
     pub(crate) client: &'static str,
@@ -45,8 +43,6 @@ impl ControlPlane {
     }
 }
 
-// --- [PROGRAMS]
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Login {
     pub(crate) peer: String,
@@ -62,8 +58,6 @@ pub(crate) struct Program {
     pub(crate) commands: Vec<String>,
     users: BTreeSet<Uuid>,
 }
-
-// --- [WORLD]
 
 #[derive(Clone)]
 pub(crate) struct World<'internet> {
@@ -83,22 +77,47 @@ impl<'internet> World<'internet> {
     // --- [PEERS]
 
     pub(crate) fn supplier(&self) -> Outcome<&dyn Supplier<Peer>> { Ok(self.mesh.peers().ok_or("the control plane supplies no peers")?) }
-
-    pub(crate) async fn router(&self) -> Outcome<ObjectReference> {
-        let router = self.supplier()?.read(Lookup::Id(ROUTER)).await?.ok_or("the router is gone")?;
-        Ok(self.supplier()?.record(&router, Some(Uuid::new_v4())).await?)
-    }
+    pub(crate) fn keys(&self) -> usize { self.shelf.change(|objects| objects.rows(self.plane.keys).count()) }
+    pub(crate) fn openings(&self) -> BTreeSet<Connection> { self.shelf.change(|objects| (self.plane.openings)(objects)) }
 
     pub(crate) fn names(&self) -> Vec<String> {
         let label = |peer: &Value| peer["name"].as_str().and_then(|name| name.split('.').next()).unwrap_or_default().to_owned();
         self.shelf.change(|objects| objects.rows(self.plane.peers).map(|(_, peer)| label(peer)).collect())
     }
 
-    pub(crate) fn keys(&self) -> usize { self.shelf.change(|objects| objects.rows(self.plane.keys).count()) }
-
-    pub(crate) fn openings(&self) -> BTreeSet<Connection> { self.shelf.change(|objects| (self.plane.openings)(objects)) }
+    pub(crate) async fn router(&self) -> Outcome<ObjectReference> {
+        let router = self.supplier()?.read(Lookup::Id(ROUTER)).await?.ok_or("the router is gone")?;
+        Ok(self.supplier()?.record(&router, Some(Uuid::new_v4())).await?)
+    }
 
     // --- [MACHINE]
+
+    pub(crate) fn log_in(&self, network: &str, is_paused: bool) {
+        self.shelf.change(|objects| objects.stock(&format!("{}/shop-desk", self.plane.peers), &json!({ "name": "desk", "hostname": "desk", "dns_label": "desk.netbird.cloud" })));
+        self.program.lock().login = Some(Login { peer: format!("{network}-desk"), name: "desk".to_owned(), network: network.to_owned(), is_paused });
+    }
+
+    pub(crate) async fn join(&self, enrollment: &Enrollment<'_>) -> Result<Membership, MeshError> {
+        let membership = match self.mesh.join(&self.machine, enrollment).await {
+            Err(MeshError::Exposed { membership, .. }) => *membership,
+            outcome => outcome?,
+        };
+        self.program.lock().users.insert(enrollment.request);
+        Ok(membership)
+    }
+
+    pub(crate) async fn restart(&self) -> Outcome {
+        *self.program.lock() = Program::default();
+        self.internet.reset().await
+    }
+
+    pub(crate) async fn leave(&self, request: Uuid, membership: Option<&Membership>, machine: Option<&Machine>) -> Result<(), MeshError> {
+        self.program.lock().users.remove(&request);
+        match self.mesh.leave(request, membership, machine).await {
+            Ok(_) | Err(MeshError::Firewall(_)) => Ok(()),
+            Err(failure) => Err(failure),
+        }
+    }
 
     fn host(&self) -> impl FnMut(&str) -> (u32, Vec<u8>) + Send + 'static + use<> {
         let (plane, shelf, program) = (self.plane, Arc::clone(&self.shelf), Arc::clone(&self.program));
@@ -121,42 +140,12 @@ impl<'internet> World<'internet> {
             (status, output.into_bytes())
         }
     }
-
-    pub(crate) async fn restart(&self) -> Outcome {
-        *self.program.lock() = Program::default();
-        self.internet.reset().await
-    }
-
-    pub(crate) fn log_in(&self, network: &str, is_paused: bool) {
-        self.shelf.change(|objects| objects.stock(&format!("{}/shop-desk", self.plane.peers), &json!({ "name": "desk", "hostname": "desk", "dns_label": "desk.netbird.cloud" })));
-        self.program.lock().login = Some(Login { peer: format!("{network}-desk"), name: "desk".to_owned(), network: network.to_owned(), is_paused });
-    }
-
-    pub(crate) async fn join(&self, enrollment: &Enrollment<'_>) -> Result<Membership, MeshError> {
-        let membership = match self.mesh.join(&self.machine, enrollment).await {
-            Err(MeshError::Exposed { membership, .. }) => *membership,
-            outcome => outcome?,
-        };
-        self.program.lock().users.insert(enrollment.request);
-        Ok(membership)
-    }
-
-    pub(crate) async fn leave(&self, request: Uuid, membership: Option<&Membership>, machine: Option<&Machine>) -> Result<(), MeshError> {
-        self.program.lock().users.remove(&request);
-        match self.mesh.leave(request, membership, machine).await {
-            Ok(_) | Err(MeshError::Firewall(_)) => Ok(()),
-            Err(failure) => Err(failure),
-        }
-    }
 }
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const ROUTER: &str = "n1";
-
 pub(crate) const MEMBER: &str = "p1";
-
-const ADDRESS: &str = "100.87.74.78";
 
 pub(crate) const POLICY: &str = r#"{
 	// Everybody reaches everything until somebody removes this rule
@@ -212,7 +201,11 @@ pub(crate) const NETBIRD: ControlPlane = ControlPlane {
     ..
 };
 
+const ADDRESS: &str = "100.87.74.78";
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn texts(list: &Value) -> impl Iterator<Item = &str> { list.as_array().into_iter().flatten().filter_map(Value::as_str) }
 
 // --- [CONNECTIONS]
 
@@ -227,8 +220,6 @@ pub(crate) fn rule(stated: &Value) -> Value {
     let common = json!({ "name": "team", "enabled": true, "action": "accept", "bidirectional": false });
     [&common, stated].into_iter().filter_map(Value::as_object).flatten().map(|(field, value)| (field.clone(), value.clone())).collect()
 }
-
-fn texts(list: &Value) -> impl Iterator<Item = &str> { list.as_array().into_iter().flatten().filter_map(Value::as_str) }
 
 fn grants(objects: &Objects) -> BTreeSet<Connection> {
     let text = objects.get("tailnet/shop/acl").and_then(|policy| policy["text"].as_str()).unwrap_or_default();
@@ -258,6 +249,34 @@ fn policies(objects: &Objects) -> BTreeSet<Connection> {
 
 // --- [CLIENTS]
 
+pub(crate) fn run_netbird(program: &mut Program, objects: &mut Objects, command: &str) -> (u32, String) {
+    let login = &mut program.login;
+    if command.contains("netbird status") {
+        let answer = match login {
+            None => json!({ "daemonStatus": "SessionExpired", "management": { "url": "https://api.netbird.io:443" } }),
+            Some(Login { name, network, is_paused, .. }) => json!({
+                "daemonStatus": if *is_paused { "Idle" } else { "Connected" }, "management": { "url": format!("https://{network}.example.com:443") },
+                "netbirdIp": format!("{ADDRESS}/16"), "fqdn": format!("{name}.netbird.cloud"),
+            }),
+        };
+        login.take_if(|login| login.network == "shop" && objects.get(&format!("peers/{}", login.peer)).is_none());
+        return (0, answer.to_string());
+    }
+    if !command.contains("netbird up") {
+        return (0, String::new());
+    }
+    let unused = objects.rows("setup-keys").find(|(_, key)| key["valid"] == true).map(|(place, key)| (place.clone(), key["auto_groups"].clone()));
+    let Some((key, groups)) = unused else { return (1, "invalid setup key".to_owned()) };
+    objects.edit(&key, &json!({ "valid": false }));
+    objects.stock(&format!("peers/{MEMBER}"), &json!({}));
+    for group in texts(&groups).map(|group| format!("groups/{group}")) {
+        let peers = objects.get(&group).and_then(|group| group["peers"].as_array()).cloned().unwrap_or_default();
+        objects.edit(&group, &json!({ "peers": peers.into_iter().chain([json!({ "id": MEMBER })]).collect::<Vec<_>>() }));
+    }
+    *login = Some(Login { peer: MEMBER.to_owned(), name: "web".to_owned(), network: "shop".to_owned(), is_paused: false });
+    (0, String::new())
+}
+
 fn run_tailscale(program: &mut Program, objects: &mut Objects, command: &str) -> (u32, String) {
     let option = |name: &str| command.split(&format!("--{name}=")).nth(1).and_then(|rest| rest.split([' ', '\'']).next()).unwrap_or_default().to_owned();
     let account = |login: &Login| json!({ "ID": "4323", "Name": login.name, "NodeID": login.peer, "NetworkProfile": { "DomainName": login.network } });
@@ -286,32 +305,4 @@ fn run_tailscale(program: &mut Program, objects: &mut Objects, command: &str) ->
         _ => return (0, String::new()),
     };
     (0, answer.to_string())
-}
-
-pub(crate) fn run_netbird(program: &mut Program, objects: &mut Objects, command: &str) -> (u32, String) {
-    let login = &mut program.login;
-    if command.contains("netbird status") {
-        let answer = match login {
-            None => json!({ "daemonStatus": "SessionExpired", "management": { "url": "https://api.netbird.io:443" } }),
-            Some(Login { name, network, is_paused, .. }) => json!({
-                "daemonStatus": if *is_paused { "Idle" } else { "Connected" }, "management": { "url": format!("https://{network}.example.com:443") },
-                "netbirdIp": format!("{ADDRESS}/16"), "fqdn": format!("{name}.netbird.cloud"),
-            }),
-        };
-        login.take_if(|login| login.network == "shop" && objects.get(&format!("peers/{}", login.peer)).is_none());
-        return (0, answer.to_string());
-    }
-    if !command.contains("netbird up") {
-        return (0, String::new());
-    }
-    let unused = objects.rows("setup-keys").find(|(_, key)| key["valid"] == true).map(|(place, key)| (place.clone(), key["auto_groups"].clone()));
-    let Some((key, groups)) = unused else { return (1, "invalid setup key".to_owned()) };
-    objects.edit(&key, &json!({ "valid": false }));
-    objects.stock(&format!("peers/{MEMBER}"), &json!({}));
-    for group in texts(&groups).map(|group| format!("groups/{group}")) {
-        let peers = objects.get(&group).and_then(|group| group["peers"].as_array()).cloned().unwrap_or_default();
-        objects.edit(&group, &json!({ "peers": peers.into_iter().chain([json!({ "id": MEMBER })]).collect::<Vec<_>>() }));
-    }
-    *login = Some(Login { peer: MEMBER.to_owned(), name: "web".to_owned(), network: "shop".to_owned(), is_paused: false });
-    (0, String::new())
 }

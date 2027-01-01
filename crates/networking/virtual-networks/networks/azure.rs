@@ -82,20 +82,20 @@ pub struct NativePeering {
     rest: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-enum PeeringState {
-    Connected,
-    Disconnected,
-    #[serde(other)]
-    Initiated,
-}
-
 impl NativePeering {
     fn is_severed(&self) -> bool { self.peering_state == Some(PeeringState::Disconnected) }
 
     fn is_outgrown(&self) -> bool {
         self.remote_address_space.as_ref().zip(self.remote_virtual_network_address_space.as_ref()).is_some_and(|(peered, current)| peered.address_prefixes != current.address_prefixes)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+enum PeeringState {
+    Connected,
+    Disconnected,
+    #[serde(other)]
+    Initiated,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -128,6 +128,40 @@ async fn occupant(account: &Subscription, user: String) -> Result<Occupant, Prov
     })
 }
 
+fn children<P: Send + 'static>(account: &Subscription, held: fn(VirtualNetwork) -> Vec<azure::Resource<P>>) -> BoxStream<'_, Result<azure::Resource<P>, ProviderError>> {
+    account.resources::<VirtualNetwork>(NETWORKS).map_ok(move |network| stream::iter(held(network.properties).into_iter().map(Ok))).try_flatten().boxed()
+}
+
+async fn attach(account: &Subscription, field: fn(&mut NativeSubnet) -> &mut Option<Reference>, subnet: &str, id: &str, is_attached: bool, attempt: Uuid) -> Result<Operation, ProviderError> {
+    let change = |native: &mut azure::Resource<NativeSubnet>| {
+        let held = field(&mut native.properties);
+        let is_free = held.as_ref().and_then(|held| held.id.as_deref()).is_none_or(|held| held.eq_ignore_ascii_case(id));
+        *held = is_attached.then(|| reference(id));
+        is_free.ok_or_else(|| PROVIDER.refuse(format_args!("{subnet}, which uses another one than {id}"), Refusal::Foreign))
+    };
+    account.edit(SUBNETS, subnet, attempt, change).await
+}
+
+fn sibling_resource_id(account: &Subscription, kind: ResourceType, owner: Uuid) -> Result<String, ProviderError> { Ok(account.url(kind, &named(owner))?.path().to_ascii_lowercase()) }
+fn parent_resource_id(id: &str) -> String { id.rsplitn(3, '/').nth(2).unwrap_or_default().to_ascii_lowercase() }
+fn attached(reference: Option<&Reference>) -> Option<String> { reference?.id.as_deref().map(str::to_ascii_lowercase) }
+fn reference(id: &str) -> Reference { Reference { id: Some(id.to_owned()), ..Reference::default() } }
+fn owner_of(id: &str) -> Option<Owner> { Owner::named(NAME, id.rsplit('/').next()?) }
+
+fn owned<P>(native: &azure::Resource<P>, owner: Uuid) -> Result<(), ProviderError> {
+    (native.owner() == Some(Owner::Request(owner))).ok_or_else(|| PROVIDER.refuse(native.id.as_deref().unwrap_or("the Azure resource"), Refusal::Foreign))
+}
+
+fn observed<T>(native: azure::Resource<()>, guid: Option<String>, observed: T) -> Result<Observation<T>, ProviderError> {
+    let id = native.path()?.to_ascii_lowercase();
+    azure::Resource { id: Some(id.clone()), ..native }.observe(Some(guid.unwrap_or(id)), observed)
+}
+
+fn ready_once<T>(is_whole: bool, found: Observation<T>) -> Observation<T> {
+    let condition = if found.is_ready() { is_whole.into() } else { found.condition };
+    Observation { condition, ..found }
+}
+
 // --- [NETWORKS]
 
 impl Kind<Subscription> for Network {
@@ -140,15 +174,15 @@ impl Kind<Subscription> for Network {
         NetworkCapabilities { firewall: FirewallEffects { denies_unlisted: true, ends_connections: false }, egress, separates_parts: true, .. }
     }
 
-    fn check(_: &Subscription, spec: &&NetworkSpec) -> Result<(), ProviderError> {
-        let is_addressed = spec.origin != Origin::Create || spec.prefixes.iter().any(|range| range.addr().is_ipv4());
-        is_addressed.ok_or_else(|| PROVIDER.refuse("the new network", "creating it needs an IPv4 address range"))
-    }
-
     fn observe(_: &Subscription, native: azure::Resource<VirtualNetwork>, (): &()) -> Result<Observation<Self>, ProviderError> {
         let (native, VirtualNetwork { resource_guid, address_space, .. }) = native.into_parts();
         let network = Self { prefixes: address_space.map_or_default(|space| space.address_prefixes), region: native.location.clone(), ..Self::default() };
         observed(native, resource_guid, network)
+    }
+
+    fn check(_: &Subscription, spec: &&NetworkSpec) -> Result<(), ProviderError> {
+        let is_addressed = spec.origin != Origin::Create || spec.prefixes.iter().any(|range| range.addr().is_ipv4());
+        is_addressed.ok_or_else(|| PROVIDER.refuse("the new network", "creating it needs an IPv4 address range"))
     }
 
     async fn create(account: &Subscription, spec: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -177,14 +211,7 @@ impl Kind<Subscription> for Subnet {
 
     const ENDPOINT: ResourceType = SUBNETS;
 
-    fn check(_: &Subscription, wanted: &SubnetRequest<'_>) -> Result<(), ProviderError> {
-        let is_supported = wanted.prefix.addr().is_ipv4() && (2..=29).contains(&wanted.prefix.prefix_len());
-        is_supported.ok_or_else(|| PROVIDER.refuse(wanted.prefix, Refusal::Unsupported("a subnet needs an IPv4 range between /2 and /29")))
-    }
-
     fn rows<'scope>(account: &'scope Subscription, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<azure::Resource<NativeSubnet>, ProviderError>> { children(account, |network| network.subnets) }
-
-    fn id(_: &Subscription, wanted: &SubnetRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(SUBNETS.child(wanted.network, owner))) }
 
     fn observe(_: &Subscription, native: azure::Resource<NativeSubnet>, (): &()) -> Result<Observation<Self>, ProviderError> {
         let (native, held) = native.into_parts();
@@ -192,10 +219,19 @@ impl Kind<Subscription> for Subnet {
         observed(native, None, subnet)
     }
 
+    fn check(_: &Subscription, wanted: &SubnetRequest<'_>) -> Result<(), ProviderError> {
+        let is_supported = wanted.prefix.addr().is_ipv4() && (2..=29).contains(&wanted.prefix.prefix_len());
+        is_supported.ok_or_else(|| PROVIDER.refuse(wanted.prefix, Refusal::Unsupported("a subnet needs an IPv4 range between /2 and /29")))
+    }
+
+    fn id(_: &Subscription, wanted: &SubnetRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(SUBNETS.child(wanted.network, owner))) }
+
     async fn create(account: &Subscription, wanted: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         account.put::<Self>(&wanted, owner, json!({ "properties": { "addressPrefix": wanted.prefix } })).await
     }
 }
+
+// --- [PEERINGS]
 
 impl Kind<Subscription> for Peering {
     type Native = azure::Resource<NativePeering>;
@@ -203,8 +239,6 @@ impl Kind<Subscription> for Peering {
     const ENDPOINT: ResourceType = PEERINGS;
 
     fn rows<'scope>(account: &'scope Subscription, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<azure::Resource<NativePeering>, ProviderError>> { children(account, |network| network.peerings) }
-
-    fn id(_: &Subscription, wanted: &PeeringRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(PEERINGS.child(wanted.network, owner))) }
 
     fn observe(_: &Subscription, native: azure::Resource<NativePeering>, (): &()) -> Result<Observation<Self>, ProviderError> {
         let (native, held) = native.into_parts();
@@ -214,6 +248,8 @@ impl Kind<Subscription> for Peering {
         let is_joined = held.peering_state == Some(PeeringState::Connected) && !is_stale;
         observed(native, None, peering).map(|found| ready_once(is_joined, found))
     }
+
+    fn id(_: &Subscription, wanted: &PeeringRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(PEERINGS.child(wanted.network, owner))) }
 
     async fn create(account: &Subscription, wanted: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let body = json!({ "properties": { "remoteVirtualNetwork": { "id": wanted.remote }, "allowVirtualNetworkAccess": true } });
@@ -238,48 +274,4 @@ impl Kind<Subscription> for Peering {
             Some(_) | None => Ok(Operation::default()),
         }
     }
-}
-
-fn children<P: Send + 'static>(account: &Subscription, held: fn(VirtualNetwork) -> Vec<azure::Resource<P>>) -> BoxStream<'_, Result<azure::Resource<P>, ProviderError>> {
-    account.resources::<VirtualNetwork>(NETWORKS).map_ok(move |network| stream::iter(held(network.properties).into_iter().map(Ok))).try_flatten().boxed()
-}
-
-// --- [IDENTITIES]
-
-fn sibling_resource_id(account: &Subscription, kind: ResourceType, owner: Uuid) -> Result<String, ProviderError> { Ok(account.url(kind, &named(owner))?.path().to_ascii_lowercase()) }
-
-fn parent_resource_id(id: &str) -> String { id.rsplitn(3, '/').nth(2).unwrap_or_default().to_ascii_lowercase() }
-
-fn attached(reference: Option<&Reference>) -> Option<String> { reference?.id.as_deref().map(str::to_ascii_lowercase) }
-
-fn reference(id: &str) -> Reference { Reference { id: Some(id.to_owned()), ..Reference::default() } }
-
-fn owner_of(id: &str) -> Option<Owner> { Owner::named(NAME, id.rsplit('/').next()?) }
-
-fn owned<P>(native: &azure::Resource<P>, owner: Uuid) -> Result<(), ProviderError> {
-    (native.owner() == Some(Owner::Request(owner))).ok_or_else(|| PROVIDER.refuse(native.id.as_deref().unwrap_or("the Azure resource"), Refusal::Foreign))
-}
-
-// --- [ATTACHMENTS]
-
-async fn attach(account: &Subscription, field: fn(&mut NativeSubnet) -> &mut Option<Reference>, subnet: &str, id: &str, is_attached: bool, attempt: Uuid) -> Result<Operation, ProviderError> {
-    let change = |native: &mut azure::Resource<NativeSubnet>| {
-        let held = field(&mut native.properties);
-        let is_free = held.as_ref().and_then(|held| held.id.as_deref()).is_none_or(|held| held.eq_ignore_ascii_case(id));
-        *held = is_attached.then(|| reference(id));
-        is_free.ok_or_else(|| PROVIDER.refuse(format_args!("{subnet}, which uses another one than {id}"), Refusal::Foreign))
-    };
-    account.edit(SUBNETS, subnet, attempt, change).await
-}
-
-// --- [OBSERVATIONS]
-
-fn observed<T>(native: azure::Resource<()>, guid: Option<String>, observed: T) -> Result<Observation<T>, ProviderError> {
-    let id = native.path()?.to_ascii_lowercase();
-    azure::Resource { id: Some(id.clone()), ..native }.observe(Some(guid.unwrap_or(id)), observed)
-}
-
-fn ready_once<T>(is_whole: bool, found: Observation<T>) -> Observation<T> {
-    let condition = if found.is_ready() { is_whole.into() } else { found.condition };
-    Observation { condition, ..found }
 }

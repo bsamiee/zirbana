@@ -12,8 +12,6 @@ use crate::DeploymentError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SHARES]
-
 #[stored(flattened, derive_more::Deref)]
 pub struct Share {
     #[deref]
@@ -45,8 +43,6 @@ impl MoveStage {
     }
 }
 
-// --- [MAINTENANCE]
-
 #[stored(schemars::JsonSchema)]
 pub struct Maintenance {
     #[schemars(with = "String")]
@@ -55,8 +51,6 @@ pub struct Maintenance {
     pub due: Timestamp,
     pub unresolved: BTreeSet<String> = BTreeSet::new(),
 }
-
-// --- [ENDPOINTS]
 
 #[stored]
 pub struct Endpoint {

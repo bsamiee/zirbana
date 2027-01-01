@@ -28,6 +28,8 @@ pub async fn connect(servers: NEVec<Machine>) -> Result<Cluster, K3sError> {
     Ok(Cluster::tunneled(access, open)?)
 }
 
+pub(crate) fn address(server: &Uri) -> Option<SocketAddr> { server.authority()?.as_str().parse().ok() }
+
 async fn first<T, Attempt>(servers: &[Machine], attempt: impl Fn(Machine) -> Attempt + Sync) -> Result<T, K3sError>
 where
     T: Send,
@@ -65,5 +67,3 @@ async fn give_way(server: &Machine, address: SocketAddr) {
         sleep(HANDICAP).await;
     }
 }
-
-pub(crate) fn address(server: &Uri) -> Option<SocketAddr> { server.authority()?.as_str().parse().ok() }

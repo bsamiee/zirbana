@@ -42,9 +42,11 @@ struct Target<'state> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl<'run> Connectivity<'run> {
-    // --- [CLIENTS]
+fn ports(transport: Transport, hostname: Option<Host>) -> NEBTreeMap<String, paths::Port> { NEBTreeMap::new("nfs".to_owned(), paths::Port { transport, hostname, number: Some(PORT) }) }
 
+// --- [CLIENTS]
+
+impl Connectivity<'_> {
     pub(crate) fn mounting(&self, filesystem: &Id<{ Kind::SharedFilesystem }>) -> BTreeSet<Id<{ Kind::Machine }>> {
         let placed = self.placement.resources.volumes.iter().filter(|volume| {
             let current = volumes::in_place(&self.state.volumes, volume);
@@ -68,9 +70,11 @@ impl<'run> Connectivity<'run> {
         });
         sources.collect()
     }
+}
 
-    // --- [DISKS]
+// --- [DISKS]
 
+impl<'run> Connectivity<'run> {
     pub(crate) fn served_disks(&self) -> impl Iterator<Item = (&'run SharedFilesystem, &'run Disk)> {
         self.environment.shared_filesystems.iter().filter_map(move |filesystem| if let Source::Nfs { disk } = &filesystem.source { Some((filesystem, self.find(disk)?)) } else { None })
     }
@@ -83,6 +87,18 @@ impl<'run> Connectivity<'run> {
     }
 
     pub(crate) fn is_meshed(&self, machine: &Id<{ Kind::Machine }>) -> bool { self.interfaces(machine).iter().any(|interface| interface.network.is_encrypted()) }
+
+    pub(crate) fn file_identities(&self) -> BTreeSet<Id<{ Kind::Machine }>> {
+        let encrypted = self.served_disks().filter(|(_, disk)| self.security(&disk.on) == Security::Mutual);
+        encrypted.flat_map(|(filesystem, disk)| self.mounting(&filesystem.id).into_iter().chain([disk.on.clone()])).collect()
+    }
+
+    pub(super) fn file_openings(&self, server: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (Vec<NonZero<u16>>, BTreeSet<(SocketAddr, rules::Source)>)> {
+        self.served_disks().filter(move |(_, disk)| disk.on == *server).map(move |(filesystem, disk)| {
+            let paths = self.mounting(&filesystem.id).into_iter().filter_map(|client| self.paths_to_disk(&disk.on, &client).ok()).flatten().collect_vec();
+            (vec![PORT], paths.iter().flat_map(Path::openings).collect())
+        })
+    }
 
     fn disk_server(&self, on: &Id<{ Kind::Machine }>) -> Server<Address, EnvironmentAddress> {
         let (transport, local) = match self.security(on) {
@@ -97,21 +113,11 @@ impl<'run> Connectivity<'run> {
     fn paths_to_disk(&self, on: &Id<{ Kind::Machine }>, client: &Id<{ Kind::Machine }>) -> Result<NEVec<Path<Address>>, Unreachable> {
         self.hosts.paths(&self.caller(client.into(), Namespace::Host), &self.disk_server(on))
     }
+}
 
-    pub(super) fn file_openings(&self, server: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (Vec<NonZero<u16>>, BTreeSet<(SocketAddr, rules::Source)>)> {
-        self.served_disks().filter(move |(_, disk)| disk.on == *server).map(move |(filesystem, disk)| {
-            let paths = self.mounting(&filesystem.id).into_iter().filter_map(|client| self.paths_to_disk(&disk.on, &client).ok()).flatten().collect_vec();
-            (vec![PORT], paths.iter().flat_map(Path::openings).collect())
-        })
-    }
+// --- [PATHS]
 
-    pub(crate) fn file_identities(&self) -> BTreeSet<Id<{ Kind::Machine }>> {
-        let encrypted = self.served_disks().filter(|(_, disk)| self.security(&disk.on) == Security::Mutual);
-        encrypted.flat_map(|(filesystem, disk)| self.mounting(&filesystem.id).into_iter().chain([disk.on.clone()])).collect()
-    }
-
-    // --- [PATHS]
-
+impl Connectivity<'_> {
     pub(crate) fn mount_path(&self, filesystem: &Id<{ Kind::SharedFilesystem }>, client: &Id<{ Kind::Machine }>) -> Result<MountPath, DeploymentError> {
         let address = Address::from(filesystem);
         match self.environment.filesystem_server(filesystem).ok_or_else(|| refused(&address, "is not declared"))? {
@@ -147,9 +153,11 @@ impl<'run> Connectivity<'run> {
             }
         }
     }
+}
 
-    // --- [SUPPLIERS]
+// --- [SUPPLIERS]
 
+impl<'run> Connectivity<'run> {
     fn mount_targets(&self, filesystem: &Address) -> Vec<Target<'run>> {
         let state = self.state;
         let joined = state.work_of::<HostedFilesystem>(filesystem).and_then(|work| Some((work.network.as_ref()?, None)));
@@ -195,5 +203,3 @@ impl<'run> Connectivity<'run> {
         Ok(first(paths))
     }
 }
-
-fn ports(transport: Transport, hostname: Option<Host>) -> NEBTreeMap<String, paths::Port> { NEBTreeMap::new("nfs".to_owned(), paths::Port { transport, hostname, number: Some(PORT) }) }

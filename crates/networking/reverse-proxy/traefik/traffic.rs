@@ -57,16 +57,6 @@ impl Outcome {
     }
 }
 
-#[derive(Debug)]
-pub struct Traffic {
-    pub failures: Vec<Arc<TrafficError>>,
-    pub connections: BTreeMap<String, u64>,
-    at: Timestamp,
-    started: Option<Timestamp>,
-    routes: BTreeMap<String, Vec<HistogramDataPoint>>,
-    services: BTreeMap<String, Vec<HistogramDataPoint>>,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum TrafficError {
     #[error("Traefik does not report when it started")]
@@ -82,6 +72,16 @@ impl TrafficError {
             Self::Family(_) => ErrorKind::InvalidData,
         }
     }
+}
+
+#[derive(Debug)]
+pub struct Traffic {
+    pub failures: Vec<Arc<TrafficError>>,
+    pub connections: BTreeMap<String, u64>,
+    at: Timestamp,
+    started: Option<Timestamp>,
+    routes: BTreeMap<String, Vec<HistogramDataPoint>>,
+    services: BTreeMap<String, Vec<HistogramDataPoint>>,
 }
 
 impl Traffic {
@@ -146,6 +146,14 @@ impl Traffic {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl<H: Host> Proxy<H> {
+    pub async fn traffic(&self) -> Result<Traffic, RouteError> {
+        let exposition = self.host.get(&format!("http://{}/metrics", self.administration.address())).await?;
+        let at = Timestamp::now();
+        Ok(spawn_blocking(move || Traffic::read(&exposition, at)).await.map_err(io::Error::from)?)
+    }
+}
+
 fn revision(service: &str) -> Option<&str> { service.splitn(3, '/').nth(2) }
 
 fn attributed(point: &HistogramDataPoint, is_error: fn(Outcome) -> bool, service: Option<&str>) -> HistogramDataPoint {
@@ -158,12 +166,4 @@ fn attributed(point: &HistogramDataPoint, is_error: fn(Outcome) -> bool, service
     let named = named.into_iter().filter_map(|(key, value)| Some(KeyValue::new(key, value?.to_owned())));
     let outcome = Outcome::read(&point.attributes).into_iter().flat_map(|outcome| outcome.attributes(is_error));
     HistogramDataPoint { attributes: Attributes::from(named.chain(outcome)).0, ..point.clone() }
-}
-
-impl<H: Host> Proxy<H> {
-    pub async fn traffic(&self) -> Result<Traffic, RouteError> {
-        let exposition = self.host.get(&format!("http://{}/metrics", self.administration.address())).await?;
-        let at = Timestamp::now();
-        Ok(spawn_blocking(move || Traffic::read(&exposition, at)).await.map_err(io::Error::from)?)
-    }
 }

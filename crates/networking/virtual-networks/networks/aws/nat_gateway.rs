@@ -34,9 +34,7 @@ struct RetainedAddress {
 #[async_trait]
 impl Supplier<NatGateway> for Account {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::None } }
-
     fn list(&self) -> Discovery<'_, NatGateway> { gateways(self).try_filter(|found| ready(found.observed.integrity != Integrity::Ended)).boxed() }
-
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<NatGateway>>, ProviderError> { lookup.select(PROVIDER, gateways(self)).await }
 
     fn check(&self, wanted: &NatGatewayRequest<'_>) -> Result<(), ProviderError> {
@@ -113,7 +111,6 @@ fn gateways(account: &Account) -> Discovery<'_, NatGateway> {
 }
 
 fn holds(native: &types::NatGateway, address: &Address) -> bool { native.nat_gateway_addresses().iter().filter_map(|held| held.allocation_id()).any(|held| Some(held) == address.allocation_id()) }
-
 fn is_ended(native: &types::NatGateway) -> bool { matches!(native.state(), Some(NatGatewayState::Deleted | NatGatewayState::Failed)) }
 
 fn observed(named: &impl Native, native: Option<&types::NatGateway>, reserved: Option<&Address>) -> Result<Observation<NatGateway>, ProviderError> {

@@ -30,35 +30,6 @@ struct Caller {
 }
 
 impl Caller {
-    async fn cancelled(&self) {
-        self.context.ct.cancelled().await;
-        OptionFuture::from(self.task.get().map(TaskContext::cancelled)).await;
-    }
-
-    async fn tell(&self, step: u32, event: &Progress) -> Result<(), ServiceError> {
-        let message = event.to_string();
-        if let Some(task) = self.task.get() {
-            let numbered = if let Progress::RunEvent { id, environment, event } = event { Some(format!("run {id} in {environment}, event {}: {message}", event.sequence)) } else { None };
-            task.set_status_message(numbered.unwrap_or_else(|| message.clone()));
-        }
-        let Some(token) = self.context.meta.get_progress_token() else { return Ok(()) };
-        let mut notice = ProgressNotificationParam::new(token, step.into()).with_message(message);
-        notice.meta = Some(MetaObject(JsonObject::from_iter([("zirbana/progress".to_owned(), json!(event))])).into());
-        self.context.peer.notify_progress(notice).await
-    }
-
-    async fn follow(&self, mut events: broadcast::Receiver<Progress>) -> bool {
-        let mut is_complete = true;
-        for step in 1_u32.. {
-            match events.recv().await {
-                Ok(event) => is_complete &= self.tell(step, &event).await.is_ok(),
-                Err(RecvError::Lagged(_)) => is_complete = false,
-                Err(RecvError::Closed) => break,
-            }
-        }
-        is_complete
-    }
-
     async fn answered(&self, work: impl Future<Output = Invocation>, events: broadcast::Receiver<Progress>, stop: &CancellationToken) -> (CallToolResult, bool) {
         let following = async {
             tokio::select! {
@@ -80,7 +51,38 @@ impl Caller {
         let is_cancelled = matches!(&answer.result, OperationResult::Failed { failure } if failure.cancelled && failure.run.is_none() && failure.partial.is_none());
         (tool_result(&answer).with_meta(meta), is_cancelled)
     }
+
+    async fn follow(&self, mut events: broadcast::Receiver<Progress>) -> bool {
+        let mut is_complete = true;
+        for step in 1_u32.. {
+            match events.recv().await {
+                Ok(event) => is_complete &= self.tell(step, &event).await.is_ok(),
+                Err(RecvError::Lagged(_)) => is_complete = false,
+                Err(RecvError::Closed) => break,
+            }
+        }
+        is_complete
+    }
+
+    async fn tell(&self, step: u32, event: &Progress) -> Result<(), ServiceError> {
+        let message = event.to_string();
+        if let Some(task) = self.task.get() {
+            let numbered = if let Progress::RunEvent { id, environment, event } = event { Some(format!("run {id} in {environment}, event {}: {message}", event.sequence)) } else { None };
+            task.set_status_message(numbered.unwrap_or_else(|| message.clone()));
+        }
+        let Some(token) = self.context.meta.get_progress_token() else { return Ok(()) };
+        let mut notice = ProgressNotificationParam::new(token, step.into()).with_message(message);
+        notice.meta = Some(MetaObject(JsonObject::from_iter([("zirbana/progress".to_owned(), json!(event))])).into());
+        self.context.peer.notify_progress(notice).await
+    }
+
+    async fn cancelled(&self) {
+        self.context.ct.cancelled().await;
+        OptionFuture::from(self.task.get().map(TaskContext::cancelled)).await;
+    }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Connection {
     pub(crate) fn begin(&self, command: &'static str, stop: CancellationToken) -> (Run, Host) {
@@ -144,18 +146,12 @@ impl Connection {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [ANSWERS]
-
 pub(crate) fn tool_result(answer: &Invocation) -> CallToolResult {
     let form = if answer.is_successful() { CallToolResult::structured } else { CallToolResult::structured_error };
     form(json!(answer.result))
 }
 
 pub(crate) fn internal(error: impl core::fmt::Display) -> ErrorData { ErrorData::internal_error(error.to_string(), None) }
-
-// --- [CAPTURES]
 
 pub(crate) const fn capture() -> Capture {
     const ESCAPED: usize = r"\u0000".len() + r"\\u0000".len();

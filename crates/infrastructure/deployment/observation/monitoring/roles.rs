@@ -57,8 +57,6 @@ impl<'named> Roles<'named> {
         Self { named, stores, probers, entrances: machines().filter(|machine| entrances.contains(*machine)).collect() }
     }
 
-    // --- [MACHINES]
-
     pub(crate) fn is_needed(&self, machine: &Id<{ Kind::Machine }>) -> bool {
         let probes = |objective: &Objective| objective.of.pinned().map_or_else(|| self.probers.contains(&machine), |on| on == machine);
         self.named.is_observed() || self.named.objectives.iter().any(probes)
@@ -69,8 +67,6 @@ impl<'named> Roles<'named> {
     pub(in crate::observation) fn scrapes(&self, machine: &Id<{ Kind::Machine }>) -> bool {
         self.stores.contains(&machine) || self.stores.is_empty() && self.named.hosts().next().is_some_and(|first| first.id == *machine)
     }
-
-    // --- [WORKS]
 
     pub(super) fn works(&self, machine: &Id<{ Kind::Machine }>, routes: Vec<Route>) -> Vec<Work> {
         let Self { named, stores, probers, entrances } = self;

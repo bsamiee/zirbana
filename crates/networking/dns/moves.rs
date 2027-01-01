@@ -24,8 +24,6 @@ use crate::zones::{Content, Record, SIGNED, Zone, ZoneClient, ZoneProvider};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [COPIES]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Copies<T> {
@@ -38,8 +36,6 @@ impl<T> Copies<T> {
 
     fn swapped(self) -> Self { Self { source: self.destination, destination: self.source } }
 }
-
-// --- [SIGNATURES]
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
@@ -73,8 +69,6 @@ impl DelegationSigner {
         }
     }
 }
-
-// --- [MOVES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
@@ -177,16 +171,12 @@ impl Move {
     }
 }
 
-// --- [COMPARISONS]
-
 #[derive(Debug)]
 pub struct Comparison {
     pub record: Move,
     pub due: Vec<RecordChange>,
     pub obstacles: Vec<DnsError>,
 }
-
-// --- [OBSERVATIONS]
 
 struct Observed<'client> {
     is_over: bool,
@@ -198,8 +188,6 @@ struct Observed<'client> {
     next: Result<Stage, DnsError>,
 }
 
-// --- [CLIENTS]
-
 #[derive(Debug, Clone)]
 pub struct MoveClient {
     accounts: Copies<Arc<dyn ZoneProvider>>,
@@ -209,14 +197,7 @@ pub struct MoveClient {
 
 impl MoveClient {
     pub fn new(accounts: Copies<Arc<dyn ZoneProvider>>, parent: Option<ZoneClient>) -> Result<Self, DnsError> { Ok(Self { accounts, parent, resolver: resolver()? }) }
-
     pub fn with_resolver(self, resolver: TokioResolver) -> Self { Self { resolver, ..self } }
-
-    fn zone_clients(&self, record: &Move) -> Copies<ZoneClient> {
-        let accounts = if record.is_returning { self.accounts.clone().swapped() } else { self.accounts.clone() };
-        let client = |provider, zone: &Observation<Zone>| ZoneClient { zone: zone.clone(), provider: Some(provider), servers: Servers::Listed, resolver: self.resolver.clone(), beside: None };
-        Copies { source: client(accounts.source, &record.zones.source), destination: client(accounts.destination, &record.zones.destination) }
-    }
 
     // --- [STAGES]
 
@@ -314,6 +295,12 @@ impl MoveClient {
 
     // --- [RECORDS]
 
+    pub fn publisher(&self, record: &Move) -> ZoneClient {
+        let Copies { source, destination } = self.zone_clients(record);
+        let (home, beside) = if record.is_returning { (destination, source) } else { (source, destination) };
+        ZoneClient { beside: Some(Box::new(beside)), ..home }
+    }
+
     pub async fn compare(&self, record: &Move) -> Result<Comparison, DnsError> {
         let zones = self.zone_clients(record);
         let (source, destination) = join(zones.source.present(), zones.destination.present()).await;
@@ -323,6 +310,12 @@ impl MoveClient {
     pub async fn apply(&self, Comparison { record, due, .. }: &Comparison) -> Result<(), DnsError> { record.stage.directed(self.zone_clients(record)).destination.send(due, None).await.map(drop) }
 
     // --- [OBSERVATIONS]
+
+    fn zone_clients(&self, record: &Move) -> Copies<ZoneClient> {
+        let accounts = if record.is_returning { self.accounts.clone().swapped() } else { self.accounts.clone() };
+        let client = |provider, zone: &Observation<Zone>| ZoneClient { zone: zone.clone(), provider: Some(provider), servers: Servers::Listed, resolver: self.resolver.clone(), beside: None };
+        Copies { source: client(accounts.source, &record.zones.source), destination: client(accounts.destination, &record.zones.destination) }
+    }
 
     async fn observe(&self, record: Move) -> Result<(Move, Observed<'_>), DnsError> {
         let zones = self.zone_clients(&record);
@@ -400,17 +393,11 @@ impl MoveClient {
         within.difference(&addressed).next().map_or(Ok(()), |server| Err(DnsError::refused(server, reason)))?;
         Ok(Some((parent, RecordChange { key: desired.key().clone(), previous, desired: Some(desired) })))
     }
-
-    // --- [PUBLICATIONS]
-
-    pub fn publisher(&self, record: &Move) -> ZoneClient {
-        let Copies { source, destination } = self.zone_clients(record);
-        let (home, beside) = if record.is_returning { (destination, source) } else { (source, destination) };
-        ZoneClient { beside: Some(Box::new(beside)), ..home }
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [ZONES]
 
 impl ZoneClient {
     pub async fn move_refusals(&self, destination: &dyn ZoneProvider) -> Result<Vec<DnsError>, DnsError> {
@@ -426,8 +413,6 @@ impl ZoneClient {
         let signature = DelegationSigner::Absent.observe(&delegation, Timestamp::now())?.obstacle(&delegation.referrals, capacity.is_signed);
         Ok(signature.into_iter().chain(refused).collect())
     }
-
-    // --- [ZONES]
 
     async fn found(&self) -> Result<Option<Self>, DnsError> {
         let (provider, id) = (self.managed()?, &self.zone.identity.id);

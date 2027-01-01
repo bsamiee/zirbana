@@ -39,7 +39,7 @@ impl HttpConnector for FaultConnector {
     }
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn serve<L, F>(mut listener: L, accept: impl Fn(L::Io) -> F) -> io::Result<()>
 where

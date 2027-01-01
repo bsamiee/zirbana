@@ -34,7 +34,7 @@ use crate::ownership::share;
 use crate::suppliers::vps;
 use crate::{closed, server};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn reads_back(work: &Work) -> Outcome {
     let mut stored = serde_json::to_value(work)?;
@@ -125,8 +125,6 @@ async fn the_state_of_a_preview_is_read_and_unlocked_by_its_name() -> Outcome {
     assert_eq!(operator.unlock(&preview, &[]).await?.removed, [holder()]);
     Ok(())
 }
-
-// --- [RECORDS]
 
 #[test]
 fn recorded_work_comes_back_as_it_was_and_refuses_an_unknown_setting() -> Outcome {

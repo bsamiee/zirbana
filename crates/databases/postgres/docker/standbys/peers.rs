@@ -15,10 +15,6 @@ use crate::replication::{Address, DataDirectory, Member, MemberName, Membership,
 use crate::server::unbracketed;
 use crate::statistics::Sample;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const HOLD: &str = "SELECT pg_try_advisory_lock(hashtextextended('writer', 0))";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
@@ -52,6 +48,23 @@ impl Membership {
         join_all(asking).await.into_iter().collect()
     }
 
+    pub(super) async fn reserve_wal(&self, from: &Machine, source: &MemberName) -> Result<(), PostgresError> {
+        self.reach(from, self.address(source)?, async |connection| {
+            let dropping = sqlx::query("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1::text AND invalidation_reason IS NOT NULL");
+            dropping.bind(self.name.to_string()).execute(&mut *connection).await?;
+            let creating = sqlx::query("SELECT pg_create_physical_replication_slot($1::text::name, true) WHERE NOT EXISTS (SELECT FROM pg_replication_slots WHERE slot_name = $1::text)");
+            Ok(creating.bind(self.name.to_string()).execute(connection).await.map(drop)?)
+        })
+        .await
+    }
+
+    pub(super) fn conninfo_of(&self, member: &MemberName) -> Result<String, PostgresError> { Ok(self.parameters(&[self.address(member)?], "any", None)) }
+
+    pub(super) fn sender(&self, member: &MemberName) -> Option<String> {
+        let address = self.others.get(member)?;
+        Some(format!("{}:{}", unbracketed(&address.host), self.connection(address).reached_port()))
+    }
+
     async fn hold(&self, from: &Machine, WriterLocks(mut sessions): WriterLocks) -> (WriterLocks, BTreeMap<MemberName, Result<Member, PostgresError>>) {
         let others = self.others.iter().map(|(name, address)| (name, address, sessions.remove(name))).collect_vec();
         let holding = others.into_iter().map(async |(name, address, session)| {
@@ -64,6 +77,7 @@ impl Membership {
     }
 
     async fn hold_member(&self, from: &Machine, name: &MemberName, address: &Address, held: Option<Held>) -> Result<(Held, Member), PostgresError> {
+        const HOLD: &str = "SELECT pg_try_advisory_lock(hashtextextended('writer', 0))";
         let mut held = match held {
             Some(held) => held,
             None => {
@@ -75,20 +89,6 @@ impl Membership {
         let member = identified(name, Member::observe(&mut held.session).await?)?;
         Ok((held, Member { is_held: member.is_held || !is_own, ..member }))
     }
-
-    // --- [WAL]
-
-    pub(super) async fn reserve_wal(&self, from: &Machine, source: &MemberName) -> Result<(), PostgresError> {
-        self.reach(from, self.address(source)?, async |connection| {
-            let dropping = sqlx::query("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = $1::text AND invalidation_reason IS NOT NULL");
-            dropping.bind(self.name.to_string()).execute(&mut *connection).await?;
-            let creating = sqlx::query("SELECT pg_create_physical_replication_slot($1::text::name, true) WHERE NOT EXISTS (SELECT FROM pg_replication_slots WHERE slot_name = $1::text)");
-            Ok(creating.bind(self.name.to_string()).execute(connection).await.map(drop)?)
-        })
-        .await
-    }
-
-    // --- [CONNECTIONS]
 
     async fn reached<'member>(&'member self, from: &Machine, address: &'member Address) -> Result<(Connection<'member>, Option<Forward>), PostgresError> {
         let connection = self.connection(address);
@@ -112,13 +112,6 @@ impl Membership {
 
     async fn within_silence<T>(&self, answering: impl Future<Output = Result<T, PostgresError>>) -> Result<T, PostgresError> {
         timeout(self.silence, Box::pin(answering)).await.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, format!("no answer within {:?}", self.silence)).into()))
-    }
-
-    pub(super) fn conninfo_of(&self, member: &MemberName) -> Result<String, PostgresError> { Ok(self.parameters(&[self.address(member)?], "any", None)) }
-
-    pub(super) fn sender(&self, member: &MemberName) -> Option<String> {
-        let address = self.others.get(member)?;
-        Some(format!("{}:{}", unbracketed(&address.host), self.connection(address).reached_port()))
     }
 
     fn address(&self, member: &MemberName) -> Result<&Address, PostgresError> {

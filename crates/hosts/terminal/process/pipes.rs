@@ -19,10 +19,6 @@ use super::{CommandError, CommandOutput, ExitStatus, line};
 use crate::capture::Capture;
 use crate::console::while_sending;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const CAPACITY: usize = 1 << 15;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[must_use]
@@ -37,13 +33,15 @@ pub struct Process<Error> {
 }
 
 impl<Error: From<io::Error> + Send + 'static> Process<Error> {
+    const CAPACITY: usize = 1 << 15;
+
     pub fn spawn(mut command: Command) -> io::Result<Self>
     where Error: From<CommandError> {
         let name = line(iter::chain([command.as_std().get_program()], command.as_std().get_args()));
         command.process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let (mut child, supervisor) = Supervisor::spawn(command, Reach::Group)?;
         let input = child.stdin.take().ok_or(ErrorKind::NotConnected)?;
-        let (output, stdout) = simplex::new(CAPACITY);
+        let (output, stdout) = simplex::new(Self::CAPACITY);
         let ended = async move {
             let mut stderr = Capture::default();
             let status = receive(&mut child, &supervisor, output, &mut stderr).await?;
@@ -59,7 +57,7 @@ impl<Error: From<io::Error> + Send + 'static> Process<Error> {
         ended: impl Future<Output = Result<(ExitStatus, Capture), Error>> + Send + 'static,
         refused: impl Fn(CommandError) -> Error + Send + Sync + 'static,
     ) -> Self {
-        let (stdin, written) = simplex::new(CAPACITY);
+        let (stdin, written) = simplex::new(Self::CAPACITY);
         let relay = Arc::new(Mutex::new(Some(Box::pin(relayed((written, input), ended)))));
         let ending = DropGuard::new(relay.clone(), |relay| {
             let left = relay.lock().take();
@@ -125,9 +123,7 @@ where io::Error: From<Error>
 
 impl<Error> AsyncWrite for Process<Error> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> { Pin::new(&mut self.stdin).poll_write(cx, bytes) }
-
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.stdin).poll_flush(cx) }
-
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> { Pin::new(&mut self.stdin).poll_shutdown(cx) }
 }
 

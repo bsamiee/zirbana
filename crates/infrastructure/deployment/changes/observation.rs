@@ -21,36 +21,15 @@ pub(crate) struct ResourceObservation {
     pub observed: Option<Observed> = None,
 }
 
-impl From<ObservedState> for ResourceObservation {
-    fn from(state: ObservedState) -> Self { Self { state, .. } }
-}
-
-impl From<Result<BTreeSet<String>, String>> for ResourceObservation {
-    fn from(reviewed: Result<BTreeSet<String>, String>) -> Self { Self { state: reviewed.into(), class: FailureClass::Refused, .. } }
-}
-
 impl ResourceObservation {
     pub(crate) fn compared(fields: impl IntoIterator<Item = Field>) -> Self {
         let fields = fields.into_iter().collect::<Vec<_>>();
         Self::from(ObservedState::from(fields.iter().map(|field| field.name.clone()).collect::<BTreeSet<_>>())).with_fields(fields)
     }
 
-    pub(crate) fn refused(self, refusal: Option<String>) -> Self {
-        let class = refusal.as_ref().map_or(self.class, |_| FailureClass::Refused);
-        Self { state: refusal.map_or(self.state, ObservedState::Unread), class, ..self }
-    }
-
     pub(crate) fn of_database(state: ObservedState, database: observed::Database) -> Self {
         Self { observed: (database != observed::Database::default()).then_some(Observed::Database(database)), ..state.into() }
     }
-
-    pub(crate) fn with_effects(self, structure: Option<&Structure>, is_upgraded: bool) -> Self {
-        let schema = self.observed.as_ref().and_then(Observed::schema);
-        let (interruption, data) = schema.map_or((Interruption::None, DataEffect::Retained), |schema| schema.effects(structure));
-        Self { effects: Some((if is_upgraded { Interruption::Unknown } else { interruption }, data)), ..self }
-    }
-
-    pub(crate) fn with_fields(self, fields: impl IntoIterator<Item = Field>) -> Self { Self { fields: fields.into_iter().collect(), ..self } }
 
     pub(crate) fn lost(state: ObservedState) -> Self {
         let present = || Reading::from(Value::Bool(true));
@@ -71,4 +50,25 @@ impl ResourceObservation {
             ObservedState::Absent | ObservedState::Current | ObservedState::Differs(_) => self.observed.clone(),
         }
     }
+
+    pub(crate) fn refused(self, refusal: Option<String>) -> Self {
+        let class = refusal.as_ref().map_or(self.class, |_| FailureClass::Refused);
+        Self { state: refusal.map_or(self.state, ObservedState::Unread), class, ..self }
+    }
+
+    pub(crate) fn with_effects(self, structure: Option<&Structure>, is_upgraded: bool) -> Self {
+        let schema = self.observed.as_ref().and_then(Observed::schema);
+        let (interruption, data) = schema.map_or((Interruption::None, DataEffect::Retained), |schema| schema.effects(structure));
+        Self { effects: Some((if is_upgraded { Interruption::Unknown } else { interruption }, data)), ..self }
+    }
+
+    pub(crate) fn with_fields(self, fields: impl IntoIterator<Item = Field>) -> Self { Self { fields: fields.into_iter().collect(), ..self } }
+}
+
+impl From<ObservedState> for ResourceObservation {
+    fn from(state: ObservedState) -> Self { Self { state, .. } }
+}
+
+impl From<Result<BTreeSet<String>, String>> for ResourceObservation {
+    fn from(reviewed: Result<BTreeSet<String>, String>) -> Self { Self { state: reviewed.into(), class: FailureClass::Refused, .. } }
 }

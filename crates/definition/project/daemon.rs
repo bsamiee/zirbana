@@ -27,12 +27,9 @@ use crate::values::{ProgramEnvironment, View};
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const MEMBER: &str = "member";
-
 pub const ROUTER: &str = "router";
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [DAEMONS]
 
 #[record(managed)]
 #[schemars(description = "Native service managed by launchd on macOS or systemd on Linux.")]

@@ -25,25 +25,27 @@ pub(super) struct ReturnedServer<'work> {
     successor: &'work Successor,
 }
 
-impl Restoration {
-    pub(super) fn server(&self) -> Option<ReturnedServer<'_>> {
-        self.entries.iter().find_map(|entry| match (&entry.data, &entry.change) {
-            (Data::Server(instance), DataChange::Server { successor }) => Some(ReturnedServer { entry, instance, successor }),
-            _ => None,
-        })
-    }
-
-    pub(super) fn unclaimed(&self, stage: &RestoreStage, state: &Snapshot) -> Option<ReturnedServer<'_>> {
-        let is_due = match stage {
-            RestoreStage::Loading { loaded } => loaded.is_empty(),
-            RestoreStage::Ending(completed) => completed.withdrawn.is_none(),
-            RestoreStage::Reserving | RestoreStage::Pausing(_) | RestoreStage::Sealing(_) | RestoreStage::Exchanging { .. } | RestoreStage::Resuming { .. } | RestoreStage::Activating { .. } => false,
+impl ReturnedServer<'_> {
+    pub(super) async fn advance(&self, operator: &Operator<'_>, state: &Snapshot, stage: &RestoreStage) -> Result<Next<RestoreStage, CompletedRestore>, DeploymentError> {
+        let advancing = async |turn: Turn| {
+            let working = operator.serve(RecordSource::Plan(state), self.instance, async |target| {
+                let server = target.postgres()?;
+                let working = async {
+                    Ok::<_, DeploymentError>(if let RestoreStage::Ending(completed) = stage {
+                        self.successor.archive(&server, &turn.archiving, &turn).await?;
+                        Next::Complete(completed.clone())
+                    } else {
+                        self.successor.stage(&server, &turn.archiving).await?;
+                        Next::Stage(RestoreStage::Loading { loaded: BTreeSet::from([0]) })
+                    })
+                };
+                operator.run.settling(working, target.docker.finished()).await
+            });
+            working.await
         };
-        self.server().filter(|server| is_due && !server.entry.is_gone(state))
+        operator.taking_turns(self.instance, advancing).await
     }
 }
-
-pub(super) fn recovered(writes: &BTreeMap<usize, Write>) -> Option<&RecoveredServer> { writes.values().find_map(|write| write.proof()?.try_as_server_ref()).map(|server| &**server) }
 
 pub(crate) struct LastReturn {
     pub(crate) until: Timestamp,
@@ -68,25 +70,21 @@ impl LastReturn {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl ReturnedServer<'_> {
-    pub(super) async fn advance(&self, operator: &Operator<'_>, state: &Snapshot, stage: &RestoreStage) -> Result<Next<RestoreStage, CompletedRestore>, DeploymentError> {
-        let advancing = async |turn: Turn| {
-            let working = operator.serve(RecordSource::Plan(state), self.instance, async |target| {
-                let server = target.postgres()?;
-                let working = async {
-                    Ok::<_, DeploymentError>(if let RestoreStage::Ending(completed) = stage {
-                        self.successor.archive(&server, &turn.archiving, &turn).await?;
-                        Next::Complete(completed.clone())
-                    } else {
-                        self.successor.stage(&server, &turn.archiving).await?;
-                        Next::Stage(RestoreStage::Loading { loaded: BTreeSet::from([0]) })
-                    })
-                };
-                operator.run.settling(working, target.docker.finished()).await
-            });
-            working.await
+impl Restoration {
+    pub(super) fn server(&self) -> Option<ReturnedServer<'_>> {
+        self.entries.iter().find_map(|entry| match (&entry.data, &entry.change) {
+            (Data::Server(instance), DataChange::Server { successor }) => Some(ReturnedServer { entry, instance, successor }),
+            _ => None,
+        })
+    }
+
+    pub(super) fn unclaimed(&self, stage: &RestoreStage, state: &Snapshot) -> Option<ReturnedServer<'_>> {
+        let is_due = match stage {
+            RestoreStage::Loading { loaded } => loaded.is_empty(),
+            RestoreStage::Ending(completed) => completed.withdrawn.is_none(),
+            RestoreStage::Reserving | RestoreStage::Pausing(_) | RestoreStage::Sealing(_) | RestoreStage::Exchanging { .. } | RestoreStage::Resuming { .. } | RestoreStage::Activating { .. } => false,
         };
-        operator.taking_turns(self.instance, advancing).await
+        self.server().filter(|server| is_due && !server.entry.is_gone(state))
     }
 }
 
@@ -104,3 +102,5 @@ impl Cutover<'_> {
         Ok(directing.await?)
     }
 }
+
+pub(super) fn recovered(writes: &BTreeMap<usize, Write>) -> Option<&RecoveredServer> { writes.values().find_map(|write| write.proof()?.try_as_server_ref()).map(|server| &**server) }

@@ -32,15 +32,11 @@ use crate::support::{BUSYBOX, Report};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const OFFICE: &str = "192.168.40.0/24";
+pub(super) const CURL: &str = "quay.io/curl/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c";
 
 const ELSEWHERE: &str = "198.51.100.0/24";
 
-pub(super) const CURL: &str = "quay.io/curl/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c";
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [PROVIDER_FIREWALL]
 
 struct Provider {
     account: Arc<Shelf>,
@@ -50,18 +46,7 @@ struct Provider {
 
 impl Provider {
     const DROPLET: &str = "droplets/1";
-
     const THEIRS: &str = "firewalls/theirs";
-
-    async fn sees_operator_at(&self, address: Option<&str>) -> io::Result<()> {
-        *self.operator.lock() = address.map(str::to_owned);
-        self.enforce().await
-    }
-
-    async fn change(&self, change: impl FnOnce(&mut Objects)) -> io::Result<()> {
-        self.account.change(change);
-        self.enforce().await
-    }
 
     fn ssh_sources(&self) -> Option<BTreeSet<String>> {
         let listed = |object: &Value, place: &str| object.pointer(place).and_then(Value::as_array).cloned().unwrap_or_default();
@@ -73,6 +58,16 @@ impl Provider {
             let rules = guarding.iter().flat_map(|firewall| listed(firewall, "/inbound_rules")).filter(|rule| rule["protocol"] == "tcp" && (rule["ports"] == "22" || rule["ports"] == "0"));
             (!guarding.is_empty()).then(|| rules.flat_map(|rule| listed(&rule, "/sources/addresses")).filter_map(|source| Some(source.as_str()?.to_owned())).collect())
         })
+    }
+
+    async fn sees_operator_at(&self, address: Option<&str>) -> io::Result<()> {
+        *self.operator.lock() = address.map(str::to_owned);
+        self.enforce().await
+    }
+
+    async fn change(&self, change: impl FnOnce(&mut Objects)) -> io::Result<()> {
+        self.account.change(change);
+        self.enforce().await
     }
 
     async fn enforce(&self) -> io::Result<()> {
@@ -95,6 +90,8 @@ impl Provider {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn process(app: &str) -> String { format!("app:{app}/process:web") }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn visiting(name: &str) -> App {
     const VISIT: &str = r#"unset CURL_CA_BUNDLE; until curl --silent --show-error --fail --max-time 5 "$PAGE"; do sleep 1; done; echo; exec sleep infinity"#;
@@ -190,6 +187,7 @@ async fn a_plan_announces_an_interruption_exactly_where_the_old_copy_stops_first
 
 #[test]
 fn an_operator_who_changes_who_may_log_in_or_moves_always_gets_back_in() -> Outcome {
+    const OFFICE: &str = "192.168.40.0/24";
     const WAREHOUSE: &str = "192.168.42.0/24";
     const EVERY_CASE: &str = "10.0.0.0/8";
     const HOTEL: &str = "198.51.100.7/32";
@@ -249,8 +247,6 @@ fn an_operator_who_changes_who_may_log_in_or_moves_always_gets_back_in() -> Outc
         assert_matches!(lost.as_slice(), [field] if field.is_drifted(), "{lost:?}");
         shop.converge().await?;
         assert_eq!(access().await, (admitted(&[ELSEWHERE, &operator]), true), "the next apply opens its own rule from a computer that is shut out");
-
-        // --- [SAVED_PLAN]
 
         shop.deploy(&admitting("second", &[&operator], &[OFFICE])).await?;
         let before = copy().await?;

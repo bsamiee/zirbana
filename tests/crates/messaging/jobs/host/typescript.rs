@@ -7,11 +7,13 @@ use zirbana_jobs::postgres::schema::StreamStorage;
 use zirbana_jobs_tests::postgres::{Jobs, local, remote, stream};
 use zirbana_postgres::replication;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const LOCAL: (&str, &str) = ("uploads", "jobs.job");
 const REMOTE: (&str, &str) = ("transcoded", "jobs.outbox");
 const STREAM: (&str, &str) = ("rendered", "jobs.stream_buffer");
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Box<dyn Error>> {
     let app = [

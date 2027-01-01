@@ -42,13 +42,6 @@ impl Expected {
     }
 }
 
-struct Device {
-    path: PathBuf,
-    number: String,
-    format: String,
-    is_linked: bool,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskFilesystem {
     pub uuid: Uuid,
@@ -56,40 +49,13 @@ pub struct DiskFilesystem {
 }
 
 impl DiskFilesystem {
-    fn read(device: &BlockDevice) -> Option<Self> { Some(Self { uuid: device.uuid.as_deref()?.parse().ok()?, format: device.filesystem.as_deref()?.parse().ok()? }) }
-
     pub(super) fn path(self) -> PathBuf { Path::new("/dev/disk/by-uuid").join(self.uuid.to_string()) }
-
-    async fn devices(self, machine: &Machine) -> Result<Vec<Device>, MachineError> {
-        const DEVICES: &str = r#"
-            blkid -c /dev/null -t "UUID=$1" -o device | while read -r device; do
-                number=$(mountpoint -x -- "$device") || exit
-                format=$(blkid -p -s TYPE -o value -- "$device")
-                linked=$(test ! "/dev/disk/by-uuid/$1" -ef "$device" || echo linked)
-                printf '%s\0' "$device" "$number" "$format" "$linked"
-            done"#;
-        let devices = machine.records::<4>("devices of a filesystem", shell(DEVICES).args([self.uuid.to_string()])).await?.into_iter().map(|[path, number, format, linked]| Device {
-            path: OsStr::from_bytes(&path).into(),
-            number: String::from_utf8_lossy_owned(number),
-            format: String::from_utf8_lossy_owned(format),
-            is_linked: !linked.is_empty(),
-        });
-        Ok(devices.collect())
-    }
-
-    async fn device(self, machine: &Machine, path: &Path) -> Result<Option<Device>, VolumeError> {
-        match <[Device; 1]>::try_from(self.devices(machine).await?) {
-            Ok([device]) => Ok(Some(device).filter(|device| device.format == self.format.to_string())),
-            Err(devices) => devices.into_iter().last().map_or(Ok(None), |device| Err(refused(machine, path, MountRefusal::Duplicate(device.path)))),
-        }
-    }
+    pub(super) async fn is_linked(self, machine: &Machine) -> Result<bool, MachineError> { Ok(matches!(self.devices(machine).await?.as_slice(), [Device { is_linked: true, .. }])) }
 
     pub(super) async fn is_source_of(self, machine: &Machine, mount: &MountInfo) -> Result<bool, VolumeError> {
         let is_whole = mount.root == "/" && mount.fs_type == self.format.to_string();
         Ok(is_whole && self.device(machine, &mount.mount_point).await?.is_some_and(|device| device.number == mount.majmin))
     }
-
-    pub(super) async fn is_linked(self, machine: &Machine) -> Result<bool, MachineError> { Ok(matches!(self.devices(machine).await?.as_slice(), [Device { is_linked: true, .. }])) }
 
     pub(super) async fn create(self, machine: &Machine, device: &BlockDevice, path: &Path, within: Duration) -> Result<(), VolumeError> {
         const SIGNATURES: &str = r#"exec wipefs --noheadings --output TYPE -- "$1""#;
@@ -126,4 +92,37 @@ impl DiskFilesystem {
             Device { number, .. } => Ok(machine.exec(["udevadm", "trigger", "--settle", &format!("/sys/dev/block/{number}")]).await.map(drop)?),
         }
     }
+
+    fn read(device: &BlockDevice) -> Option<Self> { Some(Self { uuid: device.uuid.as_deref()?.parse().ok()?, format: device.filesystem.as_deref()?.parse().ok()? }) }
+
+    async fn devices(self, machine: &Machine) -> Result<Vec<Device>, MachineError> {
+        const DEVICES: &str = r#"
+            blkid -c /dev/null -t "UUID=$1" -o device | while read -r device; do
+                number=$(mountpoint -x -- "$device") || exit
+                format=$(blkid -p -s TYPE -o value -- "$device")
+                linked=$(test ! "/dev/disk/by-uuid/$1" -ef "$device" || echo linked)
+                printf '%s\0' "$device" "$number" "$format" "$linked"
+            done"#;
+        let devices = machine.records::<4>("devices of a filesystem", shell(DEVICES).args([self.uuid.to_string()])).await?.into_iter().map(|[path, number, format, linked]| Device {
+            path: OsStr::from_bytes(&path).into(),
+            number: String::from_utf8_lossy_owned(number),
+            format: String::from_utf8_lossy_owned(format),
+            is_linked: !linked.is_empty(),
+        });
+        Ok(devices.collect())
+    }
+
+    async fn device(self, machine: &Machine, path: &Path) -> Result<Option<Device>, VolumeError> {
+        match <[Device; 1]>::try_from(self.devices(machine).await?) {
+            Ok([device]) => Ok(Some(device).filter(|device| device.format == self.format.to_string())),
+            Err(devices) => devices.into_iter().last().map_or(Ok(None), |device| Err(refused(machine, path, MountRefusal::Duplicate(device.path)))),
+        }
+    }
+}
+
+struct Device {
+    path: PathBuf,
+    number: String,
+    format: String,
+    is_linked: bool,
 }

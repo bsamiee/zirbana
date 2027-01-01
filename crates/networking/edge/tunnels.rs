@@ -8,11 +8,11 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::cloudflare::PROVIDER;
+use zirbana_accounts::cloudflare::{Account, PROVIDER};
+use zirbana_accounts::http::Client;
 use zirbana_accounts::{
     Comparison, Condition, Guarantees, Idempotency, Kind, Lookup, Mutations, Natives, Observation, Operation, Owner, Ownership, Provider, ProviderError, Refusal, Resource, Scope, Submission,
 };
-use zirbana_accounts::{cloudflare::Account, http::Client};
 
 use self::routes::{Configuration, Route, Routes};
 
@@ -22,8 +22,6 @@ pub(crate) mod connectors;
 pub(crate) mod routes;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [ACCOUNTS]
 
 #[derive(Debug, Clone)]
 pub struct Tunnels {
@@ -40,7 +38,6 @@ impl Tunnels {
 #[async_trait]
 impl Scope for Tunnels {
     fn provider(&self) -> Provider { PROVIDER }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.account.clone())) }
 }
 
@@ -58,8 +55,6 @@ impl Natives<NativeTunnel> for Tunnels {
     }
 }
 
-// --- [TUNNELS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tunnel {
     pub routes: Option<BTreeSet<Route>>,
@@ -67,7 +62,6 @@ pub struct Tunnel {
 
 impl Tunnel {
     pub fn hostname(id: &str) -> String { format!("{id}.cfargotunnel.com") }
-
     pub fn origin(&self, hostname: &str) -> Option<&str> { self.routes.iter().flatten().find(|route| route.path.is_none() && route.hostname == hostname).map(|route| route.origin.as_str()) }
 }
 
@@ -125,17 +119,6 @@ impl Kind<Tunnels> for Tunnel {
     }
 }
 
-// --- [RESPONSES]
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ConfigurationSource {
-    Cloudflare,
-    #[default]
-    #[serde(other)]
-    Local,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct NativeTunnel {
     id: String,
@@ -145,6 +128,15 @@ pub struct NativeTunnel {
     deleted_at: Option<String>,
     #[serde(skip)]
     configuration: Option<ConfigurationVersion>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ConfigurationSource {
+    Cloudflare,
+    #[default]
+    #[serde(other)]
+    Local,
 }
 
 #[derive(Debug, Clone, Deserialize)]

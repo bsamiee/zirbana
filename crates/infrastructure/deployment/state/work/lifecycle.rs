@@ -15,13 +15,39 @@ use crate::state::availability::Confirmation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [OPERATIONS_OF_MACHINES]
+// --- [ACTIONS]
 
 #[stored(derive_more::From, strum::EnumTryAs)]
 pub enum MachineOperation {
     Addition(MachineAddition),
     Loss(MachineLoss),
     Change(MachineChange),
+}
+
+impl MachineOperation {
+    pub(crate) const fn first(&self) -> &'static MachineStage {
+        match self {
+            Self::Addition(_) => &MachineStage::Installing,
+            Self::Loss(_) => &MachineStage::Fencing,
+            Self::Change(MachineChange::Replacement { .. }) => &MachineStage::Ordering,
+            Self::Change(MachineChange::Drain { .. } | MachineChange::Resize | MachineChange::Retirement | MachineChange::Update) => &MachineStage::Draining,
+        }
+    }
+
+    pub(crate) const fn is_disturbing(&self) -> bool {
+        match self {
+            Self::Loss(_) | Self::Change(MachineChange::Replacement { .. } | MachineChange::Resize | MachineChange::Update) => true,
+            Self::Addition(_) | Self::Change(MachineChange::Drain { .. } | MachineChange::Retirement) => false,
+        }
+    }
+
+    pub(crate) fn resuming(self, interrupted: Option<MachineChange>) -> Self {
+        match self {
+            Self::Loss(loss) => MachineLoss { resumes: loss.resumes.or(interrupted), ..loss }.into(),
+            Self::Change(MachineChange::Replacement { drained }) => MachineChange::Replacement { drained: drained || interrupted.is_some() }.into(),
+            Self::Addition(_) | Self::Change(MachineChange::Drain { .. } | MachineChange::Resize | MachineChange::Retirement | MachineChange::Update) => self,
+        }
+    }
 }
 
 #[stored(Copy)]
@@ -45,32 +71,6 @@ pub enum MachineChange {
     Resize,
     Retirement,
     Update,
-}
-
-impl MachineOperation {
-    pub(crate) const fn first(&self) -> &'static MachineStage {
-        match self {
-            Self::Addition(_) => &MachineStage::Installing,
-            Self::Loss(_) => &MachineStage::Fencing,
-            Self::Change(MachineChange::Replacement { .. }) => &MachineStage::Ordering,
-            Self::Change(MachineChange::Drain { .. } | MachineChange::Resize | MachineChange::Retirement | MachineChange::Update) => &MachineStage::Draining,
-        }
-    }
-
-    pub(crate) fn resuming(self, interrupted: Option<MachineChange>) -> Self {
-        match self {
-            Self::Loss(loss) => MachineLoss { resumes: loss.resumes.or(interrupted), ..loss }.into(),
-            Self::Change(MachineChange::Replacement { drained }) => MachineChange::Replacement { drained: drained || interrupted.is_some() }.into(),
-            Self::Addition(_) | Self::Change(MachineChange::Drain { .. } | MachineChange::Resize | MachineChange::Retirement | MachineChange::Update) => self,
-        }
-    }
-
-    pub(crate) const fn is_disturbing(&self) -> bool {
-        match self {
-            Self::Loss(_) | Self::Change(MachineChange::Replacement { .. } | MachineChange::Resize | MachineChange::Update) => true,
-            Self::Addition(_) | Self::Change(MachineChange::Drain { .. } | MachineChange::Retirement) => false,
-        }
-    }
 }
 
 // --- [STAGES]
@@ -100,13 +100,6 @@ pub enum MachineStage {
     Removing { reason: Option<String> },
     Returning { since: Timestamp, down: BTreeMap<Address, String>, running: BTreeSet<ServiceId> },
     Serving { since: Timestamp, checked: Timestamp, down: BTreeMap<Address, String>, running: BTreeSet<ServiceId> },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Downtime {
-    Unplanned,
-    Limited,
-    Indefinite,
 }
 
 impl MachineStage {
@@ -160,7 +153,14 @@ impl MachineStage {
     }
 }
 
-// --- [OPEN_OPERATIONS]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Downtime {
+    Unplanned,
+    Limited,
+    Indefinite,
+}
+
+// --- [RECORDS]
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OpenOperation<'state> {

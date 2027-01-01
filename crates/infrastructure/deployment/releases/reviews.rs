@@ -34,6 +34,13 @@ use crate::{DeploymentError, Regroup, RunHandle};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+pub(crate) trait Reviewable {
+    type Report: Serialize + JsonSchema + Display + Printable;
+
+    fn rendered(&self) -> Result<Rendered<Self::Report>, DeploymentError>;
+    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>);
+}
+
 // --- [REPORTS]
 
 #[derive(Debug, Serialize, JsonSchema, derive_more::Display, derive_more::From)]
@@ -100,7 +107,6 @@ pub struct Rendered<Report> {
 
 impl<Report: Serialize + Display + Printable> Rendered<Report> {
     pub(crate) const fn recorded(output: Value, text: String) -> Self { Self { output, text, report: PhantomData } }
-
     pub(crate) fn new(report: &Report) -> Result<Self, DeploymentError> { Ok(Self::recorded(serde_json::to_value(report)?, report.to_string())) }
 }
 
@@ -114,64 +120,10 @@ pub enum Reviewed<Plan> {
 
 // --- [PLANS]
 
-pub(crate) trait Reviewable {
-    type Report: Serialize + JsonSchema + Display + Printable;
-
-    fn rendered(&self) -> Result<Rendered<Self::Report>, DeploymentError>;
-
-    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>);
-}
-
-impl Reviewable for Proposal<'_> {
-    type Report = Plan;
-
-    fn rendered(&self) -> Result<Rendered<Plan>, DeploymentError> { Rendered::new(&self.plan) }
-
-    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) {
-        let Self { plan, executable, state } = self;
-        let open = || DeploymentError::unresolved("observations of the environment");
-        let payload = match (executable, state) {
-            (Some(executable), _) => Ok(Payload::Saved(Saved::Deployment(executable))),
-            (None, Planned::Opening(opening)) => Ok(Payload::Deploy(Box::new(opening.planner.intended.request.clone()))),
-            (None, Planned::Ready(_) | Planned::Blocked) => Err(open()),
-        };
-        match plan.resolved() {
-            Ok(_) => (None, payload),
-            Err(partial) => (Some(partial), Err(open())),
-        }
-    }
-}
-
-impl Reviewable for Retirement {
-    type Report = Self;
-
-    fn rendered(&self) -> Result<Rendered<Self>, DeploymentError> { Rendered::new(self) }
-
-    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) { (self.is_partial().then_some(DeploymentError::unresolved("removal observations")), Ok(self.into())) }
-}
-
-impl Reviewable for Repetition {
-    type Report = Self;
-
-    fn rendered(&self) -> Result<Rendered<Self>, DeploymentError> { Rendered::new(self) }
-
-    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) { (None, Ok(self.without_output().into())) }
-}
-
-impl Reviewable for Removal {
-    type Report = Self;
-
-    fn rendered(&self) -> Result<Rendered<Self>, DeploymentError> { Rendered::new(self) }
-
-    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) { (None, Ok(self.into())) }
-}
-
-impl Reviewable for FormerContents {
-    type Report = Self;
-
-    fn rendered(&self) -> Result<Rendered<Self>, DeploymentError> { Rendered::new(self) }
-
-    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) { (None, Ok(self.into())) }
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Payload {
+    Deploy(Box<ReleaseRequest>),
+    Saved(Saved),
 }
 
 macro_rules! saved_plans {
@@ -204,12 +156,6 @@ saved_plans! {
     FormerData(former: FormerContents) of &former.environment;
 }
 
-#[derive(Serialize, Deserialize)]
-pub(crate) enum Payload {
-    Deploy(Box<ReleaseRequest>),
-    Saved(Saved),
-}
-
 impl Saved {
     pub(crate) fn bucket_restores(&self) -> impl Iterator<Item = (&Address, &RestoreConditions)> {
         let entries = if let Self::Restore(restore) = self
@@ -232,8 +178,6 @@ impl Saved {
     }
 }
 
-// --- [FILES]
-
 #[serde_as]
 #[derive(Serialize, Deserialize, strum::EnumDiscriminants)]
 #[serde(rename_all = "lowercase")]
@@ -248,6 +192,13 @@ pub(crate) enum SavedFile {
 }
 
 impl SavedFile {
+    pub(crate) const fn environment(&self) -> &Name {
+        match self {
+            Self::Plan(plan) => plan.environment(),
+            Self::Sealed { environment, .. } => environment,
+        }
+    }
+
     pub(crate) async fn require_vacant(host: &Host, path: &Path) -> Result<(), DeploymentError> {
         let present = zirbana_filesystem::existing(fs_err::tokio::read(host.root.join(path)).await)?.unwrap_or_default();
         let is_free = present.is_empty() || zirbana::decoding::read::<BTreeMap<FileKind, Value>>(&present).is_ok_and(|kinds| kinds.len() == 1);
@@ -267,13 +218,6 @@ impl SavedFile {
         Ok(replacing.await.map_err(io::Error::from)??)
     }
 
-    pub(crate) const fn environment(&self) -> &Name {
-        match self {
-            Self::Plan(plan) => plan.environment(),
-            Self::Sealed { environment, .. } => environment,
-        }
-    }
-
     pub(crate) async fn open(self, context: &Context<'_>) -> Result<Saved, DeploymentError> {
         match self {
             Self::Plan(plan) => Ok(plan),
@@ -290,6 +234,54 @@ impl SavedFile {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Reviewable for Proposal<'_> {
+    type Report = Plan;
+
+    fn rendered(&self) -> Result<Rendered<Plan>, DeploymentError> { Rendered::new(&self.plan) }
+
+    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) {
+        let Self { plan, executable, state } = self;
+        let open = || DeploymentError::unresolved("observations of the environment");
+        let payload = match (executable, state) {
+            (Some(executable), _) => Ok(Payload::Saved(Saved::Deployment(executable))),
+            (None, Planned::Opening(opening)) => Ok(Payload::Deploy(Box::new(opening.planner.intended.request.clone()))),
+            (None, Planned::Ready(_) | Planned::Blocked) => Err(open()),
+        };
+        match plan.resolved() {
+            Ok(_) => (None, payload),
+            Err(partial) => (Some(partial), Err(open())),
+        }
+    }
+}
+
+impl Reviewable for Retirement {
+    type Report = Self;
+
+    fn rendered(&self) -> Result<Rendered<Self>, DeploymentError> { Rendered::new(self) }
+    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) { (self.is_partial().then_some(DeploymentError::unresolved("removal observations")), Ok(self.into())) }
+}
+
+impl Reviewable for Repetition {
+    type Report = Self;
+
+    fn rendered(&self) -> Result<Rendered<Self>, DeploymentError> { Rendered::new(self) }
+    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) { (None, Ok(self.without_output().into())) }
+}
+
+impl Reviewable for Removal {
+    type Report = Self;
+
+    fn rendered(&self) -> Result<Rendered<Self>, DeploymentError> { Rendered::new(self) }
+    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) { (None, Ok(self.into())) }
+}
+
+impl Reviewable for FormerContents {
+    type Report = Self;
+
+    fn rendered(&self) -> Result<Rendered<Self>, DeploymentError> { Rendered::new(self) }
+    fn into_payload(self) -> (Option<DeploymentError>, Result<Payload, DeploymentError>) { (None, Ok(self.into())) }
+}
 
 impl Operator<'_> {
     pub(crate) async fn keeping_images<T>(&self, saving: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {

@@ -22,9 +22,11 @@ use zirbana_backup_tests::{Archives, contents, holds_its_archives, keeps_the_con
 
 use crate::{object_name, query, remaining};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [OBJECTS]
+type Answer<T> = Result<response::Response<T>, error::Error>;
+
+// --- [OBJECT]
 
 #[derive(Deserialize)]
 struct Resource {
@@ -34,28 +36,20 @@ struct Resource {
 }
 
 #[derive(Deserialize)]
+enum RetentionMode {
+    Locked,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Retention {
     mode: RetentionMode,
     retain_until_time: Timestamp,
 }
 
-#[derive(Deserialize)]
-enum RetentionMode {
-    Locked,
-}
-
 impl From<Retention> for object::Retention {
     fn from(Retention { mode: RetentionMode::Locked, retain_until_time }: Retention) -> Self { Self::new().set_mode(object::retention::Mode::Locked).set_retain_until_time(date(retain_until_time)) }
 }
-
-fn date(time: Timestamp) -> google_cloud_wkt::Timestamp { google_cloud_wkt::Timestamp::clamp(time.as_second(), time.subsec_nanosecond()) }
-
-fn retained_until(object: &Object) -> Option<google_cloud_wkt::Timestamp> { object.retention.as_ref().and_then(|retention| retention.retain_until_time) }
-
-type Answer<T> = Result<response::Response<T>, error::Error>;
-
-fn refused(code: Code) -> error::Error { error::Error::service(Status::default().set_code(code)) }
 
 // --- [BUCKET]
 
@@ -72,9 +66,6 @@ struct State {
     sessions: BTreeMap<String, Session>,
     created: i64,
 }
-
-#[derive(Debug, Clone, Default)]
-struct GoogleBucket(Arc<Mutex<State>>);
 
 impl State {
     fn selected(&self, name: &str, generation: i64) -> Option<&(Object, Bytes)> { self.objects.get(name).filter(|(object, _)| [0, object.generation].contains(&generation)) }
@@ -139,6 +130,9 @@ impl State {
         answer.body(contents.clone()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     }
 }
+
+#[derive(Debug, Clone, Default)]
+struct GoogleBucket(Arc<Mutex<State>>);
 
 #[async_trait]
 impl Cloud for GoogleBucket {
@@ -219,6 +213,14 @@ impl Cloud for BreakingLine {
         reply(StatusCode::SERVICE_UNAVAILABLE, "{}")
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn date(time: Timestamp) -> google_cloud_wkt::Timestamp { google_cloud_wkt::Timestamp::clamp(time.as_second(), time.subsec_nanosecond()) }
+fn retained_until(object: &Object) -> Option<google_cloud_wkt::Timestamp> { object.retention.as_ref().and_then(|retention| retention.retain_until_time) }
+fn refused(code: Code) -> error::Error { error::Error::service(Status::default().set_code(code)) }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn at_google<C: Cloud + 'static>(line: impl FnOnce(GoogleBucket) -> C, run: impl AsyncFnOnce(Store) -> Outcome) -> Outcome {
     let bucket = GoogleBucket::default();

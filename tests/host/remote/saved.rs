@@ -25,13 +25,8 @@ use crate::support::{BUSYBOX, Invocation};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROCESS: &str = "app:web/process:web";
-
 const DATABASE: &str = "app:web/database:db";
-
 const POOLER: &str = "instance:rows/container:pgbouncer";
-
-const SERVER: [&str; 2] = ["instance:rows", POOLER];
-
 const REVIEW: &[&str] = &["plan", "production"];
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -39,16 +34,6 @@ const REVIEW: &[&str] = &["plan", "production"];
 fn started(before: &BTreeMap<Address, String>, after: &BTreeMap<Address, String>) -> Vec<String> {
     let new = after.iter().filter(|(address, id)| before.get(*address) != Some(*id));
     new.map(|(address, _)| address.to_string().split("/replica:").take(1).collect()).collect()
-}
-
-impl Deployment {
-    async fn die_beside_the_server(&self) -> Outcome {
-        let [web] = &self.machines;
-        self.saved(REVIEW).await?;
-        web.kill_worker(self.replay().current_dir(&self.root), &Fault::CrashBefore.at(SERVER.len()), creates_a_component).await?;
-        assert_eq!(web.addresses().await?, SERVER, "the release dies once its server runs and before its app does");
-        Ok(())
-    }
 }
 
 async fn impersonate(machine: &Machine, component: &str) -> Outcome {
@@ -61,6 +46,17 @@ async fn impersonate(machine: &Machine, component: &str) -> Outcome {
     let options = CreateContainerOptions { name: Some(name.trim_start_matches('/').to_owned()), ..CreateContainerOptions::default() };
     let created = docker.create_container(Some(options), body).await?;
     Ok(docker.start_container(&created.id, None).await.map(drop)?)
+}
+
+impl Deployment {
+    async fn die_beside_the_server(&self) -> Outcome {
+        const SERVER: [&str; 2] = ["instance:rows", POOLER];
+        let [web] = &self.machines;
+        self.saved(REVIEW).await?;
+        web.kill_worker(self.replay().current_dir(&self.root), &Fault::CrashBefore.at(SERVER.len()), creates_a_component).await?;
+        assert_eq!(web.addresses().await?, SERVER, "the release dies once its server runs and before its app does");
+        Ok(())
+    }
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------

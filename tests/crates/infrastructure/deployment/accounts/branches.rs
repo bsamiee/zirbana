@@ -23,7 +23,6 @@ use crate::supplied;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PREVIEW: Uuid = Uuid::from_u128(8);
-
 const BRANCHES: &str = "projects/copies/branches";
 
 // --- [FIXTURES] ------------------------------------------------------------------------

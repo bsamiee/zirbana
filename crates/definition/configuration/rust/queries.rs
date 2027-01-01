@@ -17,12 +17,18 @@ use crate::queries::{Database, Driver, Enumeration, Form, Function, Items, Place
 
 const DRIVER: &str = "sqlx/postgres";
 
-const NUMERIC: &[(&str, Native)] = &[("sqlx/bigdecimal", Native::Reference("sqlx::types::BigDecimal")), ("sqlx/rust_decimal", Native::Value("sqlx::types::Decimal"))];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Sqlx<'app> {
     features: &'app BTreeSet<String>,
+}
+
+impl Sqlx<'_> {
+    fn enabled(&self, candidates: impl IntoIterator<Item = &'static (&'static str, Native)>) -> Result<Native, Vec<&'static str>> {
+        let candidates = candidates.into_iter().collect_vec();
+        let native = candidates.iter().find(|(feature, _)| self.features.contains(*feature)).map(|(_, native)| *native);
+        native.ok_or_else(|| candidates.iter().map(|(feature, _)| *feature).collect())
+    }
 }
 
 impl Driver for Sqlx<'_> {
@@ -36,6 +42,7 @@ impl Driver for Sqlx<'_> {
     }
 
     fn codec(&self, place: &Place, scalar: &Scalar<'_>) -> Result<Codec, Vec<&'static str>> {
+        const NUMERIC: &[(&str, Native)] = &[("sqlx/bigdecimal", Native::Reference("sqlx::types::BigDecimal")), ("sqlx/rust_decimal", Native::Value("sqlx::types::Decimal"))];
         match (scalar, place) {
             (Scalar::BuiltIn(numeric @ BuiltIn::Numeric(_)), Place::Parameter(_)) => self.enabled(candidates(*numeric)).or_else(|_| self.enabled(NUMERIC)).map(Codec::from),
             (Scalar::BuiltIn(built_in), _) => self.enabled(candidates(*built_in)).map(Codec::from),
@@ -49,14 +56,6 @@ impl Driver for Sqlx<'_> {
             (Scalar::Extension(QualifiedName { name, .. }), _) => extension(name).map(Codec::from).ok_or_else(Vec::new),
             (Scalar::Unmapped, _) => Err(Vec::new()),
         }
-    }
-}
-
-impl Sqlx<'_> {
-    fn enabled(&self, candidates: impl IntoIterator<Item = &'static (&'static str, Native)>) -> Result<Native, Vec<&'static str>> {
-        let candidates = candidates.into_iter().collect_vec();
-        let native = candidates.iter().find(|(feature, _)| self.features.contains(*feature)).map(|(_, native)| *native);
-        native.ok_or_else(|| candidates.iter().map(|(feature, _)| *feature).collect())
     }
 }
 
@@ -229,5 +228,4 @@ fn extension(name: &str) -> Option<Native> {
 }
 
 fn quoted_name(QualifiedName { schema, name }: &QualifiedName) -> String { [schema, name].map(|part| format!("\"{}\"", part.replace('"', "\"\""))).join(".") }
-
 fn annotation(form: Form, scalar: &str, list: impl Fn(String) -> String) -> String { form.annotation(scalar.to_owned(), |item| format!("Option<{item}>"), list) }

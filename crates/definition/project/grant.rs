@@ -27,6 +27,14 @@ pub struct Grant {
     pub fields: BTreeSet<Property> = BTreeSet::new(),
 }
 
+impl Grant {
+    pub fn terms(&self) -> Terms {
+        let kind = self.from.kind();
+        let granted = offered(kind).into_iter().flat_map(|offer| offer.fields).filter(|field| self.fields.is_empty() || self.fields.contains(field));
+        Terms { access: self.access, fields: granted.filter_map(|&field| Some((field, Encoding::of(kind, field)?))).collect() }
+    }
+}
+
 #[words]
 pub enum Access {
     #[schemars(description = "Read the data.")]
@@ -53,21 +61,13 @@ pub enum KnownSince {
     Login,
 }
 
-pub(crate) struct Offer {
-    pub(crate) fields: &'static [Property],
-    pub(crate) known: KnownSince,
-}
-
 impl KnownSince {
     pub fn of(kind: Kind) -> Option<Self> { offered(kind).map(|offer| offer.known) }
 }
 
-impl Grant {
-    pub fn terms(&self) -> Terms {
-        let kind = self.from.kind();
-        let granted = offered(kind).into_iter().flat_map(|offer| offer.fields).filter(|field| self.fields.is_empty() || self.fields.contains(field));
-        Terms { access: self.access, fields: granted.filter_map(|&field| Some((field, Encoding::of(kind, field)?))).collect() }
-    }
+pub(crate) struct Offer {
+    pub(crate) fields: &'static [Property],
+    pub(crate) known: KnownSince,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

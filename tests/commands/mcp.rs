@@ -32,13 +32,7 @@ use zirbana_deployment::{Failure, FailureClass, RunHandle};
 
 use super::{Invocation, ProcessFifo, ProcessTree, Project, Variant, WITHIN, failure, module};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn web() -> Backend { backend("tools").apps(app("web", node("./web"))) }
-
-fn production() -> Backend { backend("tools").environments(environment("production")) }
-
-// --- [CLIENTS]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct Client {
     server: Child,
@@ -80,6 +74,8 @@ impl Client {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 fn request(tool: &str, arguments: &Value) -> CallToolRequestParams { CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments.as_object().cloned().unwrap_or_default()) }
 
 fn answered<T: DeserializeOwned>(answer: CallToolResult) -> Outcome<OperationResult<T>> {
@@ -98,6 +94,11 @@ async fn started(work: impl Future<Output: Debug>, fifo: &ProcessFifo) -> Outcom
     };
     timeout(WITHIN, starting).await?
 }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn web() -> Backend { backend("tools").apps(app("web", node("./web"))) }
+fn production() -> Backend { backend("tools").environments(environment("production")) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

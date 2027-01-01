@@ -21,8 +21,6 @@ pub struct Cache {
 impl Cache {
     pub const fn new(folder: PathBuf, owner: PathBuf) -> Self { Self { folder, owner } }
 
-    fn owner_link(&self, owner: &Path) -> PathBuf { links(&self.folder).join(hash_name(owner.as_os_str().as_encoded_bytes())) }
-
     pub async fn get_or_insert<E: From<io::Error>>(&self, key: &str, purpose: &str, produce: impl AsyncFnOnce() -> Result<Vec<u8>, E>) -> Result<Vec<u8>, E> {
         let (key, purpose) = (hash_name(key), hash_name(purpose));
         let entry = self.folder.join(&key);
@@ -54,17 +52,6 @@ impl Cache {
         .map_err(E::from)
     }
 
-    fn link(&self, entry: &Path, purpose: &str) -> io::Result<()> {
-        let owner = path::absolute(&self.owner)?;
-        let owner_link = self.owner_link(&owner);
-        let purpose_link = owner_link.with_added_extension(purpose);
-        let folder = links(&self.folder);
-        fs_err::create_dir_all(&folder)?;
-        symlink(owner, owner_link).or_else(|error| (error.kind() == ErrorKind::AlreadyExists).ok_or(error))?;
-        let staged = tempfile::Builder::new().suffix(".pending").make_in(folder, |path| fs_err::hard_link(entry, path))?;
-        fs_err::rename(staged.path(), purpose_link)
-    }
-
     pub async fn retain(&self, purposes: impl IntoIterator<Item: AsRef<str>>) -> io::Result<()> {
         let cache = self.clone();
         let retained = purposes.into_iter().map(|purpose| hash_name(purpose.as_ref())).collect::<BTreeSet<_>>();
@@ -86,18 +73,27 @@ impl Cache {
         })
         .await
     }
+
+    fn owner_link(&self, owner: &Path) -> PathBuf { links(&self.folder).join(hash_name(owner.as_os_str().as_encoded_bytes())) }
+
+    fn link(&self, entry: &Path, purpose: &str) -> io::Result<()> {
+        let owner = path::absolute(&self.owner)?;
+        let owner_link = self.owner_link(&owner);
+        let purpose_link = owner_link.with_added_extension(purpose);
+        let folder = links(&self.folder);
+        fs_err::create_dir_all(&folder)?;
+        symlink(owner, owner_link).or_else(|error| (error.kind() == ErrorKind::AlreadyExists).ok_or(error))?;
+        let staged = tempfile::Builder::new().suffix(".pending").make_in(folder, |path| fs_err::hard_link(entry, path))?;
+        fs_err::rename(staged.path(), purpose_link)
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn hash_name(value: impl AsRef<[u8]>) -> String { hex::encode(Sha256::digest(value)) }
-
 fn links(folder: &Path) -> PathBuf { folder.with_added_extension("links") }
-
 fn locks(folder: &Path) -> PathBuf { folder.with_added_extension("locks") }
-
 fn lock_cache(folder: &Path, access: Access) -> io::Result<Lock> { LockFile::new(folder.with_added_extension("lock")).lock(access) }
-
 fn revalidate_names(folder: &Path) { drop(fs_err::File::open(folder)); }
 
 fn remove_entries<T>(folder: &Path, select: impl Fn(&Path) -> io::Result<Option<T>>) -> io::Result<usize> {

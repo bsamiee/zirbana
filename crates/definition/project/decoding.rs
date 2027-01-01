@@ -15,6 +15,47 @@ use crate::errors::prefixed;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug)]
+pub(crate) struct OneOrMore;
+
+impl<'de, T: DeserializeOwned> DeserializeAs<'de, NEVec<T>> for OneOrMore {
+    #[expect(clippy::redundant_closure_for_method_calls, reason = "The method's own lifetimes bind too early for the visitor")]
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<NEVec<T>, D::Error> {
+        UntaggedEnumVisitor::new()
+            .expecting("one value, or a list of at least one")
+            .string(|word| T::deserialize(word.into_deserializer()).map(NEVec::new))
+            .map(|fields| fields.deserialize().map(NEVec::new))
+            .seq(|items| items.deserialize())
+            .deserialize(deserializer)
+    }
+}
+
+#[derive(JsonSchema)]
+#[schemars(untagged, inline)]
+#[expect(dead_code, reason = "The schema reads both forms and no code builds one")]
+pub(crate) enum Either<A, B> {
+    Short(A),
+    Full(B),
+}
+
+pub(crate) struct Peeked<Fields> {
+    pub first: Option<String>,
+    pub rest: Fields,
+}
+
+impl<'de, Fields: MapAccess<'de>> MapAccess<'de> for Peeked<Fields> {
+    type Error = Fields::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+        match self.first.take() {
+            Some(key) => seed.deserialize(key.into_deserializer()).map(Some),
+            None => self.rest.next_key_seed(seed),
+        }
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> { self.rest.next_value_seed(seed) }
+}
+
 enum Json {
     Null,
     Boolean(bool),
@@ -145,48 +186,14 @@ impl Error for JsonError {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct OneOrMore;
-
-impl<'de, T: DeserializeOwned> DeserializeAs<'de, NEVec<T>> for OneOrMore {
-    #[expect(clippy::redundant_closure_for_method_calls, reason = "The method's own lifetimes bind too early for the visitor")]
-    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<NEVec<T>, D::Error> {
-        UntaggedEnumVisitor::new()
-            .expecting("one value, or a list of at least one")
-            .string(|word| T::deserialize(word.into_deserializer()).map(NEVec::new))
-            .map(|fields| fields.deserialize().map(NEVec::new))
-            .seq(|items| items.deserialize())
-            .deserialize(deserializer)
-    }
-}
-
-#[derive(JsonSchema)]
-#[schemars(untagged, inline)]
-#[expect(dead_code, reason = "The schema reads both forms and no code builds one")]
-pub(crate) enum Either<A, B> {
-    Short(A),
-    Full(B),
-}
-
-pub(crate) struct Peeked<Fields> {
-    pub first: Option<String>,
-    pub rest: Fields,
-}
-
-impl<'de, Fields: MapAccess<'de>> MapAccess<'de> for Peeked<Fields> {
-    type Error = Fields::Error;
-
-    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
-        match self.first.take() {
-            Some(key) => seed.deserialize(key.into_deserializer()).map(Some),
-            None => self.rest.next_key_seed(seed),
-        }
-    }
-
-    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> { self.rest.next_value_seed(seed) }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let stated = serde_path_to_error::deserialize::<_, Json>(&mut json)?;
+    json.end().map_err(|source| serde_path_to_error::Error::new(Track::new().path(), source))?;
+    serde_path_to_error::deserialize(stated).map_err(|refused| serde_path_to_error::Error::new(refused.path().clone(), Error::custom(refused.into_inner())))
+}
 
 pub(crate) fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
     UntaggedEnumVisitor::new().expecting("an object").map(|fields| T::deserialize(MapAccessDeserializer::new(fields))).deserialize(deserializer)
@@ -195,13 +202,6 @@ pub(crate) fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserialize
 pub(crate) fn entries<'de, D: Deserializer<'de>, K: DeserializeOwned + Ord, V: Deserialize<'de>>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error> {
     let stated = BTreeMap::<String, V>::deserialize(deserializer)?;
     stated.into_iter().map(|(key, value)| K::deserialize(key.into_deserializer()).map(|key| (key, value))).collect()
-}
-
-pub fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
-    let mut json = serde_json::Deserializer::from_slice(bytes);
-    let stated = serde_path_to_error::deserialize::<_, Json>(&mut json)?;
-    json.end().map_err(|source| serde_path_to_error::Error::new(Track::new().path(), source))?;
-    serde_path_to_error::deserialize(stated).map_err(|refused| serde_path_to_error::Error::new(refused.path().clone(), Error::custom(refused.into_inner())))
 }
 
 fn keyed<'de>(fields: Vec<(String, Json)>) -> MapDeserializer<'de, impl Iterator<Item = (Json, Json)>, JsonError> {

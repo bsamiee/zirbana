@@ -21,13 +21,10 @@ use crate::server::{Server, poll};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const TURN: Duration = Duration::from_secs(1);
-
 const WATCHFUL_TURN: Duration = Duration::from_millis(200);
-
 const ANSWER: Duration = Duration::from_secs(2);
 
 const SERVING: &str = "pgbouncer router";
-
 const DRAINED: &str = "pgbouncer router, drained";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -42,39 +39,6 @@ pub struct Router {
     pub password: SecretString,
     pub tls: Tls,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemberAddress {
-    pub address: Address,
-    pub distance: u32 = 0,
-}
-
-#[derive(Debug)]
-pub struct RouterReport<'turn> {
-    pub routing: &'turn Routing,
-    pub routes: &'turn Routes,
-    pub silent: &'turn BTreeMap<MemberName, Arc<PostgresError>>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct Undrained {
-    pub routers: BTreeSet<IpAddr>,
-    pub transactions: usize,
-}
-
-struct Pace {
-    session: &'static str = SERVING,
-    turn: Duration = WATCHFUL_TURN,
-}
-
-struct Polling {
-    answers: watch::Sender<BTreeMap<MemberName, Result<Reading, Arc<PostgresError>>>>,
-    pace: watch::Sender<Pace>,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [ROUTES]
 
 impl Router {
     pub fn routes(&self, routing: &Routing, held: &Routes, now: BootTime) -> Routes {
@@ -111,6 +75,12 @@ impl Router {
         let asking = join_all(logins.iter().map(|(name, login)| polling.ask(name, login)));
         let (ended, _) = join(self.attend(pooler, &polling, &mut report), asking).await;
         ended
+    }
+
+    fn is_heard(&self, answers: &BTreeMap<MemberName, Result<Reading, Arc<PostgresError>>>) -> bool {
+        const LONGEST: Duration = TURN.saturating_add(ANSWER).saturating_add(ANSWER);
+        let now = BootTime::now();
+        answers.len() == self.members.len() && answers.values().flatten().all(|reading| now.since(reading.asked) <= LONGEST)
     }
 
     async fn attend(&self, pooler: &Pooler<'_>, polling: &Polling, report: &mut impl FnMut(Result<RouterReport<'_>, &PostgresError>)) -> ! {
@@ -161,15 +131,36 @@ impl Router {
             written = routes;
         }
     }
-
-    fn is_heard(&self, answers: &BTreeMap<MemberName, Result<Reading, Arc<PostgresError>>>) -> bool {
-        const LONGEST: Duration = TURN.saturating_add(ANSWER).saturating_add(ANSWER);
-        let now = BootTime::now();
-        answers.len() == self.members.len() && answers.values().flatten().all(|reading| now.since(reading.asked) <= LONGEST)
-    }
 }
 
-// --- [MEMBERS]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberAddress {
+    pub address: Address,
+    pub distance: u32 = 0,
+}
+
+#[derive(Debug)]
+pub struct RouterReport<'turn> {
+    pub routing: &'turn Routing,
+    pub routes: &'turn Routes,
+    pub silent: &'turn BTreeMap<MemberName, Arc<PostgresError>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Undrained {
+    pub routers: BTreeSet<IpAddr>,
+    pub transactions: usize,
+}
+
+struct Pace {
+    session: &'static str = SERVING,
+    turn: Duration = WATCHFUL_TURN,
+}
+
+struct Polling {
+    answers: watch::Sender<BTreeMap<MemberName, Result<Reading, Arc<PostgresError>>>>,
+    pace: watch::Sender<Pace>,
+}
 
 impl Polling {
     async fn ask(&self, name: &MemberName, login: &PgConnectOptions) -> ! {
@@ -209,7 +200,7 @@ impl Polling {
     }
 }
 
-// --- [SERVER]
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Server<'_> {
     pub async fn with_poolers_drained<T, E: From<PostgresError>>(&self, within: Duration, run: impl AsyncFnOnce(Undrained) -> Result<T, E>) -> Result<T, E> {

@@ -27,6 +27,23 @@ pub struct Interface {
     pub(crate) calls: Calls,
 }
 
+impl Interface {
+    fn read(folder: &Path, api: &Api) -> Result<Self, ProjectError> {
+        Ok(match api {
+            Api::Openapi { document, .. } => {
+                let documents = Documents::read(folder, document)?;
+                Self { digest: documents.digest(), calls: Calls::OpenApi(Description::from(&documents)) }
+            }
+            Api::Grpc { protos } => {
+                let protos = Protos::compile(&folder.join(&**protos))?;
+                Self { digest: protos.digest.clone(), calls: Calls::Grpc(protos) }
+            }
+        })
+    }
+
+    pub fn omissions(&self) -> &[Omission] { if let Calls::OpenApi(description) = &self.calls { &description.omissions } else { &[] } }
+}
+
 #[derive(Debug)]
 pub(crate) enum Calls {
     OpenApi(Description),
@@ -106,23 +123,6 @@ impl Workspace<'_> {
             is_changed.then(|| replace(&file, None, format!("{printed:#}\n").as_bytes()).map_err(inaccessible(&file)).map(|()| inside)).transpose()
         };
         blocking(document, replacing).await
-    }
-}
-
-impl Interface {
-    pub fn omissions(&self) -> &[Omission] { if let Calls::OpenApi(description) = &self.calls { &description.omissions } else { &[] } }
-
-    fn read(folder: &Path, api: &Api) -> Result<Self, ProjectError> {
-        Ok(match api {
-            Api::Openapi { document, .. } => {
-                let documents = Documents::read(folder, document)?;
-                Self { digest: documents.digest(), calls: Calls::OpenApi(Description::from(&documents)) }
-            }
-            Api::Grpc { protos } => {
-                let protos = Protos::compile(&folder.join(&**protos))?;
-                Self { digest: protos.digest.clone(), calls: Calls::Grpc(protos) }
-            }
-        })
     }
 }
 

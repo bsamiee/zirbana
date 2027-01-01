@@ -11,6 +11,8 @@ pub trait Mutation: Sized + Send {
     async fn submit(self, project: &Project) -> Result<Operation, ProviderError>;
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 macro_rules! mutations {
     (|$held:ident, $project:ident| $scoped:expr, $client:ty, $api:expr, $service:expr, $($call:ident $request:ty),+) => {$(
         #[::async_trait::async_trait]
@@ -28,9 +30,6 @@ macro_rules! mutations {
         }
     )+};
 }
-
-#[cfg(feature = "google-compute")]
-pub(super) use mutations;
 
 #[cfg(feature = "google-filestore")]
 mutations!(
@@ -68,3 +67,8 @@ mutations!(
     super::Service::Sql,
     update google_cloud_sql_v1::model::SqlUsersUpdateRequest
 );
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+#[cfg(feature = "google-compute")]
+pub(super) use mutations;

@@ -32,9 +32,7 @@ pub trait Billing: Debug + Send + Sync {
     fn charges(&self, period: Range<Date>, at: Timestamp) -> BoxStream<'_, Result<Charge, ProviderError>>;
 
     async fn billing_account_id(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
-
     async fn balances(&self) -> Result<Vec<Balance>, ProviderError> { Ok(Vec::new()) }
-
     async fn subscriptions(&self) -> Result<Vec<Subscription>, ProviderError> { Ok(Vec::new()) }
 
     async fn statement(&self, period: Range<Date>, at: Timestamp) -> Statement {
@@ -52,8 +50,6 @@ pub trait Billing: Debug + Send + Sync {
         }
     }
 }
-
-// --- [STATEMENTS]
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -79,8 +75,6 @@ impl fmt::Display for Statement {
         self.gaps.iter().try_for_each(|gap| writeln!(out, "    {gap}"))
     }
 }
-
-// --- [CHARGES]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 pub enum ChargeCategory {
@@ -131,8 +125,6 @@ impl fmt::Display for Charge {
         out.write_str(if self.estimated { " · estimated" } else { "" })
     }
 }
-
-// --- [ACCOUNTS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]

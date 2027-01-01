@@ -16,10 +16,12 @@ use zirbana_ssh::{Client, ClientConfig, SshError, host_keys::HostKeys};
 
 use super::{key, server};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const HOST_KEY: u8 = 1;
 const AUTHORITY: u8 = 2;
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 struct HostCertificate {
     issuer: u8 = AUTHORITY,
@@ -38,16 +40,7 @@ impl HostCertificate {
     }
 }
 
-fn entries() -> impl Strategy<Value = Vec<String>> {
-    let pattern = select(vec!["box.example", "Box.Example", "*.example", "b?x.example", "!box.example", "[box.example]:2222", "[*]:2222", "other.example", "*"]);
-    let marker = select(vec!["", "", "", "@cert-authority ", "@revoked "]);
-    let spacing = [select(vec!["", " ", "\t"]), select(vec![" ", "  ", "\t"]), select(vec![" ", "\t "])];
-    let entry = (marker, vec(pattern, 1..4), spacing, 0..4_u8).prop_map(|(marker, hosts, [indent, before_type, before_key], seed)| {
-        let identity = key(seed);
-        format!("{indent}{marker}{}{before_type}{}{before_key}{} of # a comment\n", hosts.join(","), identity.algorithm(), identity.public_key_base64())
-    });
-    vec(entry, 0..5)
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn openssh_keys(file: &Path, host: &str, port: u16) -> Result<BTreeSet<(String, String)>, TestCaseError> {
     let lookup = |name: &str| -> Result<_, TestCaseError> {
@@ -67,6 +60,19 @@ fn openssh_keys(file: &Path, host: &str, port: u16) -> Result<BTreeSet<(String, 
             Ok(exact.into_iter().chain(lookup(host)?.into_iter().filter(|(marker, _)| !marker.is_empty())).collect())
         }
     }
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn entries() -> impl Strategy<Value = Vec<String>> {
+    let pattern = select(vec!["box.example", "Box.Example", "*.example", "b?x.example", "!box.example", "[box.example]:2222", "[*]:2222", "other.example", "*"]);
+    let marker = select(vec!["", "", "", "@cert-authority ", "@revoked "]);
+    let spacing = [select(vec!["", " ", "\t"]), select(vec![" ", "  ", "\t"]), select(vec![" ", "\t "])];
+    let entry = (marker, vec(pattern, 1..4), spacing, 0..4_u8).prop_map(|(marker, hosts, [indent, before_type, before_key], seed)| {
+        let identity = key(seed);
+        format!("{indent}{marker}{}{before_type}{}{before_key}{} of # a comment\n", hosts.join(","), identity.algorithm(), identity.public_key_base64())
+    });
+    vec(entry, 0..5)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

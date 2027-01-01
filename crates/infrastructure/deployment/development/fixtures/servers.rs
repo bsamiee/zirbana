@@ -57,15 +57,6 @@ pub(in crate::development) struct Server {
     pooled: Mutex<Option<BTreeMap<Name, (record::Instance, PoolerLimits)>>>,
 }
 
-impl From<Isolation> for Storage {
-    fn from(isolation: Isolation) -> Self {
-        match isolation {
-            Isolation::Shared => Self::Memory,
-            Isolation::Own => Self::Unsynced,
-        }
-    }
-}
-
 pub(in crate::development) struct Servers<'process> {
     pub(in crate::development) docker: ProjectClient,
     pub(in crate::development) home: EngineHome<'process>,
@@ -79,6 +70,19 @@ impl Servers<'_> {
         let is_taken = |failure: &DeploymentError| failure.causes().all(|cause| cause.find().and_then(DockerError::allocated_port).is_some());
         let opening = || Box::pin(self.opened(source, isolation));
         opening.retry(ConstantBuilder::default().with_delay(Duration::ZERO)).when(is_taken).await
+    }
+
+    pub(super) async fn admit(&self, server: &Server, fixture: &Name, granted: (record::Instance, PoolerLimits)) -> Result<(), DeploymentError> {
+        server.granted.lock().insert(fixture.clone(), granted);
+        self.pool(server).await
+    }
+
+    pub(super) async fn withdraw(&self, server: &Server, LeasedServers { document, record, .. }: &LeasedServers, instance: &Instance) -> Result<(), DeploymentError> {
+        server.granted.lock().remove(&document.backend);
+        match self.docker.container(&server.container).await? {
+            Some(held) if held.is_running() => self.target(record.member(instance.name(), None)?).withdraw(instance).await,
+            Some(_) | None => Ok(()),
+        }
     }
 
     async fn opened(&self, source: &Instance, isolation: Isolation) -> Result<Arc<Server>, DeploymentError> {
@@ -117,8 +121,6 @@ impl Servers<'_> {
         Ok(Box::pin(self.docker.converge(&Desired { containers: containers.to_vec(), keeps_undeclared: true, .. })).await?)
     }
 
-    // --- [POOLERS]
-
     async fn pool(&self, Server { record, host, granted, pooled, .. }: &Server) -> Result<(), DeploymentError> {
         let place = record.instances.iter().find_map(|(name, instance)| Some((InstanceRecord { name, instance }, instance.poolers.get(&Location::Local)?.port)));
         let Some((stored, port)) = place else { return Ok(()) };
@@ -138,21 +140,6 @@ impl Servers<'_> {
         Box::pin(opening.run(&PoolerConfiguration { logins, limits, routes, .. })).await?;
         *pooled = Some(granted);
         Ok(())
-    }
-
-    pub(super) async fn admit(&self, server: &Server, fixture: &Name, granted: (record::Instance, PoolerLimits)) -> Result<(), DeploymentError> {
-        server.granted.lock().insert(fixture.clone(), granted);
-        self.pool(server).await
-    }
-
-    // --- [LEASES]
-
-    pub(super) async fn withdraw(&self, server: &Server, LeasedServers { document, record, .. }: &LeasedServers, instance: &Instance) -> Result<(), DeploymentError> {
-        server.granted.lock().remove(&document.backend);
-        match self.docker.container(&server.container).await? {
-            Some(held) if held.is_running() => self.target(record.member(instance.name(), None)?).withdraw(instance).await,
-            Some(_) | None => Ok(()),
-        }
     }
 }
 
@@ -229,8 +216,15 @@ pub(super) async fn answers(address: &BTreeMap<Property, String>) -> Result<(), 
     answered.map_err(expired).flatten()
 }
 
+impl From<Isolation> for Storage {
+    fn from(isolation: Isolation) -> Self {
+        match isolation {
+            Isolation::Shared => Self::Memory,
+            Isolation::Own => Self::Unsynced,
+        }
+    }
+}
+
 fn silent(server: &str) -> DeploymentError { DeploymentError::reported(FailureClass::Unavailable, format!("{server} did not answer a request within {ANSWER:?}")) }
-
 fn unavailable(source: reqwest::Error) -> DeploymentError { DeploymentError::reported(FailureClass::Unavailable, source.without_url()) }
-
 fn is_locked(instance: &Instance) -> bool { instance.shares.iter().any(|share| share.kind.try_as_bucket_ref().is_some_and(|policy| policy.lock)) }

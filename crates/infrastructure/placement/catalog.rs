@@ -9,22 +9,7 @@ use zirbana_postgres::installation::{Installation, PORT};
 
 use crate::postgres::max_login_length;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-#[expect(clippy::expect_used, reason = "The bundled TOML inventory pins one OCI image per engine, and PostgreSQL's spatial one")]
-static IMAGES: LazyLock<Images> = LazyLock::new(|| toml::from_str(include_str!("images.toml")).expect("a pinned OCI image inventory"));
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [ENGINES]
-
-#[derive(Deserialize)]
-struct Images {
-    file_tools: ImageDigest,
-    postgres_spatial: ImageDigest,
-    #[serde(flatten)]
-    engines: BTreeMap<ServiceEngine, ImageDigest>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display, strum::EnumString, strum::IntoStaticStr, schemars::JsonSchema, zirbana::Rewrite)]
 #[serde(rename_all = "lowercase")]
@@ -42,6 +27,23 @@ pub enum ServiceEngine {
 }
 
 impl ServiceEngine {
+    #[expect(clippy::expect_used, reason = "The bundled TOML inventory pins one OCI image per engine")]
+    pub fn image(self) -> &'static ImageDigest { IMAGES.engines.get(&self).expect("a pinned OCI image") }
+
+    #[expect(clippy::expect_used, reason = "Each release image is pinned to a tag beginning with a nonzero release major")]
+    pub fn major(self) -> NonZero<u16> {
+        let tag = self.image().reference.tag().and_then(|tag| tag.trim_start_matches('v').split(|letter: char| !letter.is_ascii_digit()).next());
+        tag.and_then(|major| major.parse().ok()).expect("a published release major")
+    }
+
+    pub fn serves(self, category: ServiceKind) -> bool { self.server().serves.iter().any(|(served, _)| *served == category) }
+    pub fn memory(self, category: ServiceKind) -> Option<Size> { self.server().serves.iter().find(|(served, _)| *served == category).and_then(|(_, memory)| *memory) }
+    pub fn fixed_memory(self, category: ServiceKind) -> Option<Size> { self.memory(category).filter(|_| matches!(self, Self::Valkey | Self::Redis)) }
+    pub const fn ports(self) -> &'static [NonZero<u16>] { self.server().ports }
+    pub const fn tls_port(self) -> Option<NonZero<u16>> { self.server().tls_port }
+    pub const fn serves_tls(self) -> bool { self.tls_port().is_some() || matches!(self, Self::Postgres | Self::Traefik) }
+    pub const fn is_runnable(self) -> bool { self.server().is_runnable }
+
     const fn server(self) -> Server {
         match self {
             Self::Postgres => Server { serves: const { &[(ServiceKind::Resource(ResourceKind::Postgres), Some(Size(NonZero::new(512 << 20).unwrap())))] }, ports: &[PORT], .. },
@@ -63,33 +65,6 @@ impl ServiceEngine {
             Self::Cloudflared => Server { serves: &[], is_runnable: false, .. },
         }
     }
-
-    // --- [RELEASE]
-
-    #[expect(clippy::expect_used, reason = "The bundled TOML inventory pins one OCI image per engine")]
-    pub fn image(self) -> &'static ImageDigest { IMAGES.engines.get(&self).expect("a pinned OCI image") }
-
-    #[expect(clippy::expect_used, reason = "Each release image is pinned to a tag beginning with a nonzero release major")]
-    pub fn major(self) -> NonZero<u16> {
-        let tag = self.image().reference.tag().and_then(|tag| tag.trim_start_matches('v').split(|letter: char| !letter.is_ascii_digit()).next());
-        tag.and_then(|major| major.parse().ok()).expect("a published release major")
-    }
-
-    // --- [SERVICE]
-
-    pub fn serves(self, category: ServiceKind) -> bool { self.server().serves.iter().any(|(served, _)| *served == category) }
-
-    pub fn memory(self, category: ServiceKind) -> Option<Size> { self.server().serves.iter().find(|(served, _)| *served == category).and_then(|(_, memory)| *memory) }
-
-    pub fn fixed_memory(self, category: ServiceKind) -> Option<Size> { self.memory(category).filter(|_| matches!(self, Self::Valkey | Self::Redis)) }
-
-    pub const fn ports(self) -> &'static [NonZero<u16>] { self.server().ports }
-
-    pub const fn tls_port(self) -> Option<NonZero<u16>> { self.server().tls_port }
-
-    pub const fn serves_tls(self) -> bool { self.tls_port().is_some() || matches!(self, Self::Postgres | Self::Traefik) }
-
-    pub const fn is_runnable(self) -> bool { self.server().is_runnable }
 }
 
 impl From<SelfHostedService> for ServiceEngine {
@@ -101,15 +76,6 @@ impl From<SelfHostedService> for ServiceEngine {
     }
 }
 
-struct Server {
-    serves: &'static [(ServiceKind, Option<Size>)],
-    ports: &'static [NonZero<u16>] = &[],
-    tls_port: Option<NonZero<u16>> = None,
-    is_runnable: bool = true,
-}
-
-// --- [CATEGORIES]
-
 #[derive(Debug)]
 pub struct Interface {
     pub engine: Option<ServiceEngine> = None,
@@ -118,6 +84,26 @@ pub struct Interface {
     pub is_proxied: bool = false,
     pub keeps_data: bool = true,
 }
+
+#[derive(Deserialize)]
+struct Images {
+    file_tools: ImageDigest,
+    postgres_spatial: ImageDigest,
+    #[serde(flatten)]
+    engines: BTreeMap<ServiceEngine, ImageDigest>,
+}
+
+struct Server {
+    serves: &'static [(ServiceKind, Option<Size>)],
+    ports: &'static [NonZero<u16>] = &[],
+    tls_port: Option<NonZero<u16>> = None,
+    is_runnable: bool = true,
+}
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+#[expect(clippy::expect_used, reason = "The bundled TOML inventory pins one OCI image per engine, and PostgreSQL's spatial one")]
+static IMAGES: LazyLock<Images> = LazyLock::new(|| toml::from_str(include_str!("images.toml")).expect("a pinned OCI image inventory"));
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -134,9 +120,7 @@ pub fn interface(category: ServiceKind) -> Interface {
 }
 
 pub fn file_tools() -> &'static ImageDigest { &IMAGES.file_tools }
-
 pub fn database_images() -> [&'static ImageDigest; 4] { [&IMAGES.postgres_spatial, ServiceEngine::Postgres.image(), ServiceEngine::Valkey.image(), ServiceEngine::Redis.image()] }
-
 pub fn postgres_image(installation: &Installation) -> &'static ImageDigest { if installation.is_spatial() { &IMAGES.postgres_spatial } else { ServiceEngine::Postgres.image() } }
 
 #[expect(clippy::expect_used, reason = "`main` and each category's kebab-case word are lowercase words joined by one `-`, all `Name` admits")]

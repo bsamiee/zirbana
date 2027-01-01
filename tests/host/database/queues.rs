@@ -31,30 +31,7 @@ use crate::support::{BUSYBOX, Invocation, WITHIN};
 
 const EVENTS: &str = "api_events";
 const INBOX: &str = "media_inbox";
-const JOBS: &str = "api_jobs";
-const RECEIPTS: &str = "receipts";
 const UPLOADS: &str = "uploads";
-const VAULT: &str = "instance:vault";
-
-// --- [UPGRADES]
-
-const FORMER: &str = "
-drop function jobs.holds_records, jobs.recover_lease;
-create function jobs.recover_lease(name text) returns timestamptz language sql as 'select null::timestamptz';
-";
-
-const REFUSE_GRANT: &str = "
-GRANT EXECUTE ON FUNCTION jobs.recover_lease TO media_inbox;
-CREATE SCHEMA observed;
-CREATE FUNCTION observed.refuse() RETURNS event_trigger LANGUAGE plpgsql AS $$
-BEGIN
-    IF has_function_privilege('media_inbox', to_regprocedure('jobs.recover_lease(text, uuid[], interval, text)'), 'EXECUTE') THEN RAISE EXCEPTION 'granted too early'; END IF;
-END $$;
-CREATE EVENT TRIGGER refusing ON ddl_command_end WHEN TAG IN ('GRANT') EXECUTE FUNCTION observed.refuse();
-";
-
-const RECOVER: &str = "SELECT jobs.recover_lease('uploads')";
-const RECOVER_BY_REQUEST: &str = "SELECT jobs.recover_lease('uploads', ARRAY[uuidv7()], '1 min')";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -86,7 +63,6 @@ impl Database {
     }
 
     fn worker(&self, queue: &str) -> Worker { Postgres::new(self.app.clone(), Schema::default()).queue(queue.to_owned(), WorkerConfig::default()) }
-
     fn reader(&self) -> Worker { Postgres::new(self.app.clone(), Schema::default()).stream(EVENTS.to_owned(), "mail".to_owned(), InitialPosition::Start, WorkerConfig::default()) }
 
     async fn relay(&self, home: &Self, queue: &str) -> Outcome {
@@ -119,18 +95,31 @@ impl Database {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn administrator(state: &Snapshot) -> Outcome<PgConnection> { Ok(PgConnection::connect_with(&services::postgres(database_server(state)?)?.options("postgres")?).await?) }
+
+async fn producer(state: &Snapshot) -> Outcome<PgConnection> {
+    let server = database_server(state)?;
+    Ok(login(services::postgres(server)?.administrator.port, "notify_uploads", credential(server, "notify_uploads")?, INBOX).await?)
+}
+
+async fn handled(worker: &Worker, count: usize) -> Outcome<Vec<i32>> {
+    let mut numbers = Vec::new();
+    while numbers.len() < count {
+        let delivery = work(worker).await?;
+        numbers.push(delivery.envelope().decode()?);
+        delivery.complete(Completed).await?;
+    }
+    Ok(numbers)
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-// --- [DEFINITIONS]
-
 fn with_database(name: &str) -> App { app(name, image(BUSYBOX)).resources("db", postgres()) }
-
 fn uploads() -> Queue { queue(UPLOADS).keep("3d") }
-
 fn events() -> Stream { stream().keep("5d") }
-
 fn sender() -> App { with_database("api").resources("uploads", uploads()) }
-
 fn receiver() -> App { with_database("media").resources("inbox", receive(uploads())) }
 
 fn received_by(receiver: Option<&str>) -> [App; 3] {
@@ -149,25 +138,6 @@ async fn deploy(trial: &Checkout, apps: &[App], beside: Option<Instance>) -> Out
     declare(trial, apps, beside)?;
     trial.converge().await?;
     trial.state().await
-}
-
-// --- [SESSIONS]
-
-async fn administrator(state: &Snapshot) -> Outcome<PgConnection> { Ok(PgConnection::connect_with(&services::postgres(database_server(state)?)?.options("postgres")?).await?) }
-
-async fn producer(state: &Snapshot) -> Outcome<PgConnection> {
-    let server = database_server(state)?;
-    Ok(login(services::postgres(server)?.administrator.port, "notify_uploads", credential(server, "notify_uploads")?, INBOX).await?)
-}
-
-async fn handled(worker: &Worker, count: usize) -> Outcome<Vec<i32>> {
-    let mut numbers = Vec::new();
-    while numbers.len() < count {
-        let delivery = work(worker).await?;
-        numbers.push(delivery.envelope().decode()?);
-        delivery.complete(Completed).await?;
-    }
-    Ok(numbers)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -268,6 +238,7 @@ async fn a_withdrawn_queue_goes_to_no_other_database_while_the_one_with_its_job_
 
 #[tokio::test]
 async fn a_withdrawn_queue_serves_its_workers_until_its_last_job_is_done_also_beside_an_app_that_fails() -> Outcome {
+    const JOBS: &str = "api_jobs";
     let trial = Checkout::new("withdrawal").await?;
     let [api, media] = [with_database("api").resources("events", events()), with_database("media")];
     let state = deploy(&trial, &[api.clone().resources("jobs", queue(Unnamed).keep("3d")).resources("uploads", uploads()), receiver()], None).await?;
@@ -309,6 +280,8 @@ async fn a_withdrawn_queue_serves_its_workers_until_its_last_job_is_done_also_be
 
 #[tokio::test]
 async fn a_server_and_the_relay_of_an_app_that_left_the_definition_stay_until_the_last_message_has_arrived() -> Outcome {
+    const RECEIPTS: &str = "receipts";
+    const VAULT: &str = "instance:vault";
     let (trial, vault) = (Checkout::new("awaited").await?, instance(ResourceKind::Postgres, "vault"));
     let archive = with_database("archive").resources("inbox", receive(uploads()));
     let (till, mail) = (with_database("till").resources("receipts", queue(RECEIPTS).keep("3d")), with_database("mail").resources("inbox", receive(queue(RECEIPTS).keep("3d"))));
@@ -364,6 +337,21 @@ async fn a_command_names_a_database_that_somebody_dropped_while_messages_could_l
 async fn an_operator_sees_what_answered_before_an_interrupt_and_repeats_a_failed_job_and_an_upgrade_that_stops_halfway_is_finished_by_the_next() -> Outcome {
     const LOCK: &str = "SELECT pg_backend_pid() FROM jobs.queue WHERE name = 'uploads' FOR UPDATE";
     const ORDER: &str = "order-7";
+    const FORMER: &str = "
+drop function jobs.holds_records, jobs.recover_lease;
+create function jobs.recover_lease(name text) returns timestamptz language sql as 'select null::timestamptz';
+";
+    const REFUSE_GRANT: &str = "
+GRANT EXECUTE ON FUNCTION jobs.recover_lease TO media_inbox;
+CREATE SCHEMA observed;
+CREATE FUNCTION observed.refuse() RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF has_function_privilege('media_inbox', to_regprocedure('jobs.recover_lease(text, uuid[], interval, text)'), 'EXECUTE') THEN RAISE EXCEPTION 'granted too early'; END IF;
+END $$;
+CREATE EVENT TRIGGER refusing ON ddl_command_end WHEN TAG IN ('GRANT') EXECUTE FUNCTION observed.refuse();
+";
+    const RECOVER: &str = "SELECT jobs.recover_lease('uploads')";
+    const RECOVER_BY_REQUEST: &str = "SELECT jobs.recover_lease('uploads', ARRAY[uuidv7()], '1 min')";
     let trial = Checkout::new("operated").await?;
     let [media, notify] = ["media", "notify"].map(|name| app(name, image(BUSYBOX)));
     let state = deploy(&trial, &[sender(), media.resources("inbox", receive(uploads())), notify.resources("uploads", uploads())], None).await?;

@@ -25,13 +25,10 @@ pub trait Broker {
     type Error: Error;
 
     fn lend(&self, request: Self::Request, offer: Offer<Self::Error>) -> impl Future<Output = Lent<Self::Error>>;
-
     fn status(&self) -> Self::Status;
 
     fn pools(&self) -> Vec<&dyn Drain<Self::Error>> { Vec::new() }
-
     fn drain(&self) -> impl Future<Output = Vec<Self::Error>> { stream::iter(self.pools()).then(Drain::drain).map(stream::iter).flatten().collect() }
-
     fn refusal(error: &Self::Error) -> Refusal { Refusal::internal(error) }
 }
 
@@ -41,7 +38,6 @@ pub trait Resource: Sized {
     type Error;
 
     fn perform(&mut self, action: Self::Action) -> impl Future<Output = Result<Self::Answer, Self::Error>>;
-
     fn release(self) -> impl Future<Output = Result<(), Unreleased<Self, Self::Error>>>;
 }
 
@@ -50,7 +46,6 @@ impl<E, End: AsyncFnOnce() -> Result<(), E>> Resource for End {
     type Error = E;
 
     async fn perform(&mut self, action: !) -> Result<(), E> { match action {} }
-
     async fn release(self) -> Result<(), Unreleased<Self, E>> { self().await.map_err(|error| Unreleased { left: None, error }) }
 }
 
@@ -59,8 +54,6 @@ pub struct Unreleased<Resource, Error> {
     pub left: Option<Resource>,
     pub error: Error,
 }
-
-// --- [LEASES]
 
 struct Reply {
     id: Id<'static>,
@@ -75,7 +68,6 @@ impl Reply {
     }
 
     fn refuse(self, refusal: Refusal) { self.send(Err::<&(), _>(refusal)); }
-
     fn refuse_handle(self) { self.refuse(protocol::invalid("this connection has no such lease", "handle")); }
 }
 
@@ -189,16 +181,16 @@ pub async fn answer<B: Broker>(transport: impl AsyncRead + AsyncWrite, broker: &
 
 // --- [STARTUP]
 
-pub(crate) fn report(mut output: impl Write, started: Result<&(), Refusal>) -> Result<(), LeaseError> {
-    let line = protocol::response(Id::Null, started).map_err(LeaseError::Encode)?;
-    writeln!(output, "{line}")?;
-    Ok(output.flush()?)
-}
-
 pub fn report_failure(output: impl Write, refusal: Refusal) -> Result<(), LeaseError> { report(output, Err(refusal)) }
 
 pub async fn wait_ready(input: impl AsyncRead + Unpin) -> Result<(), LeaseError> {
     let line = FramedRead::new(input, LinesCodec::new()).next().await.ok_or(LeaseError::Closed)??;
     let (_, started) = protocol::outcome::<IgnoredAny>(&line)?;
     started.map(drop)
+}
+
+pub(crate) fn report(mut output: impl Write, started: Result<&(), Refusal>) -> Result<(), LeaseError> {
+    let line = protocol::response(Id::Null, started).map_err(LeaseError::Encode)?;
+    writeln!(output, "{line}")?;
+    Ok(output.flush()?)
 }

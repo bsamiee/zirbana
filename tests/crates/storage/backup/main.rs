@@ -38,16 +38,7 @@ mod host;
 const ARCHIVE: &[u8] = b"archive";
 const OTHER: &[u8] = b"other contents";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-// --- [REQUESTS]
-
-fn query(request: &Request<Bytes>) -> HashMap<String, String> { form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes()).into_owned().collect() }
-
-fn object_name(request: &Request<Bytes>) -> String {
-    let name = request.uri().path().rsplit_once('/').map_or("", |(_, name)| name);
-    percent_decode_str(name).decode_utf8_lossy().into_owned()
-}
+// --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [OBJECT_STORE]
 
@@ -79,13 +70,10 @@ struct FaultyStore {
 
 impl FaultyStore {
     fn over(objects: &Arc<InMemory>) -> Self { Self { objects: Arc::clone(objects), point: Failpoint::off(), refused: None, arrivals: None, listed: None, uploads: Arc::default() } }
-
     fn timed() -> Self { Self { arrivals: Some(Arrivals::new(BTreeMap::new())), ..Self::over(&Arc::default()) } }
-
     fn behind(self, point: &Arc<Failpoint>) -> Self { Self { point: Arc::clone(point), ..self } }
 
     fn archives(self) -> io::Result<Archives> { Archives::new(self.store(1 << 16)) }
-
     fn store(self, part_bytes: u64) -> Store { Store::objects(Arc::new(self), Provider::Google, NonZero::new(part_bytes)) }
 
     fn admit(&self, access: Access, path: &Path) -> Result<()> {
@@ -97,8 +85,6 @@ impl FaultyStore {
 impl fmt::Display for FaultyStore {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.point.fmt(out) }
 }
-
-fn connection_reset() -> object_store::Error { object_store::Error::Generic { store: "in-memory", source: "connection reset".into() } }
 
 #[async_trait]
 impl ObjectStore for FaultyStore {
@@ -137,7 +123,6 @@ impl ObjectStore for FaultyStore {
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> { self.objects.list_with_delimiter(prefix).await }
-
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> { self.objects.copy_opts(from, to, options).await }
 }
 
@@ -171,30 +156,6 @@ impl MultipartUpload for FaultyUpload {
         self.store.uploads.fetch_sub(1, Ordering::Relaxed);
         Ok(())
     }
-}
-
-// --- [ARCHIVES]
-
-fn stored() -> io::Result<(Arc<InMemory>, Archives)> {
-    let objects = Arc::<InMemory>::default();
-    let orders = FaultyStore::over(&objects).archives()?;
-    Ok((objects, orders))
-}
-
-fn remaining(archive: &Archive, need: Need) -> RetainedArchive { RetainedArchive { archive: archive.clone(), need } }
-
-async fn prove(storage: &Repository, archive: &Archive) -> Result<(), RepositoryError> {
-    let (_, proof) = storage.download(archive, NamedTempFile::new()?).await?.rehearse(async |_| Ok::<_, RepositoryError>(())).await?;
-    storage.record_rehearsal(proof).await
-}
-
-fn unfinished(folder: &std::path::Path, key: &str, age: Duration) -> io::Result<PathBuf> {
-    let received = SystemTime::try_from(Timestamp::now() - age).map_err(io::Error::other)?;
-    let stage = folder.join(".unfinished").join(format!("{key}.a1b2c3"));
-    fs_err::create_dir_all(&stage)?;
-    fs_err::write(stage.join("contents"), b"half")?;
-    [stage.join("contents"), stage.clone()].into_iter().try_for_each(|path| fs_err::File::open(path)?.file().set_modified(received))?;
-    Ok(stage)
 }
 
 // --- [PROGRAMS]
@@ -266,9 +227,44 @@ impl Ended {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn query(request: &Request<Bytes>) -> HashMap<String, String> { form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes()).into_owned().collect() }
+
+fn object_name(request: &Request<Bytes>) -> String {
+    let name = request.uri().path().rsplit_once('/').map_or("", |(_, name)| name);
+    percent_decode_str(name).decode_utf8_lossy().into_owned()
+}
+
+fn connection_reset() -> object_store::Error { object_store::Error::Generic { store: "in-memory", source: "connection reset".into() } }
+
+fn remaining(archive: &Archive, need: Need) -> RetainedArchive { RetainedArchive { archive: archive.clone(), need } }
+
+async fn prove(storage: &Repository, archive: &Archive) -> Result<(), RepositoryError> {
+    let (_, proof) = storage.download(archive, NamedTempFile::new()?).await?.rehearse(async |_| Ok::<_, RepositoryError>(())).await?;
+    storage.record_rehearsal(proof).await
+}
+
 async fn held(objects: &Arc<InMemory>) -> Result<BTreeMap<u128, u64>, RepositoryError> {
     let orders = FaultyStore::over(&Arc::new(objects.fork())).archives()?;
     Ok(orders.list(Some(&orders.subject), Versions::Current).await?.archives.into_iter().map(|archive| (archive.id.uuid.as_u128(), archive.bytes)).collect())
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn stored() -> io::Result<(Arc<InMemory>, Archives)> {
+    let objects = Arc::<InMemory>::default();
+    let orders = FaultyStore::over(&objects).archives()?;
+    Ok((objects, orders))
+}
+
+fn unfinished(folder: &std::path::Path, key: &str, age: Duration) -> io::Result<PathBuf> {
+    let received = SystemTime::try_from(Timestamp::now() - age).map_err(io::Error::other)?;
+    let stage = folder.join(".unfinished").join(format!("{key}.a1b2c3"));
+    fs_err::create_dir_all(&stage)?;
+    fs_err::write(stage.join("contents"), b"half")?;
+    [stage.join("contents"), stage.clone()].into_iter().try_for_each(|path| fs_err::File::open(path)?.file().set_modified(received))?;
+    Ok(stage)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

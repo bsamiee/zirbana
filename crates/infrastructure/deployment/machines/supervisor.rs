@@ -106,36 +106,14 @@ impl Duty for Settings {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[expect(clippy::infinite_loop, reason = "it ends with the run that watches beside it")]
-async fn notify_systemd() {
-    let Some(limit) = watchdog_enabled() else { return };
-    let mut clock = interval(limit / 2);
-    loop {
-        clock.tick().await;
-        if let Err(error) = notify(&[NotifyState::Watchdog]) {
-            tracing::warn!(%error, "systemd did not take the notification of its watchdog");
-        }
-    }
-}
-
 pub(crate) fn declared(Live { every, within, failures }: Live, check: Check) -> liveness::Liveness {
     liveness::Liveness { question: Question::Check(check), every: every.into(), within: within.into(), failures }
 }
-
-// --- [RECORDS]
-
-fn path(project: &Project) -> PathBuf { settings_path(project, "programs") }
 
 pub(crate) async fn recorded(machine: &Machine, project: &Project) -> Result<Records, DeploymentError> {
     let recorded = machine.root().read(&path(project)).await?;
     let decoded = recorded.map(|recorded| read(&recorded)).transpose();
     Ok(decoded.inspect_err(|error| tracing::warn!(error = %Report::new(error), "nobody can read what the supervisor recorded, so it begins anew")).ok().flatten().unwrap_or_default())
-}
-
-async fn record(project: &Project, records: &Records) -> Result<(), DeploymentError> {
-    let content = Content::file(serde_json::to_vec(records)?, 0o600);
-    Machine::LOCAL.root().place([(path(project), content)]).await?;
-    Ok(())
 }
 
 pub(crate) fn note(name: &str, record: Option<&Record>, start: Start, probes: Option<&Probes>) -> Option<String> {
@@ -149,3 +127,23 @@ pub(crate) fn note(name: &str, record: Option<&Record>, start: Start, probes: Op
         Some(format!("{name} has not passed its liveness probe once, so its machine leaves it running when it hangs. The probe asks every {:?}", liveness.every))
     })
 }
+
+#[expect(clippy::infinite_loop, reason = "it ends with the run that watches beside it")]
+async fn notify_systemd() {
+    let Some(limit) = watchdog_enabled() else { return };
+    let mut clock = interval(limit / 2);
+    loop {
+        clock.tick().await;
+        if let Err(error) = notify(&[NotifyState::Watchdog]) {
+            tracing::warn!(%error, "systemd did not take the notification of its watchdog");
+        }
+    }
+}
+
+async fn record(project: &Project, records: &Records) -> Result<(), DeploymentError> {
+    let content = Content::file(serde_json::to_vec(records)?, 0o600);
+    Machine::LOCAL.root().place([(path(project), content)]).await?;
+    Ok(())
+}
+
+fn path(project: &Project) -> PathBuf { settings_path(project, "programs") }

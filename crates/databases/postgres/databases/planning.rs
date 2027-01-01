@@ -69,7 +69,6 @@ pub struct DatabasePlan<'spec, Schema = Approved<'spec>> {
 
 impl<Schema> DatabasePlan<'_, Schema> {
     pub const fn is_empty(&self) -> bool { self.changes.is_empty() && self.preparation.is_empty() && self.schema.is_none() && self.grants.is_empty() }
-
     pub fn is_created(&self) -> bool { self.changes.first().is_some_and(DatabaseChange::creates) }
 }
 
@@ -100,7 +99,6 @@ pub enum DatabaseChange<'spec> {
 
 impl DatabaseChange<'_> {
     pub(super) const fn creates(&self) -> bool { matches!(self, Self::Create { .. } | Self::Copy { .. }) }
-
     pub(super) const fn alters_sessions(&self) -> bool { matches!(self, Self::Configure(_) | Self::LimitTempFiles { .. } | Self::RenewSessions) }
 }
 
@@ -137,7 +135,6 @@ pub struct ServerPlan<'spec, Schema = Approved<'spec>> {
 
 impl<'spec, Schema> ServerPlan<'spec, Schema> {
     pub fn is_empty(&self) -> bool { self.databases.values().all(DatabasePlan::is_empty) && self.roles.values().all(|role| role.changes.is_empty()) && self.refused.is_empty() }
-
     pub fn created(&self) -> impl Iterator<Item = &'spec str> { self.databases.iter().filter(|(_, plan)| plan.is_created()).map(|(database, _)| *database) }
 
     pub fn client_changes(&self, database: &str) -> impl Iterator<Item = (&'spec str, &[RoleChange<'spec>])> {
@@ -208,8 +205,6 @@ impl<'spec> ServerSpec<'spec> {
         ServerPlan { tenancy, observed, limits, roles, databases, defers, .. }.without_refused(refused)
     }
 
-    // --- [LOGINS]
-
     fn login_plans(
         &self,
         tenancy: &Tenancy<'spec>,
@@ -234,8 +229,6 @@ impl<'spec> ServerSpec<'spec> {
             Some(planned.map_err(|refusal| (subject(), refusal)))
         })
     }
-
-    // --- [DATABASES]
 
     fn refused_databases(&self, tenancy: &Tenancy<'_>, limits: &ConnectionLimits<'_>, observed: &LiveState) -> impl Iterator<Item = (Subject, Refusal)> {
         let repeated = self.databases.iter().filter(|database| database.contents().is_some()).map(|database| database.name).duplicates().map(|name| (name, Refusal::Repeated));
@@ -336,6 +329,8 @@ impl<'spec> DatabaseSpec<'spec> {
 }
 
 impl LiveState {
+    pub fn role(&self, name: &str) -> Option<&Role> { self.roles.get(name)?.as_ref().ok() }
+
     fn grants(&self, database: &str, roles: &RoleNames) -> bool { self.databases.get(database).is_some_and(|current| current.granted_writers.contains(&roles.writer)) }
 
     fn grantees<'names>(&self, roles: &'names RoleNames, scope: PrivilegeScope) -> Grantees<'names> {
@@ -346,8 +341,6 @@ impl LiveState {
         let extensions = self.extension_changes.get(database).into_iter().flatten().map(ExtensionChange::statement);
         extensions.chain(self.databases.get(database).and_then(|current| current.setting_changes.clone())).collect()
     }
-
-    pub fn role(&self, name: &str) -> Option<&Role> { self.roles.get(name)?.as_ref().ok() }
 }
 
 // --- [COMPARISON]

@@ -39,7 +39,7 @@ const PAUSE: Duration = Duration::from_secs(2);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [DECLARATIONS]
+// --- [PLANNING]
 
 pub(crate) fn changes(connectivity: &Connectivity<'_>) -> Vec<Desired<Infrastructure>> {
     let (environment, state) = (connectivity.environment, connectivity.state);
@@ -65,13 +65,6 @@ pub(crate) fn changes(connectivity: &Connectivity<'_>) -> Vec<Desired<Infrastruc
     leaving.into_iter().chain(mounts).collect()
 }
 
-fn path(state: &Snapshot, project: &str, filesystem: &Address) -> PathBuf {
-    let recorded = state.mounts().find(|(address, ..)| filesystem.contains(address)).map(|(.., mount)| mount.path.clone());
-    recorded.unwrap_or_else(|| EngineHome::System.path(Location::Filesystems).join(hex::encode(Sha256::digest(format!("{project}\0{filesystem}")).split::<U16>().0)))
-}
-
-// --- [OBSERVATION]
-
 pub(super) async fn observe(connectivity: &Connectivity<'_>, address: &Address, client: &Machine) -> Result<ResourceObservation, DeploymentError> {
     let state = connectivity.state;
     let Some((mounted, work)) = state.outputs::<FilesystemMount>(address).zip(state.work_of::<FilesystemMount>(address)) else { return Ok(ObservedState::Absent.into()) };
@@ -89,7 +82,7 @@ pub(super) async fn observe(connectivity: &Connectivity<'_>, address: &Address, 
     Ok(ResourceObservation::compared(fields.into_iter().flatten().chain(TlsIdentity::compared(own.as_ref(), mounted.identity.as_ref()))))
 }
 
-// --- [MOUNTS]
+// --- [STEPS]
 
 pub(crate) async fn mount(
     claimed: &Claimed<'_>,
@@ -150,8 +143,6 @@ pub(crate) async fn mount(
     step.proceed(MountStage::Mounting(paused), performing, undo).await.map(Outputs::of::<FilesystemMount>)
 }
 
-// --- [RELEASES]
-
 pub(crate) async fn unmount(claimed: &Claimed<'_>, client: &Machine, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
     let address = &step.change.address;
     let Unmount { on } = step.work::<Unmount>()?;
@@ -169,6 +160,11 @@ pub(crate) async fn release(client: &Machine, step: &Step<'_, Infrastructure, De
     let recorded = || step.record.outputs_of::<FilesystemMount>().map(|mounted| &mounted.mount);
     let mount = if let Some(MountStage::Starting { mounted, .. }) = superseded(step) { Some(&mounted.mount) } else { recorded() };
     detach(client, mount, step).await.map(|()| Outputs::default())
+}
+
+fn path(state: &Snapshot, project: &str, filesystem: &Address) -> PathBuf {
+    let recorded = state.mounts().find(|(address, ..)| filesystem.contains(address)).map(|(.., mount)| mount.path.clone());
+    recorded.unwrap_or_else(|| EngineHome::System.path(Location::Filesystems).join(hex::encode(Sha256::digest(format!("{project}\0{filesystem}")).split::<U16>().0)))
 }
 
 fn superseded<'step>(step: &'step Step<'_, Infrastructure, DeploymentError>) -> Option<&'step MountStage> {
@@ -199,7 +195,7 @@ async fn halt<Stage, Outcome>(
     })
 }
 
-// --- [USE]
+// --- [ACCESS]
 
 impl Operator<'_> {
     pub(crate) async fn with_mount<T>(

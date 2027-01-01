@@ -22,7 +22,6 @@ pub struct Refusal(ErrorObjectOwned);
 
 impl Refusal {
     pub fn new(error: impl Error, data: &impl Serialize) -> Self { Self(ErrorObject::owned(CALL_EXECUTION_FAILED_CODE, Report::new(error).to_string(), Some(data))) }
-
     pub fn internal(error: impl Error) -> Self { Self(ErrorObject::owned(ErrorCode::InternalError.code(), Report::new(error).to_string(), None::<()>)) }
 
     pub fn data<T: DeserializeOwned>(&self) -> Option<T> { read(self.0.data()?.get()).ok() }
@@ -79,11 +78,11 @@ impl LeaseError {
     }
 }
 
-impl From<LeaseError> for Refusal {
-    fn from(error: LeaseError) -> Self {
+impl From<LinesCodecError> for LeaseError {
+    fn from(error: LinesCodecError) -> Self {
         match error {
-            LeaseError::Refused(refusal) => refusal,
-            error => Self::internal(error),
+            LinesCodecError::Io(source) => Self::Io(source),
+            LinesCodecError::MaxLineLengthExceeded => Self::Io(ErrorKind::InvalidData.into()),
         }
     }
 }
@@ -92,11 +91,11 @@ impl From<serde_path_to_error::Error<serde_json::Error>> for LeaseError {
     fn from(error: serde_path_to_error::Error<serde_json::Error>) -> Self { Self::Decode { path: error.path().to_string(), source: error.into_inner() } }
 }
 
-impl From<LinesCodecError> for LeaseError {
-    fn from(error: LinesCodecError) -> Self {
+impl From<LeaseError> for Refusal {
+    fn from(error: LeaseError) -> Self {
         match error {
-            LinesCodecError::Io(source) => Self::Io(source),
-            LinesCodecError::MaxLineLengthExceeded => Self::Io(ErrorKind::InvalidData.into()),
+            LeaseError::Refused(refusal) => refusal,
+            error => Self::internal(error),
         }
     }
 }

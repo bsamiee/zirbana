@@ -62,12 +62,6 @@ impl ArchivedTree {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn recorded_refusals(git_dir: &Path) -> Result<BTreeMap<PathBuf, Refusal>, SourceError> {
-    let record = existing(fs_err::read(git_dir.join(RECORD)))?;
-    let decode = |bytes: &[u8]| serde_path_to_error::deserialize::<_, ArchivedTree>(&mut serde_json::Deserializer::from_slice(bytes));
-    Ok(record.as_deref().map(decode).transpose().map_err(io::Error::other)?.map_or_default(|archive| archive.refusals))
-}
-
 impl Snapshot {
     pub(crate) fn pack(&self, layer: &mut Builder<impl io::Write>) -> Result<(), SourceError> { pack(&self.store.repository(), self.tree, layer) }
 
@@ -76,11 +70,6 @@ impl Snapshot {
         restore(&store.repository(), files, expected)?;
         Ok(Self { tree: expected, store })
     }
-}
-
-fn pack(repository: &Repository, tree: ObjectId, layer: &mut Builder<impl io::Write>) -> Result<(), SourceError> {
-    let files = entries(repository, tree)?;
-    files.iter().filter(|entry| entry.mode.is_no_tree()).try_for_each(|entry| append(repository, path_from_bytes(&entry.filepath), entry, layer))
 }
 
 pub(crate) fn append(repository: &Repository, path: &Path, Entry { mode, oid, .. }: &Entry, archive: &mut Builder<impl io::Write>) -> Result<(), SourceError> {
@@ -105,6 +94,17 @@ pub(crate) fn append(repository: &Repository, path: &Path, Entry { mode, oid, ..
     };
     header.set_size(u64::try_from(content.len()).map_err(io::Error::other)?);
     Ok(archive.append_data(&mut header, path, content.as_slice())?)
+}
+
+pub(super) fn recorded_refusals(git_dir: &Path) -> Result<BTreeMap<PathBuf, Refusal>, SourceError> {
+    let record = existing(fs_err::read(git_dir.join(RECORD)))?;
+    let decode = |bytes: &[u8]| serde_path_to_error::deserialize::<_, ArchivedTree>(&mut serde_json::Deserializer::from_slice(bytes));
+    Ok(record.as_deref().map(decode).transpose().map_err(io::Error::other)?.map_or_default(|archive| archive.refusals))
+}
+
+fn pack(repository: &Repository, tree: ObjectId, layer: &mut Builder<impl io::Write>) -> Result<(), SourceError> {
+    let files = entries(repository, tree)?;
+    files.iter().filter(|entry| entry.mode.is_no_tree()).try_for_each(|entry| append(repository, path_from_bytes(&entry.filepath), entry, layer))
 }
 
 fn modified(content: ObjectId) -> u64 {

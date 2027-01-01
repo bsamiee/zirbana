@@ -40,30 +40,9 @@ pub struct Machine {
     pub pool: Option<Id<{ Kind::MachinePool }>> = None,
 }
 
-#[record(PartialOrd, Ord)]
-#[schemars(description = "Capacity and optional provider disk type for the boot disk of a new machine.")]
-pub struct BootDisk {
-    pub size: Size,
-    #[schemars(description = "Provider disk type. Incus uses the type of its storage pool. Azure boot disks take no provisioned IOPS or throughput.")]
-    pub kind: Option<assets::DiskKind> = None,
-}
-
-impl BootDisk {
-    pub(crate) const fn option(&self) -> BootDiskOption {
-        match &self.kind {
-            None => BootDiskOption::Size,
-            Some(assets::DiskKind { iops: None, throughput: None, .. }) => BootDiskOption::Kind,
-            Some(_) => BootDiskOption::Speed,
-        }
-    }
-}
-
 impl Machine {
     pub fn declaration(&self) -> Address { self.pool.as_ref().map_or_else(|| Address::from(&self.id), Address::from) }
-
     pub const fn is_permanent(&self) -> bool { self.pool.is_none() }
-
-    pub(crate) fn references(&self) -> impl Iterator<Item = MachineReference> + use<> { iter::chain([self.id.clone().into()], self.pool.clone().map(Into::into)) }
 
     pub fn reach(&self) -> Reach<'_> {
         let login = |user: &Option<UserName>, port: Option<NonZero<u16>>| ServerConnection { user: user.clone().unwrap_or_default(), port: port.unwrap_or(Ssh::default_port()), private: None };
@@ -80,9 +59,27 @@ impl Machine {
 
     pub fn server(&self) -> Option<ServerConnection> { if let Reach::Created(login) | Reach::Found(login) = self.reach() { Some(login) } else { None } }
 
+    pub(crate) fn references(&self) -> impl Iterator<Item = MachineReference> + use<> { iter::chain([self.id.clone().into()], self.pool.clone().map(Into::into)) }
     pub(crate) fn unserved(&self) -> Option<String> { (self.reach() == Reach::Priced).then(|| format!("`{}` has a price but no server to deploy to", self.id)) }
-
     pub(crate) fn launch(&self) -> Option<LaunchTerms<'_>> { self.capacity.offering()?.launch.filter(|_| self.origin == Origin::Create) }
+}
+
+#[record(PartialOrd, Ord)]
+#[schemars(description = "Capacity and optional provider disk type for the boot disk of a new machine.")]
+pub struct BootDisk {
+    pub size: Size,
+    #[schemars(description = "Provider disk type. Incus uses the type of its storage pool. Azure boot disks take no provisioned IOPS or throughput.")]
+    pub kind: Option<assets::DiskKind> = None,
+}
+
+impl BootDisk {
+    pub(crate) const fn option(&self) -> BootDiskOption {
+        match &self.kind {
+            None => BootDiskOption::Size,
+            Some(assets::DiskKind { iops: None, throughput: None, .. }) => BootDiskOption::Kind,
+            Some(_) => BootDiskOption::Speed,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,21 +104,6 @@ pub struct ServerConnection {
     pub user: UserName,
     pub port: NonZero<u16>,
     pub private: Option<bool>,
-}
-
-#[record(PartialOrd, Ord)]
-#[schemars(description = "Existing machine reached over SSH. The login user must have passwordless sudo. By default, use the private key stored under the machine name.")]
-pub struct Ssh {
-    #[schemars(description = "Hostname or IP address of the SSH server.")]
-    pub host: Host,
-    #[schemars(description = "SSH username. Defaults to `root`.")]
-    pub user: Option<UserName> = None,
-    #[schemars(description = "SSH port. Defaults to 22.")]
-    pub port: Option<NonZero<u16>> = None,
-}
-
-impl Ssh {
-    pub const fn default_port() -> NonZero<u16> { const { NonZero::new(22).unwrap() } }
 }
 
 // --- [CONNECTION]
@@ -257,6 +239,14 @@ pub enum Capacity {
 }
 
 impl Capacity {
+    pub fn security_groups(&self) -> &[ProviderName] { if let Self::Aws(aws::Ec2 { launch: Some(launch), .. }) = self { &launch.security_groups } else { &[] } }
+    pub fn provider_scope(&self) -> Option<ProviderScope<'_>> { self.offering().map(|offering| offering.scope) }
+
+    pub fn shares_location(&self, other: &Self) -> bool {
+        let [own, other] = [self, other].map(|capacity| capacity.provider_scope().map(ProviderScope::without_placement));
+        own.zip(other).is_some_and(|(own, other)| own.shares_place(other))
+    }
+
     pub(crate) fn offering(&self) -> Option<Offering<'_>> {
         match self {
             Self::Ssh(_) => None,
@@ -268,15 +258,21 @@ impl Capacity {
             Self::Incus(spec) => Some(spec.offering()),
         }
     }
+}
 
-    pub fn security_groups(&self) -> &[ProviderName] { if let Self::Aws(aws::Ec2 { launch: Some(launch), .. }) = self { &launch.security_groups } else { &[] } }
+#[record(PartialOrd, Ord)]
+#[schemars(description = "Existing machine reached over SSH. The login user must have passwordless sudo. By default, use the private key stored under the machine name.")]
+pub struct Ssh {
+    #[schemars(description = "Hostname or IP address of the SSH server.")]
+    pub host: Host,
+    #[schemars(description = "SSH username. Defaults to `root`.")]
+    pub user: Option<UserName> = None,
+    #[schemars(description = "SSH port. Defaults to 22.")]
+    pub port: Option<NonZero<u16>> = None,
+}
 
-    pub fn provider_scope(&self) -> Option<ProviderScope<'_>> { self.offering().map(|offering| offering.scope) }
-
-    pub fn shares_location(&self, other: &Self) -> bool {
-        let [own, other] = [self, other].map(|capacity| capacity.provider_scope().map(ProviderScope::without_placement));
-        own.zip(other).is_some_and(|(own, other)| own.shares_place(other))
-    }
+impl Ssh {
+    pub const fn default_port() -> NonZero<u16> { const { NonZero::new(22).unwrap() } }
 }
 
 // --- [POOLS]

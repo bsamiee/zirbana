@@ -34,8 +34,6 @@ use crate::operator::{Context, Operator};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ENGINES]
-
 #[derive(Clone, Copy)]
 pub(crate) struct Engine<'run> {
     pub machine: &'run Name,
@@ -55,7 +53,6 @@ impl<'run> Engines<'run> {
     }
 
     pub(super) fn docker(&self, machine: &Name) -> Option<&'run Docker> { self.0.get(machine)?.0 }
-
     pub(super) fn platform(&self, machine: &Name) -> Option<&Platform> { Some(&self.0.get(machine)?.1) }
 
     pub(super) fn answering(&self, machine: &Name) -> Option<Engine<'_>> {
@@ -64,32 +61,10 @@ impl<'run> Engines<'run> {
     }
 }
 
-// --- [BUILDERS]
-
-struct Candidate<'project> {
-    name: String,
-    reference: Option<&'project MachineReference>,
-    builder: Result<Builder, Option<Offer>>,
-}
-
-impl Candidate<'_> {
-    fn offers(&self) -> &[Offer] { self.builder.as_ref().map_or_else(Option::as_slice, Builder::offers) }
-}
-
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BuilderChoice {
     pub builders: BTreeMap<String, String>,
     pub pools: BTreeSet<Id<{ Kind::MachinePool }>>,
-}
-
-#[derive(Debug, Clone, Copy, derive_more::Display)]
-enum Place<'project> {
-    #[display("{}", _0.endpoint)]
-    Buildkit(&'project Buildkit),
-    #[display("local")]
-    Local,
-    #[display("machine:{_0}")]
-    Machine(&'project Name, &'project Docker),
 }
 
 #[derive(derive_more::Deref)]
@@ -103,9 +78,21 @@ pub(crate) struct Builders<'project> {
 impl<'project> Builders<'project> {
     pub(crate) fn new(operator: Operator<'project>) -> Self { Self { operator, opened: Mutex::default(), members: OnceLock::new() } }
 
+    pub(crate) fn declared_pools(&self) -> impl Iterator<Item = &'project Id<{ Kind::MachinePool }>> {
+        self.builders().iter().filter_map(|declared| if let zirbana::builds::Builder::Machine(MachineReference::Pool(pool)) = declared { Some(pool) } else { None })
+    }
+
     pub(super) fn are_declared(&self) -> bool { !self.builders().is_empty() }
 
-    // --- [SELECTION]
+    pub(super) fn cache(&self, app: &App) -> Cache {
+        let named = |built: &App, environment: &Environment| {
+            let repository = View::new(self.document, environment).build_cache()?;
+            Some(tagged(repository.as_ref(), &cache_tag(&self.document.backend, built.id.name(), environment.id.name())))
+        };
+        let others = self.document.environments.iter().filter(|environment| !environment.preview && environment.id != self.environment.id);
+        let read = self.document.built_apps(app).into_iter().cartesian_product(iter::once(self.environment).chain(others));
+        Cache { export: named(app, self.environment), imports: read.filter_map(|(built, environment)| named(built, environment)).unique().collect() }
+    }
 
     pub(super) async fn open(&self, engines: &Engines<'_>, own: impl IntoIterator<Item = Engine<'_>>) -> Result<Vec<Builder>, DeploymentError> {
         Ok(self.candidates(engines, own).await?.into_iter().filter_map(|candidate| candidate.builder.ok()).collect())
@@ -131,10 +118,6 @@ impl<'project> Builders<'project> {
         let builders = iter::zip(platforms.iter(), &chosen).map(|(platform, candidate)| (platforms::display(platform).to_string(), candidate.name.clone())).collect();
         let pools = chosen.into_iter().filter_map(|candidate| if let MachineReference::Pool(pool) = candidate.reference? { Some(pool.clone()) } else { None });
         Ok(BuilderChoice { builders, pools: pools.collect() })
-    }
-
-    pub(crate) fn declared_pools(&self) -> impl Iterator<Item = &'project Id<{ Kind::MachinePool }>> {
-        self.builders().iter().filter_map(|declared| if let zirbana::builds::Builder::Machine(MachineReference::Pool(pool)) = declared { Some(pool) } else { None })
     }
 
     fn awaiting(&self, reference: &MachineReference) -> DeploymentError {
@@ -172,8 +155,6 @@ impl<'project> Builders<'project> {
         answering.into_iter().map(Ok).chain(unready).collect()
     }
 
-    // --- [CONNECTIONS]
-
     async fn opened(&self, place: Place<'_>) -> Result<Builder, DeploymentError> {
         let (mut opened, name) = (self.opened.lock().await, place.to_string());
         if let Some(builder) = opened.get(&name) {
@@ -207,21 +188,36 @@ impl<'project> Builders<'project> {
             .map(|name| supplied.get(&name).cloned().ok_or_else(|| refused(&Address::from(&self.environment.id), format!("needs `{name}` for its BuildKit server, which is not set"))));
         Ok(Identity { certificate: certificate?.expose_secret().to_owned(), key: key? })
     }
+}
 
-    // --- [CACHE]
+struct Candidate<'project> {
+    name: String,
+    reference: Option<&'project MachineReference>,
+    builder: Result<Builder, Option<Offer>>,
+}
 
-    pub(super) fn cache(&self, app: &App) -> Cache {
-        let named = |built: &App, environment: &Environment| {
-            let repository = View::new(self.document, environment).build_cache()?;
-            Some(tagged(repository.as_ref(), &cache_tag(&self.document.backend, built.id.name(), environment.id.name())))
-        };
-        let others = self.document.environments.iter().filter(|environment| !environment.preview && environment.id != self.environment.id);
-        let read = self.document.built_apps(app).into_iter().cartesian_product(iter::once(self.environment).chain(others));
-        Cache { export: named(app, self.environment), imports: read.filter_map(|(built, environment)| named(built, environment)).unique().collect() }
-    }
+impl Candidate<'_> {
+    fn offers(&self) -> &[Offer] { self.builder.as_ref().map_or_else(Option::as_slice, Builder::offers) }
+}
+
+#[derive(Debug, Clone, Copy, derive_more::Display)]
+enum Place<'project> {
+    #[display("{}", _0.endpoint)]
+    Buildkit(&'project Buildkit),
+    #[display("local")]
+    Local,
+    #[display("machine:{_0}")]
+    Machine(&'project Name, &'project Docker),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn cache_tag(backend: &Name, app: &Name, environment: &Name) -> String {
+    const LONGEST: usize = 100;
+    let names = format!("{app}.{environment}");
+    let tag = format!("{backend}.{names}");
+    if tag.len() <= LONGEST { tag } else { format!("{backend}.{}", hex::encode(&Sha256::digest(names).0[..16])) }
+}
 
 fn choose<'offered, 'project>(candidates: &'offered [Candidate<'project>], capture: &Capture, platforms: &NEVec<Platform>) -> Result<Vec<&'offered Candidate<'project>>, BuildError> {
     let unread = candidates.iter().find(|candidate| candidate.builder.as_ref().is_err_and(Option::is_none));
@@ -230,11 +226,4 @@ fn choose<'offered, 'project>(candidates: &'offered [Candidate<'project>], captu
         selected.or(unread).ok_or_else(|| BuildError::Unoffered { platform: Box::new(platform.clone()) })
     });
     chosen.collect()
-}
-
-pub(crate) fn cache_tag(backend: &Name, app: &Name, environment: &Name) -> String {
-    const LONGEST: usize = 100;
-    let names = format!("{app}.{environment}");
-    let tag = format!("{backend}.{names}");
-    if tag.len() <= LONGEST { tag } else { format!("{backend}.{}", hex::encode(&Sha256::digest(names).0[..16])) }
 }

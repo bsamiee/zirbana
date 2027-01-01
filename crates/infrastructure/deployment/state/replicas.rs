@@ -32,15 +32,12 @@ pub struct Replicas {
 }
 
 impl Replicas {
-    pub(crate) fn targets(&self) -> impl Iterator<Item = &ComputeTarget> { self.places.keys().chain(self.members.values().map(|member| &member.on)) }
-
     pub fn stands_on(&self, target: &ComputeTarget) -> bool { self.targets().any(|on| on == target) }
-
     pub fn present(&self) -> impl Iterator<Item = &Member> { self.members.values().filter(|member| member.service != Service::Stopped) }
-
     pub fn serving(&self) -> impl Iterator<Item = (&String, &Member)> { self.members.iter().filter(|(_, member)| member.service == Service::Serving) }
-
     pub fn is_former(&self, member: &Member, next: Option<Uuid>) -> bool { !self.places.contains_key(&member.on) || next.is_some_and(|next| !member.fits.contains(&next)) }
+
+    pub(crate) fn targets(&self) -> impl Iterator<Item = &ComputeTarget> { self.places.keys().chain(self.members.values().map(|member| &member.on)) }
 
     pub(crate) fn numbers(&self, target: &ComputeTarget) -> impl Iterator<Item = NonZero<usize>> {
         let lasting = self.members.values().filter(move |member| member.on == *target && matches!(member.service, Service::Starting { .. } | Service::Serving));
@@ -76,24 +73,6 @@ pub struct Member {
     pub service: Service,
 }
 
-#[stored(Copy, schemars::JsonSchema)]
-pub struct Retry {
-    pub tries: u32,
-    #[schemars(with = "String")]
-    pub after: Timestamp,
-}
-
-impl Retry {
-    const SHORTEST: core::time::Duration = core::time::Duration::from_secs(30);
-    const LONGEST: core::time::Duration = core::time::Duration::from_hours(1);
-
-    pub(crate) fn next(earlier: Option<Self>, now: Timestamp) -> Self {
-        let tries = earlier.map_or(0, |earlier| earlier.tries);
-        let pause = Self::SHORTEST.saturating_mul(2_u32.saturating_pow(tries)).min(Self::LONGEST);
-        Self { tries: tries.saturating_add(1), after: now.checked_add(pause).unwrap_or(Timestamp::MAX) }
-    }
-}
-
 impl Member {
     pub(crate) fn starting(run: &Run<()>, release: Uuid, on: ComputeTarget, copies: Copies, ports: BTreeMap<NonZero<u16>, NonZero<u16>>) -> Self {
         let until = copies.deadline(run.keep.starts_within());
@@ -112,10 +91,10 @@ impl Member {
     }
 
     pub(crate) fn container<'member>(&'member self, name: &'member str) -> &'member str { self.id.as_deref().unwrap_or(name) }
-
     pub(crate) fn serving(&self) -> usize { if self.service == Service::Serving { self.copies.serving() } else { 0 } }
-
     pub(crate) fn fitting(&self, version: Option<ReleaseVersion<'_>>) -> Option<Uuid> { version.map(|version| version.release).filter(|release| self.fits.contains(release)) }
+    pub(crate) fn may_retry(&self) -> bool { self.retry.is_none_or(|retry| retry.after <= Timestamp::now()) }
+    pub(crate) fn drained_by(&self, now: Timestamp) -> Timestamp { self.copies.number.map_or(now, |_| after(now, self.drain)) }
 
     pub(crate) const fn awaited_until(&self) -> Option<Timestamp> {
         match self.service {
@@ -129,10 +108,24 @@ impl Member {
         let is_moved = |(volume, source): (&Id<{ Kind::Volume }>, &VolumeSource)| state.volumes.declared(volume).is_some_and(|recorded| recorded.source() != *source);
         self.volumes.iter().any(is_moved)
     }
+}
 
-    pub(crate) fn may_retry(&self) -> bool { self.retry.is_none_or(|retry| retry.after <= Timestamp::now()) }
+#[stored(Copy, schemars::JsonSchema)]
+pub struct Retry {
+    pub tries: u32,
+    #[schemars(with = "String")]
+    pub after: Timestamp,
+}
 
-    pub(crate) fn drained_by(&self, now: Timestamp) -> Timestamp { self.copies.number.map_or(now, |_| after(now, self.drain)) }
+impl Retry {
+    const SHORTEST: core::time::Duration = core::time::Duration::from_secs(30);
+    const LONGEST: core::time::Duration = core::time::Duration::from_hours(1);
+
+    pub(crate) fn next(earlier: Option<Self>, now: Timestamp) -> Self {
+        let tries = earlier.map_or(0, |earlier| earlier.tries);
+        let pause = Self::SHORTEST.saturating_mul(2_u32.saturating_pow(tries)).min(Self::LONGEST);
+        Self { tries: tries.saturating_add(1), after: now.checked_add(pause).unwrap_or(Timestamp::MAX) }
+    }
 }
 
 #[stored(Copy, schemars::JsonSchema)]
@@ -147,19 +140,16 @@ pub struct Copies {
 impl Copies {
     pub(crate) const PROGRESS_DEADLINE: core::time::Duration = core::time::Duration::from_mins(10);
 
+    pub fn count(self) -> usize { self.wanted.max(self.ready) }
+    pub fn serving(self) -> usize { self.wanted.min(self.ready) }
+
     pub(crate) fn deadline(self, startup: Duration) -> Timestamp {
         let placement = self.number.map_or(Self::PROGRESS_DEADLINE, |_| core::time::Duration::ZERO);
         after(Timestamp::now(), startup).checked_add(placement).unwrap_or(Timestamp::MAX)
     }
 
-    pub fn count(self) -> usize { self.wanted.max(self.ready) }
-
-    pub fn serving(self) -> usize { self.wanted.min(self.ready) }
-
     pub(crate) const fn reached(self) -> Self { Self { ready: self.wanted, until: None, ..self } }
-
     pub(crate) const fn kept(self) -> Self { Self { wanted: self.ready, until: None, ..self } }
-
     pub(crate) fn scaled(self, wanted: usize, until: Timestamp) -> Self { Self { wanted, until: (wanted > self.ready).then_some(until), ..self } }
 }
 

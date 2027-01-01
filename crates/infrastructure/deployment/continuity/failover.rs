@@ -50,13 +50,8 @@ pub mod reports;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PAUSE: Duration = Duration::from_secs(5);
-
 const SILENCE: Duration = Duration::from_secs(10);
-
 const PATIENCE: Duration = Duration::from_mins(1);
-
-const SETTLING: Duration = Duration::from_mins(3);
-
 const REJOINING: Duration = Duration::from_mins(10);
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -71,8 +66,6 @@ struct FencedWriter<'claim> {
 impl replication::Fence for FencedWriter<'_> {
     fn member(&self) -> &MemberName { &self.member }
 }
-
-// --- [MEMBERS]
 
 struct MemberServer<'state> {
     on: &'state Id<{ Kind::Machine }>,
@@ -95,27 +88,6 @@ impl MemberServer<'_> {
     }
 }
 
-impl<'state> MemberRecord<'state> {
-    fn address(self) -> Address { self.instance.address(self.name) }
-
-    fn slot(self) -> Option<MemberName> { self.member.slot.as_deref()?.parse().ok() }
-
-    fn writes(self, state: &Snapshot) -> bool { state.writes_on(self.name, self.machine.map(Id::name)) }
-
-    fn is_fenced(self, state: &Snapshot) -> bool { self.machine.is_some_and(|on| state.condition(on.name()).fences.contains_key(&place(&self.address(), on))) }
-
-    fn is_apart(self, state: &Snapshot) -> bool { self.is_fenced(state) && !self.writes(state) }
-
-    fn is_replaceable(self, state: &'state Snapshot) -> bool { self.writes(state) && self.followers(state).next().is_some() }
-
-    fn followers(self, state: &'state Snapshot) -> impl Iterator<Item = Self> {
-        let others = state.services.members(self.name).filter(move |other| other.machine != self.machine && other.member.slot.is_some());
-        others.filter(|other| other.machine.is_some_and(|on| state.target(on.name()).retains_work()))
-    }
-}
-
-// --- [PROCEDURE]
-
 #[derive(derive_more::Deref)]
 struct Failover<'run> {
     #[deref]
@@ -126,6 +98,8 @@ struct Failover<'run> {
 }
 
 impl<'run> Failover<'run> {
+    const SETTLING: Duration = Duration::from_mins(3);
+
     fn new(claimed: Claimed<'run>, holding: &'run Claim, instance: &'run Address) -> Result<Self, DeploymentError> {
         let name = claimed.state().services.server(instance).map(|(name, _)| name.clone());
         Ok(Self { claimed, holding, instance, name: name.ok_or_else(|| refused(instance, "is not recorded any more"))? })
@@ -216,7 +190,7 @@ impl<'run> Failover<'run> {
         };
         let ancestors = replication.failovers.iter().map(|failover| (failover.divergence.timeline, failover.divergence.lsn)).collect();
         let former = Former { last, quorum: replication.quorum.as_ref(), ancestors: &ancestors };
-        let is_early = !matches!(work.cause, Cause::Switchover { .. }) && elapsed(since, Timestamp::now()) < SETTLING;
+        let is_early = !matches!(work.cause, Cause::Switchover { .. }) && elapsed(since, Timestamp::now()) < Self::SETTLING;
         let is_repeated = |refusal: &ElectionError| matches!(refusal, ElectionError::Held(_) | ElectionError::Outdated { .. }) || is_early && refusal.is_transient();
         match Election::hold(writer, former, work.max_lag, PATIENCE, ask).await {
             Ok(election) => Ok(Next::Stage(TakeoverStage::Promoting { election: Box::new(election), last })),
@@ -320,8 +294,8 @@ impl<'run> Failover<'run> {
         }
         let nonvoter = Nonvoter::new(member.clone(), quorum.as_ref())?;
         let inspect = async |divergence: &Divergence, server: OfflineServer<'_>| {
-            let comparing = timeout(SETTLING, self.compare_messages(&state, &self.name, divergence, server)).await;
-            let compared = comparing.unwrap_or_else(|_| Err(refused(self.instance, format!("its partners did not answer within {SETTLING:?}"))));
+            let comparing = timeout(Self::SETTLING, self.compare_messages(&state, &self.name, divergence, server)).await;
+            let compared = comparing.unwrap_or_else(|_| Err(refused(self.instance, format!("its partners did not answer within {:?}", Self::SETTLING))));
             let messages = compared.unwrap_or_else(|failure| vec![Messages::Unread { database: None, reason: failure.to_string() }]);
             let Divergence { fork, end, commits, .. } = divergence;
             let diverged = Diverged { machine: machine.id.clone(), at: Timestamp::now(), fork: *fork, end: *end, commits: commits.clone(), messages };
@@ -346,8 +320,6 @@ impl<'run> Failover<'run> {
         enforcing.await?.map(drop)
     }
 }
-
-// --- [DUTY]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Silence {
@@ -417,6 +389,8 @@ impl Due {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [TAKEOVER]
+
 impl Operator<'_> {
     pub(crate) async fn advance_failovers(&self) -> Result<(), DeploymentError> {
         let state = &self.state().await?;
@@ -444,6 +418,12 @@ impl Operator<'_> {
         let is_apart = state.services.member(instance, Some(former.name())).is_ok_and(|server| server.is_apart(&state));
         let rejoining = (is_apart && state.target(former.name()).retains_work()).then(|| self.rejoin_standby(&address, &former));
         OptionFuture::from(rejoining).await.unwrap_or(Ok(()))
+    }
+
+    pub(crate) fn awaits_takeover(&self, state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> bool {
+        let Some(loss) = state.machine_operation(machine.name()) else { return false };
+        let mut written = state.services.servers_on(Some(machine.name())).filter(|server| server.is_replaceable(state));
+        written.any(|server| standbys(self.environment, &server.address()).is_some_and(|standbys| unattended(state, &server.address(), standbys, loss.request.at).is_ok()))
     }
 
     async fn requested_takeover(&self, state: &Snapshot, instance: &Name, to: Option<Id<{ Kind::Machine }>>, max_lag: Option<u64>) -> Result<Takeover, DeploymentError> {
@@ -475,14 +455,6 @@ impl Operator<'_> {
         let entrance = machine.map(|machine| Address::from(machine).child(Segment::Ingress).operation());
         let scope = Scope::write(iter::once(instance.operation()).chain(machine.map(|machine| Address::from(machine).operation()))).except(entrance);
         Box::pin(self.claimed(scope, command, async |claimed| work(Failover::new(*claimed, claimed.claim, instance)?).await)).await
-    }
-
-    // --- [MEMBERS]
-
-    pub(crate) fn awaits_takeover(&self, state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> bool {
-        let Some(loss) = state.machine_operation(machine.name()) else { return false };
-        let mut written = state.services.servers_on(Some(machine.name())).filter(|server| server.is_replaceable(state));
-        written.any(|server| standbys(self.environment, &server.address()).is_some_and(|standbys| unattended(state, &server.address(), standbys, loss.request.at).is_ok()))
     }
 
     async fn member_servers<'state>(&self, state: &'state Snapshot, members: impl IntoIterator<Item = MemberRecord<'state>>) -> Vec<MemberServer<'state>> {
@@ -542,9 +514,29 @@ impl Claimed<'_> {
     }
 }
 
+impl<'state> MemberRecord<'state> {
+    fn address(self) -> Address { self.instance.address(self.name) }
+    fn slot(self) -> Option<MemberName> { self.member.slot.as_deref()?.parse().ok() }
+
+    fn writes(self, state: &Snapshot) -> bool { state.writes_on(self.name, self.machine.map(Id::name)) }
+    fn is_fenced(self, state: &Snapshot) -> bool { self.machine.is_some_and(|on| state.condition(on.name()).fences.contains_key(&place(&self.address(), on))) }
+    fn is_apart(self, state: &Snapshot) -> bool { self.is_fenced(state) && !self.writes(state) }
+    fn is_replaceable(self, state: &'state Snapshot) -> bool { self.writes(state) && self.followers(state).next().is_some() }
+
+    fn followers(self, state: &'state Snapshot) -> impl Iterator<Item = Self> {
+        let others = state.services.members(self.name).filter(move |other| other.machine != self.machine && other.member.slot.is_some());
+        others.filter(|other| other.machine.is_some_and(|on| state.target(on.name()).retains_work()))
+    }
+}
+
 // --- [QUESTIONS]
 
 fn standbys(environment: &Environment, instance: &Address) -> Option<Standbys> { environment.instances.find(instance)?.standbys }
+fn open<'state>(state: &'state Snapshot, instance: &Address) -> Option<&'state Takeover> { state.open(&instance.operation())?.work_of::<Takeover>() }
+fn elapsed(since: Timestamp, at: Timestamp) -> Duration { Duration::try_from(at.duration_since(since)).unwrap_or_default() }
+fn place(instance: &Address, machine: &Id<{ Kind::Machine }>) -> Address { instance.child(Segment::Machine(machine.name().clone())) }
+const fn follows(member: &Member) -> bool { matches!(member.role, Role::Standby(Standby { receiver: Some(WalReceiverStatus::Streaming), is_paused: false, .. })) }
+fn waiting(reason: impl fmt::Display) -> Obstacle<DeploymentError> { Obstacle::wait(Until::After(PAUSE), reason) }
 
 fn automatic(standbys: Standbys) -> Option<u64> {
     match standbys.failover() {
@@ -554,23 +546,13 @@ fn automatic(standbys: Standbys) -> Option<u64> {
     }
 }
 
-fn open<'state>(state: &'state Snapshot, instance: &Address) -> Option<&'state Takeover> { state.open(&instance.operation())?.work_of::<Takeover>() }
-
 fn is_unproven(replication: &Replication, standbys: Standbys) -> bool {
     let is_weaker = |quorum: &Quorum| quorum.timeline() != replication.timeline || quorum.policy().synchronous() < usize::from(standbys.synchronous);
     !replication.failovers.is_empty() && replication.quorum.as_ref().is_none_or(is_weaker)
 }
-
-fn elapsed(since: Timestamp, at: Timestamp) -> Duration { Duration::try_from(at.duration_since(since)).unwrap_or_default() }
 
 fn unattended<'state>(state: &'state Snapshot, instance: &Address, standbys: Standbys, since: Timestamp) -> Result<u64, &'state str> {
     let replaces = |last: &&Request<Infrastructure>| last.work_of::<Takeover>().is_some_and(|work| !matches!(work.cause, Cause::Switchover { .. }));
     let last = state.record(&instance.operation()).and_then(Record::last).filter(|last| last.ended().is_some_and(|ended| ended >= since));
     last.filter(replaces).and_then(Request::rejection).map_or_else(|| automatic(standbys).ok_or("its `failover` leaves the choice to you"), Err)
 }
-
-fn place(instance: &Address, machine: &Id<{ Kind::Machine }>) -> Address { instance.child(Segment::Machine(machine.name().clone())) }
-
-const fn follows(member: &Member) -> bool { matches!(member.role, Role::Standby(Standby { receiver: Some(WalReceiverStatus::Streaming), is_paused: false, .. })) }
-
-fn waiting(reason: impl fmt::Display) -> Obstacle<DeploymentError> { Obstacle::wait(Until::After(PAUSE), reason) }

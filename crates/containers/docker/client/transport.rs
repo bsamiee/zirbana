@@ -1,5 +1,6 @@
 use core::time::Duration;
-use std::{io, sync::Arc, sync::OnceLock};
+use std::io;
+use std::sync::{Arc, OnceLock};
 
 use bollard::{API_DEFAULT_VERSION, BollardRequest, errors::Error};
 use futures::future::{BoxFuture, OptionFuture};
@@ -88,11 +89,6 @@ impl Connector {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn unreached<'error>(error: &'error (dyn core::error::Error + 'static)) -> Option<&'error ConnectionError> {
-    let error = error.downcast_ref::<io::Error>().and_then(io::Error::get_ref).map_or(error, |inner| inner);
-    error.downcast_ref().or_else(|| error.source().and_then(unreached))
-}
-
 pub(super) fn connect(connector: Connector) -> Result<bollard::Docker, Error> {
     let client = Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).build(service_fn(move |_: Uri| {
         let connector = connector.clone();
@@ -117,4 +113,9 @@ pub(super) fn connect(connector: Connector) -> Result<bollard::Docker, Error> {
         }
     };
     bollard::Docker::connect_with_custom_transport(send, Some("http://api.moby.localhost"), u64::MAX, API_DEFAULT_VERSION)
+}
+
+fn unreached<'error>(error: &'error (dyn core::error::Error + 'static)) -> Option<&'error ConnectionError> {
+    let error = error.downcast_ref::<io::Error>().and_then(io::Error::get_ref).map_or(error, |inner| inner);
+    error.downcast_ref().or_else(|| error.source().and_then(unreached))
 }

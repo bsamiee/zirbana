@@ -19,27 +19,6 @@ pub const VARIABLE_PREFIX: &str = "OTEL_EXPORTER_OTLP_";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, strum::Display)]
-#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
-enum Setting {
-    Endpoint,
-    Protocol,
-    Insecure,
-    Headers,
-    Timeout,
-    Compression,
-    Certificate,
-    ClientCertificate,
-    ClientKey,
-}
-
-impl Setting {
-    fn variable(self, signal: Option<Signal>) -> String {
-        let scope = signal.map_or_default(|signal| format!("{signal}_").to_ascii_uppercase());
-        format!("{VARIABLE_PREFIX}{scope}{self}")
-    }
-}
-
 pub(super) struct Settings(BTreeMap<String, OsString>);
 
 impl Settings {
@@ -75,6 +54,27 @@ impl Settings {
             endpoint.set_path(&format!("{}{}", endpoint.path().trim_end_matches('/'), protocol.path(signal)));
         }
         Ok(endpoint)
+    }
+}
+
+#[derive(Debug, Clone, Copy, strum::Display)]
+#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
+enum Setting {
+    Endpoint,
+    Protocol,
+    Insecure,
+    Headers,
+    Timeout,
+    Compression,
+    Certificate,
+    ClientCertificate,
+    ClientKey,
+}
+
+impl Setting {
+    fn variable(self, signal: Option<Signal>) -> String {
+        let scope = signal.map_or_default(|signal| format!("{signal}_").to_ascii_uppercase());
+        format!("{VARIABLE_PREFIX}{scope}{self}")
     }
 }
 

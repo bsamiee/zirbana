@@ -8,7 +8,59 @@ use serde_json::{Number, Value};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DECLARATIONS]
+// --- [TRAITS]
+
+/// Who can read a value: everybody, the program that receives it, or the entry a secret takes its name from.
+pub trait Secrecy {
+    type With<Other: Secrecy>: Secrecy;
+    type WithPrivate: Secrecy;
+    type Setting: Secrecy;
+}
+
+/// Values of this secrecy can stand in a place for others.
+#[diagnostic::on_unimplemented(
+    message = "a place for `{Place}` values cannot hold one that is `{Self}`",
+    label = "this value is `{Self}`",
+    note = "`Public` values are text, whole numbers, booleans and outputs without a secret, such as `db.host()`",
+    note = "`Private` values can have secrets in them that have a name, such as `secret(\"TOKEN\")`, `db.password()` or a setting that holds one"
+)]
+pub trait Admitted<Place> {}
+
+/// Name of a queue, a bucket or a secret, or [`Unnamed`].
+pub trait Naming {
+    type Form;
+    type Secrecy: Secrecy;
+
+    fn into_name(self) -> Option<String>;
+}
+
+/// Value that a setting, a join or a function such as `base64` takes.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is no value a program can receive",
+    label = "expected text, a whole number, a boolean, an output, a setting or an expression",
+    note = "data for `json` and `toml` can also have any number in it, `json!` and `tree!`"
+)]
+pub trait Operand {
+    type Level: Secrecy;
+
+    fn into_expression(self) -> Expression<Self::Level>;
+}
+
+/// One item, an array or another iterator of them, or a tuple of items that differ in type.
+#[diagnostic::on_unimplemented(message = "`{Self}` is neither a `{Item}` nor several of them", label = "expected one `{Item}`, an iterator of them, or a tuple")]
+pub trait Elements<Item, Form> {
+    fn into_items(self) -> Vec<Item>;
+}
+
+/// Part of an object that another place refers to.
+#[diagnostic::on_unimplemented(message = "`{Self}` is no part of `{Owner}`", label = "expected a request or a setting by reference, or the name of a process such as `\"web\"`")]
+pub trait Selection<Owner> {
+    type Selected;
+
+    fn select(&self, owner: &Owner) -> Self::Selected;
+}
+
+// --- [REPRESENTATION]
 
 #[derive(Debug, Clone)]
 pub(crate) struct Declaration {
@@ -34,11 +86,8 @@ impl Declaration {
     }
 
     pub(crate) fn reference(&self) -> Option<String> { self.address().filter(|_| self.tag.is_none() || self.segment.is_some()) }
-
     pub(crate) fn name(&self) -> String { self.reference().unwrap_or_else(|| format!("{}(...)", self.builder)) }
 }
-
-// --- [CONTENTS]
 
 #[derive(Debug, Clone)]
 pub(crate) enum Content {
@@ -55,19 +104,15 @@ pub(crate) enum Content {
     Invalid(String),
 }
 
-impl Default for Content {
-    fn default() -> Self { Self::Map(BTreeMap::new()) }
-}
-
 impl Content {
     pub(crate) fn rows(&self) -> impl Iterator<Item = (&str, &Self)> {
         let rows = if let Self::Map(rows) = self { Some(rows) } else { None };
         rows.into_iter().flatten().map(|(key, row)| (key.as_str(), row))
     }
 
-    fn field(&self, key: &str) -> Option<&Self> { if let Self::Map(fields) = self { fields.get(key) } else { None } }
-
     pub(crate) const fn declaration(&self) -> Option<&Declaration> { if let Self::Declared(declaration) = self { Some(declaration) } else { None } }
+
+    fn field(&self, key: &str) -> Option<&Self> { if let Self::Map(fields) = self { fields.get(key) } else { None } }
 
     pub(crate) fn tagged(self, tag: &'static str) -> Self { Self::Tagged(tag, Box::new(self)) }
 
@@ -121,6 +166,10 @@ impl Content {
     }
 }
 
+impl Default for Content {
+    fn default() -> Self { Self::Map(BTreeMap::new()) }
+}
+
 impl From<Value> for Content {
     fn from(data: Value) -> Self {
         match data {
@@ -141,19 +190,8 @@ where Self: From<Own>
     fn from(own: &Own) -> Self { own.clone().into() }
 }
 
-// --- [BODIES]
-
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Body<Mark = ()>(pub(crate) Content, PhantomData<Mark>);
-
-impl<Mark> From<Body<Mark>> for Content {
-    fn from(body: Body<Mark>) -> Self {
-        match body.0 {
-            Self::Declared(declaration) => Self::Handle(declaration),
-            other => other,
-        }
-    }
-}
 
 impl<Mark> Body<Mark> {
     pub(crate) fn of(content: impl Into<Content>) -> Self { Self(content.into(), PhantomData) }
@@ -166,9 +204,29 @@ impl<Mark> Body<Mark> {
     #[track_caller]
     pub(crate) fn granted(address: impl Into<String>) -> Self { Self::of(Content::Address(address.into(), Some(Location::caller()))) }
 
-    // --- [FIELDS]
+    pub(crate) fn output<Level>(&self, field: &'static str) -> Expression<Level> { Expression(Body::of(Content::Output(Box::new(self.0.clone()), field))) }
 
-    fn update(self, key: &str, value: impl FnOnce(Option<Content>) -> Content) -> Self { Self::of(self.0.update(key, value)) }
+    pub(crate) fn owned_by<Owner>(&self, owner: &Body<Owner>) -> Self {
+        let owned = |declaration: &Declaration| Declaration { owner: owner.0.declaration().cloned().map(Arc::new), ..declaration.clone() };
+        Self::of(match &self.0 {
+            Content::Declared(declaration) => Content::Declared(owned(declaration)),
+            Content::Setting(declaration) => Content::Setting(owned(declaration)),
+            other => other.clone(),
+        })
+    }
+
+    pub(crate) fn child(&self, kind: &str, name: &str) -> Body<Named> { Body::of(Content::Address(format!("{}/{kind}:{name}", self.address()), None)) }
+
+    pub(crate) fn only_child(&self, field: &str, kind: &str, implied: &str) -> Body<Unnamed> {
+        let owner = self.address();
+        let rows = self.0.declaration().and_then(|declaration| declaration.content.field(field));
+        let names = rows.into_iter().flat_map(Content::rows).map(|(name, _)| name).collect::<Vec<_>>();
+        Body::of(match names.as_slice() {
+            [] => Content::Address(format!("{owner}/{kind}:{implied}"), None),
+            [name] => Content::Address(format!("{owner}/{kind}:{name}"), None),
+            [..] => Content::Invalid(format!("{owner}, which has several {field}. Choose {}", names.join(" or "))),
+        })
+    }
 
     pub(crate) fn set(self, key: &str, value: impl Into<Content>) -> Self { self.update(key, |_| value.into()) }
 
@@ -214,32 +272,19 @@ impl<Mark> Body<Mark> {
 
     pub(crate) fn declaring(self, key: &str) -> Self { self.update(key, |field| field.unwrap_or_default().declared()) }
 
-    // --- [PARTS]
+    fn update(self, key: &str, value: impl FnOnce(Option<Content>) -> Content) -> Self { Self::of(self.0.update(key, value)) }
+}
 
-    pub(crate) fn output<Level>(&self, field: &'static str) -> Expression<Level> { Expression(Body::of(Content::Output(Box::new(self.0.clone()), field))) }
-
-    pub(crate) fn owned_by<Owner>(&self, owner: &Body<Owner>) -> Self {
-        let owned = |declaration: &Declaration| Declaration { owner: owner.0.declaration().cloned().map(Arc::new), ..declaration.clone() };
-        Self::of(match &self.0 {
-            Content::Declared(declaration) => Content::Declared(owned(declaration)),
-            Content::Setting(declaration) => Content::Setting(owned(declaration)),
-            other => other.clone(),
-        })
-    }
-
-    pub(crate) fn child(&self, kind: &str, name: &str) -> Body<Named> { Body::of(Content::Address(format!("{}/{kind}:{name}", self.address()), None)) }
-
-    pub(crate) fn only_child(&self, field: &str, kind: &str, implied: &str) -> Body<Unnamed> {
-        let owner = self.address();
-        let rows = self.0.declaration().and_then(|declaration| declaration.content.field(field));
-        let names = rows.into_iter().flat_map(Content::rows).map(|(name, _)| name).collect::<Vec<_>>();
-        Body::of(match names.as_slice() {
-            [] => Content::Address(format!("{owner}/{kind}:{implied}"), None),
-            [name] => Content::Address(format!("{owner}/{kind}:{name}"), None),
-            [..] => Content::Invalid(format!("{owner}, which has several {field}. Choose {}", names.join(" or "))),
-        })
+impl<Mark> From<Body<Mark>> for Content {
+    fn from(body: Body<Mark>) -> Self {
+        match body.0 {
+            Self::Declared(declaration) => Self::Handle(declaration),
+            other => other,
+        }
     }
 }
+
+// --- [MACROS]
 
 macro_rules! types {
     ($(
@@ -252,14 +297,14 @@ macro_rules! types {
         #[derive(Debug, Clone $(, $empty)?)]
         pub struct $name $(<$mark = $default>)? (pub(crate) $crate::declaration::Body $(<$mark>)?);
 
+        $(impl $name {
+            pub fn new() -> Self { <Self as $empty>::default() }
+        })?
+
         impl $(<$mark>)? $name $(<$mark>)? {
             /// The JSON of this value, as a command of the engine takes it, or everything it refuses.
             pub fn document(&self) -> ::std::io::Result<$crate::serde_json::Value> { self.0.document() }
         }
-
-        $(impl $name {
-            pub fn new() -> Self { <Self as $empty>::default() }
-        })?
 
         impl $(<$mark: Clone>)? From<&Self> for $name $(<$mark>)? {
             fn from(own: &Self) -> Self { own.clone() }
@@ -309,13 +354,26 @@ macro_rules! parts {
     )+};
 }
 
-pub(crate) use {parts, types, words};
-
-// --- [NAMES]
+// --- [MARKERS]
 
 /// Takes its name from the key that holds it, as in `.settings("token", secret(Unnamed))` or `.resources("jobs", queue(Unnamed))`.
 #[derive(Debug, Clone, Copy)]
 pub struct Unnamed;
+
+impl Naming for Unnamed {
+    type Form = Self;
+    type Secrecy = Self;
+
+    fn into_name(self) -> Option<String> { None }
+}
+
+impl Secrecy for Unnamed {
+    type With<Other: Secrecy> = Self;
+    type WithPrivate = Self;
+    type Setting = Private;
+}
+
+impl Admitted<Self> for Unnamed {}
 
 /// Has a name of its own, as `queue("letters")` has. Several apps can use it.
 #[derive(Debug, Clone, Copy)]
@@ -325,44 +383,9 @@ pub struct Named;
 #[derive(Debug, Clone, Copy)]
 pub struct Granted;
 
-/// Name of a queue, a bucket or a secret, or [`Unnamed`].
-pub trait Naming {
-    type Form;
-    type Secrecy: Secrecy;
-
-    fn into_name(self) -> Option<String>;
-}
-
-impl<Text: Into<String>> Naming for Text {
-    type Form = Named;
-    type Secrecy = Private;
-
-    fn into_name(self) -> Option<String> { Some(self.into()) }
-}
-
-impl Naming for Unnamed {
-    type Form = Self;
-    type Secrecy = Self;
-
-    fn into_name(self) -> Option<String> { None }
-}
-
-// --- [SECRECY]
-
 /// Everybody can read the value, as they can a build argument.
 #[derive(Debug, Clone, Copy)]
 pub struct Public;
-
-/// The value can have a secret in it, such as a login. Programs, settings and files receive it.
-#[derive(Debug, Clone, Copy)]
-pub struct Private;
-
-/// Who can read a value: everybody, the program that receives it, or the entry a secret takes its name from.
-pub trait Secrecy {
-    type With<Other: Secrecy>: Secrecy;
-    type WithPrivate: Secrecy;
-    type Setting: Secrecy;
-}
 
 impl Secrecy for Public {
     type With<Other: Secrecy> = Other;
@@ -370,96 +393,27 @@ impl Secrecy for Public {
     type Setting = Self;
 }
 
+impl<Place: Secrecy> Admitted<Place> for Public {}
+
+/// The value can have a secret in it, such as a login. Programs, settings and files receive it.
+#[derive(Debug, Clone, Copy)]
+pub struct Private;
+
 impl Secrecy for Private {
     type With<Other: Secrecy> = Other::WithPrivate;
     type WithPrivate = Self;
     type Setting = Self;
 }
 
-impl Secrecy for Unnamed {
-    type With<Other: Secrecy> = Self;
-    type WithPrivate = Self;
-    type Setting = Private;
-}
-
-/// Values of this secrecy can stand in a place for others.
-#[diagnostic::on_unimplemented(
-    message = "a place for `{Place}` values cannot hold one that is `{Self}`",
-    label = "this value is `{Self}`",
-    note = "`Public` values are text, whole numbers, booleans and outputs without a secret, such as `db.host()`",
-    note = "`Private` values can have secrets in them that have a name, such as `secret(\"TOKEN\")`, `db.password()` or a setting that holds one"
-)]
-pub trait Admitted<Place> {}
-
-impl<Place: Secrecy> Admitted<Place> for Public {}
-
 impl Admitted<Self> for Private {}
 
 impl Admitted<Unnamed> for Private {}
-
-impl Admitted<Self> for Unnamed {}
 
 // --- [EXPRESSIONS]
 
 types! {
     /// Content a program, setting or build receives: a literal, a field of a declared object, a setting, a secret or a join.
     Expression<Level = Private>;
-    /// Value that several places read. An app declares it under a key.
-    Setting<Level = Private>;
-    /// Place for a value that a program, a setting or a build receives. `Input<Public>` takes what everybody can read.
-    Input<Level = Private>;
-    /// Structured data: an object, a list, a number, `null`, or a value that keeps its type. [`tree!`](crate::tree) writes one.
-    Tree<Level = Private>;
-}
-
-/// Value that a setting, a join or a function such as `base64` takes.
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` is no value a program can receive",
-    label = "expected text, a whole number, a boolean, an output, a setting or an expression",
-    note = "data for `json` and `toml` can also have any number in it, `json!` and `tree!`"
-)]
-pub trait Operand {
-    type Level: Secrecy;
-
-    fn into_expression(self) -> Expression<Self::Level>;
-}
-
-macro_rules! literals {
-    ($($source:ty),+) => {$(
-        impl From<$source> for Content {
-            fn from(literal: $source) -> Self { Self::Json(literal.into()) }
-        }
-
-        impl Operand for $source {
-            type Level = Public;
-
-            fn into_expression(self) -> Expression<Public> { Expression(Body::of(self)) }
-        }
-    )+};
-}
-
-literals!(&str, String, bool, i32, i64, u16, u32);
-
-impl<Level: Secrecy> Operand for Expression<Level> {
-    type Level = Level;
-
-    fn into_expression(self) -> Self { self }
-}
-
-impl<Level: Secrecy> Operand for Setting<Level> {
-    type Level = Level;
-
-    fn into_expression(self) -> Expression<Level> { Expression(self.0) }
-}
-
-impl<Own: Operand + Clone> Operand for &Own {
-    type Level = Own::Level;
-
-    fn into_expression(self) -> Expression<Own::Level> { self.clone().into_expression() }
-}
-
-impl<Own: Operand<Level: Admitted<Place>>, Place> From<Own> for Input<Place> {
-    fn from(own: Own) -> Self { Self(Body::of(own.into_expression())) }
 }
 
 impl<Level> Expression<Level> {
@@ -472,7 +426,53 @@ impl<Level: Secrecy> Expression<Level> {
     pub fn append<Part: Operand>(self, part: Part) -> Expression<Level::With<Part::Level>> { Expression(Body::of(Content::from(self).join(part.into_expression().into()))) }
 }
 
-// --- [DATA]
+impl<Level: Secrecy> Operand for Expression<Level> {
+    type Level = Level;
+
+    fn into_expression(self) -> Self { self }
+}
+
+types! {
+    /// Value that several places read. An app declares it under a key.
+    Setting<Level = Private>;
+}
+
+impl<Level: Secrecy> Operand for Setting<Level> {
+    type Level = Level;
+
+    fn into_expression(self) -> Expression<Level> { Expression(self.0) }
+}
+
+types! {
+    /// Place for a value that a program, a setting or a build receives. `Input<Public>` takes what everybody can read.
+    Input<Level = Private>;
+}
+
+impl<Own: Operand<Level: Admitted<Place>>, Place> From<Own> for Input<Place> {
+    fn from(own: Own) -> Self { Self(Body::of(own.into_expression())) }
+}
+
+types! {
+    /// Structured data: an object, a list, a number, `null`, or a value that keeps its type. [`tree!`](crate::tree) writes one.
+    Tree<Level = Private>;
+}
+
+impl<Level> Tree<Level> {
+    pub fn array(items: impl IntoIterator<Item = Self>) -> Self { Self(Body::of(Content::List(items.into_iter().map(Content::from).collect()).tagged("array"))) }
+    pub fn object(fields: impl IntoIterator<Item = (String, Self)>) -> Self { Self(Body::of(Content::Map(fields.into_iter().map(|(name, field)| (name, field.into())).collect()).tagged("object"))) }
+}
+
+impl<Level: Secrecy> Tree<Level> {
+    /// Put an item at the end of an array.
+    pub fn item<Item: Secrecy>(self, item: impl Into<Tree<Item>>) -> Tree<Level::With<Item>> {
+        Tree(Body::of(Content::from(self).map_tagged(|items| items.append([Into::<Tree<Item>>::into(item).into()]))))
+    }
+
+    /// Put a field into an object.
+    pub fn field<Field: Secrecy>(self, name: &str, field: impl Into<Tree<Field>>) -> Tree<Level::With<Field>> {
+        Tree(Body::of(Content::from(self).map_tagged(|fields| fields.update(name, |_| Into::<Tree<Field>>::into(field).into()))))
+    }
+}
 
 impl<Own: Operand<Level = Level>, Level: Secrecy> From<Own> for Tree<Level> {
     fn from(own: Own) -> Self { Self(own.into_expression().0) }
@@ -490,67 +490,6 @@ impl From<Value> for Tree<Public> {
             scalar @ (Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => Self(Body::of(scalar)),
         }
     }
-}
-
-impl<Level> Tree<Level> {
-    pub fn array(items: impl IntoIterator<Item = Self>) -> Self { Self(Body::of(Content::List(items.into_iter().map(Content::from).collect()).tagged("array"))) }
-
-    pub fn object(fields: impl IntoIterator<Item = (String, Self)>) -> Self { Self(Body::of(Content::Map(fields.into_iter().map(|(name, field)| (name, field.into())).collect()).tagged("object"))) }
-}
-
-impl<Level: Secrecy> Tree<Level> {
-    /// Put an item at the end of an array.
-    pub fn item<Item: Secrecy>(self, item: impl Into<Tree<Item>>) -> Tree<Level::With<Item>> {
-        Tree(Body::of(Content::from(self).map_tagged(|items| items.append([Into::<Tree<Item>>::into(item).into()]))))
-    }
-
-    /// Put a field into an object.
-    pub fn field<Field: Secrecy>(self, name: &str, field: impl Into<Tree<Field>>) -> Tree<Level::With<Field>> {
-        Tree(Body::of(Content::from(self).map_tagged(|fields| fields.update(name, |_| Into::<Tree<Field>>::into(field).into()))))
-    }
-}
-
-// --- [LISTS]
-
-/// One item, an array or another iterator of them, or a tuple of items that differ in type.
-#[diagnostic::on_unimplemented(message = "`{Self}` is neither a `{Item}` nor several of them", label = "expected one `{Item}`, an iterator of them, or a tuple")]
-pub trait Elements<Item, Form> {
-    fn into_items(self) -> Vec<Item>;
-}
-
-impl<Item, Own: Into<Item>> Elements<Item, Item> for Own {
-    fn into_items(self) -> Vec<Item> { vec![self.into()] }
-}
-
-impl<Item, Items: IntoIterator<Item: Into<Item>>> Elements<Item, Vec<Item>> for Items {
-    fn into_items(self) -> Vec<Item> { self.into_iter().map(Into::into).collect() }
-}
-
-macro_rules! tuples {
-    ($first:ident $($rest:ident)*) => {
-        impl<Item, $first: Into<Item>, $($rest: Into<Item>),*> Elements<Item, (Item, Item)> for ($first, $($rest),*) {
-            #[expect(non_snake_case, reason = "Each member is bound under the name of its type")]
-            fn into_items(self) -> Vec<Item> {
-                let ($first, $($rest),*) = self;
-                vec![$first.into(), $($rest.into()),*]
-            }
-        }
-
-        tuples!($($rest)*);
-    };
-    () => {};
-}
-
-tuples!(First Second Third Fourth Fifth Sixth Seventh Eighth);
-
-// --- [OBJECTS]
-
-/// Part of an object that another place refers to.
-#[diagnostic::on_unimplemented(message = "`{Self}` is no part of `{Owner}`", label = "expected a request or a setting by reference, or the name of a process such as `\"web\"`")]
-pub trait Selection<Owner> {
-    type Selected;
-
-    fn select(&self, owner: &Owner) -> Self::Selected;
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -615,3 +554,61 @@ macro_rules! tree {
         $crate::Tree::from($value)
     };
 }
+
+impl<Text: Into<String>> Naming for Text {
+    type Form = Named;
+    type Secrecy = Private;
+
+    fn into_name(self) -> Option<String> { Some(self.into()) }
+}
+
+impl<Own: Operand + Clone> Operand for &Own {
+    type Level = Own::Level;
+
+    fn into_expression(self) -> Expression<Own::Level> { self.clone().into_expression() }
+}
+
+macro_rules! literals {
+    ($($source:ty),+) => {$(
+        impl From<$source> for Content {
+            fn from(literal: $source) -> Self { Self::Json(literal.into()) }
+        }
+
+        impl Operand for $source {
+            type Level = Public;
+
+            fn into_expression(self) -> Expression<Public> { Expression(Body::of(self)) }
+        }
+    )+};
+}
+
+literals!(&str, String, bool, i32, i64, u16, u32);
+
+impl<Item, Own: Into<Item>> Elements<Item, Item> for Own {
+    fn into_items(self) -> Vec<Item> { vec![self.into()] }
+}
+
+impl<Item, Items: IntoIterator<Item: Into<Item>>> Elements<Item, Vec<Item>> for Items {
+    fn into_items(self) -> Vec<Item> { self.into_iter().map(Into::into).collect() }
+}
+
+macro_rules! tuples {
+    ($first:ident $($rest:ident)*) => {
+        impl<Item, $first: Into<Item>, $($rest: Into<Item>),*> Elements<Item, (Item, Item)> for ($first, $($rest),*) {
+            #[expect(non_snake_case, reason = "Each member is bound under the name of its type")]
+            fn into_items(self) -> Vec<Item> {
+                let ($first, $($rest),*) = self;
+                vec![$first.into(), $($rest.into()),*]
+            }
+        }
+
+        tuples!($($rest)*);
+    };
+    () => {};
+}
+
+tuples!(First Second Third Fourth Fifth Sixth Seventh Eighth);
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub(crate) use {parts, types, words};

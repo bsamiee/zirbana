@@ -58,10 +58,6 @@ mod monitors;
 mod probes;
 pub mod release;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, strum::Display, strum::IntoStaticStr)]
@@ -204,6 +200,16 @@ impl Values<'_> {
     }
 }
 
+pub(crate) fn session_exporter<'name>(declared: Vec<(String, String)>, receiver: Url, variables: impl Iterator<Item = &'name str>) -> Vec<(String, String)> {
+    if !declared.is_empty() {
+        return declared;
+    }
+    let destinations = Destinations::beside(receiver, variables);
+    let delays = [(Signal::Traces, "OTEL_BSP_SCHEDULE_DELAY", "1000"), (Signal::Metrics, "OTEL_METRIC_EXPORT_INTERVAL", "10000")];
+    let delays = delays.into_iter().filter(|(signal, ..)| destinations.base.is_some() || destinations.signals.contains_key(signal));
+    destinations.variables().chain(delays.map(|(_, name, millis)| (name.to_owned(), millis.to_owned()))).collect()
+}
+
 fn external(telemetry: &Telemetry, secrets: &BTreeMap<String, SecretString>) -> Result<Destinations, DeploymentError> {
     let destination = |url: &Endpoint, protocol: Option<Protocol>| Destination { endpoint: url.as_ref().clone(), protocol };
     let bytes = |limit: Option<Size>, default| limit.map_or(default, |Size(size)| NonZero::<usize>::try_from(size).unwrap_or(NonZero::<usize>::MAX));
@@ -232,16 +238,6 @@ fn supplied_headers<'declared>(
         Ok::<_, DeploymentError>((HeaderName::try_from(header.as_ref()).map_err(|_| unsent())?, value))
     });
     headers.collect()
-}
-
-pub(crate) fn session_exporter<'name>(declared: Vec<(String, String)>, receiver: Url, variables: impl Iterator<Item = &'name str>) -> Vec<(String, String)> {
-    if !declared.is_empty() {
-        return declared;
-    }
-    let destinations = Destinations::beside(receiver, variables);
-    let delays = [(Signal::Traces, "OTEL_BSP_SCHEDULE_DELAY", "1000"), (Signal::Metrics, "OTEL_METRIC_EXPORT_INTERVAL", "10000")];
-    let delays = delays.into_iter().filter(|(signal, ..)| destinations.base.is_some() || destinations.signals.contains_key(signal));
-    destinations.variables().chain(delays.map(|(_, name, millis)| (name.to_owned(), millis.to_owned()))).collect()
 }
 
 // --- [ORIGINS]
@@ -281,6 +277,7 @@ pub(crate) fn unit(machine: &ServiceIdentity, project: &Project, service: &str) 
 }
 
 pub(crate) fn instrumentation(service: &ServiceIdentity, exporter: &[(String, String)], source: &source::Source) -> Vec<(String, String)> {
+    const RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
     let runtime = match source {
         source::Source::Base(source::Base::Node(_)) => Some(("OTEL_NODE_RESOURCE_DETECTORS", "host,os,process,env".to_owned())),
         source::Source::Base(source::Base::Python(_)) => Some(("OTEL_PYTHON_LOG_CORRELATION", "true".to_owned())),

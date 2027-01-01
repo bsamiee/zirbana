@@ -37,7 +37,6 @@ cfg_select! {
 // --- [VALUES] --------------------------------------------------------------------------
 
 const STOP: u8 = 0;
-
 const KILL: u8 = Signal::KILL.as_raw().to_le_bytes()[0];
 
 const FLAGS: SendFlags = cfg_select! {
@@ -45,11 +44,7 @@ const FLAGS: SendFlags = cfg_select! {
     _ => SendFlags::DONTWAIT,
 };
 
-const TICK: Duration = Duration::from_millis(20);
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [REQUESTS]
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Reach {
@@ -92,9 +87,7 @@ impl Supervisor {
     }
 
     pub(super) fn forward(&self, signal: Signal) { self.request(signal.as_raw().to_le_bytes()[0]); }
-
     pub(super) fn stop(&self) { self.request(STOP); }
-
     pub(super) fn kill(&self) { self.request(KILL); }
 
     fn request(&self, request: u8) { _ = retry_on_intr(|| send(&self.requests, &[request], FLAGS)); }
@@ -104,18 +97,10 @@ impl Drop for Supervisor {
     fn drop(&mut self) { self.kill(); }
 }
 
-// --- [SUPERVISION]
-
 #[derive(Debug)]
 struct Supervision {
     requests: OwnedFd,
     reach: Reach,
-}
-
-struct Observed {
-    parent: Option<Pid>,
-    group: Option<Pid>,
-    is_ended: bool,
 }
 
 impl Supervision {
@@ -134,6 +119,7 @@ impl Supervision {
     }
 
     fn supervise(&self, program: Pid) -> ! {
+        const TICK: Duration = Duration::from_millis(20);
         _ = chdir("/");
         _ = dup2_stdin(&self.requests);
         _ = null_device().and_then(|null| dup2_stdout(&null).and_then(|()| dup2_stderr(&null)));
@@ -186,6 +172,12 @@ impl Supervision {
             Reach::Descendants { .. } => iter::successors(parent, |&ancestor| self.observe(ancestor)?.parent).any(|ancestor| ancestor == getpid()),
         }
     }
+}
+
+struct Observed {
+    parent: Option<Pid>,
+    group: Option<Pid>,
+    is_ended: bool,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

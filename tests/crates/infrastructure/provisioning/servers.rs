@@ -17,28 +17,16 @@ use zirbana_faults::Failpoint;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const PROVIDER: Provider = Provider::Digitalocean;
-
 pub(super) const NO_CAPACITY: &str = "no capacity";
-
 pub(super) const SIGNATURE: &str = "a signature";
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [SERVERS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Server {
     pub(super) size: u32,
     pub(super) running: bool = true,
     pub(super) has_agent: bool = true,
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-pub(super) enum Update {
-    Stop,
-    ForceStop,
-    Resize(u32),
-    Start,
 }
 
 impl Server {
@@ -66,7 +54,13 @@ impl Resource for Server {
     }
 }
 
-// --- [ACCOUNT]
+#[derive(Debug, Clone, Copy, Serialize)]
+pub(super) enum Update {
+    Stop,
+    ForceStop,
+    Resize(u32),
+    Start,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Answer {
@@ -131,8 +125,6 @@ impl Account {
     }
 }
 
-// --- [SUPPLIER]
-
 #[derive(Clone, derive_more::Debug)]
 #[debug("Servers")]
 pub(super) struct Servers {
@@ -143,15 +135,15 @@ pub(super) struct Servers {
 
 impl Servers {
     pub(super) fn new(guarantees: Guarantees) -> Self { Self { guarantees, account: Arc::default(), point: Failpoint::off() } }
-
     pub(super) fn behind(&self, point: &Arc<Failpoint>) -> Self { Self { point: Arc::clone(point), ..self.clone() } }
 
-    // --- [SETTINGS]
+    pub(super) fn objects(&self) -> Vec<Observation<Server>> { self.account.lock().held.values().filter_map(Held::observed).collect() }
+    pub(super) fn observed(&self) -> Vec<Server> { self.objects().into_iter().map(|found| found.observed).collect() }
+    pub(super) fn sent(&self) -> Vec<Instant> { self.account.lock().orders.iter().map(|(at, _)| *at).collect() }
+    pub(super) fn history(&self) -> Vec<Vec<(String, Server)>> { self.account.lock().history.clone() }
 
     pub(super) fn answer(&self, answers: impl IntoIterator<Item = Answer>) { self.account.lock().answers = answers.into_iter().collect(); }
-
     pub(super) fn limit(&self, size: u32) { self.account.lock().capacity = Some(size); }
-
     pub(super) fn insert(&self, owner: Option<Owner>) -> ObjectReference { self.account.lock().insert(1, owner, Answer::Done) }
 
     pub(super) fn alter(&self, change: impl FnMut(&mut Observation<Server>)) {
@@ -159,18 +151,6 @@ impl Servers {
         account.held.values_mut().map(|held| &mut held.server).for_each(change);
         account.note();
     }
-
-    // --- [OBSERVATIONS]
-
-    pub(super) fn objects(&self) -> Vec<Observation<Server>> { self.account.lock().held.values().filter_map(Held::observed).collect() }
-
-    pub(super) fn observed(&self) -> Vec<Server> { self.objects().into_iter().map(|found| found.observed).collect() }
-
-    pub(super) fn sent(&self) -> Vec<Instant> { self.account.lock().orders.iter().map(|(at, _)| *at).collect() }
-
-    pub(super) fn history(&self) -> Vec<Vec<(String, Server)>> { self.account.lock().history.clone() }
-
-    // --- [ORDERS]
 
     async fn send(&self, effect: impl FnOnce(&mut Account, Answer) -> Result<Option<String>, ProviderError> + Send) -> Result<Submission, ProviderError> {
         let receipt = {
@@ -197,7 +177,6 @@ impl Servers {
 #[async_trait]
 impl Scope for Servers {
     fn provider(&self) -> Provider { PROVIDER }
-
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
 
     async fn progress(&self, receipt: &Value) -> Result<Progress, ProviderError> {

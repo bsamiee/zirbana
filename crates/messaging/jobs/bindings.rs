@@ -44,14 +44,6 @@ pub struct Source {
     pub group: Option<Group>,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Group {
-    pub name: String,
-    #[serde(default)]
-    pub from: InitialPosition,
-}
-
 impl Source {
     pub async fn open(self, config: WorkerConfig) -> Result<Worker, JobsError> {
         let Self { url, pool_url, name, group } = self;
@@ -66,22 +58,20 @@ impl Source {
 }
 
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    pub name: String,
+    #[serde(default)]
+    pub from: InitialPosition,
+}
+
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Request {
     Call { delivery: Uuid, request: u32, action: Action },
     End { delivery: Uuid, request: u32, failure: Option<Failure> },
     Complete { delivery: Uuid, outcome: Outcome },
     Shutdown,
-}
-
-#[derive(Deserialize)]
-struct ProtocolVersion {
-    protocol: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct DeliveryId {
-    delivery: Uuid,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -108,9 +98,17 @@ pub enum ServeError {
     Worker(#[from] JobsError),
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+#[derive(Deserialize)]
+struct ProtocolVersion {
+    protocol: Option<String>,
+}
 
-const fn one() -> NonZero<u16> { NonZero::<u16>::MIN }
+#[derive(Deserialize)]
+struct DeliveryId {
+    delivery: Uuid,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn protocol() -> String {
     let mut messages = schema_for!((Initialize, Request, Response<'_>)).to_value();
@@ -165,6 +163,8 @@ pub async fn serve(
     };
     finished.map_err(ServeError::from).and(ended)
 }
+
+const fn one() -> NonZero<u16> { NonZero::<u16>::MIN }
 
 fn decode_initialize(line: &str) -> Result<Initialize, ServeError> {
     let ProtocolVersion { protocol: client } = decode(line)?;

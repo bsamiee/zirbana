@@ -18,7 +18,7 @@ use zirbana_monitoring::storage::{RetentionSubject, StoreError};
 
 use crate::{Failure, PROBE, Site, Transport, at, decided};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const MINUTE: Duration = Duration::from_mins(1);
 const UNAVAILABLE: FailureKind = FailureKind::Status(StatusCode::SERVICE_UNAVAILABLE);

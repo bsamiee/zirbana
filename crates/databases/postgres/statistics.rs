@@ -16,6 +16,14 @@ use crate::errors::PostgresError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+pub trait Sample: DeserializeOwned + Send + Unpin + 'static {
+    const QUERY: &'static str;
+
+    fn observe(connection: &mut PgConnection) -> impl Future<Output = Result<Self, PostgresError>> + Send {
+        sqlx::query_scalar(Self::QUERY).fetch_one(connection).map_ok(|Json(sample)| sample).err_into()
+    }
+}
+
 macro_rules! statuses {
     ($($status:ident { $($variant:ident = $text:literal),+ $(,)? })+) => {$(
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, strum::Display, strum::IntoStaticStr, strum::VariantNames)]
@@ -80,14 +88,6 @@ impl fmt::Display for Seconds {
         };
         let duration = SignedDuration::try_from_secs_f64(self.0).and_then(|duration| duration.round(unit)).unwrap_or(SignedDuration::MAX);
         write!(f, "{duration:#}")
-    }
-}
-
-pub trait Sample: DeserializeOwned + Send + Unpin + 'static {
-    const QUERY: &'static str;
-
-    fn observe(connection: &mut PgConnection) -> impl Future<Output = Result<Self, PostgresError>> + Send {
-        sqlx::query_scalar(Self::QUERY).fetch_one(connection).map_ok(|Json(sample)| sample).err_into()
     }
 }
 
@@ -198,6 +198,8 @@ pub struct LockWait {
     pub blocker: Option<Session>,
 }
 
+// --- [REPLICATION]
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::Display)]
 #[display("{}{}", application.as_deref().unwrap_or("unknown"), status.as_ref().map_or_default(|status| format!(" at {status}")))]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -223,8 +225,6 @@ pub struct WalSenderStatus {
     pub replay_lag: Option<Seconds>,
     pub replay_lag_bytes: Option<u64>,
 }
-
-// --- [REPLICATION]
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, derive_more::Display)]
 #[display(
@@ -376,17 +376,12 @@ pub struct ServerSample {
     pub readings: Vec<Reading>,
 }
 
-impl Sample for ServerSample {
-    const QUERY: &'static str = concat!("with ", include_str!("statistics/sessions.sql"), ", ", include_str!("statistics/counters.sql"), ", ", include_str!("statistics.sql"));
-}
-
 impl ServerSample {
     pub fn clients(&self) -> impl Iterator<Item = (&BackendCount, &BackendStatus)> {
         self.backends.iter().filter_map(|backend| backend.status.as_ref().filter(|status| status.backend_type == BackendType::Client).map(|status| (backend, status)))
     }
 
     pub fn connections(&self, matches: impl Fn(&BackendStatus) -> bool) -> u64 { self.clients().filter(|(_, status)| matches(status)).map(|(client, _)| client.count).sum() }
-
     pub const fn available_connections(&self) -> u64 { self.max_connections.saturating_sub(self.reserved_connections) }
 
     pub fn problems(&self) -> impl Iterator<Item = Problem<'_>> {
@@ -406,6 +401,10 @@ impl ServerSample {
                 .map(Problem::ReplicationSlot),
         )
     }
+}
+
+impl Sample for ServerSample {
+    const QUERY: &'static str = concat!("with ", include_str!("statistics/sessions.sql"), ", ", include_str!("statistics/counters.sql"), ", ", include_str!("statistics.sql"));
 }
 
 impl fmt::Display for ServerSample {
@@ -443,8 +442,6 @@ impl fmt::Display for ServerSample {
         .try_for_each(|line| writeln!(f, "  {line}"))
     }
 }
-
-// --- [PROBLEMS]
 
 #[derive(Debug, Clone, Copy, PartialEq, derive_more::Display)]
 pub enum Problem<'sample> {

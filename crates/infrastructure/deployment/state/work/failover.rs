@@ -28,4 +28,6 @@ pub enum TakeoverStage {
     Returning { reason: String },
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 zirbana::Rewrite! { Infrastructure: Election, LastPosition }

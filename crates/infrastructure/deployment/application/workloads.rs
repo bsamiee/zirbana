@@ -71,18 +71,6 @@ fn registrations(state: &Snapshot) -> BTreeMap<Address, Registration> {
 // --- [RUNS]
 
 impl Context<'_> {
-    async fn dispatcher(&self) -> Result<Dispatcher<'_>, DeploymentError> { Ok(Dispatcher { context: self, ledger: Ledger::of(&self.partition().await?), schedules: |_| true }) }
-
-    async fn is_dispatched(&self) -> Result<bool, DeploymentError> {
-        match self.environment {
-            local if local.is_local() => {
-                let service = self.home().services().status(&UnitName::from(HostDuty::Workloads).id(&self.project, Scope::User)).await;
-                Ok(service.is_ok_and(|status| status.is_some_and(|status| status.is_active())))
-            }
-            _ => Ok(self.document.state.is_some() && installed(&self.partition().await?).await?),
-        }
-    }
-
     pub async fn start_workload(&self, workload: &Address, id: Uuid) -> Result<WorkloadRun, DeploymentError> {
         matches!(workload.segments(), [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)]).ok_or_else(|| refused(workload, "cannot run on request"))?;
         let dispatcher = self.dispatcher().await?;
@@ -111,15 +99,6 @@ impl Context<'_> {
         }
     }
 
-    pub(crate) async fn advance_workload(&self, workload: &Address, id: Uuid) -> Result<(), DeploymentError> {
-        if self.is_dispatched().await? {
-            return Ok(());
-        }
-        self.dispatcher().await?.follow(workload, id).await.map(drop)
-    }
-
-    pub(crate) async fn dispatch_workloads(&self) -> Result<(), DeploymentError> { self.dispatcher().await?.turns().await }
-
     pub async fn workload_history(&self, workload: Address, limit: NonZero<usize>) -> Result<WorkloadHistory, DeploymentError> {
         let (state, ledger) = (self.state().await?, Ledger::of(&self.partition().await?));
         let runs = self.run.bounded(async || Ok::<_, DeploymentError>(journal::history(&ledger, &state.journal, &workload, limit).await?)).await?;
@@ -140,7 +119,14 @@ impl Context<'_> {
         Ok(WorkloadHistory { environment: self.name().clone(), workload, runs })
     }
 
-    // --- [WITHDRAWAL]
+    pub(crate) async fn advance_workload(&self, workload: &Address, id: Uuid) -> Result<(), DeploymentError> {
+        if self.is_dispatched().await? {
+            return Ok(());
+        }
+        self.dispatcher().await?.follow(workload, id).await.map(drop)
+    }
+
+    pub(crate) async fn dispatch_workloads(&self) -> Result<(), DeploymentError> { self.dispatcher().await?.turns().await }
 
     pub(crate) async fn withdraw_workloads<T>(
         &self,
@@ -163,11 +149,21 @@ impl Context<'_> {
         ledger.claim(scope, &self.host.claimant(format_args!("stop workloads for {withdrawal}"))).await?.during(withdrawing).await
     }
 
-    // --- [QUESTIONS]
-
     pub(crate) async fn pending_workloads<T: Ord>(&self, select: impl Fn(&Invocation) -> Option<T>) -> Result<BTreeSet<T>, DeploymentError> {
         let timelines = journal::timelines(&Ledger::of(&self.partition().await?), &[]).await?;
         Ok(timelines.values().flat_map(Timeline::pending).filter_map(select).collect())
+    }
+
+    async fn dispatcher(&self) -> Result<Dispatcher<'_>, DeploymentError> { Ok(Dispatcher { context: self, ledger: Ledger::of(&self.partition().await?), schedules: |_| true }) }
+
+    async fn is_dispatched(&self) -> Result<bool, DeploymentError> {
+        match self.environment {
+            local if local.is_local() => {
+                let service = self.home().services().status(&UnitName::from(HostDuty::Workloads).id(&self.project, Scope::User)).await;
+                Ok(service.is_ok_and(|status| status.is_some_and(|status| status.is_active())))
+            }
+            _ => Ok(self.document.state.is_some() && installed(&self.partition().await?).await?),
+        }
     }
 }
 

@@ -11,10 +11,11 @@ use zirbana_ssh_tests::Container;
 
 use super::{DEADLINE, read};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const LOOPBACK: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-const STALL: Duration = Duration::from_millis(500);
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn converse(asking: &mut (impl AsyncRead + AsyncWrite + Unpin), answering: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> io::Result<()> {
     asking.write_all(b"question").await?;
@@ -78,6 +79,7 @@ async fn a_remote_listener_holds_its_address_alone_until_it_is_cancelled_closed_
 
 #[tokio::test]
 async fn a_dropped_stream_delivers_what_was_written() -> Result<(), Box<dyn Error>> {
+    const STALL: Duration = Duration::from_millis(500);
     let (_container, client) = Container::start().await?;
     timeout(DEADLINE, async {
         let listener = TcpListener::bind(LOOPBACK).await?;

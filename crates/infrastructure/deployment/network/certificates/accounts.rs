@@ -47,17 +47,6 @@ impl Accounts {
 // --- [REGISTRATION]
 
 impl Enrollment<'_> {
-    pub(super) async fn account(&self) -> Result<&Account, DeploymentError> {
-        let opening = self.account.get_or_try_init(async || {
-            let (state, address) = (self.claimed.state(), account_address());
-            let is_settled = state.open(&address).is_none();
-            let registered = state.authority_account().filter(|_| is_settled).map(|(_, credentials)| credentials);
-            let credentials = registered.ok_or_else(|| refused(&address, "is not registered yet, or its key is being replaced, and no order goes on before that is done"))?;
-            Ok::<_, DeploymentError>(Account::open(http::client()?, credentials).await?)
-        });
-        opening.await
-    }
-
     pub(crate) async fn register(&self, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let (wanted, state) = (step.work::<AuthorityAccount>()?, self.claimed.state());
         let AccountCredentials { id, key, .. } = match state.authority_account() {
@@ -79,6 +68,17 @@ impl Enrollment<'_> {
         Ok(Outputs::confidential::<AuthorityAccount>(id, key))
     }
 
+    pub(super) async fn account(&self) -> Result<&Account, DeploymentError> {
+        let opening = self.account.get_or_try_init(async || {
+            let (state, address) = (self.claimed.state(), account_address());
+            let is_settled = state.open(&address).is_none();
+            let registered = state.authority_account().filter(|_| is_settled).map(|(_, credentials)| credentials);
+            let credentials = registered.ok_or_else(|| refused(&address, "is not registered yet, or its key is being replaced, and no order goes on before that is done"))?;
+            Ok::<_, DeploymentError>(Account::open(http::client()?, credentials).await?)
+        });
+        opening.await
+    }
+
     async fn create(&self, AuthorityAccount { directory, contact, external }: &AuthorityAccount, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<AccountCredentials, DeploymentError> {
         let binding = OptionFuture::from(external.as_ref().map(|external| self.claimed.accounts.external_account(external))).await.transpose()?;
         let known = step.request.secrets_of::<AuthorityAccount>().cloned();
@@ -88,6 +88,8 @@ impl Enrollment<'_> {
         Ok(account.credentials().clone())
     }
 }
+
+fn mailbox(contact: &Email) -> String { format!("mailto:{contact}") }
 
 // --- [REMOVAL]
 
@@ -101,5 +103,3 @@ impl Snapshot {
 }
 
 async fn deactivated(credentials: AccountCredentials) -> Result<(), DeploymentError> { Ok(Account::open(http::client()?, credentials).await?.deactivate().await?) }
-
-fn mailbox(contact: &Email) -> String { format!("mailto:{contact}") }

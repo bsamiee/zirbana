@@ -1,5 +1,4 @@
-use core::net::Ipv4Addr;
-use core::{assert_matches, future::pending, time::Duration};
+use core::{assert_matches, future::pending, net::Ipv4Addr, time::Duration};
 use std::{collections::HashMap, sync::Arc};
 
 use futures::future::join;

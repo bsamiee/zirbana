@@ -24,9 +24,6 @@ use crate::DeploymentError;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DIRECTORY: &str = "/etc/traefik/dynamic";
-
-const FRONTS: &str = "fronts";
-
 pub(super) const STARTUP: Startup<'static> = Startup { directory: DIRECTORY, entry_points: &[], .. };
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -93,6 +90,7 @@ pub(crate) const fn entry_point(front: &str, port: NonZero<u16>) -> EntryPoint<'
 pub(super) fn ready() -> (NonZero<u16>, Probed<Ready>) { (STARTUP.administration.port, Probe::Exec(STARTUP.healthcheck()).into()) }
 
 pub(super) fn container(target: ServiceTarget<'_>, image: PinnedImage, fronts: &[Front<'_>], certificate: Option<&Certificate>) -> Result<ContainerSpec, RouteError> {
+    const FRONTS: &str = "fronts";
     let fronts = fronts.iter().map(|front| Front { tls: certificate.map_or(front.tls, |_| Tls::Optional), ..*front }).collect::<Vec<_>>();
     let routes = Routes::new(fronts.iter().flat_map(|front| iter::once(front.route(Http { .. })).chain(front.create_only())))?;
     let certificates = certificate.map(|certificate| (CertificateName::Default, certificate)).into_iter().collect::<Vec<_>>();
@@ -111,15 +109,6 @@ pub(super) fn container(target: ServiceTarget<'_>, image: PinnedImage, fronts: &
 
 pub(crate) fn proxy(docker: &ProjectClient, id: String) -> Proxy<Container> { Proxy { host: Container { docker: docker.clone(), id }, directory: DIRECTORY.to_owned(), .. } }
 
-fn serving(target: ServiceTarget<'_>) -> Proxy<Container> { proxy(target.docker, target.container()) }
-
-fn bucket_file(front: &Name, bucket: &str) -> String { format!("{front}_{bucket}") }
-
-async fn close(proxy: &Proxy<Container>, files: &BTreeSet<String>) -> Result<(), DeploymentError> {
-    let nothing = Routes::default();
-    Ok(proxy.install(files.iter().map(|file| (file.as_str(), &nothing)), Ready::within().into()).await?)
-}
-
 pub(super) async fn lock<'buckets>(target: ServiceTarget<'_>, front: &Name, buckets: impl IntoIterator<Item = &'buckets str>) -> Result<(), DeploymentError> {
     close(&serving(target), &buckets.into_iter().map(|bucket| bucket_file(front, bucket)).collect()).await
 }
@@ -135,4 +124,12 @@ pub(super) async fn retire(target: ServiceTarget<'_>, front: &Name, buckets: &BT
     let loaded = proxy.loaded().await?;
     let is_retired = |file: &str| file.split_once('_').is_some_and(|(owner, bucket)| !fronts.contains(owner) || owner == front.as_ref() && !buckets.contains(bucket));
     close(&proxy, &loaded.files().filter(|file| !published.contains(file) && is_retired(file)).map(str::to_owned).collect()).await
+}
+
+fn serving(target: ServiceTarget<'_>) -> Proxy<Container> { proxy(target.docker, target.container()) }
+fn bucket_file(front: &Name, bucket: &str) -> String { format!("{front}_{bucket}") }
+
+async fn close(proxy: &Proxy<Container>, files: &BTreeSet<String>) -> Result<(), DeploymentError> {
+    let nothing = Routes::default();
+    Ok(proxy.install(files.iter().map(|file| (file.as_str(), &nothing)), Ready::within().into()).await?)
 }

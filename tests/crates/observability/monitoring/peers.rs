@@ -21,6 +21,8 @@ use crate::{Answer, ENDED, Event, FIRING, Failure, Monitor, PROBE, REFUSED, SHOP
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+type Arrivals = BTreeMap<AlertIdentity, Vec<(i64, bool, Option<usize>)>>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Arrangement {
     Together,
@@ -42,25 +44,9 @@ struct History {
     lost: usize,
 }
 
-type Arrivals = BTreeMap<AlertIdentity, Vec<(i64, bool, Option<usize>)>>;
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const TURN: Duration = Duration::from_secs(59);
-
-fn histories() -> impl Strategy<Value = History> {
-    let state = prop_oneof![3 => Just(AlertState::Clear), 1 => Just(AlertState::Undetermined), 4 => Just(AlertState::Firing)];
-    let readings = vec(uniform2((state, select(vec![Severity::Warning, Severity::Critical]))), 4..=8);
-    readings.prop_flat_map(|readings| {
-        let arrangements = [Arrangement::Together, Arrangement::Apart { skew: 1 }, Arrangement::Apart { skew: -1 }, Arrangement::InTurn, Arrangement::Forwarded];
-        let steps = readings.len();
-        let drawn = (select(arrangements.to_vec()), Just(readings), (0..steps, 0..=3_i64), 0..=2_usize, 0..=steps);
-        drawn.prop_map(|(arrangement, readings, silenced, busy, lost)| History { arrangement, readings, silenced, busy, lost })
-    })
-}
-
 impl History {
     async fn told(&self, is_alone: bool) -> Result<(Vec<(i64, Notification)>, Vec<Batch>), Failure> {
+        const TURN: Duration = Duration::from_secs(59);
         let site = Site::open(Transport::Webhook).await?;
         let skew = if let Arrangement::Apart { skew } = self.arrangement { skew } else { 0 };
         let (delay, wait) = if self.arrangement.is_delayed() { (TURN, Duration::ZERO) } else { (Duration::ZERO, TURN) };
@@ -132,6 +118,8 @@ impl History {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 fn known(alerts: Vec<Occurrence>) -> impl Debug + PartialEq {
     let alerts = alerts.into_iter().map(|occurrence| {
         let deliveries = occurrence.deliveries().map(|delivery| (delivery.id, (delivery.state, delivery.in_doubt, delivery.withheld.is_some())));
@@ -139,6 +127,19 @@ fn known(alerts: Vec<Occurrence>) -> impl Debug + PartialEq {
         (occurrence.id, (occurrence.severity, occurrence.opened, ended, occurrence.acknowledged, deliveries.collect::<BTreeMap<_, _>>()))
     });
     alerts.collect::<BTreeMap<_, _>>()
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn histories() -> impl Strategy<Value = History> {
+    let state = prop_oneof![3 => Just(AlertState::Clear), 1 => Just(AlertState::Undetermined), 4 => Just(AlertState::Firing)];
+    let readings = vec(uniform2((state, select(vec![Severity::Warning, Severity::Critical]))), 4..=8);
+    readings.prop_flat_map(|readings| {
+        let arrangements = [Arrangement::Together, Arrangement::Apart { skew: 1 }, Arrangement::Apart { skew: -1 }, Arrangement::InTurn, Arrangement::Forwarded];
+        let steps = readings.len();
+        let drawn = (select(arrangements.to_vec()), Just(readings), (0..steps, 0..=3_i64), 0..=2_usize, 0..=steps);
+        drawn.prop_map(|(arrangement, readings, silenced, busy, lost)| History { arrangement, readings, silenced, busy, lost })
+    })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

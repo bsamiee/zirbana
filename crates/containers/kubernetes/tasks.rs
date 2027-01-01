@@ -29,8 +29,6 @@ const FINALIZER: &str = concat!(env!("CARGO_PKG_NAME"), "/outcome");
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [ATTEMPTS]
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
 #[display("{name}/{uid}")]
 #[serde(deny_unknown_fields)]
@@ -58,7 +56,126 @@ pub struct Task {
     pub mut(self) attempt: Attempt,
 }
 
-// --- [PROGRESS]
+impl Task {
+    pub async fn progress(&self) -> Result<Progress, KubernetesError> { Ok(self.observe().await?.1) }
+
+    pub async fn output(&self, lines: usize) -> Result<Option<String>, KubernetesError> {
+        let Some(pod) = self.pod().await? else { return Ok(None) };
+        let params = LogParams { container: Some(Program::CONTAINER.to_owned()), tail_lines: i64::try_from(lines).ok(), ..LogParams::default() };
+        let mut output = Vec::new();
+        let reading = async {
+            let mut log = pin!(self.pods().log_stream(&self.attempt.name, &params).await?);
+            log.read_to_end(&mut output).await.map_err(kube::Error::ReadEvents)
+        };
+        let read = reading.await;
+        let message = Reading::from(&pod).program.and_then(|program| program.state.as_ref()?.terminated.as_ref()?.message.clone());
+        match (read, message) {
+            (Ok(_), _) => Ok(Some(String::from_utf8_lossy_owned(output))),
+            (Err(_), Some(message)) => Ok(Some(message)),
+            (Err(failure), None) => Err(failure.into()),
+        }
+    }
+
+    pub async fn supervise<E: From<KubernetesError>>(&self, deadline: Instant, limit: Option<Duration>, before_start: impl AsyncFnOnce() -> Result<Dispatch, E>) -> Result<Outcome<(), Obstacle>, E> {
+        let (Some(pod), progress) = self.observe().await? else { return Ok(Outcome::Unknown) };
+        let dispatch = if progress.is_waiting() { before_start().await? } else { Dispatch::Start };
+        let latest = limit.and_then(|limit| deadline.checked_add(limit.saturating_add(Reading::from(&pod).silence())));
+        let mut states = observing(self.changes(), || self.observe());
+        let mut refusal = None;
+        loop {
+            let may_start = || dispatch == Dispatch::Start && Instant::now() < deadline;
+            let bound = |pod: Option<&Pod>| Reading::from(pod?).bound(limit?);
+            let (pod, progress) = until(self.object(), latest, states.as_mut(), |(pod, progress)| match progress {
+                Progress::Pending(_) if may_start() => ControlFlow::Continue(progress),
+                Progress::Running { .. } if bound(pod.as_ref()).is_none() => ControlFlow::Continue(progress),
+                Progress::Ending { .. } => ControlFlow::Continue(progress),
+                Progress::Prepared | Progress::Pending(_) | Progress::Failed(_) | Progress::Running { .. } | Progress::Silent { .. } | Progress::Ended(_) => ControlFlow::Break(Ok((pod, progress))),
+            })
+            .await?;
+            let acted = match progress {
+                Progress::Ended(Outcome::Retired) => break Ok(refusal.map_or(Outcome::Retired, Outcome::Refused)),
+                Progress::Ended(outcome) => break Ok(outcome),
+                Progress::Ending { .. } | Progress::Silent { .. } => break Err(KubernetesError::Pending { object: self.object(), obstacle: progress.into() }.into()),
+                Progress::Running { .. } => self.revise(json!({ "activeDeadlineSeconds": bound(pod.as_ref()) })).await.or_else(|failure| (failure.kind() == ErrorKind::InvalidInput).ok_or(failure)),
+                Progress::Prepared if may_start() => self.start(deadline, limit).await,
+                Progress::Prepared | Progress::Pending(_) | Progress::Failed(_) => {
+                    refusal = (dispatch == Dispatch::Start).then(|| progress.into());
+                    self.withdraw().await
+                }
+            };
+            acted.or_else(|failure| (failure.is_transient() || failure.kind() == ErrorKind::NotFound).ok_or(failure))?;
+        }
+    }
+
+    pub async fn start(&self, deadline: Instant, limit: Option<Duration>) -> Result<(), KubernetesError> {
+        let bound = limit.map(|limit| seconds(limit.saturating_add(deadline.saturating_duration_since(Instant::now()))));
+        let gate = json!({ "$patch": "delete", "name": GATE });
+        self.revise(json!({ "activeDeadlineSeconds": bound, "schedulingGates": [gate] })).await
+    }
+
+    pub async fn withdraw(&self) -> Result<(), KubernetesError> {
+        loop {
+            let Some(pod) = self.pod().await?.filter(|pod| Progress::from(Reading::from(pod)).is_waiting()) else { break Ok(()) };
+            let preconditions = Preconditions { uid: pod.uid(), resource_version: pod.resource_version() };
+            match self.pods().delete_opt(&self.attempt.name, &DeleteParams::default().preconditions(preconditions)).await {
+                Err(kube::Error::Api(refusal)) if refusal.is_conflict() => (),
+                withdrawn => break Ok(withdrawn.map(drop)?),
+            }
+        }
+    }
+
+    pub async fn end(&self, deadline: Instant) -> Result<(), KubernetesError> {
+        self.stop().await?;
+        self.reach(deadline, |progress| matches!(progress, Progress::Ended(_))).await.map(drop)
+    }
+
+    pub async fn remove(self) -> Result<(), KubernetesError> {
+        let Some(_) = self.pod().await? else { return Ok(()) };
+        self.stop().await?;
+        match self.patch(json!({ "metadata": { "uid": self.attempt.uid, "$deleteFromPrimitiveList/finalizers": [FINALIZER] } })).await {
+            Err(failure) if failure.status().is_some_and(Status::is_not_found) => Ok(()),
+            removed => removed,
+        }
+    }
+
+    pub(crate) async fn reach(&self, deadline: Instant, is_reached: impl Fn(&Progress) -> bool) -> Result<Progress, KubernetesError> {
+        let observed = observing(self.changes(), || self.progress());
+        until(self.object(), deadline, observed, |progress| if is_reached(&progress) { ControlFlow::Break(Ok(progress)) } else { ControlFlow::Continue(progress) }).await
+    }
+
+    pub(crate) async fn stop(&self) -> Result<(), KubernetesError> { delete(&self.pods(), &self.attempt.name, &self.attempt.uid).await }
+
+    fn changes(&self) -> impl Stream<Item = Result<Option<Pod>, watcher::Error>> + Send + use<> { watch_object(self.pods(), &self.attempt.name).default_backoff() }
+    fn pods(&self) -> Api<Pod> { self.namespace.objects() }
+    fn object(&self) -> ObjectName { ObjectName::of::<Pod>(&self.attempt.name) }
+
+    async fn pod(&self) -> Result<Option<Pod>, KubernetesError> { Ok(self.pods().get_opt(&self.attempt.name).await?.filter(|pod| pod.metadata.uid.as_ref() == Some(&self.attempt.uid))) }
+
+    async fn observe(&self) -> Result<(Option<Pod>, Progress), KubernetesError> {
+        let asked = Timestamp::now();
+        let Some(pod) = self.pod().await? else { return Ok((None, Progress::Ended(Outcome::Unknown))) };
+        let (reading, at) = (Reading::from(&pod), self.namespace.cluster.server_time(asked));
+        let progress = match Progress::from(reading) {
+            Progress::Pending(obstacle) => {
+                let warnings = self.namespace.events(&format!("type=Warning,involvedObject.uid={}", self.attempt.uid)).await?;
+                match reading.delay(&warnings) {
+                    Some(delay) if delay.is_over(at) => Progress::Failed(delay.obstacle),
+                    delay => Progress::Pending(delay.map_or(obstacle, |delay| delay.obstacle)),
+                }
+            }
+            Progress::Running { node, .. } | Progress::Ending { node } if reading.is_silent(at) => Progress::exited(reading).unwrap_or(Progress::Silent { node }),
+            progress @ (Progress::Prepared | Progress::Failed(_) | Progress::Running { .. } | Progress::Ending { .. } | Progress::Silent { .. } | Progress::Ended(_)) => progress,
+        };
+        Ok((Some(pod), progress))
+    }
+
+    async fn revise(&self, spec: Value) -> Result<(), KubernetesError> { self.patch(json!({ "metadata": { "uid": self.attempt.uid }, "spec": spec })).await }
+
+    async fn patch(&self, change: Value) -> Result<(), KubernetesError> {
+        let params = PatchParams { field_manager: Some(self.namespace.owner.field_manager()), ..PatchParams::default() };
+        Ok(self.pods().patch(&self.attempt.name, &params, &Patch::Strategic(change)).await.map(drop)?)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum Progress {
@@ -120,24 +237,7 @@ impl From<Progress> for Obstacle {
     }
 }
 
-fn disruption(pod: Reading<'_>) -> Option<&PodCondition> { pod.condition("DisruptionTarget").filter(|condition| condition.status == "True") }
-
-fn exit(pod: Reading<'_>, ended: &ContainerStateTerminated, finished: Timestamp) -> Exit {
-    let has_preceded = |moment: Option<Timestamp>| moment.is_some_and(|moment| moment <= finished);
-    let disruption = disruption(pod).filter(|condition| condition.last_transition_time.as_ref().is_none_or(|changed| instant(changed) <= finished));
-    let cause = match (ended.reason.as_deref(), disruption) {
-        (Some("OOMKilled"), _) => Some(ExitCause::OutOfMemory),
-        _ if has_preceded(pod.expires()) => Some(ExitCause::TimeLimit),
-        (_, Some(condition)) => Some(ExitCause::Runtime(format!("the cluster ended it: {}", condition.message.as_deref().unwrap_or_default()))),
-        _ if has_preceded(pod.deleted()) => Some(ExitCause::Runtime("its pod was deleted".to_owned())),
-        _ => (ended.exit_code == 128 + Signal::Kill as i32).then(|| ExitCause::Runtime("it was killed on its node, which gave no reason. Its memory may have run out".to_owned())),
-    };
-    Exit { status: ended.exit_code.cast_unsigned(), cause }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [PREPARATION]
 
 impl Namespace {
     pub fn task(&self, attempt: Attempt) -> Task { Task { namespace: self.clone(), attempt } }
@@ -193,137 +293,19 @@ pub(crate) fn gated(name: &str, PodTemplateSpec { metadata, spec }: PodTemplateS
     }
 }
 
-// --- [OBSERVATION]
+fn disruption(pod: Reading<'_>) -> Option<&PodCondition> { pod.condition("DisruptionTarget").filter(|condition| condition.status == "True") }
 
-impl Task {
-    pub async fn progress(&self) -> Result<Progress, KubernetesError> { Ok(self.observe().await?.1) }
-
-    async fn observe(&self) -> Result<(Option<Pod>, Progress), KubernetesError> {
-        let asked = Timestamp::now();
-        let Some(pod) = self.pod().await? else { return Ok((None, Progress::Ended(Outcome::Unknown))) };
-        let (reading, at) = (Reading::from(&pod), self.namespace.cluster.server_time(asked));
-        let progress = match Progress::from(reading) {
-            Progress::Pending(obstacle) => {
-                let warnings = self.namespace.events(&format!("type=Warning,involvedObject.uid={}", self.attempt.uid)).await?;
-                match reading.delay(&warnings) {
-                    Some(delay) if delay.is_over(at) => Progress::Failed(delay.obstacle),
-                    delay => Progress::Pending(delay.map_or(obstacle, |delay| delay.obstacle)),
-                }
-            }
-            Progress::Running { node, .. } | Progress::Ending { node } if reading.is_silent(at) => Progress::exited(reading).unwrap_or(Progress::Silent { node }),
-            progress @ (Progress::Prepared | Progress::Failed(_) | Progress::Running { .. } | Progress::Ending { .. } | Progress::Silent { .. } | Progress::Ended(_)) => progress,
-        };
-        Ok((Some(pod), progress))
-    }
-
-    pub(crate) async fn reach(&self, deadline: Instant, is_reached: impl Fn(&Progress) -> bool) -> Result<Progress, KubernetesError> {
-        let observed = observing(self.changes(), || self.progress());
-        until(self.object(), deadline, observed, |progress| if is_reached(&progress) { ControlFlow::Break(Ok(progress)) } else { ControlFlow::Continue(progress) }).await
-    }
-
-    pub async fn output(&self, lines: usize) -> Result<Option<String>, KubernetesError> {
-        let Some(pod) = self.pod().await? else { return Ok(None) };
-        let params = LogParams { container: Some(Program::CONTAINER.to_owned()), tail_lines: i64::try_from(lines).ok(), ..LogParams::default() };
-        let mut output = Vec::new();
-        let reading = async {
-            let mut log = pin!(self.pods().log_stream(&self.attempt.name, &params).await?);
-            log.read_to_end(&mut output).await.map_err(kube::Error::ReadEvents)
-        };
-        let read = reading.await;
-        let message = Reading::from(&pod).program.and_then(|program| program.state.as_ref()?.terminated.as_ref()?.message.clone());
-        match (read, message) {
-            (Ok(_), _) => Ok(Some(String::from_utf8_lossy_owned(output))),
-            (Err(_), Some(message)) => Ok(Some(message)),
-            (Err(failure), None) => Err(failure.into()),
-        }
-    }
-
-    async fn pod(&self) -> Result<Option<Pod>, KubernetesError> { Ok(self.pods().get_opt(&self.attempt.name).await?.filter(|pod| pod.metadata.uid.as_ref() == Some(&self.attempt.uid))) }
-
-    fn changes(&self) -> impl Stream<Item = Result<Option<Pod>, watcher::Error>> + Send + use<> { watch_object(self.pods(), &self.attempt.name).default_backoff() }
-
-    fn pods(&self) -> Api<Pod> { self.namespace.objects() }
-
-    fn object(&self) -> ObjectName { ObjectName::of::<Pod>(&self.attempt.name) }
-}
-
-// --- [SUPERVISION]
-
-impl Task {
-    pub async fn supervise<E: From<KubernetesError>>(&self, deadline: Instant, limit: Option<Duration>, before_start: impl AsyncFnOnce() -> Result<Dispatch, E>) -> Result<Outcome<(), Obstacle>, E> {
-        let (Some(pod), progress) = self.observe().await? else { return Ok(Outcome::Unknown) };
-        let dispatch = if progress.is_waiting() { before_start().await? } else { Dispatch::Start };
-        let latest = limit.and_then(|limit| deadline.checked_add(limit.saturating_add(Reading::from(&pod).silence())));
-        let mut states = observing(self.changes(), || self.observe());
-        let mut refusal = None;
-        loop {
-            let may_start = || dispatch == Dispatch::Start && Instant::now() < deadline;
-            let bound = |pod: Option<&Pod>| Reading::from(pod?).bound(limit?);
-            let (pod, progress) = until(self.object(), latest, states.as_mut(), |(pod, progress)| match progress {
-                Progress::Pending(_) if may_start() => ControlFlow::Continue(progress),
-                Progress::Running { .. } if bound(pod.as_ref()).is_none() => ControlFlow::Continue(progress),
-                Progress::Ending { .. } => ControlFlow::Continue(progress),
-                Progress::Prepared | Progress::Pending(_) | Progress::Failed(_) | Progress::Running { .. } | Progress::Silent { .. } | Progress::Ended(_) => ControlFlow::Break(Ok((pod, progress))),
-            })
-            .await?;
-            let acted = match progress {
-                Progress::Ended(Outcome::Retired) => break Ok(refusal.map_or(Outcome::Retired, Outcome::Refused)),
-                Progress::Ended(outcome) => break Ok(outcome),
-                Progress::Ending { .. } | Progress::Silent { .. } => break Err(KubernetesError::Pending { object: self.object(), obstacle: progress.into() }.into()),
-                Progress::Running { .. } => self.revise(json!({ "activeDeadlineSeconds": bound(pod.as_ref()) })).await.or_else(|failure| (failure.kind() == ErrorKind::InvalidInput).ok_or(failure)),
-                Progress::Prepared if may_start() => self.start(deadline, limit).await,
-                Progress::Prepared | Progress::Pending(_) | Progress::Failed(_) => {
-                    refusal = (dispatch == Dispatch::Start).then(|| progress.into());
-                    self.withdraw().await
-                }
-            };
-            acted.or_else(|failure| (failure.is_transient() || failure.kind() == ErrorKind::NotFound).ok_or(failure))?;
-        }
-    }
-
-    pub async fn start(&self, deadline: Instant, limit: Option<Duration>) -> Result<(), KubernetesError> {
-        let bound = limit.map(|limit| seconds(limit.saturating_add(deadline.saturating_duration_since(Instant::now()))));
-        let gate = json!({ "$patch": "delete", "name": GATE });
-        self.revise(json!({ "activeDeadlineSeconds": bound, "schedulingGates": [gate] })).await
-    }
-
-    pub async fn withdraw(&self) -> Result<(), KubernetesError> {
-        loop {
-            let Some(pod) = self.pod().await?.filter(|pod| Progress::from(Reading::from(pod)).is_waiting()) else { break Ok(()) };
-            let preconditions = Preconditions { uid: pod.uid(), resource_version: pod.resource_version() };
-            match self.pods().delete_opt(&self.attempt.name, &DeleteParams::default().preconditions(preconditions)).await {
-                Err(kube::Error::Api(refusal)) if refusal.is_conflict() => (),
-                withdrawn => break Ok(withdrawn.map(drop)?),
-            }
-        }
-    }
-
-    pub(crate) async fn stop(&self) -> Result<(), KubernetesError> { delete(&self.pods(), &self.attempt.name, &self.attempt.uid).await }
-
-    pub async fn end(&self, deadline: Instant) -> Result<(), KubernetesError> {
-        self.stop().await?;
-        self.reach(deadline, |progress| matches!(progress, Progress::Ended(_))).await.map(drop)
-    }
-
-    async fn revise(&self, spec: Value) -> Result<(), KubernetesError> { self.patch(json!({ "metadata": { "uid": self.attempt.uid }, "spec": spec })).await }
-
-    async fn patch(&self, change: Value) -> Result<(), KubernetesError> {
-        let params = PatchParams { field_manager: Some(self.namespace.owner.field_manager()), ..PatchParams::default() };
-        Ok(self.pods().patch(&self.attempt.name, &params, &Patch::Strategic(change)).await.map(drop)?)
-    }
-}
-
-// --- [REMOVAL]
-
-impl Task {
-    pub async fn remove(self) -> Result<(), KubernetesError> {
-        let Some(_) = self.pod().await? else { return Ok(()) };
-        self.stop().await?;
-        match self.patch(json!({ "metadata": { "uid": self.attempt.uid, "$deleteFromPrimitiveList/finalizers": [FINALIZER] } })).await {
-            Err(failure) if failure.status().is_some_and(Status::is_not_found) => Ok(()),
-            removed => removed,
-        }
-    }
+fn exit(pod: Reading<'_>, ended: &ContainerStateTerminated, finished: Timestamp) -> Exit {
+    let has_preceded = |moment: Option<Timestamp>| moment.is_some_and(|moment| moment <= finished);
+    let disruption = disruption(pod).filter(|condition| condition.last_transition_time.as_ref().is_none_or(|changed| instant(changed) <= finished));
+    let cause = match (ended.reason.as_deref(), disruption) {
+        (Some("OOMKilled"), _) => Some(ExitCause::OutOfMemory),
+        _ if has_preceded(pod.expires()) => Some(ExitCause::TimeLimit),
+        (_, Some(condition)) => Some(ExitCause::Runtime(format!("the cluster ended it: {}", condition.message.as_deref().unwrap_or_default()))),
+        _ if has_preceded(pod.deleted()) => Some(ExitCause::Runtime("its pod was deleted".to_owned())),
+        _ => (ended.exit_code == 128 + Signal::Kill as i32).then(|| ExitCause::Runtime("it was killed on its node, which gave no reason. Its memory may have run out".to_owned())),
+    };
+    Exit { status: ended.exit_code.cast_unsigned(), cause }
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

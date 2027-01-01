@@ -19,6 +19,8 @@ use crate::schedule::PositiveDuration;
 
 // --- [ENQUEUEING]
 
+pub type NewRecord<M = Value> = NewJob<M, Records>;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Jobs;
 
@@ -38,8 +40,6 @@ pub struct NewJob<M = Value, Kind = Jobs> {
     #[serde(skip)]
     pub(crate) message: PhantomData<fn(&M, Kind)> = PhantomData,
 }
-
-pub type NewRecord<M = Value> = NewJob<M, Records>;
 
 impl<M, Kind> NewJob<M, Kind> {
     pub fn new(message: &M) -> serde_json::Result<Self>
@@ -65,9 +65,7 @@ impl<M, Kind> NewJob<M, Kind> {
 
 impl<M> NewJob<M> {
     pub fn with_retained_key(self, name: String, retention: PositiveDuration) -> Self { Self { key: Some(JobKey { name, retention: Some(retention) }), ..self } }
-
     pub fn with_delay(self, delay: PositiveDuration) -> Self { Self { delay: Some(delay), ..self } }
-
     pub fn with_deadline(self, deadline: PositiveDuration) -> Self { Self { deadline: Some(deadline), ..self } }
 }
 
@@ -80,6 +78,10 @@ pub(crate) struct JobKey {
 }
 
 // --- [DELIVERIES]
+
+pub trait IntoOutcome {
+    fn into_outcome(self) -> Outcome;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Lease {
@@ -114,7 +116,6 @@ impl Envelope {
 
 impl Extractor for Envelope {
     fn get(&self, key: &str) -> Option<&str> { self.headers.iter().rev().find(|(name, _)| name.eq_ignore_ascii_case(key)).map(|(_, value)| value.as_str()) }
-
     fn keys(&self) -> Vec<&str> { self.headers.keys().map(String::as_str).collect() }
 }
 
@@ -138,20 +139,8 @@ impl<E: Error> From<E> for Outcome {
     fn from(error: E) -> Self { Self::Retry { delay: None, reason: Some(Report::new(error).to_string()) } }
 }
 
-pub trait IntoOutcome {
-    fn into_outcome(self) -> Outcome;
-}
-
 impl IntoOutcome for Outcome {
     fn into_outcome(self) -> Outcome { self }
-}
-
-impl IntoOutcome for () {
-    fn into_outcome(self) -> Outcome { Outcome::Completed }
-}
-
-impl<T: IntoOutcome, E: Into<Outcome>> IntoOutcome for Result<T, E> {
-    fn into_outcome(self) -> Outcome { self.map_or_else(Into::into, T::into_outcome) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display, schemars::JsonSchema)]
@@ -165,7 +154,7 @@ pub enum CancellationReason {
     Suspended,
 }
 
-// --- [JOB_STATUS]
+// --- [STATUS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -214,18 +203,17 @@ pub struct DeadLetter {
     pub pending_effects: Vec<PendingEffect>,
 }
 
+impl DeadLetter {
+    pub const fn occurrence(&self) -> Occurrence { Occurrence { finished: self.finished, id: self.id } }
+    pub fn decode<'payload, T: Deserialize<'payload>>(&'payload self) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(self.payload.as_ref()) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PendingEffect {
     pub key: Uuid,
     pub name: String,
     pub parent: Option<Uuid>,
     pub receipt: Option<String>,
-}
-
-impl DeadLetter {
-    pub const fn occurrence(&self) -> Occurrence { Occurrence { finished: self.finished, id: self.id } }
-
-    pub fn decode<'payload, T: Deserialize<'payload>>(&'payload self) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(self.payload.as_ref()) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, derive_more::FromStr, schemars::JsonSchema)]
@@ -325,4 +313,14 @@ pub enum GroupChange {
     Absent,
     Busy,
     HeldDeadLetters,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl IntoOutcome for () {
+    fn into_outcome(self) -> Outcome { Outcome::Completed }
+}
+
+impl<T: IntoOutcome, E: Into<Outcome>> IntoOutcome for Result<T, E> {
+    fn into_outcome(self) -> Outcome { self.map_or_else(Into::into, T::into_outcome) }
 }

@@ -21,17 +21,18 @@ use zirbana_telemetry::signals::{resource_logs, resource_metrics, resource_spans
 use zirbana_telemetry::storage::{Forwarding, Page, Query};
 use zirbana_telemetry::{Acceptance, Batch, OtlpExporter, Protocol, TelemetryServer, TelemetryStore};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const PROTOBUF: &str = "application/x-protobuf";
+pub(crate) const ACCEPTED: Acceptance = Acceptance { store: None, rejected: 0, message: None };
+pub(crate) const SECOND: u64 = 1_000_000_000;
+pub(crate) const RECEIVERS: [&str; 2] = ["collector", "archive"];
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) type Failure = Box<dyn Error + Send + Sync>;
 
-pub(crate) const PROTOBUF: &str = "application/x-protobuf";
-
-pub(crate) const ACCEPTED: Acceptance = Acceptance { store: None, rejected: 0, message: None };
-
-pub(crate) const SECOND: u64 = 1_000_000_000;
-
-pub(crate) const RECEIVERS: [&str; 2] = ["collector", "archive"];
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn temporary_store() -> io::Result<(TempDir, TelemetryStore)> {
     let folder = cfg_select! {
@@ -70,19 +71,12 @@ pub(crate) async fn listening() -> io::Result<(TcpListener, String)> {
 }
 
 pub(crate) fn only<R>(page: Page<R>) -> Result<R, Failure> { page.records.into_iter().exactly_one().map_err(|rest| format!("{} records in place of one", rest.count()).into()) }
-
 pub(crate) fn everything<F>(filter: F) -> Query<F> { Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::from(filter) } }
-
 pub(crate) fn at(second: u64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second.cast_signed()) }
 
 pub(crate) fn attributes(pairs: &[(&'static str, &str)]) -> Vec<opentelemetry_proto::tonic::common::v1::KeyValue> { Attributes::from(resource_attributes(pairs)).0 }
-
-fn resource_attributes(pairs: &[(&'static str, &str)]) -> impl Iterator<Item = KeyValue> { pairs.iter().map(|(key, value)| KeyValue::new(*key, (*value).to_owned())) }
-
 pub(crate) fn metrics(labels: &[(&'static str, &str)], records: Vec<Metric>) -> Batch { resource_metrics(resource_attributes(labels), records).into() }
-
 pub(crate) fn logs(labels: &[(&'static str, &str)], records: Vec<LogRecord>) -> Batch { resource_logs(resource_attributes(labels), records).into() }
-
 pub(crate) fn traces(labels: &[(&'static str, &str)], records: Vec<Span>) -> Batch { resource_spans(resource_attributes(labels), records).into() }
 
 pub(crate) fn line(second: u64, text: &str) -> LogRecord {
@@ -107,3 +101,5 @@ pub(crate) fn gauge(described: &[(&'static str, &str)]) -> Batch {
     let points = Observation { time: at(1), start: None }.points([], [("jobs", "{job}", Instrument::Gauge, Some(number(3)))]);
     metrics(described, zirbana_telemetry::metrics::metrics(points))
 }
+
+fn resource_attributes(pairs: &[(&'static str, &str)]) -> impl Iterator<Item = KeyValue> { pairs.iter().map(|(key, value)| KeyValue::new(*key, (*value).to_owned())) }

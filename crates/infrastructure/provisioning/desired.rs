@@ -48,20 +48,12 @@ pub struct Desired<R: Resources> {
     pub scope: Option<R::Scope> = None,
 }
 
-impl<R: Resources<Work: Default>> Desired<R> {
-    pub fn step(address: R::Address, action: Action) -> Self { Self { address, management: Management::Performed(action, reason(action)), work: R::Work::default(), .. } }
-
-    pub fn withdrawn(address: R::Address) -> Self { Self { address, management: Management::Withdrawn, work: R::Work::default(), .. } }
-}
-
 impl<R: Resources> Desired<R> {
-    // --- [CONSTRUCTION]
-
     pub const fn supplied(address: R::Address, first: Action, work: R::Work) -> Self { Self { address, management: Management::Supplied(first), work, .. } }
-
     pub const fn placed(address: R::Address, work: R::Work) -> Self { Self { address, management: Management::Placed(Action::Create), work, .. } }
-
     pub fn recorded(address: R::Address, work: R::Work) -> Self { Self { recorded: true, ..Self::placed(address, work) } }
+
+    pub const fn is_leaving(&self) -> bool { matches!(self.management, Management::Withdrawn | Management::Performed(Action::Remove, _)) }
 
     pub fn within(self, whole: &R::Address) -> Self { Self { part_of: Some(whole.clone()), ..self } }
 
@@ -74,10 +66,6 @@ impl<R: Resources> Desired<R> {
         self.after.extend(earlier);
         self
     }
-
-    // --- [QUESTIONS]
-
-    pub const fn is_leaving(&self) -> bool { matches!(self.management, Management::Withdrawn | Management::Performed(Action::Remove, _)) }
 
     pub fn change(self, record: Option<&Record<R>>, observed: Option<&ObservedState>) -> Change<R> {
         let is_step = !self.recorded && matches!(self.management, Management::Performed(..));
@@ -124,6 +112,11 @@ impl<R: Resources> Desired<R> {
             (Some(_), Some(ObservedState::Current | ObservedState::Unread(_)) | None) => (Action::Check, Reason::Standing),
         }
     }
+}
+
+impl<R: Resources<Work: Default>> Desired<R> {
+    pub fn step(address: R::Address, action: Action) -> Self { Self { address, management: Management::Performed(action, reason(action)), work: R::Work::default(), .. } }
+    pub fn withdrawn(address: R::Address) -> Self { Self { address, management: Management::Withdrawn, work: R::Work::default(), .. } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

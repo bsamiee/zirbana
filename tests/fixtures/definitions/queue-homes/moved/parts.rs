@@ -3,6 +3,8 @@ use zirbana_declarations::{
     override_, postgres, queue, receive, secret, setting, tree,
 };
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
 pub struct Parts {
     pub accounts: App,
     pub store: App,
@@ -67,5 +69,7 @@ impl Parts {
         Self { accounts, store, post, desk, letters, host, index, bound, grants }
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn shared<'app>(serves: impl IntoIterator<Item = &'app App>) -> Instance { instance(ResourceKind::Postgres, "development").serves(serves) }

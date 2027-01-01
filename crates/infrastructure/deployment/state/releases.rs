@@ -118,8 +118,32 @@ pub struct Releases(pub(super) BTreeMap<Address, Deployments>);
 
 impl Releases {
     pub const fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub fn pending(&self) -> Option<&DeploymentIdentity> { self.unfinished().map(|(_, release)| release).max_by_key(|release| release.revision) }
+    pub fn applied(&self) -> Option<&DeploymentIdentity> { self.newest().map(|completion| &completion.release) }
 
-    // --- [IDENTITIES]
+    pub fn has_tested(&self, source: Commit, release: Option<Uuid>) -> bool {
+        let is_asked = |tested: &&Completion| tested.returned.is_empty() && tested.release.source == Some(source) && release.is_none_or(|release| tested.release.revision.id == release);
+        self.last_whole().filter(is_asked).is_some_and(|tested| {
+            let later = self.latest().filter(|completion| completion.key() > tested.key()).map(|completion| &completion.release);
+            !later.chain(self.unfinished().map(|(_, release)| release)).any(|release| release.restores.is_some())
+        })
+    }
+
+    pub fn history(&self) -> impl DoubleEndedIterator<Item = Committed> + use<> {
+        let newest = self.timeline().into_iter().rev().unique_by(|completed| completed.completion.release.revision);
+        newest.map(Committed::from).collect::<Vec<_>>().into_iter()
+    }
+
+    pub fn begin(&mut self, release: &DeploymentIdentity, covered: &BTreeSet<Address>) -> Result<(), StateFailure> {
+        let id = release.revision.id;
+        self.find(id).is_none_or(|known| known == release).ok_or_else(|| StateFailure::conflict(&format_args!("release {id}"), "belongs to another deployment"))?;
+        let former = self.0.iter().filter(|(address, _)| covers(covered, address)).filter_map(|(_, deployments)| deployments.pending.as_ref());
+        let replaces = former.flat_map(|begun| begun.replaces.iter().copied().chain([begun.release.revision.id])).filter(|replaced| *replaced != id).collect::<BTreeSet<_>>();
+        self.settle(covered);
+        let begun = Begun { release: release.clone(), awaits_rollouts: false, replaces };
+        covered.iter().for_each(|address| self.0.entry(address.clone()).or_default().pending = Some(begun.clone()));
+        Ok(())
+    }
 
     pub(crate) fn find(&self, id: Uuid) -> Option<&DeploymentIdentity> {
         let completed = self.0.values().flat_map(|deployments| deployments.completed.iter()).map(|completion| &completion.release);
@@ -127,6 +151,10 @@ impl Releases {
     }
 
     pub(crate) fn get(&self, revision: Revision) -> Option<&DeploymentIdentity> { self.find(revision.id).filter(|release| release.revision == revision) }
+    pub(crate) fn unsettled(&self, scope: &Scope) -> Option<&DeploymentIdentity> { self.unfinished().find(|(address, _)| scope.covers(address)).map(|(_, release)| release) }
+    pub(crate) fn newest(&self) -> Option<&Completion> { self.latest().max_by_key(|completion| completion.at) }
+    pub(crate) fn whole(&self) -> Option<&DeploymentIdentity> { self.last_whole().map(|completion| &completion.release) }
+    pub(crate) fn last_whole(&self) -> Option<&Completion> { self.0.get(&environment_address())?.completed.last() }
 
     pub(crate) fn progress(&self, revision: Revision) -> Progress<'_> {
         match self.unfinished().find(|(_, release)| release.revision == revision) {
@@ -135,17 +163,13 @@ impl Releases {
         }
     }
 
-    // --- [PENDING]
-
-    pub fn pending(&self) -> Option<&DeploymentIdentity> { self.unfinished().map(|(_, release)| release).max_by_key(|release| release.revision) }
-
     pub(crate) fn unfinished(&self) -> impl Iterator<Item = (&Address, &DeploymentIdentity)> {
         self.0.iter().filter_map(|(address, deployments)| Some((address, &deployments.pending.as_ref()?.release)))
     }
 
-    pub(super) fn begun(&self, address: &Address) -> Option<&DeploymentIdentity> { Some(&self.0.get(address)?.pending.as_ref()?.release) }
-
-    pub(crate) fn unsettled(&self, scope: &Scope) -> Option<&DeploymentIdentity> { self.unfinished().find(|(address, _)| scope.covers(address)).map(|(_, release)| release) }
+    pub(crate) fn rolling(&self) -> impl Iterator<Item = (&Address, &DeploymentIdentity)> {
+        self.0.iter().filter_map(|(address, deployments)| Some((address, &deployments.pending.as_ref().filter(|begun| begun.awaits_rollouts)?.release)))
+    }
 
     pub(crate) fn returning(&self) -> Option<(Uuid, BTreeSet<Address>)> {
         let newest = self.unfinished().map(|(_, release)| release).filter(|release| release.restores.is_some()).max_by_key(|release| release.revision)?;
@@ -160,30 +184,8 @@ impl Releases {
         addresses.into_iter().eq(covered).then_some(release)
     }
 
-    fn awaiting<'history>(&'history self, release: &'history DeploymentIdentity) -> impl Iterator<Item = &'history Address> {
-        self.unfinished().filter(move |(_, pending)| *pending == release).map(|(address, _)| address)
-    }
-
-    // --- [COMPLETED]
-
-    pub fn applied(&self) -> Option<&DeploymentIdentity> { self.newest().map(|completion| &completion.release) }
-
-    pub(crate) fn newest(&self) -> Option<&Completion> { self.latest().max_by_key(|completion| completion.at) }
-
-    pub(crate) fn whole(&self) -> Option<&DeploymentIdentity> { self.last_whole().map(|completion| &completion.release) }
-
-    pub(crate) fn last_whole(&self) -> Option<&Completion> { self.0.get(&environment_address())?.completed.last() }
-
     pub(crate) fn since(&self, at: Timestamp) -> impl Iterator<Item = (&Address, &Completion)> {
         self.0.iter().filter_map(|(address, deployments)| Some((address, deployments.completed.last()?))).filter(move |(_, completion)| completion.at > at)
-    }
-
-    pub fn has_tested(&self, source: Commit, release: Option<Uuid>) -> bool {
-        let is_asked = |tested: &&Completion| tested.returned.is_empty() && tested.release.source == Some(source) && release.is_none_or(|release| tested.release.revision.id == release);
-        self.last_whole().filter(is_asked).is_some_and(|tested| {
-            let later = self.latest().filter(|completion| completion.key() > tested.key()).map(|completion| &completion.release);
-            !later.chain(self.unfinished().map(|(_, release)| release)).any(|release| release.restores.is_some())
-        })
     }
 
     pub(crate) fn has_completed(&self, release: Uuid) -> bool {
@@ -191,9 +193,19 @@ impl Releases {
         completed.any(|completion| completion.returned.is_empty() && completion.release.revision.id == release)
     }
 
-    pub fn history(&self) -> impl DoubleEndedIterator<Item = Committed> + use<> {
-        let newest = self.timeline().into_iter().rev().unique_by(|completed| completed.completion.release.revision);
-        newest.map(Committed::from).collect::<Vec<_>>().into_iter()
+    pub(crate) fn is_replaced(&self, release: Uuid) -> bool {
+        let replaced = self.0.values().flat_map(|deployments| deployments.pending.iter().map(|begun| &begun.replaces).chain(deployments.completed.iter().map(|completion| &completion.replaces)));
+        replaced.flatten().any(|replaced| *replaced == release)
+    }
+
+    pub(crate) fn await_rollouts(&mut self, covered: &BTreeSet<Address>) {
+        self.0.iter_mut().filter(|(address, _)| covered.contains(*address)).filter_map(|(_, deployments)| deployments.pending.as_mut()).for_each(|begun| begun.awaits_rollouts = true);
+    }
+
+    pub(super) fn begun(&self, address: &Address) -> Option<&DeploymentIdentity> { Some(&self.0.get(address)?.pending.as_ref()?.release) }
+
+    fn awaiting<'history>(&'history self, release: &'history DeploymentIdentity) -> impl Iterator<Item = &'history Address> {
+        self.unfinished().filter(move |(_, pending)| *pending == release).map(|(address, _)| address)
     }
 
     fn latest(&self) -> impl Iterator<Item = &Completion> { self.0.values().filter_map(|deployments| deployments.completed.last()) }
@@ -210,35 +222,19 @@ impl Releases {
         releases.collect()
     }
 
-    // --- [CHANGES]
-
-    pub fn begin(&mut self, release: &DeploymentIdentity, covered: &BTreeSet<Address>) -> Result<(), StateFailure> {
-        let id = release.revision.id;
-        self.find(id).is_none_or(|known| known == release).ok_or_else(|| StateFailure::conflict(&format_args!("release {id}"), "belongs to another deployment"))?;
-        let former = self.0.iter().filter(|(address, _)| covers(covered, address)).filter_map(|(_, deployments)| deployments.pending.as_ref());
-        let replaces = former.flat_map(|begun| begun.replaces.iter().copied().chain([begun.release.revision.id])).filter(|replaced| *replaced != id).collect::<BTreeSet<_>>();
-        self.settle(covered);
-        let begun = Begun { release: release.clone(), awaits_rollouts: false, replaces };
-        covered.iter().for_each(|address| self.0.entry(address.clone()).or_default().pending = Some(begun.clone()));
-        Ok(())
-    }
-
-    pub(crate) fn await_rollouts(&mut self, covered: &BTreeSet<Address>) {
-        self.0.iter_mut().filter(|(address, _)| covered.contains(*address)).filter_map(|(_, deployments)| deployments.pending.as_mut()).for_each(|begun| begun.awaits_rollouts = true);
-    }
-
-    pub(crate) fn is_replaced(&self, release: Uuid) -> bool {
-        let replaced = self.0.values().flat_map(|deployments| deployments.pending.iter().map(|begun| &begun.replaces).chain(deployments.completed.iter().map(|completion| &completion.replaces)));
-        replaced.flatten().any(|replaced| *replaced == release)
-    }
-
     fn returned(&self, release: Uuid) -> impl Iterator<Item = (Id<{ Kind::App }>, String)> {
         let completed = self.0.values().flat_map(|deployments| deployments.completed.iter()).filter(move |completion| completion.release.revision.id == release);
         completed.flat_map(|completion| completion.returned.clone())
     }
 
-    pub(crate) fn rolling(&self) -> impl Iterator<Item = (&Address, &DeploymentIdentity)> {
-        self.0.iter().filter_map(|(address, deployments)| Some((address, &deployments.pending.as_ref().filter(|begun| begun.awaits_rollouts)?.release)))
+    fn holds(&self, covered: &BTreeSet<Address>, release: &DeploymentIdentity, apps: &BTreeMap<Id<{ Kind::App }>, Uuid>) -> bool {
+        let is_last = |address| self.0.get(address).and_then(|deployments| deployments.completed.last()).is_some_and(|last| (&last.release, &last.apps) == (release, apps));
+        covered.iter().all(is_last)
+    }
+
+    fn following(&self) -> Timestamp {
+        let following = self.newest().and_then(|newest| newest.at.checked_add(SignedDuration::from_nanos(1)).ok());
+        following.map_or_else(Timestamp::now, |following| following.max(Timestamp::now()))
     }
 
     fn finish(&mut self, covered: &BTreeSet<Address>) -> Result<Begun, StateFailure> {
@@ -248,22 +244,12 @@ impl Releases {
         Ok(begun)
     }
 
-    fn holds(&self, covered: &BTreeSet<Address>, release: &DeploymentIdentity, apps: &BTreeMap<Id<{ Kind::App }>, Uuid>) -> bool {
-        let is_last = |address| self.0.get(address).and_then(|deployments| deployments.completed.last()).is_some_and(|last| (&last.release, &last.apps) == (release, apps));
-        covered.iter().all(is_last)
-    }
-
     fn complete(&mut self, covered: &BTreeSet<Address>, completion: &Completion) {
         for address in covered {
             let completed = &mut self.0.entry(address.clone()).or_default().completed;
             let earlier = completed.split_last().filter(|(latest, _)| latest.release == completion.release).map_or(&**completed, |(_, earlier)| earlier);
             *completed = earlier.iter().cloned().map(Disclose::disclosed).chain([completion.clone()]).collect();
         }
-    }
-
-    fn following(&self) -> Timestamp {
-        let following = self.newest().and_then(|newest| newest.at.checked_add(SignedDuration::from_nanos(1)).ok());
-        following.map_or_else(Timestamp::now, |following| following.max(Timestamp::now()))
     }
 
     fn settle(&mut self, covered: &BTreeSet<Address>) {
@@ -294,44 +280,34 @@ impl Disclose for Releases {
     }
 }
 
-zirbana::Rewrite! { Infrastructure: Commit }
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Snapshot {
-    // --- [APPS]
+// --- [APPS]
 
+impl Snapshot {
     pub(crate) fn apps(&self) -> impl Iterator<Item = (Id<{ Kind::App }>, &Record<Infrastructure>)> {
         self.records.iter().filter(|(address, _)| address.kind() == Kind::Release).filter_map(|(address, record)| Some((Id::try_from(&address.parent()?).ok()?, record)))
     }
 
     pub(crate) fn running(&self) -> BTreeMap<Id<{ Kind::App }>, Uuid> { self.apps().filter_map(|(app, record)| Some((app, record.basis()?))).collect() }
-
-    pub(super) fn former_releases(&self) -> impl Iterator<Item = (&Segment, &Request<Infrastructure>)> {
-        self.former.iter().map(|(address, request)| (address.root(), &**request)).sorted_by_key(|&(app, request)| (app, Reverse(request.at)))
-    }
-
     pub(crate) fn archived(&self) -> impl Iterator<Item = (Address, &Request<Infrastructure>)> { self.former_releases().map(|(app, request)| (app.clone().into(), request)) }
-
     pub(crate) fn released(&self) -> impl Iterator<Item = (Address, &Request<Infrastructure>)> { self.archived().filter(|(_, request)| request.outputs().is_some()) }
 
     pub(crate) fn runs_of(&self, owner: &Address) -> BTreeMap<Address, String> {
         self.last_runs.iter().filter(|(task, _)| owner.contains(task)).map(|(task, run)| (task.clone(), run.id.clone())).collect()
     }
 
-    // --- [RELEASES]
-
-    pub fn is_operated(&self) -> bool { !self.is_stopped() && self.releases.whole().is_some() }
-
-    pub(crate) const fn is_stopped(&self) -> bool { self.stopped.is_some() }
-
-    pub(crate) fn earlier(&self) -> Option<Committed> {
-        let recorded = self.apps().filter_map(|(_, record)| record.current.as_ref()).chain(self.released().map(|(_, request)| request));
-        let identities = recorded.filter_map(|request| Some((request.id, request.work_of::<Contents>()?.identity))).collect::<BTreeMap<_, _>>();
-        let versions = |apps: BTreeMap<Id<{ Kind::App }>, Uuid>| apps.into_iter().map(|(app, id)| (app, identities.get(&id).copied().ok_or(id))).collect::<BTreeMap<_, _>>();
-        let running = versions(self.running());
-        self.releases.history().find(|committed| versions(committed.apps.clone()) != running)
+    pub(super) fn former_releases(&self) -> impl Iterator<Item = (&Segment, &Request<Infrastructure>)> {
+        self.former.iter().map(|(address, request)| (address.root(), &**request)).sorted_by_key(|&(app, request)| (app, Reverse(request.at)))
     }
+}
+
+// --- [RELEASES]
+
+zirbana::Rewrite! { Infrastructure: Commit }
+
+impl Snapshot {
+    pub fn is_operated(&self) -> bool { !self.is_stopped() && self.releases.whole().is_some() }
 
     pub fn commit_release(&mut self, covered: &BTreeSet<Address>) -> Result<DeploymentIdentity, StateFailure> {
         let Begun { release, replaces, .. } = self.releases.finish(covered)?;
@@ -345,6 +321,23 @@ impl Snapshot {
             self.releases.complete(covered, &Completion { release: release.clone(), at: self.releases.following(), apps, returned, replaces, basis });
         }
         Ok(release)
+    }
+
+    pub fn settle_jobs(&mut self, without: &BTreeSet<Uuid>, is_written: impl Fn(&Address) -> bool) {
+        let settled = self.archived().filter(|(app, request)| is_written(app) && without.contains(&request.id)).map(|(app, request)| (app, [request.id]));
+        let settled = grouped::<_, _, BTreeSet<_>>(settled);
+        self.without_jobs.retain(|app, _| !is_written(app));
+        self.without_jobs.extend(settled);
+    }
+
+    pub(crate) const fn is_stopped(&self) -> bool { self.stopped.is_some() }
+
+    pub(crate) fn earlier(&self) -> Option<Committed> {
+        let recorded = self.apps().filter_map(|(_, record)| record.current.as_ref()).chain(self.released().map(|(_, request)| request));
+        let identities = recorded.filter_map(|request| Some((request.id, request.work_of::<Contents>()?.identity))).collect::<BTreeMap<_, _>>();
+        let versions = |apps: BTreeMap<Id<{ Kind::App }>, Uuid>| apps.into_iter().map(|(app, id)| (app, identities.get(&id).copied().ok_or(id))).collect::<BTreeMap<_, _>>();
+        let running = versions(self.running());
+        self.releases.history().find(|committed| versions(committed.apps.clone()) != running)
     }
 
     pub(crate) fn returned(&self, release: Uuid) -> BTreeMap<Id<{ Kind::App }>, String> {
@@ -364,13 +357,6 @@ impl Snapshot {
     pub(crate) fn forget_releases(&mut self, needed: &BTreeSet<Uuid>, is_written: impl Fn(&Address) -> bool) {
         self.former.retain(|address, request| !is_written(address) || needed.contains(&request.id));
         self.releases.forget(needed, is_written);
-    }
-
-    pub fn settle_jobs(&mut self, without: &BTreeSet<Uuid>, is_written: impl Fn(&Address) -> bool) {
-        let settled = self.archived().filter(|(app, request)| is_written(app) && without.contains(&request.id)).map(|(app, request)| (app, [request.id]));
-        let settled = grouped::<_, _, BTreeSet<_>>(settled);
-        self.without_jobs.retain(|app, _| !is_written(app));
-        self.without_jobs.extend(settled);
     }
 
     pub(crate) fn abandon_release(&mut self) {

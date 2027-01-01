@@ -12,12 +12,6 @@ use uuid::Uuid;
 
 use crate::{Volume, docker, machine_image, unique_name};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const DOCKER_SOCKET: &str = "docker.sock";
-
-const ENGINE_SOCKET: &str = "engine.sock";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [NETWORKS]
@@ -31,8 +25,13 @@ pub struct Network {
 
 impl Network {
     pub fn create() -> io::Result<Self> { Self::numbered(10) }
-
     pub fn public() -> io::Result<Self> { Self::numbered(11) }
+
+    pub fn open(name: &str) -> io::Result<Self> {
+        let subnet = docker(&["network", "inspect", "--format", "{{(index .IPAM.Config 0).Subnet}}", name], "")?.parse::<Ipv4Net>().map_err(io::Error::other)?;
+        let (quarter, (random, ..)) = (subnet.hostmask().to_bits() / 4, Uuid::new_v4().as_fields());
+        Ok(Self { name: name.into(), subnet, assigned: Arc::new(AtomicU32::new(quarter + random % (2 * quarter))) })
+    }
 
     fn numbered(first: u8) -> io::Result<Self> {
         let name = unique_name("network")?;
@@ -45,14 +44,7 @@ impl Network {
         Ok(Self { name: name.into(), subnet, assigned: Arc::new(AtomicU32::new(1)) })
     }
 
-    pub fn open(name: &str) -> io::Result<Self> {
-        let subnet = docker(&["network", "inspect", "--format", "{{(index .IPAM.Config 0).Subnet}}", name], "")?.parse::<Ipv4Net>().map_err(io::Error::other)?;
-        let (quarter, (random, ..)) = (subnet.hostmask().to_bits() / 4, Uuid::new_v4().as_fields());
-        Ok(Self { name: name.into(), subnet, assigned: Arc::new(AtomicU32::new(quarter + random % (2 * quarter))) })
-    }
-
     pub const fn subnet(&self) -> Ipv4Net { self.subnet }
-
     pub fn gateway(&self) -> Ipv4Addr { self.address(1) }
 
     pub fn place(&self) -> (Ipv4Addr, [String; 2]) {
@@ -70,7 +62,6 @@ impl Network {
     }
 
     fn next_address(&self) -> Ipv4Addr { self.address(self.assigned.fetch_add(1, Ordering::Relaxed) + 1) }
-
     fn address(&self, host: u32) -> Ipv4Addr { Ipv4Addr::from_bits(self.subnet.network().to_bits() + host) }
 }
 
@@ -107,6 +98,9 @@ pub struct SystemContainer {
 }
 
 impl SystemContainer {
+    const DOCKER_SOCKET: &str = "docker.sock";
+    const ENGINE_SOCKET: &str = "engine.sock";
+
     pub fn launch<const COUNT: usize>(network: &Network, systems: [Launch<'_>; COUNT]) -> io::Result<[Self; COUNT]> {
         let booting = systems.try_map(|system| Self::boot(network, system))?;
         booting.iter().try_for_each(Self::wait_running)?;
@@ -118,14 +112,16 @@ impl SystemContainer {
         const DISKS: [&str; 3] = ["--volume=/var/lib/containerd", "--volume=/var/lib/docker", "--volume=/var/lib/rancher"];
         let (image, volume) = (machine_image()?, volume.map(Volume::prepare).transpose()?);
         let (name, (address, placement), sockets) = (unique_name(hostname)?, network.place(), TempDir::new_in("/tmp")?);
-        fs_err::os::unix::fs::symlink(ENGINE_SOCKET, sockets.path().join(DOCKER_SOCKET))?;
+        fs_err::os::unix::fs::symlink(Self::ENGINE_SOCKET, sockets.path().join(Self::DOCKER_SOCKET))?;
         let identity = [format!("--name={name}"), format!("--hostname={hostname}"), format!("--env=AUTHORIZED_KEY={authorized_key}"), format!("--volume={}:/srv/docker", sockets.path().display())];
         let options = iter::chain(OPTIONS, DISKS).chain(identity.iter().chain(&volume).chain(&placement).chain(options).map(String::as_str));
         docker(&["run", "--detach"].into_iter().chain(options).chain([image.as_str()]).collect::<Vec<_>>(), "")?;
         Ok(Self { hostname: hostname.to_owned(), container: name, address, network: Arc::clone(&network.name), placeholder: unique_name("silent")?.into(), sockets: sockets.into() })
     }
 
-    pub fn remove(&self) -> io::Result<()> { docker(&["rm", "--force", "--volumes", &self.container, &self.placeholder], "").map(drop) }
+    pub fn engine_socket(&self) -> PathBuf { self.sockets.path().join(Self::ENGINE_SOCKET) }
+    pub fn docker_socket(&self) -> PathBuf { self.sockets.path().join(Self::DOCKER_SOCKET) }
+    pub fn is_running(&self) -> io::Result<bool> { docker(&["container", "inspect", "--format", "{{.State.Running}}", &self.container], "").map(|answer| answer == "true") }
 
     pub fn wait_running(&self) -> io::Result<()> {
         const RUNNING: &str = r#"
@@ -139,14 +135,6 @@ impl SystemContainer {
 
     pub fn exec(&self, command: &[&str], input: &str) -> io::Result<String> { docker(&[&["exec", "--interactive", self.container.as_str()], command].concat(), input) }
 
-    // --- [DOCKER]
-
-    pub fn engine_socket(&self) -> PathBuf { self.sockets.path().join(ENGINE_SOCKET) }
-
-    pub fn docker_socket(&self) -> PathBuf { self.sockets.path().join(DOCKER_SOCKET) }
-
-    // --- [ADDRESSES]
-
     pub fn readdressed(self, network: &Network) -> io::Result<Self> {
         let address = network.next_address();
         docker(&["network", "disconnect", "--force", &self.network, &self.container], "")?;
@@ -154,29 +142,13 @@ impl SystemContainer {
         Ok(Self { address, ..self })
     }
 
-    // --- [POWER]
-
-    pub fn is_running(&self) -> io::Result<bool> { docker(&["container", "inspect", "--format", "{{.State.Running}}", &self.container], "").map(|answer| answer == "true") }
-
     pub fn power_on(&self) -> io::Result<()> {
         docker(&["rm", "--force", &self.placeholder], "")?;
         docker(&["start", &self.container], "").map(drop)
     }
 
     pub fn start(&self) -> io::Result<()> { self.power_on().and_then(|()| self.wait_running()) }
-
     pub fn stop(&self) -> io::Result<()> { self.silenced(&["stop", "--timeout=60", &self.container]) }
-
-    fn silenced(&self, end: &[&str]) -> io::Result<()> {
-        const SILENCE: &str = "table inet silence { chain incoming { type filter hook prerouting priority raw; policy drop; }; }";
-        let image = docker(&["container", "inspect", "--format", "{{.Config.Image}}", &self.container], "")?;
-        docker(&["rm", "--force", &self.placeholder], "")?;
-        docker(&["run", "--detach", "--cap-add=NET_ADMIN", "--network=none", "--name", &self.placeholder, "--entrypoint=tail", &image, "-f", "/dev/null"], "")?;
-        docker(&["exec", &self.placeholder, "nft", SILENCE], "")?;
-        docker(&["network", "disconnect", "none", &self.placeholder], "")?;
-        docker(end, "")?;
-        docker(&["network", "connect", "--ip", &self.address.to_string(), &self.network, &self.placeholder], "").map(drop)
-    }
 
     pub fn reboot(&self) -> io::Result<()> {
         docker(&["restart", "--timeout=60", &self.container], "")?;
@@ -202,6 +174,19 @@ impl SystemContainer {
                 Box::new(move || system.exec(&["sh", "-ec", REUNION, "sh", &table], "").map(drop))
             }
         }))
+    }
+
+    pub fn remove(&self) -> io::Result<()> { docker(&["rm", "--force", "--volumes", &self.container, &self.placeholder], "").map(drop) }
+
+    fn silenced(&self, end: &[&str]) -> io::Result<()> {
+        const SILENCE: &str = "table inet silence { chain incoming { type filter hook prerouting priority raw; policy drop; }; }";
+        let image = docker(&["container", "inspect", "--format", "{{.Config.Image}}", &self.container], "")?;
+        docker(&["rm", "--force", &self.placeholder], "")?;
+        docker(&["run", "--detach", "--cap-add=NET_ADMIN", "--network=none", "--name", &self.placeholder, "--entrypoint=tail", &image, "-f", "/dev/null"], "")?;
+        docker(&["exec", &self.placeholder, "nft", SILENCE], "")?;
+        docker(&["network", "disconnect", "none", &self.placeholder], "")?;
+        docker(end, "")?;
+        docker(&["network", "connect", "--ip", &self.address.to_string(), &self.network, &self.placeholder], "").map(drop)
     }
 }
 

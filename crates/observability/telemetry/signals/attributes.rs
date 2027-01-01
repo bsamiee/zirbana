@@ -8,6 +8,10 @@ use opentelemetry_semantic_conventions::attribute::{
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const RESERVED: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b',').add(b';').add(b'=').add(b'%').add(b'\\');
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 macro_rules! service_identity {
@@ -20,7 +24,16 @@ macro_rules! service_identity {
         }
 
         impl ServiceIdentity {
+            pub fn new(namespace: &str, environment: &str, name: &str) -> Self {
+                let [namespace, environment, name] = [namespace, environment, name].map(|part| Some(part.to_owned()));
+                Self { namespace, environment, name, ..Self::default() }
+            }
+
+            pub fn read(attributes: &[KeyValue]) -> Self { Self::find(|key| text(attributes, key)) }
+
             pub(crate) fn find<'value>(value: impl Fn(&str) -> Option<&'value str>) -> Self { Self { $($field: value($key).map(str::to_owned),)+ } }
+
+            pub fn attributes(&self) -> impl Iterator<Item = opentelemetry::KeyValue> { self.pairs().map(|(key, value)| opentelemetry::KeyValue::new(key, value.to_owned())) }
 
             pub(crate) fn pairs(&self) -> impl Iterator<Item = (&'static str, &str)> {
                 [$(($key, self.$field.as_deref()),)+].into_iter().filter_map(|(key, value)| Some((key, value?)))
@@ -53,17 +66,6 @@ service_identity! {
     deployment = DEPLOYMENT_ID,
 }
 
-impl ServiceIdentity {
-    pub fn new(namespace: &str, environment: &str, name: &str) -> Self {
-        let [namespace, environment, name] = [namespace, environment, name].map(|part| Some(part.to_owned()));
-        Self { namespace, environment, name, ..Self::default() }
-    }
-
-    pub fn read(attributes: &[KeyValue]) -> Self { Self::find(|key| text(attributes, key)) }
-
-    pub fn attributes(&self) -> impl Iterator<Item = opentelemetry::KeyValue> { self.pairs().map(|(key, value)| opentelemetry::KeyValue::new(key, value.to_owned())) }
-}
-
 impl fmt::Display for ServiceIdentity {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut shown = self.pairs().filter(|(key, _)| ![CONTAINER_NAME, SERVICE_VERSION, SESSION_ID].contains(key)).map(|(_, value)| value);
@@ -76,10 +78,6 @@ impl fmt::Display for ServiceIdentity {
 
 // --- [READING]
 
-pub(crate) fn attribute<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Option<&'attributes Value> {
-    attributes.iter().find(|candidate| candidate.key == key)?.value.as_ref()?.value.as_ref()
-}
-
 pub fn text<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Option<&'attributes str> {
     match attribute(attributes, key)? {
         Value::StringValue(value) if !value.is_empty() => Some(value),
@@ -87,7 +85,16 @@ pub fn text<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Opti
     }
 }
 
+pub(crate) fn attribute<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Option<&'attributes Value> {
+    attributes.iter().find(|candidate| candidate.key == key)?.value.as_ref()?.value.as_ref()
+}
+
 // --- [WRITING]
+
+pub fn resource_attributes(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>) -> String {
+    let pairs = attributes.into_iter().map(|pair| format!("{}={}", utf8_percent_encode(pair.key.as_str(), RESERVED), utf8_percent_encode(&pair.value.as_str(), RESERVED)));
+    pairs.collect::<Vec<_>>().join(",")
+}
 
 pub(super) fn key_value((key, value): (String, serde_json::Value)) -> KeyValue { KeyValue { key, value: Some(any_value(value)), ..KeyValue::default() } }
 
@@ -101,11 +108,4 @@ fn any_value(value: serde_json::Value) -> AnyValue {
         serde_json::Value::Object(members) => Some(Value::KvlistValue(KeyValueList { values: members.into_iter().map(key_value).collect() })),
     };
     AnyValue { value }
-}
-
-pub(crate) const RESERVED: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b',').add(b';').add(b'=').add(b'%').add(b'\\');
-
-pub fn resource_attributes(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>) -> String {
-    let pairs = attributes.into_iter().map(|pair| format!("{}={}", utf8_percent_encode(pair.key.as_str(), RESERVED), utf8_percent_encode(&pair.value.as_str(), RESERVED)));
-    pairs.collect::<Vec<_>>().join(",")
 }

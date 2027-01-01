@@ -102,41 +102,9 @@ pub struct Cause {
 }
 
 impl Cause {
-    // --- [CONTEXT]
-
-    fn around(self, context: Context) -> Self { Self { context: self.context.into_iter().chain([context]).collect(), ..self } }
-
-    fn at(self, site: &Site) -> Self {
-        let known = self.context.last().map_or_else(|| self.site(), |context| context.site().cloned());
-        if known.is_some_and(|known| known.subject == site.subject) { self } else { self.around(Context::At(site.clone())) }
-    }
-
-    fn is_cleanup(&self) -> bool { self.context.iter().any(|context| matches!(context, Context::Cleanup)) }
-
-    // --- [SOURCES]
-
-    fn error(&self) -> &(dyn Error + 'static) {
-        let source: &(dyn Error + 'static) = &*self.source;
-        match source.downcast_ref::<Reported>() {
-            Some(reported) => &*reported.source,
-            None => source,
-        }
-    }
-
-    pub fn exact<E: Error + 'static>(&self) -> Option<&E> { self.error().downcast_ref() }
-
-    pub fn find<E: Error + 'static>(&self) -> Option<&E> { search(self.error()) }
-
-    pub(crate) fn located(self, locate: impl FnOnce(&Refusal) -> Diagnostic) -> Self {
-        match self.exact::<Diagnostic>().map(|refused| locate(&refused.message)) {
-            Some(located) => Self { source: Arc::new(located), ..self },
-            None => self,
-        }
-    }
-
-    // --- [QUESTIONS]
-
     pub fn class(&self) -> FailureClass { self.source.class() }
+    pub fn exact<E: Error + 'static>(&self) -> Option<&E> { self.error().downcast_ref() }
+    pub fn find<E: Error + 'static>(&self) -> Option<&E> { search(self.error()) }
 
     pub fn site(&self) -> Option<Site> {
         let refused = || self.exact::<Diagnostic>().map(|diagnostic| diagnostic.message.at.clone());
@@ -145,12 +113,6 @@ impl Cause {
     }
 
     pub(crate) const fn environment(&self) -> Option<&Name> { self.environment.as_ref() }
-
-    fn advice(&self) -> Option<SuggestedCall> {
-        let call = self.next.clone().or_else(|| self.source.next(self.environment()))?;
-        let is_undeclared = matches!(&call, SuggestedCall::Plan(SuggestedArguments { environment, .. }) if self.preview.as_ref() == Some(environment));
-        (!is_undeclared).then_some(call)
-    }
 
     pub(crate) fn reason(&self) -> impl fmt::Display {
         let outermost = self.context.iter().rposition(|context| context.site().is_some());
@@ -163,6 +125,36 @@ impl Cause {
                 None => write!(out, "{}", Report::new(self.error())),
             }
         })
+    }
+
+    pub(crate) fn located(self, locate: impl FnOnce(&Refusal) -> Diagnostic) -> Self {
+        match self.exact::<Diagnostic>().map(|refused| locate(&refused.message)) {
+            Some(located) => Self { source: Arc::new(located), ..self },
+            None => self,
+        }
+    }
+
+    fn is_cleanup(&self) -> bool { self.context.iter().any(|context| matches!(context, Context::Cleanup)) }
+
+    fn error(&self) -> &(dyn Error + 'static) {
+        let source: &(dyn Error + 'static) = &*self.source;
+        match source.downcast_ref::<Reported>() {
+            Some(reported) => &*reported.source,
+            None => source,
+        }
+    }
+
+    fn advice(&self) -> Option<SuggestedCall> {
+        let call = self.next.clone().or_else(|| self.source.next(self.environment()))?;
+        let is_undeclared = matches!(&call, SuggestedCall::Plan(SuggestedArguments { environment, .. }) if self.preview.as_ref() == Some(environment));
+        (!is_undeclared).then_some(call)
+    }
+
+    fn around(self, context: Context) -> Self { Self { context: self.context.into_iter().chain([context]).collect(), ..self } }
+
+    fn at(self, site: &Site) -> Self {
+        let known = self.context.last().map_or_else(|| self.site(), |context| context.site().cloned());
+        if known.is_some_and(|known| known.subject == site.subject) { self } else { self.around(Context::At(site.clone())) }
     }
 }
 
@@ -180,28 +172,16 @@ impl fmt::Display for Cause {
 #[display("{}", _0.iter().format("\n"))]
 pub struct DeploymentError(NEVec<Cause>);
 
-impl Error for DeploymentError {}
-
 impl DeploymentError {
-    // --- [CONSTRUCTION]
-
     pub fn reported(class: FailureClass, source: impl Into<Box<dyn Error + Send + Sync>>) -> Self { Reported { class, source: source.into() }.into() }
-
     pub fn refused(name: impl fmt::Display, reason: impl fmt::Display) -> Self { Self::reported(FailureClass::Refused, format!("`{name}`: {reason}")) }
+    pub fn unresolved(parts: impl fmt::Display) -> Self { Self::reported(FailureClass::Unavailable, format!("unresolved: {parts}")) }
+    pub fn all(errors: impl IntoIterator<Item = Self>) -> Result<(), Self> { NEVec::try_from_vec(errors.into_iter().collect()).map_or(Ok(()), |errors| Err(errors.into())) }
 
     pub(crate) fn unplanned(name: &Name) -> Self { Self::reported(FailureClass::Defect, format!("the plan holds nothing for `{name}`, which a step of it needs")) }
-
     pub(crate) fn waiting(reason: impl fmt::Display) -> Self { Pending::Awaiting(reason.to_string()).into() }
-
-    pub fn unresolved(parts: impl fmt::Display) -> Self { Self::reported(FailureClass::Unavailable, format!("unresolved: {parts}")) }
-
     pub(crate) fn stale(environment: &Name, reason: impl fmt::Display) -> Self { Stale { environment: environment.clone(), reason: reason.to_string() }.into() }
-
     pub(crate) fn unsupplied(producer: Producer, value: impl fmt::Display) -> Self { Unsupplied(BTreeMap::from([(producer, BTreeSet::from([value.to_string()]))])).into() }
-
-    // --- [COLLECTION]
-
-    pub fn all(errors: impl IntoIterator<Item = Self>) -> Result<(), Self> { NEVec::try_from_vec(errors.into_iter().collect()).map_or(Ok(()), |errors| Err(errors.into())) }
 
     pub(crate) fn retained(reasons: impl IntoIterator<Item = String>) -> Result<(), Self> {
         Self::all(reasons.into_iter().map(|reason| Self::reported(FailureClass::Refused, format!("cannot transfer data implicitly. {reason}"))))
@@ -220,9 +200,42 @@ impl DeploymentError {
         Self(causes)
     }
 
-    // --- [CONTEXT]
+    pub fn causes(&self) -> impl Iterator<Item = &Cause> { self.0.iter() }
+    pub fn find<E: Error + 'static>(&self) -> Option<&E> { self.causes().find_map(Cause::find) }
+    pub fn only<E: Error + 'static>(&self) -> Option<&E> { self.causes().exactly_one().ok().filter(|cause| cause.context.is_empty())?.exact() }
+    pub fn class(&self) -> FailureClass { self.causes().filter(|cause| !cause.is_cleanup()).map(Cause::class).max().unwrap_or_else(|| self.0.first().class()) }
+    pub fn advice(&self) -> Option<SuggestedCall> { self.causes().find_map(Cause::advice) }
+    pub fn diagnostics(&self) -> Vec<Diagnostic<String>> { self.causes().flat_map(|cause| cause.source.diagnostics()).collect() }
+    pub fn is_unfinished(&self) -> bool { self.causes().all(|cause| cause.find::<Pending>().is_some()) }
 
-    pub(crate) fn map(self, change: impl Fn(Cause) -> Cause) -> Self { Self(self.0.into_nonempty_iter().map(change).collect()) }
+    pub fn is_cancelled(&self) -> bool {
+        self.causes().all(|cause| matches!(cause.exact(), Some(Ended { cancel: Cancel::Requested, .. })) || cause.exact::<Failure<Value>>().is_some_and(|failure| failure.cancelled))
+    }
+
+    pub fn needs_group(&self) -> bool {
+        let has_ended = |cause: &Cause| cause.exact::<Ended>().is_some() || cause.exact::<Failure<Value>>().is_some_and(|failure| failure.cancelled);
+        self.causes().any(|cause| cause.exact::<Regroup>().is_some()) && !self.causes().any(has_ended)
+    }
+
+    pub(crate) fn reason_at(&self, address: &Address) -> impl fmt::Display {
+        let is_own = move |cause: &Cause| cause.site().is_some_and(|site| site.subject.try_as_declared_ref() == Some(address));
+        fmt::from_fn(move |out| write!(out, "{}", self.causes().format_with("\n", |cause, line| if is_own(cause) { line(&cause.reason()) } else { line(cause) })))
+    }
+
+    pub(crate) fn holder(&self) -> Option<Box<Holder>> { if let Some(StateFailure::Held { holder, .. }) = self.only() { Some(holder.clone()) } else { None } }
+    pub(crate) fn cancel(&self) -> Option<Cancel> { self.only::<Ended>().map(|ended| ended.cancel) }
+    pub(crate) fn is_waiting(&self) -> bool { self.causes().all(|cause| matches!(cause.exact(), Some(Pending::Awaiting(_))) || matches!(cause.exact(), Some(StateFailure::Held { .. }))) }
+    pub(crate) fn is_claimed(&self) -> bool { self.causes().all(|cause| matches!(cause.exact(), Some(StateFailure::Held { .. }))) }
+
+    pub(crate) fn is_postponed(&self) -> bool {
+        self.causes().all(|cause| {
+            let is_rival = matches!(cause.exact(), Some(StateFailure::Held { .. } | StateFailure::Changed { .. }));
+            let is_stopped = matches!(cause.exact(), Some(Ended { cancel: Cancel::Requested | Cancel::Signal(_), .. }));
+            is_rival || is_stopped || matches!(cause.find(), Some(Pending::Stopped | Pending::Unobserved | Pending::Underway { .. } | Pending::Awaiting(_)))
+        })
+    }
+
+    fn recorded(&self) -> Option<&Failure<Value>> { self.causes().exactly_one().ok()?.exact() }
 
     pub fn at(self, site: impl Into<Site>) -> Self {
         let site = site.into();
@@ -235,12 +248,10 @@ impl DeploymentError {
         self.map(|cause| cause.around(Context::During(operation.clone())))
     }
 
+    pub(crate) fn map(self, change: impl Fn(Cause) -> Cause) -> Self { Self(self.0.into_nonempty_iter().map(change).collect()) }
     pub(crate) fn within(self, environment: Option<&Name>) -> Self { self.map(|cause| Cause { environment: cause.environment.or_else(|| environment.cloned()), ..cause }) }
-
     pub(crate) fn of_preview(self, preview: Option<&Name>) -> Self { self.map(|cause| Cause { preview: cause.preview.or_else(|| preview.cloned()), ..cause }) }
-
     pub(crate) fn suggesting(self, next: &SuggestedCall) -> Self { self.map(|cause| Cause { next: Some(next.clone()), ..cause }) }
-
     pub(crate) fn cleanup(self, cleanup: impl Into<Self>) -> Self { self.beside(cleanup.into().map(|cause| cause.around(Context::Cleanup))) }
 
     pub(crate) fn cleaned<T>(result: Result<T, Self>, cleanup: Result<(), Self>) -> Result<T, Self> {
@@ -249,58 +260,6 @@ impl DeploymentError {
             (result, cleanup) => result.and_then(|value| cleanup.map(|()| value)),
         }
     }
-
-    // --- [SOURCES]
-
-    pub fn causes(&self) -> impl Iterator<Item = &Cause> { self.0.iter() }
-
-    pub(crate) fn reason_at(&self, address: &Address) -> impl fmt::Display {
-        let is_own = move |cause: &Cause| cause.site().is_some_and(|site| site.subject.try_as_declared_ref() == Some(address));
-        fmt::from_fn(move |out| write!(out, "{}", self.causes().format_with("\n", |cause, line| if is_own(cause) { line(&cause.reason()) } else { line(cause) })))
-    }
-
-    pub fn find<E: Error + 'static>(&self) -> Option<&E> { self.causes().find_map(Cause::find) }
-
-    pub fn only<E: Error + 'static>(&self) -> Option<&E> { self.causes().exactly_one().ok().filter(|cause| cause.context.is_empty())?.exact() }
-
-    fn recorded(&self) -> Option<&Failure<Value>> { self.causes().exactly_one().ok()?.exact() }
-
-    // --- [QUESTIONS]
-
-    pub fn class(&self) -> FailureClass { self.causes().filter(|cause| !cause.is_cleanup()).map(Cause::class).max().unwrap_or_else(|| self.0.first().class()) }
-
-    pub fn advice(&self) -> Option<SuggestedCall> { self.causes().find_map(Cause::advice) }
-
-    pub fn diagnostics(&self) -> Vec<Diagnostic<String>> { self.causes().flat_map(|cause| cause.source.diagnostics()).collect() }
-
-    pub(crate) fn holder(&self) -> Option<Box<Holder>> { if let Some(StateFailure::Held { holder, .. }) = self.only() { Some(holder.clone()) } else { None } }
-
-    pub(crate) fn cancel(&self) -> Option<Cancel> { self.only::<Ended>().map(|ended| ended.cancel) }
-
-    pub fn is_unfinished(&self) -> bool { self.causes().all(|cause| cause.find::<Pending>().is_some()) }
-
-    pub(crate) fn is_waiting(&self) -> bool { self.causes().all(|cause| matches!(cause.exact(), Some(Pending::Awaiting(_))) || matches!(cause.exact(), Some(StateFailure::Held { .. }))) }
-
-    pub(crate) fn is_claimed(&self) -> bool { self.causes().all(|cause| matches!(cause.exact(), Some(StateFailure::Held { .. }))) }
-
-    pub(crate) fn is_postponed(&self) -> bool {
-        self.causes().all(|cause| {
-            let is_rival = matches!(cause.exact(), Some(StateFailure::Held { .. } | StateFailure::Changed { .. }));
-            let is_stopped = matches!(cause.exact(), Some(Ended { cancel: Cancel::Requested | Cancel::Signal(_), .. }));
-            is_rival || is_stopped || matches!(cause.find(), Some(Pending::Stopped | Pending::Unobserved | Pending::Underway { .. } | Pending::Awaiting(_)))
-        })
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.causes().all(|cause| matches!(cause.exact(), Some(Ended { cancel: Cancel::Requested, .. })) || cause.exact::<Failure<Value>>().is_some_and(|failure| failure.cancelled))
-    }
-
-    pub fn needs_group(&self) -> bool {
-        let has_ended = |cause: &Cause| cause.exact::<Ended>().is_some() || cause.exact::<Failure<Value>>().is_some_and(|failure| failure.cancelled);
-        self.causes().any(|cause| cause.exact::<Regroup>().is_some()) && !self.causes().any(has_ended)
-    }
-
-    // --- [RESULTS]
 
     pub(crate) fn contained<T>(result: Result<T, Self>) -> Result<Result<T, Self>, Self> {
         match result {
@@ -323,6 +282,8 @@ impl DeploymentError {
         }
     }
 }
+
+impl Error for DeploymentError {}
 
 impl StepError<Address> for DeploymentError {
     fn find_source<Source: Error + 'static>(&self) -> Option<&Source> { self.find() }
@@ -349,8 +310,6 @@ impl StepError<Address> for DeploymentError {
 
     fn with_cleanup(self, cleanup: Self) -> Self { self.cleanup(cleanup) }
 }
-
-// --- [CONVERSIONS]
 
 impl From<Cause> for DeploymentError {
     fn from(cause: Cause) -> Self { Self(NEVec::new(cause)) }
@@ -381,8 +340,6 @@ impl From<Unreleased<Self>> for DeploymentError {
     fn from(Unreleased { failure, release }: Unreleased<Self>) -> Self { failure.cleanup(release) }
 }
 
-// --- [SERIALIZATION]
-
 impl Serialize for DeploymentError {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { Failure::<()>::new(self, None).serialize(serializer) }
 }
@@ -393,12 +350,12 @@ impl<'de> Deserialize<'de> for DeploymentError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn refused(address: &Address, reason: impl fmt::Display) -> DeploymentError { DeploymentError::reported(FailureClass::Refused, reason.to_string()).at(address.clone()) }
-
 pub fn during<E>(operation: impl fmt::Display) -> impl FnOnce(E) -> DeploymentError
 where DeploymentError: From<E> {
     move |error| DeploymentError::from(error).during(operation.to_string())
 }
+
+pub(crate) fn refused(address: &Address, reason: impl fmt::Display) -> DeploymentError { DeploymentError::reported(FailureClass::Refused, reason.to_string()).at(address.clone()) }
 
 pub(crate) fn both<A, B>(first: Result<A, DeploymentError>, second: Result<B, DeploymentError>) -> Result<(A, B), DeploymentError> {
     Validated::from(first).map2(Validated::from(second), |first, second| (first, second)).ok().map_err(DeploymentError::from)

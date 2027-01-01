@@ -12,6 +12,56 @@ use super::screen::Screen;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug)]
+pub struct LineWriter {
+    screen: Arc<Screen>,
+    format: Format,
+    prefix: String,
+    pending: Vec<u8>,
+}
+
+impl LineWriter {
+    pub(super) const fn new(screen: Arc<Screen>, format: Format, prefix: String) -> Self { Self { screen, format, prefix, pending: Vec::new() } }
+
+    fn print(&mut self, length: usize) -> io::Result<()> {
+        let Self { screen, format, prefix, pending } = self;
+        let complete = pending.drain(..length).collect::<Vec<_>>();
+        let lines = complete.split_inclusive(|&byte| byte == b'\n').map(|line| line.strip_suffix(b"\n").unwrap_or(line));
+        let text = lines.flat_map(|line| [prefix.as_bytes(), &format.apply(line), b"\n"].concat()).collect::<Vec<_>>();
+        screen.print(&text)
+    }
+}
+
+impl Clone for LineWriter {
+    fn clone(&self) -> Self { Self { screen: self.screen.clone(), format: self.format.clone(), prefix: self.prefix.clone(), pending: Vec::new() } }
+}
+
+impl Drop for LineWriter {
+    fn drop(&mut self) {
+        match self.pending.len() {
+            0 => (),
+            length => drop(self.print(length)),
+        }
+    }
+}
+
+impl Write for LineWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        const LONGEST: usize = 1 << 16;
+        self.pending.extend_from_slice(bytes);
+        let complete = self.pending.iter().rposition(|&byte| byte == b'\n').map(|last| last + 1);
+        complete.or_else(|| (self.pending.len() > LONGEST).then_some(self.pending.len())).map_or(Ok(()), |length| self.print(length)).map(|()| bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+impl AsyncWrite for LineWriter {
+    fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> { Poll::Ready(self.write(bytes)) }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum Format {
     Raw,
@@ -67,56 +117,4 @@ impl Perform for PrintedLine<'_> {
         styles.extend((!params.iter().all(resets)).then_some(style));
         styles.retain_back(REMEMBERED);
     }
-}
-
-#[derive(Debug)]
-pub struct LineWriter {
-    screen: Arc<Screen>,
-    format: Format,
-    prefix: String,
-    pending: Vec<u8>,
-}
-
-impl LineWriter {
-    pub(super) const fn new(screen: Arc<Screen>, format: Format, prefix: String) -> Self { Self { screen, format, prefix, pending: Vec::new() } }
-
-    fn print(&mut self, length: usize) -> io::Result<()> {
-        let Self { screen, format, prefix, pending } = self;
-        let complete = pending.drain(..length).collect::<Vec<_>>();
-        let lines = complete.split_inclusive(|&byte| byte == b'\n').map(|line| line.strip_suffix(b"\n").unwrap_or(line));
-        let text = lines.flat_map(|line| [prefix.as_bytes(), &format.apply(line), b"\n"].concat()).collect::<Vec<_>>();
-        screen.print(&text)
-    }
-}
-
-impl Clone for LineWriter {
-    fn clone(&self) -> Self { Self { screen: self.screen.clone(), format: self.format.clone(), prefix: self.prefix.clone(), pending: Vec::new() } }
-}
-
-impl Drop for LineWriter {
-    fn drop(&mut self) {
-        match self.pending.len() {
-            0 => (),
-            length => drop(self.print(length)),
-        }
-    }
-}
-
-impl Write for LineWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        const LONGEST: usize = 1 << 16;
-        self.pending.extend_from_slice(bytes);
-        let complete = self.pending.iter().rposition(|&byte| byte == b'\n').map(|last| last + 1);
-        complete.or_else(|| (self.pending.len() > LONGEST).then_some(self.pending.len())).map_or(Ok(()), |length| self.print(length)).map(|()| bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
-}
-
-impl AsyncWrite for LineWriter {
-    fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> { Poll::Ready(self.write(bytes)) }
-
-    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { Poll::Ready(Ok(())) }
 }

@@ -21,6 +21,8 @@ const SYNTAX: &str = "BUILDKIT_SYNTAX";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [REQUESTS]
+
 impl Gateway {
     pub(super) fn frontend<'solve>(&'solve self, definition: &'solve Definition, name: &'solve str, targets: &'solve [Platform]) -> BoxFuture<'solve, Result<SolveRequest, Status>> {
         async move {
@@ -37,6 +39,18 @@ impl Gateway {
             apps.into_iter().try_fold(self.dockerfile(definition, name, targets), |request, (context, platform, app)| with_app(request, context, platform, app))
         }
         .boxed()
+    }
+
+    pub(super) async fn files(&self, request: SolveRequest, files: Files<'_>) -> Result<frontend::Result, Status> {
+        match files {
+            Files::Stage => self.solve(request).await,
+            Files::Difference { from, to } => {
+                let stage = |name: &str| SolveRequest { frontend_opt: request.frontend_opt.clone().into_iter().chain([option("target", name)]).collect(), ..request.clone() };
+                let (from, to) = future::join(self.solve(stage(from)), self.solve(stage(to))).await;
+                let definition = llb::difference(graph(from?)?, graph(to?)?).map_err(|source| Status::internal(source.to_string()))?;
+                self.solve(SolveRequest { definition: Some(definition), cache_imports: self.cache.clone(), ..SolveRequest::default() }).await
+            }
+        }
     }
 
     fn dockerfile(&self, definition: &Definition, name: &str, targets: &[Platform]) -> SolveRequest {
@@ -70,18 +84,6 @@ impl Gateway {
         let inputs = inputs.into_iter().chain(folders.into_iter().flatten()).collect();
         SolveRequest { frontend: "dockerfile.v0".to_owned(), frontend_opt: options.collect(), frontend_inputs: inputs, ..SolveRequest::default() }
     }
-
-    pub(super) async fn files(&self, request: SolveRequest, files: Files<'_>) -> Result<frontend::Result, Status> {
-        match files {
-            Files::Stage => self.solve(request).await,
-            Files::Difference { from, to } => {
-                let stage = |name: &str| SolveRequest { frontend_opt: request.frontend_opt.clone().into_iter().chain([option("target", name)]).collect(), ..request.clone() };
-                let (from, to) = future::join(self.solve(stage(from)), self.solve(stage(to))).await;
-                let definition = llb::difference(graph(from?)?, graph(to?)?).map_err(|source| Status::internal(source.to_string()))?;
-                self.solve(SolveRequest { definition: Some(definition), cache_imports: self.cache.clone(), ..SolveRequest::default() }).await
-            }
-        }
-    }
 }
 
 fn with_app(request: SolveRequest, context: &str, platform: &Platform, app: frontend::Result) -> Result<SolveRequest, Status> {
@@ -105,8 +107,6 @@ fn graph(answer: frontend::Result) -> Result<pb::Definition, Status> {
 
 pub(super) fn option(key: &str, value: &str) -> (String, String) { (key.to_owned(), value.to_owned()) }
 
-fn argument(name: &str, value: &str) -> (String, String) { option(&format!("build-arg:{name}"), value) }
-
 pub(super) fn syntax(Definition { dockerfile, variables, .. }: &Definition) -> Option<&str> {
     const DIRECTIVE: &str = "syntax";
     const DIRECTIVES: [&str; 3] = [DIRECTIVE, "escape", "check"];
@@ -119,3 +119,5 @@ pub(super) fn syntax(Definition { dockerfile, variables, .. }: &Definition) -> O
     };
     variables.get(SYNTAX).and_then(Variable::argument).or_else(|| ["#", "//"].into_iter().find_map(stated))?.split_whitespace().next()
 }
+
+fn argument(name: &str, value: &str) -> (String, String) { option(&format!("build-arg:{name}"), value) }

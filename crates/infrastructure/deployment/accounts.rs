@@ -95,9 +95,9 @@ pub struct Accounts {
 }
 
 impl Accounts {
-    fn over(supply: Supply) -> Self { Self { supply: Arc::new(supply), prefix: None, clients: Cache::default() } }
-
     pub(crate) fn read(source: &Source, run: &Run, host: &Host) -> Self { Self::over(Supply { origin: Some((source.clone(), run.reads.clone(), host.clone())), secrets: OnceCell::new() }) }
+
+    fn over(supply: Supply) -> Self { Self { supply: Arc::new(supply), prefix: None, clients: Cache::default() } }
 
     pub(crate) async fn credentials(&self) -> Result<&Secrets, AccountError> {
         let Supply { origin, secrets } = &*self.supply;

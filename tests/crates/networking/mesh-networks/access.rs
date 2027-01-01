@@ -14,7 +14,6 @@ use crate::fixtures::{ControlPlane, NETBIRD, POLICY, ROUTER, TAILSCALE, connecti
 // --- [VALUES] --------------------------------------------------------------------------
 
 const OWNER: Uuid = Uuid::from_u128(1);
-
 const COPIES: Protocol = Protocol::Udp(Ports::new(10_000, 32_767).unwrap());
 
 // --- [FIXTURES] ------------------------------------------------------------------------

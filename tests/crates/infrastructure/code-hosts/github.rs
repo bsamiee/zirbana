@@ -100,6 +100,8 @@ fn every_pull_request_that_a_push_merged_into_its_branch_is_found() -> Outcome {
     })
 }
 
+// --- [RUNS]
+
 #[rstest]
 #[case::without_a_conclusion(Some(json!({})), false)]
 #[case::cancelled(Some(json!({ "conclusion": "cancelled" })), true)]

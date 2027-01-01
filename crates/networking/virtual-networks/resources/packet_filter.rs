@@ -31,37 +31,6 @@ pub struct Firewall {
     pub undecoded: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct FirewallRequest<'input> {
-    pub owner: Uuid,
-    pub network: &'input str,
-    pub subnets: BTreeMap<IpNet, &'input str> = BTreeMap::new(),
-    pub private: BTreeSet<IpNet> = BTreeSet::new(),
-    pub ingress: BTreeSet<IngressRule>,
-    pub internet: bool = false,
-    pub closes: bool = false,
-}
-
-impl zirbana_accounts::Resource for Firewall {
-    type Change<'input> = FirewallRequest<'input>;
-    type Request<'input> = FirewallRequest<'input>;
-
-    const KIND: &'static str = "firewall";
-
-    fn compare(found: &Observation<Self>, wanted: &FirewallRequest<'_>, (): ()) -> Comparison {
-        let (held, is_covered) = (&found.observed, found.observed.covers(wanted.subnets.keys()));
-        let rows = [
-            held.obstacle(wanted).map(|reason| (Difference::new("obstacle", None::<&str>, reason), Some(Refusal::State("another owner closes what it opens")))),
-            held.exposes_machines.then(|| (Difference::new("exposesMachines", false, true), None)),
-            (!is_covered && found.owner.is_none()).then(|| (Difference::new("firewall", true, false), None)),
-            (wanted.internet && held.internet_gateway.is_none()).then(|| (Difference::new("internetGateway", true, false), None)),
-            (!is_covered && !held.exposes_machines).then(|| (Difference::new("subnets", wanted.subnets.keys().collect::<Vec<_>>(), &held.subnets), None)),
-            (!held.matches(wanted)).then(|| (Difference::new("ingress", &wanted.ingress, &held.ingress), None)),
-        ];
-        compared(!found.is_ready(), rows)
-    }
-}
-
 impl Firewall {
     pub fn read(owner: Option<Uuid>, rules: impl IntoIterator<Item = NativeRule>, desired: &BTreeSet<IngressRule>, mut precedence: impl FnMut(&IngressRule) -> Option<i32>) -> Self {
         let rules = rules.into_iter().collect_vec();
@@ -107,20 +76,14 @@ impl Firewall {
 
     pub fn admits(&self, rule: &IngressRule) -> bool { self.is_open(rule) || self.ingress.iter().any(|open| open.covers(rule) && !self.blocked.contains_key(open)) }
 
-    fn is_open(&self, rule: &IngressRule) -> bool { self.unmanaged.iter().any(|open| open.covers(rule)) }
+    pub fn covers<'range>(&self, subnets: impl IntoIterator<Item = &'range IpNet>) -> bool {
+        !self.exposes_machines && self.subnets.as_ref().is_none_or(|guarded| subnets.into_iter().all(|range| guarded.contains(range)))
+    }
 
     pub(crate) fn obstacle(&self, request: &FirewallRequest<'_>) -> Option<String> {
         let guarded = request.subnets.keys().find_map(|range| Some(format!("{} stands in front of {range}", self.guards.get(range)?)));
         let closed = |rule: &IngressRule| Some(format!("{rule} is closed by `{}`", self.blocked.get(rule).filter(|_| !self.is_open(rule))?));
         guarded.or_else(|| request.ingress.iter().find_map(closed)).filter(|_| !request.closes)
-    }
-
-    pub fn covers<'range>(&self, subnets: impl IntoIterator<Item = &'range IpNet>) -> bool {
-        !self.exposes_machines && self.subnets.as_ref().is_none_or(|guarded| subnets.into_iter().all(|range| guarded.contains(range)))
-    }
-
-    fn missing<'rules>(&'rules self, desired: &'rules BTreeSet<IngressRule>) -> impl Iterator<Item = IngressRule> + 'rules {
-        desired.difference(&self.ingress).filter(move |rule| !self.is_open(rule)).copied()
     }
 
     pub(crate) fn managed(&self, request: &FirewallRequest<'_>) -> BTreeSet<IngressRule> {
@@ -129,9 +92,44 @@ impl Firewall {
     }
 
     pub(crate) fn matches(&self, request: &FirewallRequest<'_>) -> bool { self.managed(request) == self.ingress }
+
+    fn is_open(&self, rule: &IngressRule) -> bool { self.unmanaged.iter().any(|open| open.covers(rule)) }
+
+    fn missing<'rules>(&'rules self, desired: &'rules BTreeSet<IngressRule>) -> impl Iterator<Item = IngressRule> + 'rules {
+        desired.difference(&self.ingress).filter(move |rule| !self.is_open(rule)).copied()
+    }
 }
 
-// --- [ACCESS]
+impl zirbana_accounts::Resource for Firewall {
+    type Request<'input> = FirewallRequest<'input>;
+    type Change<'input> = FirewallRequest<'input>;
+
+    const KIND: &'static str = "firewall";
+
+    fn compare(found: &Observation<Self>, wanted: &FirewallRequest<'_>, (): ()) -> Comparison {
+        let (held, is_covered) = (&found.observed, found.observed.covers(wanted.subnets.keys()));
+        let rows = [
+            held.obstacle(wanted).map(|reason| (Difference::new("obstacle", None::<&str>, reason), Some(Refusal::State("another owner closes what it opens")))),
+            held.exposes_machines.then(|| (Difference::new("exposesMachines", false, true), None)),
+            (!is_covered && found.owner.is_none()).then(|| (Difference::new("firewall", true, false), None)),
+            (wanted.internet && held.internet_gateway.is_none()).then(|| (Difference::new("internetGateway", true, false), None)),
+            (!is_covered && !held.exposes_machines).then(|| (Difference::new("subnets", wanted.subnets.keys().collect::<Vec<_>>(), &held.subnets), None)),
+            (!held.matches(wanted)).then(|| (Difference::new("ingress", &wanted.ingress, &held.ingress), None)),
+        ];
+        compared(!found.is_ready(), rows)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FirewallRequest<'input> {
+    pub owner: Uuid,
+    pub network: &'input str,
+    pub subnets: BTreeMap<IpNet, &'input str> = BTreeMap::new(),
+    pub private: BTreeSet<IpNet> = BTreeSet::new(),
+    pub ingress: BTreeSet<IngressRule>,
+    pub internet: bool = false,
+    pub closes: bool = false,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -177,8 +175,6 @@ impl fmt::Display for InternetAccess {
     }
 }
 
-// --- [NATIVE_RULES]
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Verdict {
     #[default]
@@ -199,12 +195,6 @@ pub struct NativeRule {
 }
 
 impl NativeRule {
-    pub(crate) fn denial<'native>(ahead: impl IntoIterator<Item = &'native Self>, rule: &IngressRule) -> Option<String> {
-        let met = ahead.into_iter().filter(|denial| denial.traffic.iter().flatten().any(|closed| closed.meets(rule))).collect_vec();
-        let closed = met.iter().flat_map(|denial| &denial.traffic).flatten().copied().collect_vec();
-        rule.without(&closed).next().is_none().then(|| met.iter().map(|denial| &denial.text).join(" and "))
-    }
-
     pub fn evaluated(lists: impl IntoIterator<Item = impl IntoIterator<Item = Self>>) -> impl Iterator<Item = Self> {
         let effective = lists.into_iter().scan(Vec::new(), |decided: &mut Vec<IngressRule>, list| {
             let list = list.into_iter().collect_vec();
@@ -221,5 +211,11 @@ impl NativeRule {
             Some(left)
         });
         effective.flatten().map(|rule| if rule.verdict == Verdict::Inspect { Self { traffic: None, ..rule } } else { rule })
+    }
+
+    pub(crate) fn denial<'native>(ahead: impl IntoIterator<Item = &'native Self>, rule: &IngressRule) -> Option<String> {
+        let met = ahead.into_iter().filter(|denial| denial.traffic.iter().flatten().any(|closed| closed.meets(rule))).collect_vec();
+        let closed = met.iter().flat_map(|denial| &denial.traffic).flatten().copied().collect_vec();
+        rule.without(&closed).next().is_none().then(|| met.iter().map(|denial| &denial.text).join(" and "))
     }
 }

@@ -58,7 +58,6 @@ struct Selection<'run> {
 
 impl Selection<'_> {
     fn includes(&self, address: &Address) -> bool { self.requested.is_empty() || self.requested.iter().any(|wanted| wanted.contains(address)) }
-
     fn exemption(&self, machine: &Id<{ Kind::Machine }>) -> Option<String> { exemption(self.state, machine).or_else(|| self.silent.contains(machine).then(|| keeps("silent"))) }
 }
 
@@ -410,14 +409,45 @@ impl OpenRotation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl Operator<'_> {
+    pub async fn rotation(&self, requested: Requested) -> Result<Plan, DeploymentError> {
+        let state = self.state().await?;
+        let deployed = deployed(self, &state);
+        let operator = self.with_document(&deployed)?;
+        let rotation = OpenRotation::open(&operator, &state, &requested).await?;
+        boxed(|| Plan::new(&operator, &state, &rotation, requested.interrupt)).await
+    }
+
+    pub async fn rotate(&self, mut requested: Requested) -> Result<(Rotated, Option<DeploymentError>), DeploymentError> {
+        let (rotated, failure) = loop {
+            let command = format!("rotate {}", self.name());
+            let (rotated, advanced) = self.claimed(environment_scope(), command, async |claimed| boxed(|| attempt(claimed, &requested)).await).await?;
+            let waited = match advanced {
+                Ok(()) if rotated.phase.is_open() => boxed(|| self.await_pending()).await,
+                ended => break (rotated, ended.err()),
+            };
+            match waited {
+                Ok(()) => requested = Requested { id: Some(rotated.id), ..Requested::default() },
+                Err(error) => break (rotated, Some(error)),
+            }
+        };
+        rotated.unsupported.iter().for_each(|(address, reason)| tracing::warn!(%address, %reason, "credential rotation requires its supplier"));
+        Ok((rotated, failure))
+    }
+
+    fn serves(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> bool {
+        self.find(machine).is_some() && state.hosts.contains_key(machine) && !state.target(machine.name()).is_out_of_service()
+    }
+
+    fn awaits(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> bool { self.find(machine).is_some() && state.target(machine.name()).is_out_of_service() }
+}
+
 fn permit(refusals: impl IntoIterator<Item = (impl Borrow<Address>, impl fmt::Display)>) -> Result<(), DeploymentError> {
     DeploymentError::all(refusals.into_iter().map(|(address, reason)| refused(address.borrow(), reason)))
 }
 
 fn keeps(condition: impl fmt::Display) -> String { format!("its machine is {condition}, so it keeps its former credentials. Rotate it again once that machine is in service") }
-
 fn is_silent(error: &DeploymentError) -> bool { error.find::<SshError>().is_some_and(SshError::is_retryable) }
-
 fn exemption(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Option<String> { Some(state.target(machine.name()).availability).filter(Availability::is_out_of_service).map(keeps) }
 
 fn lent(state: &Snapshot, includes: impl Fn(&Address) -> bool, exemption: impl Fn(&Id<{ Kind::Machine }>) -> Option<String>) -> (BTreeSet<Address>, BTreeMap<Address, String>) {
@@ -467,39 +497,6 @@ async fn attempt(claimed: &Claimed<'_>, requested: &Requested) -> Result<(Rotate
     }
     let advanced = boxed(|| OpenRotation::advance(claimed)).await;
     Ok((Rotated::recorded(&claimed.state(), claimed.name()).ok_or_else(OpenRotation::absent)?, advanced))
-}
-
-impl Operator<'_> {
-    fn serves(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> bool {
-        self.find(machine).is_some() && state.hosts.contains_key(machine) && !state.target(machine.name()).is_out_of_service()
-    }
-
-    fn awaits(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> bool { self.find(machine).is_some() && state.target(machine.name()).is_out_of_service() }
-
-    pub async fn rotation(&self, requested: Requested) -> Result<Plan, DeploymentError> {
-        let state = self.state().await?;
-        let deployed = deployed(self, &state);
-        let operator = self.with_document(&deployed)?;
-        let rotation = OpenRotation::open(&operator, &state, &requested).await?;
-        boxed(|| Plan::new(&operator, &state, &rotation, requested.interrupt)).await
-    }
-
-    pub async fn rotate(&self, mut requested: Requested) -> Result<(Rotated, Option<DeploymentError>), DeploymentError> {
-        let (rotated, failure) = loop {
-            let command = format!("rotate {}", self.name());
-            let (rotated, advanced) = self.claimed(environment_scope(), command, async |claimed| boxed(|| attempt(claimed, &requested)).await).await?;
-            let waited = match advanced {
-                Ok(()) if rotated.phase.is_open() => boxed(|| self.await_pending()).await,
-                ended => break (rotated, ended.err()),
-            };
-            match waited {
-                Ok(()) => requested = Requested { id: Some(rotated.id), ..Requested::default() },
-                Err(error) => break (rotated, Some(error)),
-            }
-        };
-        rotated.unsupported.iter().for_each(|(address, reason)| tracing::warn!(%address, %reason, "credential rotation requires its supplier"));
-        Ok((rotated, failure))
-    }
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

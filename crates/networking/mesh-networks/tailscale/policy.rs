@@ -20,98 +20,7 @@ use crate::access::{ExternalPolicy, Ports, Protocol, Rules};
 use crate::control_plane::{Access, Difference, Policies, Rule};
 use crate::mesh::Revision;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const HUJSON: HeaderValue = HeaderValue::from_static("application/hujson");
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct Sections {
-    #[serde(default)]
-    acls: Vec<Acl>,
-    #[serde(default)]
-    grants: Vec<Grant>,
-    #[serde(default)]
-    groups: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    hosts: BTreeMap<String, String>,
-    #[serde(default)]
-    ipsets: BTreeMap<String, Vec<String>>,
-    #[serde(default, rename = "tagowners")]
-    tag_owners: BTreeMap<String, Value>,
-}
-
-impl Sections {
-    fn selects(&self, selector: &str, device: &Device) -> bool {
-        let is_tagged = device.tags.as_ref().is_some_and(|tags| !tags.is_empty());
-        let belongs_to = |user: &str| !is_tagged && device.user == user;
-        let holds = |range: &str| device.addresses.iter().any(|address| contains(range, *address));
-        match selector.split_once(':') {
-            _ if selector == "*" => true,
-            _ if selector.contains('@') => belongs_to(selector),
-            Some(("tag", _)) => device.tags.iter().flatten().any(|tag| tag == selector),
-            Some(("group", _)) => self.groups.get(selector).into_iter().flatten().any(|user| belongs_to(user)),
-            Some(("autogroup", "danger-all")) => true,
-            Some(("autogroup", "tagged")) => is_tagged,
-            Some(("autogroup", "internet" | "shared")) => false,
-            Some(("autogroup", _)) => !is_tagged,
-            Some(("host", name)) => self.hosts.get(name).is_some_and(|range| holds(range)),
-            Some(("ipset", _)) if let Some((id, _)) = own_set(selector) =>
-                id == device.node_id && self.ipsets.get(selector).is_some_and(|set| set.iter().cloned().collect::<BTreeSet<_>>() == texts(&device.addresses)),
-            Some(("ipset", _)) => {
-                let operations = self.ipsets.get(selector).into_iter().flatten().rev().map(|operation| match operation.split_once(' ') {
-                    Some((action, target)) => (action != "remove", target),
-                    None => (true, operation.as_str()),
-                });
-                operations.into_iter().find(|(_, target)| self.selects(target, device)).is_some_and(|(is_added, _)| is_added)
-            }
-            _ => holds(self.hosts.get(selector).map_or(selector, String::as_str)),
-        }
-    }
-
-    fn rules(&self, devices: &[Device]) -> Vec<Rule> {
-        let acls = self.acls.iter().flat_map(|Acl { src, dst, proto }| {
-            let targets = dst.iter().filter_map(|target| target.rsplit_once(':'));
-            targets.map(move |(target, ports)| Grant { src: src.clone(), dst: vec![target.to_owned()], ip: vec![iter::chain(proto.as_deref(), [ports]).join(":")] })
-        });
-        let selected = |selectors: &Vec<String>| {
-            let selected = devices.iter().filter(|device| selectors.iter().any(|selector| self.selects(selector, device)));
-            selected.map(|device| device.node_id.clone()).collect::<BTreeSet<_>>()
-        };
-        let rules = acls.chain(self.grants.iter().cloned()).map(|grant| {
-            let opened = grant.ip.iter().map(|entry| entry.rsplit_once(':').unwrap_or(("*", entry)));
-            let protocols = opened.flat_map(|(name, ports)| Protocol::read(name, [ports]).unwrap_or_else(|| vec![Protocol::Any])).collect();
-            let [src, dst, ip] = [&grant.src, &grant.dst, &grant.ip].map(|parts| parts.join(", "));
-            let name = format!("{src} to {dst} on {ip}");
-            Rule { owner: grant.owner(), openings: vec![([&grant.src, &grant.dst].map(selected), protocols)], id: name.clone(), name }
-        });
-        rules.collect()
-    }
-}
-
-#[derive(Deserialize)]
-struct Acl {
-    #[serde(default, alias = "users")]
-    src: Vec<String>,
-    #[serde(default, alias = "ports")]
-    dst: Vec<String>,
-    proto: Option<String>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-struct Grant {
-    #[serde(default)]
-    src: Vec<String>,
-    #[serde(default)]
-    dst: Vec<String>,
-    #[serde(default)]
-    ip: Vec<String>,
-}
-
-impl Grant {
-    fn owner(&self) -> Option<Uuid> { self.src.iter().chain(&self.dst).map(|selector| Some(own_set(selector)?.1)).all_equal_value().ok().flatten() }
-}
 
 pub(crate) struct PolicyFile {
     version: Option<HeaderValue>,
@@ -144,9 +53,94 @@ impl PolicyFile {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+#[derive(Deserialize)]
+struct Sections {
+    #[serde(default)]
+    acls: Vec<Acl>,
+    #[serde(default)]
+    grants: Vec<Grant>,
+    #[serde(default)]
+    groups: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    hosts: BTreeMap<String, String>,
+    #[serde(default)]
+    ipsets: BTreeMap<String, Vec<String>>,
+    #[serde(default, rename = "tagowners")]
+    tag_owners: BTreeMap<String, Value>,
+}
 
-// --- [ACCESS]
+impl Sections {
+    fn rules(&self, devices: &[Device]) -> Vec<Rule> {
+        let acls = self.acls.iter().flat_map(|Acl { src, dst, proto }| {
+            let targets = dst.iter().filter_map(|target| target.rsplit_once(':'));
+            targets.map(move |(target, ports)| Grant { src: src.clone(), dst: vec![target.to_owned()], ip: vec![iter::chain(proto.as_deref(), [ports]).join(":")] })
+        });
+        let selected = |selectors: &Vec<String>| {
+            let selected = devices.iter().filter(|device| selectors.iter().any(|selector| self.selects(selector, device)));
+            selected.map(|device| device.node_id.clone()).collect::<BTreeSet<_>>()
+        };
+        let rules = acls.chain(self.grants.iter().cloned()).map(|grant| {
+            let opened = grant.ip.iter().map(|entry| entry.rsplit_once(':').unwrap_or(("*", entry)));
+            let protocols = opened.flat_map(|(name, ports)| Protocol::read(name, [ports]).unwrap_or_else(|| vec![Protocol::Any])).collect();
+            let [src, dst, ip] = [&grant.src, &grant.dst, &grant.ip].map(|parts| parts.join(", "));
+            let name = format!("{src} to {dst} on {ip}");
+            Rule { owner: grant.owner(), openings: vec![([&grant.src, &grant.dst].map(selected), protocols)], id: name.clone(), name }
+        });
+        rules.collect()
+    }
+
+    fn selects(&self, selector: &str, device: &Device) -> bool {
+        let is_tagged = device.tags.as_ref().is_some_and(|tags| !tags.is_empty());
+        let belongs_to = |user: &str| !is_tagged && device.user == user;
+        let holds = |range: &str| device.addresses.iter().any(|address| contains(range, *address));
+        match selector.split_once(':') {
+            _ if selector == "*" => true,
+            _ if selector.contains('@') => belongs_to(selector),
+            Some(("tag", _)) => device.tags.iter().flatten().any(|tag| tag == selector),
+            Some(("group", _)) => self.groups.get(selector).into_iter().flatten().any(|user| belongs_to(user)),
+            Some(("autogroup", "danger-all")) => true,
+            Some(("autogroup", "tagged")) => is_tagged,
+            Some(("autogroup", "internet" | "shared")) => false,
+            Some(("autogroup", _)) => !is_tagged,
+            Some(("host", name)) => self.hosts.get(name).is_some_and(|range| holds(range)),
+            Some(("ipset", _)) if let Some((id, _)) = own_set(selector) =>
+                id == device.node_id && self.ipsets.get(selector).is_some_and(|set| set.iter().cloned().collect::<BTreeSet<_>>() == texts(&device.addresses)),
+            Some(("ipset", _)) => {
+                let operations = self.ipsets.get(selector).into_iter().flatten().rev().map(|operation| match operation.split_once(' ') {
+                    Some((action, target)) => (action != "remove", target),
+                    None => (true, operation.as_str()),
+                });
+                operations.into_iter().find(|(_, target)| self.selects(target, device)).is_some_and(|(is_added, _)| is_added)
+            }
+            _ => holds(self.hosts.get(selector).map_or(selector, String::as_str)),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Acl {
+    #[serde(default, alias = "users")]
+    src: Vec<String>,
+    #[serde(default, alias = "ports")]
+    dst: Vec<String>,
+    proto: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Grant {
+    #[serde(default)]
+    src: Vec<String>,
+    #[serde(default)]
+    dst: Vec<String>,
+    #[serde(default)]
+    ip: Vec<String>,
+}
+
+impl Grant {
+    fn owner(&self) -> Option<Uuid> { self.src.iter().chain(&self.dst).map(|selector| Some(own_set(selector)?.1)).all_equal_value().ok().flatten() }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Policies for Tailnet {
@@ -184,14 +178,16 @@ impl Policies for Tailnet {
         let text = file.with(holder, sets, grants)?;
         self.validate(&text).await?;
         let version = file.version.clone().ok_or_else(|| PROVIDER.refuse("the policy file", "Tailscale stated no version of it to compare a change with"))?;
-        let request = self.api.request(Method::POST, ["tailnet", &self.name, "acl"])?.header(CONTENT_TYPE, HUJSON).header(IF_MATCH, version).body(text);
+        let request = self.api.request(Method::POST, ["tailnet", &self.name, "acl"])?.header(CONTENT_TYPE, Self::HUJSON).header(IF_MATCH, version).body(text);
         Ok(Revision { rules, write: Some(Mutations::new().then([async move { self.api.send(request).await.map(|_| Operation::default()) }])) })
     }
 }
 
 impl Tailnet {
+    const HUJSON: HeaderValue = HeaderValue::from_static("application/hujson");
+
     pub(super) async fn policy(&self) -> Result<PolicyFile, ProviderError> {
-        let request = self.api.request(Method::GET, ["tailnet", &self.name, "acl"])?.header(ACCEPT, HUJSON);
+        let request = self.api.request(Method::GET, ["tailnet", &self.name, "acl"])?.header(ACCEPT, Self::HUJSON);
         let Response { headers, body, .. } = self.api.send(request).await?;
         let text = String::from_utf8_lossy(&body).into_owned();
         let lowercase = |section: Value| match section {
@@ -221,7 +217,7 @@ impl Tailnet {
             #[serde(default)]
             errors: Vec<String>,
         }
-        let request = self.api.request(Method::POST, ["tailnet", &self.name, "acl", "validate"])?.header(CONTENT_TYPE, HUJSON).body(text.to_owned());
+        let request = self.api.request(Method::POST, ["tailnet", &self.name, "acl", "validate"])?.header(CONTENT_TYPE, Self::HUJSON).body(text.to_owned());
         let Findings { message, data } = self.api.query(request).await?.decode()?;
         let has_failed = data.is_empty() || data.iter().any(|finding| !finding.errors.is_empty());
         let failure = message.filter(|message| has_failed && !message.is_empty());
@@ -229,8 +225,6 @@ impl Tailnet {
         failure.map_or(Ok(()), |message| Err(failed(message)))
     }
 }
-
-// --- [SELECTORS]
 
 fn own_set(selector: &str) -> Option<(&str, Uuid)> {
     let (device, owner) = selector.strip_prefix("ipset:")?.rsplit_once('-')?;

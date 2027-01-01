@@ -20,6 +20,20 @@ const OCI_FIELDS: [&str; 2] = ["os.version", "os.features"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variant {
+    pub platform: Platform,
+    pub manifest: Digest,
+}
+
+impl Variant {
+    pub(crate) fn best<'offered>(variants: &'offered [Self], machine: &Platform) -> Result<&'offered Self, RegistryError> {
+        let running = variants.iter().filter(|variant| platforms::runs(machine, &variant.platform));
+        let best = running.max_by(|one, other| platforms::compare(&one.platform, &other.platform).unwrap_or(Ordering::Equal));
+        best.ok_or_else(|| RegistryError::Platform { required: Box::new(machine.clone()), available: variants.iter().map(|variant| variant.platform.clone()).collect() })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Contents {
@@ -65,7 +79,6 @@ pub(crate) struct Manifest {
 
 impl Manifest {
     pub(crate) fn named(&self) -> impl Iterator<Item = &Digest> { self.contents.children().iter().chain(&self.subject).map(Descriptor::digest) }
-
     pub(crate) fn annotations(&self) -> BTreeMap<String, String> { self.annotations.clone().unwrap_or_default() }
 
     pub(crate) fn referring_to(self, subject: Descriptor) -> Self { Self { subject: Some(subject), ..self } }
@@ -98,24 +111,6 @@ impl Document {
         Ok(Self { digest, bytes, manifest })
     }
 
-    pub(crate) fn image(&self) -> Result<(&Descriptor, &[Descriptor]), RegistryError> {
-        match &self.manifest.contents {
-            Contents::Image { config, layers } => Ok((&**config, layers.as_slice())),
-            Contents::Index { .. } => Err(RegistryError::malformed(format!("image `{}`", self.digest), "it is an index, where a single image or artifact belongs")),
-        }
-    }
-
-    pub(crate) fn media_type(&self) -> MediaType { self.manifest.media_type.clone().unwrap_or_else(|| self.manifest.contents.media_type()) }
-
-    pub(crate) fn descriptor(&self) -> Descriptor { Descriptor::new(self.media_type(), self.bytes.len().try_into().unwrap_or(u64::MAX), self.digest.clone()) }
-
-    pub(crate) fn referrer(&self) -> Result<Descriptor, RegistryError> {
-        let ((config, _), Manifest { artifact_type, annotations, .. }) = (self.image()?, &*self.manifest);
-        let mut entry = self.descriptor();
-        entry.set_artifact_type(artifact_type.clone().or_else(|| Some(config.media_type().clone()))).set_annotations(annotations.clone().map(|annotations| annotations.into_iter().collect()));
-        Ok(entry)
-    }
-
     pub(crate) fn join<'part>(parts: impl IntoIterator<Item = (&'part Self, &'part [Variant])>, annotations: BTreeMap<String, String>) -> Result<Self, RegistryError> {
         let ordered = parts
             .into_iter()
@@ -136,23 +131,31 @@ impl Document {
         let index = Manifest::from(Contents::Index { manifests: entries.unique_by(|entry| entry.digest().clone()).collect() });
         Self::encode(index.annotated(annotations))
     }
-}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Variant {
-    pub platform: Platform,
-    pub manifest: Digest,
-}
+    pub(crate) fn image(&self) -> Result<(&Descriptor, &[Descriptor]), RegistryError> {
+        match &self.manifest.contents {
+            Contents::Image { config, layers } => Ok((&**config, layers.as_slice())),
+            Contents::Index { .. } => Err(RegistryError::malformed(format!("image `{}`", self.digest), "it is an index, where a single image or artifact belongs")),
+        }
+    }
 
-impl Variant {
-    pub(crate) fn best<'offered>(variants: &'offered [Self], machine: &Platform) -> Result<&'offered Self, RegistryError> {
-        let running = variants.iter().filter(|variant| platforms::runs(machine, &variant.platform));
-        let best = running.max_by(|one, other| platforms::compare(&one.platform, &other.platform).unwrap_or(Ordering::Equal));
-        best.ok_or_else(|| RegistryError::Platform { required: Box::new(machine.clone()), available: variants.iter().map(|variant| variant.platform.clone()).collect() })
+    pub(crate) fn media_type(&self) -> MediaType { self.manifest.media_type.clone().unwrap_or_else(|| self.manifest.contents.media_type()) }
+    pub(crate) fn descriptor(&self) -> Descriptor { Descriptor::new(self.media_type(), self.bytes.len().try_into().unwrap_or(u64::MAX), self.digest.clone()) }
+
+    pub(crate) fn referrer(&self) -> Result<Descriptor, RegistryError> {
+        let ((config, _), Manifest { artifact_type, annotations, .. }) = (self.image()?, &*self.manifest);
+        let mut entry = self.descriptor();
+        entry.set_artifact_type(artifact_type.clone().or_else(|| Some(config.media_type().clone()))).set_annotations(annotations.clone().map(|annotations| annotations.into_iter().collect()));
+        Ok(entry)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn sha256(bytes: &[u8]) -> Digest { encoded(Sha256::default().chain(bytes)) }
+
+#[expect(clippy::expect_used, reason = "`hex::encode` of a SHA-256 writes the 64 lowercase hex digits a `Sha256Digest` holds")]
+pub(crate) fn encoded(hash: Sha256) -> Digest { hex::encode(hash.finalize_fixed()).parse::<Sha256Digest>().expect("a SHA-256 digest").into() }
 
 pub(crate) fn decode<T: DeserializeOwned>(subject: &str, bytes: &[u8]) -> Result<T, RegistryError> {
     let mut json = serde_json::Deserializer::from_slice(bytes);
@@ -176,8 +179,3 @@ fn rename_platform_fields(mut document: Value, source_keys: [&str; 2], destinati
     }
     document
 }
-
-pub fn sha256(bytes: &[u8]) -> Digest { encoded(Sha256::default().chain(bytes)) }
-
-#[expect(clippy::expect_used, reason = "`hex::encode` of a SHA-256 writes the 64 lowercase hex digits a `Sha256Digest` holds")]
-pub(crate) fn encoded(hash: Sha256) -> Digest { hex::encode(hash.finalize_fixed()).parse::<Sha256Digest>().expect("a SHA-256 digest").into() }

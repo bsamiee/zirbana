@@ -14,16 +14,15 @@ mod machines;
 mod nat_gateways;
 mod peerings;
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const REGION: &str = "us-west-2";
-
 const ZONE: &str = "us-west-2a";
-
 const WITHIN: Duration = Duration::from_secs(30);
 
-fn in_zone(zone: &str) -> SubnetSpec { SubnetSpec { location: Some(zone.to_owned()), ..SubnetSpec::default() } }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn in_zone(zone: &str) -> SubnetSpec { SubnetSpec { location: Some(zone.to_owned()), ..SubnetSpec::default() } }
 fn moto() -> Outcome<Moto> { Ok(Moto::ec2(Service::moto()?.url())) }
 
 fn on_aws(cloud: impl Cloud + 'static, test: impl AsyncFnOnce(&Internet, &Client, &Arc<dyn Networks>) -> Outcome) -> Outcome {

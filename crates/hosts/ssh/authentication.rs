@@ -6,9 +6,9 @@ use std::sync::Arc;
 use itertools::Itertools;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use russh::client::{AuthResult, Handle};
+use russh::keys::agent::{AgentIdentity, client::AgentClient};
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{Algorithm, Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, decode_secret_key};
-use russh::{keys::agent::AgentIdentity, keys::agent::client::AgentClient};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::{net::UnixStream, time::timeout};
 
@@ -25,10 +25,6 @@ pub enum Auth {
     Certificate { key: Arc<PrivateKey>, certificate: Arc<Certificate> },
     #[debug("Agent({socket:?})")]
     Agent { socket: Option<PathBuf>, identity: Arc<AgentIdentity> },
-}
-
-impl From<PrivateKey> for Auth {
-    fn from(key: PrivateKey) -> Self { Self::Key(Arc::new(key)) }
 }
 
 impl Auth {
@@ -89,6 +85,10 @@ impl Auth {
             }),
         }
     }
+}
+
+impl From<PrivateKey> for Auth {
+    fn from(key: PrivateKey) -> Self { Self::Key(Arc::new(key)) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

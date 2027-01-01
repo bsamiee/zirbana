@@ -21,6 +21,19 @@ use super::{DeploymentError, Ended, Regroup, Reported, Stale, Unsupplied};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+pub impl(crate) trait Classified: Error + Send + Sync + 'static {
+    fn class(&self) -> FailureClass;
+
+    fn next(&self, _environment: Option<&Name>) -> Option<SuggestedCall> { None }
+
+    fn diagnostics(&self) -> Vec<Diagnostic<String>> { Vec::new() }
+
+    fn raised(self) -> DeploymentError
+    where Self: Sized {
+        Arc::new(self).into()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum FailureClass {
@@ -30,11 +43,6 @@ pub enum FailureClass {
     Refused,
     Forbidden,
     Defect,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub(crate) struct RefusedClass {
-    pub class: FailureClass,
 }
 
 impl FailureClass {
@@ -70,19 +78,21 @@ impl From<FailureClass> for ErrorKind {
     }
 }
 
-// --- [ERRORS]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct RefusedClass {
+    pub class: FailureClass,
+}
 
-pub impl(crate) trait Classified: Error + Send + Sync + 'static {
-    fn class(&self) -> FailureClass;
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-    fn next(&self, _environment: Option<&Name>) -> Option<SuggestedCall> { None }
+pub(crate) fn classed(error: &(dyn Error + 'static), kind: ErrorKind) -> FailureClass { search::<StateFailure>(error).map_or_else(|| kind.into(), Classified::class) }
 
-    fn diagnostics(&self) -> Vec<Diagnostic<String>> { Vec::new() }
-
-    fn raised(self) -> DeploymentError
-    where Self: Sized {
-        Arc::new(self).into()
-    }
+pub(super) fn search<'held, E: Error + 'static>(error: &'held (dyn Error + 'static)) -> Option<&'held E> {
+    error.downcast_ref().or_else(|| match (error.downcast_ref::<DeploymentError>(), error.downcast_ref::<io::Error>().and_then(io::Error::get_ref)) {
+        (Some(failure), _) => failure.find(),
+        (None, Some(inner)) => search(inner),
+        (None, None) => error.source().and_then(search),
+    })
 }
 
 impl Classified for StateFailure {
@@ -175,8 +185,6 @@ macro_rules! classified {
 }
 
 classified! {
-    // --- [ENGINE]
-
     Reported { error => error.class };
     Ended { _ => FailureClass::Retry };
     Pending { _ => FailureClass::Unavailable };
@@ -295,15 +303,3 @@ classified! {
     serde_path_to_error::Error<serde_json::Error> { _ => FailureClass::Refused } => |error| DeploymentError::from(Arc::new(error)).during("read the recorded JSON value");
     zirbana_build::SourceError { _ => FailureClass::Refused } => |error| BuildError::from(error).into();
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) fn search<'held, E: Error + 'static>(error: &'held (dyn Error + 'static)) -> Option<&'held E> {
-    error.downcast_ref().or_else(|| match (error.downcast_ref::<DeploymentError>(), error.downcast_ref::<io::Error>().and_then(io::Error::get_ref)) {
-        (Some(failure), _) => failure.find(),
-        (None, Some(inner)) => search(inner),
-        (None, None) => error.source().and_then(search),
-    })
-}
-
-pub(crate) fn classed(error: &(dyn Error + 'static), kind: ErrorKind) -> FailureClass { search::<StateFailure>(error).map_or_else(|| kind.into(), Classified::class) }

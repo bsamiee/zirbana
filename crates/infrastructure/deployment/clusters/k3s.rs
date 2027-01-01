@@ -53,8 +53,6 @@ const TURN: Duration = Duration::from_secs(30);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [DECLARATION]
-
 struct Declaration<'state> {
     cluster: Id<{ Kind::Cluster }>,
     k3s: &'state K3s,
@@ -116,36 +114,6 @@ impl<'state> Declaration<'state> {
     }
 }
 
-// --- [IDENTITY]
-
-impl ClusterIdentity {
-    fn completed(self, k3s: &K3s) -> Self {
-        let unnamed = k3s.members().filter(|machine| !self.nodes.contains_key(*machine)).filter_map(|machine| {
-            let name = machine.name();
-            let mut names = iter::once(name.to_string()).chain((1_u32..).map(|number| format!("{name}.{number}"))).map(|name| NodeName::from(name.as_str()));
-            Some((machine.clone(), names.find(|name| !self.nodes.values().any(|taken| taken == name))?))
-        });
-        let nodes = unnamed.chain(self.nodes.clone()).collect();
-        let drawn = self.tokens.is_empty().then(|| Snapshot::fresh_key().into());
-        Self { tokens: self.tokens.into_iter().chain(drawn).collect(), nodes }
-    }
-
-    fn tokens(&self, address: &Address) -> Result<Tokens, DeploymentError> {
-        let mut tokens = self.tokens.iter().map(|token| token.expose_secret().parse::<Token>().map_err(|failure: InvalidToken| refused(address, failure.to_string())));
-        let declared = tokens.next().ok_or_else(|| refused(address, "has no token in the state, so nobody can open it"))??;
-        Ok(Tokens { declared, former: tokens.collect::<Result<_, _>>()? })
-    }
-
-    fn forget(&mut self, K3sDetails { members, snapshots, recovery }: &K3sDetails) {
-        let needed = snapshots.iter().chain(recovery.as_ref().map(|recovery| &recovery.snapshot)).filter_map(|snapshot| snapshot.token.as_ref()).collect::<BTreeSet<_>>();
-        let former = self.tokens.split_off(self.tokens.len().min(1));
-        self.tokens.extend(former.into_iter().filter(|token| token.expose_secret().parse::<Token>().is_ok_and(|token| needed.contains(&token.hash))));
-        self.nodes.retain(|machine, _| members.contains_key(machine));
-    }
-}
-
-// --- [CLUSTER]
-
 pub(super) struct K3sCluster<'state> {
     declaration: Declaration<'state>,
     topology: Topology,
@@ -156,19 +124,6 @@ pub(super) struct K3sCluster<'state> {
 }
 
 impl<'state> K3sCluster<'state> {
-    async fn new(
-        operator: &Operator<'_>,
-        declaration: Declaration<'state>,
-        hosts: BTreeMap<Id<{ Kind::Machine }>, zirbana_machine::Machine>,
-        backups: Option<&Backups>,
-    ) -> Result<Self, DeploymentError> {
-        let storage = OptionFuture::from(backups.map(|backups| declaration.storage(operator, &backups.store))).await.transpose()?.flatten();
-        let topology = declaration.topology(storage, backups.and_then(|backups| backups.schedule.as_ref()))?;
-        let tokens = declaration.identity.tokens(&declaration.address())?;
-        let hosts = hosts.into_iter().filter_map(|(machine, host)| Some((declaration.identity.nodes.get(&machine)?.clone(), host))).collect();
-        Ok(Self { declaration, topology, tokens, hosts, assigned: BTreeMap::new(), policy: Policy { drain: Drain { accepts: [Loss::LocalData].into(), .. }, .. } })
-    }
-
     pub(super) async fn recorded(operator: &Operator<'_>, cluster: &Id<{ Kind::Cluster }>, state: &'state Snapshot) -> Result<Option<Self>, DeploymentError> {
         let Some(mut declaration) = Declaration::recorded(state, cluster) else { return Ok(None) };
         let members = &mut declaration.details.members;
@@ -182,11 +137,33 @@ impl<'state> K3sCluster<'state> {
         Ok(Some(Self { assigned, ..Self::new(operator, declaration, hosts, backups).await? }))
     }
 
+    async fn new(
+        operator: &Operator<'_>,
+        declaration: Declaration<'state>,
+        hosts: BTreeMap<Id<{ Kind::Machine }>, zirbana_machine::Machine>,
+        backups: Option<&Backups>,
+    ) -> Result<Self, DeploymentError> {
+        let storage = OptionFuture::from(backups.map(|backups| declaration.storage(operator, &backups.store))).await.transpose()?.flatten();
+        let topology = declaration.topology(storage, backups.and_then(|backups| backups.schedule.as_ref()))?;
+        let tokens = declaration.identity.tokens(&declaration.address())?;
+        let hosts = hosts.into_iter().filter_map(|(machine, host)| Some((declaration.identity.nodes.get(&machine)?.clone(), host))).collect();
+        Ok(Self { declaration, topology, tokens, hosts, assigned: BTreeMap::new(), policy: Policy { drain: Drain { accepts: [Loss::LocalData].into(), .. }, .. } })
+    }
+
+    pub(super) async fn observe(&self) -> Result<BTreeMap<Id<{ Kind::Machine }>, MemberStatus>, DeploymentError> {
+        let observation = self.members().observe().await?;
+        let release = |status: &Status| Some(status.host()?.started.as_ref()?.release.as_ref().map_or_else(|InvalidVersion(version)| version.clone(), ToString::to_string));
+        let statuses = self.declaration.details.members.keys().map(|machine| {
+            let status = self.declaration.identity.nodes.get(machine).and_then(|node| observation.nodes.get(node));
+            (machine.clone(), MemberStatus { release: status.and_then(release), votes: status.is_some_and(Status::votes) })
+        });
+        Ok(statuses.collect())
+    }
+
+    pub(super) async fn snapshots(&self) -> Result<Vec<snapshots::Snapshot>, DeploymentError> { Ok(self.members().snapshots(&self.declaration.details.snapshots).await?) }
+
     const fn members(&self) -> Members<'_> { Members { topology: &self.topology, tokens: &self.tokens, machines: &self.hosts, policy: &self.policy, .. } }
-
     fn waiting(&self, reason: impl Display) -> DeploymentError { DeploymentError::waiting(format_args!("{}: {reason}", self.declaration.cluster)) }
-
-    // --- [CONVERGENCE]
 
     async fn converge(&mut self, claimed: &Claimed<'_>, around: &Claimed<'_>, asked: Option<&snapshots::Snapshot>, patience: Duration) -> Result<Result<(), Reason>, DeploymentError> {
         self.open_ports(claimed).await?;
@@ -226,22 +203,6 @@ impl<'state> K3sCluster<'state> {
         let members = details.members.keys().filter_map(|member| Some((member, self.hosts.get_key_value(identity.nodes.get(member)?)?)));
         claimed.admit_peers(members.map(|(member, (node, host))| (member, host, self.topology.policy(node)))).await
     }
-
-    // --- [REPORTS]
-
-    pub(super) async fn observe(&self) -> Result<BTreeMap<Id<{ Kind::Machine }>, MemberStatus>, DeploymentError> {
-        let observation = self.members().observe().await?;
-        let release = |status: &Status| Some(status.host()?.started.as_ref()?.release.as_ref().map_or_else(|InvalidVersion(version)| version.clone(), ToString::to_string));
-        let statuses = self.declaration.details.members.keys().map(|machine| {
-            let status = self.declaration.identity.nodes.get(machine).and_then(|node| observation.nodes.get(node));
-            (machine.clone(), MemberStatus { release: status.and_then(release), votes: status.is_some_and(Status::votes) })
-        });
-        Ok(statuses.collect())
-    }
-
-    pub(super) async fn snapshots(&self) -> Result<Vec<snapshots::Snapshot>, DeploymentError> { Ok(self.members().snapshots(&self.declaration.details.snapshots).await?) }
-
-    // --- [RECOVERY]
 
     fn learn(&mut self, token: Option<SecretString>) -> Result<(), DeploymentError> {
         let token = token.filter(|token| token.expose_secret().parse::<Token>().ok().is_none_or(|token| self.tokens.opening(&token.hash).is_none()));
@@ -283,14 +244,14 @@ impl<'state> K3sCluster<'state> {
 // --- [INSTALLATION]
 
 impl Operator<'_> {
-    async fn installation<'state>(&self, cluster: &Id<{ Kind::Cluster }>, state: &'state Snapshot) -> Result<K3sCluster<'state>, DeploymentError> {
-        boxed(|| K3sCluster::recorded(self, cluster, state)).await?.ok_or_else(|| refused(&cluster.into(), "has no K3s that this environment installed"))
-    }
-
     pub(super) async fn connect_k3s(&self, cluster: &Id<{ Kind::Cluster }>, k3s: &K3s) -> Result<zirbana_kubernetes::Cluster, DeploymentError> {
         let servers = self.reach(&k3s.servers, &self.state().await?).await;
         let servers = NEVec::try_from_vec(servers.into_values().collect()).ok_or_else(|| refused(&cluster.into(), "has no server that answers"))?;
         Ok(zirbana_k3s::connect(servers).await?)
+    }
+
+    async fn installation<'state>(&self, cluster: &Id<{ Kind::Cluster }>, state: &'state Snapshot) -> Result<K3sCluster<'state>, DeploymentError> {
+        boxed(|| K3sCluster::recorded(self, cluster, state)).await?.ok_or_else(|| refused(&cluster.into(), "has no K3s that this environment installed"))
     }
 
     fn unadmitted(&self, state: &Snapshot, cluster: &Id<{ Kind::Cluster }>, member: &Id<{ Kind::Machine }>) -> Option<Address> {
@@ -301,23 +262,6 @@ impl Operator<'_> {
 }
 
 impl Claimed<'_> {
-    async fn with_cluster<T>(
-        &self,
-        cluster: &Id<{ Kind::Cluster }>,
-        beside: impl IntoIterator<Item = Address>,
-        work: impl AsyncFnOnce(&Claimed<'_>, &mut K3sCluster<'_>) -> Result<T, DeploymentError>,
-    ) -> Result<T, DeploymentError> {
-        let entering = async |claimed: &Claimed<'_>| {
-            let state = claimed.state();
-            let mut installed = claimed.installation(cluster, &state).await?;
-            let worked = claimed.while_held(async || work(claimed, &mut installed).await).await?;
-            let Declaration { details, identity, .. } = installed.declaration;
-            claimed.record_cluster(cluster, |recorded, known| (*recorded, *known) = (details, identity)).await?;
-            Ok(worked)
-        };
-        self.briefly(iter::once(cluster.into()).chain(beside), entering).await
-    }
-
     pub(super) async fn converge_k3s(
         &self,
         connectivity: &Connectivity<'_>,
@@ -358,6 +302,23 @@ impl Claimed<'_> {
         Ok(step.perform(installed.members().uninstall()).await??)
     }
 
+    async fn with_cluster<T>(
+        &self,
+        cluster: &Id<{ Kind::Cluster }>,
+        beside: impl IntoIterator<Item = Address>,
+        work: impl AsyncFnOnce(&Claimed<'_>, &mut K3sCluster<'_>) -> Result<T, DeploymentError>,
+    ) -> Result<T, DeploymentError> {
+        let entering = async |claimed: &Claimed<'_>| {
+            let state = claimed.state();
+            let mut installed = claimed.installation(cluster, &state).await?;
+            let worked = claimed.while_held(async || work(claimed, &mut installed).await).await?;
+            let Declaration { details, identity, .. } = installed.declaration;
+            claimed.record_cluster(cluster, |recorded, known| (*recorded, *known) = (details, identity)).await?;
+            Ok(worked)
+        };
+        self.briefly(iter::once(cluster.into()).chain(beside), entering).await
+    }
+
     async fn record_cluster(&self, cluster: &Id<{ Kind::Cluster }>, change: impl FnOnce(&mut K3sDetails, &mut ClusterIdentity)) -> Result<(), DeploymentError> {
         let address = Address::from(cluster);
         let recording = self.claim.record(&address, |record| {
@@ -372,12 +333,6 @@ impl Claimed<'_> {
 // --- [MEMBERS]
 
 impl Claimed<'_> {
-    fn joined(&self, machine: &Machine) -> Option<&Id<{ Kind::Cluster }>> {
-        let cluster = self.environment.clusters.iter().find(|cluster| cluster.members().any(|member| *member == machine.id))?;
-        let recorded = self.state().k3s(&(&cluster.id).into())?.members.contains_key(&machine.id);
-        recorded.then_some(&cluster.id)
-    }
-
     pub(crate) async fn vacate_node(&self, machine: &Machine) -> Result<(), DeploymentError> {
         let Some(cluster) = self.joined(machine) else { return Ok(()) };
         let leaving = async |claimed: &Claimed<'_>, installed: &mut K3sCluster<'_>| {
@@ -437,27 +392,17 @@ impl Claimed<'_> {
         };
         timeout(TURN, Box::pin(giving_up)).await.unwrap_or_else(|_| Err(DeploymentError::waiting(format_args!("{cluster} does not answer"))))
     }
+
+    fn joined(&self, machine: &Machine) -> Option<&Id<{ Kind::Cluster }>> {
+        let cluster = self.environment.clusters.iter().find(|cluster| cluster.members().any(|member| *member == machine.id))?;
+        let recorded = self.state().k3s(&(&cluster.id).into())?.members.contains_key(&machine.id);
+        recorded.then_some(&cluster.id)
+    }
 }
 
 // --- [MAINTENANCE]
 
 impl Operator<'_> {
-    pub(crate) async fn maintain_clusters(&self) -> Result<(), DeploymentError> {
-        let state = self.state().await?;
-        let is_steady = |cluster: &&Cluster| {
-            let mut members = cluster.members().filter_map(|member| self.find::<Machine>(member));
-            !state.is_stopped() && state.k3s(&(&cluster.id).into()).is_some() && members.all(|member| state.target(member).accepts_work())
-        };
-        let attending = self.environment.clusters.iter().filter(is_steady).map(async |cluster| {
-            let attending = async |claimed: &Claimed<'_>| claimed.attend(&cluster.id).await;
-            if let Err(reason) = Box::pin(self.claimed(Scope::write([Address::from(&cluster.id)]), format_args!("look after {}", cluster.id), attending)).await? {
-                tracing::info!(cluster = %cluster.id, reason = said(&reason), "a cluster waits");
-            }
-            Ok(())
-        });
-        DeploymentError::settled(attending).await
-    }
-
     pub async fn snapshot_cluster(&self, cluster: &Id<{ Kind::Cluster }>) -> Result<TakenSnapshot, DeploymentError> {
         self.require::<Cluster>(cluster)?;
         let taking = async |_: &Claimed<'_>, installed: &mut K3sCluster<'_>| {
@@ -493,6 +438,22 @@ impl Operator<'_> {
             Vec::new()
         };
         Ok(reports::Recovery { cluster: cluster.clone(), snapshot: snapshot.to_owned(), next, volumes, applied: is_applied })
+    }
+
+    pub(crate) async fn maintain_clusters(&self) -> Result<(), DeploymentError> {
+        let state = self.state().await?;
+        let is_steady = |cluster: &&Cluster| {
+            let mut members = cluster.members().filter_map(|member| self.find::<Machine>(member));
+            !state.is_stopped() && state.k3s(&(&cluster.id).into()).is_some() && members.all(|member| state.target(member).accepts_work())
+        };
+        let attending = self.environment.clusters.iter().filter(is_steady).map(async |cluster| {
+            let attending = async |claimed: &Claimed<'_>| claimed.attend(&cluster.id).await;
+            if let Err(reason) = Box::pin(self.claimed(Scope::write([Address::from(&cluster.id)]), format_args!("look after {}", cluster.id), attending)).await? {
+                tracing::info!(cluster = %cluster.id, reason = said(&reason), "a cluster waits");
+            }
+            Ok(())
+        });
+        DeploymentError::settled(attending).await
     }
 }
 
@@ -571,7 +532,41 @@ async fn present_address(machine: &zirbana_machine::Machine, former: IpAddr, mes
 
 pub(crate) fn member_address(cluster: &Id<{ Kind::Cluster }>, machine: &Name) -> Address { Address::from(cluster).child(Segment::Machine(machine.clone())) }
 
+impl ClusterIdentity {
+    fn completed(self, k3s: &K3s) -> Self {
+        let unnamed = k3s.members().filter(|machine| !self.nodes.contains_key(*machine)).filter_map(|machine| {
+            let name = machine.name();
+            let mut names = iter::once(name.to_string()).chain((1_u32..).map(|number| format!("{name}.{number}"))).map(|name| NodeName::from(name.as_str()));
+            Some((machine.clone(), names.find(|name| !self.nodes.values().any(|taken| taken == name))?))
+        });
+        let nodes = unnamed.chain(self.nodes.clone()).collect();
+        let drawn = self.tokens.is_empty().then(|| Snapshot::fresh_key().into());
+        Self { tokens: self.tokens.into_iter().chain(drawn).collect(), nodes }
+    }
+
+    fn tokens(&self, address: &Address) -> Result<Tokens, DeploymentError> {
+        let mut tokens = self.tokens.iter().map(|token| token.expose_secret().parse::<Token>().map_err(|failure: InvalidToken| refused(address, failure.to_string())));
+        let declared = tokens.next().ok_or_else(|| refused(address, "has no token in the state, so nobody can open it"))??;
+        Ok(Tokens { declared, former: tokens.collect::<Result<_, _>>()? })
+    }
+
+    fn forget(&mut self, K3sDetails { members, snapshots, recovery }: &K3sDetails) {
+        let needed = snapshots.iter().chain(recovery.as_ref().map(|recovery| &recovery.snapshot)).filter_map(|snapshot| snapshot.token.as_ref()).collect::<BTreeSet<_>>();
+        let former = self.tokens.split_off(self.tokens.len().min(1));
+        self.tokens.extend(former.into_iter().filter(|token| token.expose_secret().parse::<Token>().is_ok_and(|token| needed.contains(&token.hash))));
+        self.nodes.retain(|machine, _| members.contains_key(machine));
+    }
+}
+
 impl Snapshot {
+    pub(crate) fn node_policies<'state>(&'state self, declared: &'state [Cluster], machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (HostPolicy, BTreeMap<Id<{ Kind::Machine }>, Member>)> {
+        let recorded = self.works::<clusters::Cluster>().filter_map(move |(address, _)| Declaration::recorded(self, &Id::try_from(address).ok()?));
+        let clusters = declared.iter().filter_map(move |cluster| Some(Declaration::known(self, &cluster.id, cluster.k3s()?))).chain(recorded);
+        clusters
+            .filter(move |cluster| cluster.details.members.contains_key(machine))
+            .filter_map(move |cluster| Some((cluster.topology(None, None).ok()?.policy(cluster.node(machine).ok()?), cluster.details.members)))
+    }
+
     fn k3s(&self, cluster: &Address) -> Option<&K3sDetails> { self.outputs::<clusters::Cluster>(cluster)?.k3s.as_ref() }
 
     fn fenced_nodes(&self, cluster: &Id<{ Kind::Cluster }>, ClusterIdentity { nodes, .. }: &ClusterIdentity) -> BTreeSet<NodeName> {
@@ -581,14 +576,6 @@ impl Snapshot {
             (is_ended || fences.contains_key(&member_address(cluster, machine.name()))).then(|| node.clone())
         };
         nodes.iter().filter_map(is_fenced).collect()
-    }
-
-    pub(crate) fn node_policies<'state>(&'state self, declared: &'state [Cluster], machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (HostPolicy, BTreeMap<Id<{ Kind::Machine }>, Member>)> {
-        let recorded = self.works::<clusters::Cluster>().filter_map(move |(address, _)| Declaration::recorded(self, &Id::try_from(address).ok()?));
-        let clusters = declared.iter().filter_map(move |cluster| Some(Declaration::known(self, &cluster.id, cluster.k3s()?))).chain(recorded);
-        clusters
-            .filter(move |cluster| cluster.details.members.contains_key(machine))
-            .filter_map(move |cluster| Some((cluster.topology(None, None).ok()?.policy(cluster.node(machine).ok()?), cluster.details.members)))
     }
 }
 

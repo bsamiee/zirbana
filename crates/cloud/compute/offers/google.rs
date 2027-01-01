@@ -126,10 +126,24 @@ impl Catalog for Project {
     }
 }
 
+async fn boot_image(project: &Project, image: &str) -> Result<Image, ProviderError> {
+    let path = resource_path(image);
+    let (owner, name) = path.strip_prefix("projects/").and_then(|path| path.split_once('/')).unwrap_or((project.id.as_str(), path));
+    let name = name.strip_prefix("global/images/").unwrap_or(name);
+    let read = async || {
+        let images = project.client.open(Images::builder()).await?;
+        let image = match name.strip_prefix("family/") {
+            Some(family) => images.get_from_family().set_project(owner).set_family(family).send().await,
+            None => images.get().set_project(owner).set_image(name).send().await,
+        };
+        image.map_err(ProviderError::sdk(PROVIDER, "read the image of the boot disk"))
+    };
+    project.client.cache.get(&format!("{owner}/{name}"), read).await
+}
+
 // --- [PRICES]
 
 async fn meters(project: &Project, at: Timestamp) -> Result<Arc<Meters>, ProviderError> { Meters::read(&project.client, COMPUTE_ENGINE, project.region()?, at).await }
-
 async fn meter(project: &Project, meter: &str, quantity: Quantity, at: Timestamp) -> Result<Partial<Price>, ProviderError> { Ok(meters(project, at).await?.estimate(meter, quantity)) }
 
 async fn disk_price(project: &Project, disk: &DiskOrder<'_>, rates: Option<Vec<(&'static str, Option<u64>)>>, at: Timestamp) -> Result<Partial<Price>, ProviderError> {
@@ -247,23 +261,6 @@ fn family<'meters>(meters: &'meters Meters, words: &[&str]) -> Option<&'meters s
     }
 }
 
-// --- [IMAGES]
-
-async fn boot_image(project: &Project, image: &str) -> Result<Image, ProviderError> {
-    let path = resource_path(image);
-    let (owner, name) = path.strip_prefix("projects/").and_then(|path| path.split_once('/')).unwrap_or((project.id.as_str(), path));
-    let name = name.strip_prefix("global/images/").unwrap_or(name);
-    let read = async || {
-        let images = project.client.open(Images::builder()).await?;
-        let image = match name.strip_prefix("family/") {
-            Some(family) => images.get_from_family().set_project(owner).set_family(family).send().await,
-            None => images.get().set_project(owner).set_image(name).send().await,
-        };
-        image.map_err(ProviderError::sdk(PROVIDER, "read the image of the boot disk"))
-    };
-    project.client.cache.get(&format!("{owner}/{name}"), read).await
-}
-
 // --- [LIMITS]
 
 async fn counted(project: &Project, region: Option<&str>, metrics: impl IntoIterator<Item = (&'static str, Option<u64>)>, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
@@ -283,8 +280,6 @@ async fn usage(project: &Project, region: Option<&str>, observed: Timestamp) -> 
     let scope = QuotaScope { provider: PROVIDER, account: project.id.clone(), region: region.map(str::to_owned) };
     Ok(ServiceLimits { scope, limits: Arc::new(limits.collect()), observed })
 }
-
-// --- [SERVERS]
 
 async fn server_limits(project: &Project, name: &str, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
     let (zone, region) = (project.zone()?, project.region()?);
@@ -350,8 +345,6 @@ fn demands(machine: &MachineType) -> Vec<(Pool, Option<u64>)> {
     used.into_iter().chain(disks).collect()
 }
 
-// --- [FAMILIES]
-
 async fn family_limits(project: &Project, places: [&str; 2], (metric, name): (&str, &str), units: Option<u64>, at: Timestamp) -> Result<Partial<Quota>, ProviderError> {
     let (limits, usage) = future::join(project.service_quotas(SERVICE), family_usage(project, places, metric, name, at)).await;
     let (limits, usage) = (limits?, usage?);
@@ -394,8 +387,6 @@ async fn family_usage(project: &Project, [region, zone]: [&str; 2], metric: &str
     });
     Ok(counts.into_grouping_map().max())
 }
-
-// --- [RESERVATIONS]
 
 async fn reservations(project: &Project, zone: &str, machine: &MachineType, observed: Timestamp) -> Result<Vec<Reservation>, ProviderError> {
     let reservations = project.client.open(Reservations::builder()).await?;

@@ -23,6 +23,12 @@ pub enum StrategyError {
 #[serde(try_from = "Vec<Weight>")]
 pub struct Steps(Vec<Weight>);
 
+impl Steps {
+    pub fn weights(&self) -> impl Iterator<Item = Weight> { self.0.iter().copied().chain([Weight::WHOLE]) }
+
+    const fn is_empty(&self) -> bool { self.0.is_empty() }
+}
+
 impl TryFrom<Vec<Weight>> for Steps {
     type Error = StrategyError;
 
@@ -30,12 +36,6 @@ impl TryFrom<Vec<Weight>> for Steps {
         let is_growing = weights.iter().chain([&Weight::WHOLE]).tuple_windows().all(|(earlier, later)| earlier < later);
         is_growing.then_some(Self(weights)).ok_or(StrategyError::Steps)
     }
-}
-
-impl Steps {
-    pub fn weights(&self) -> impl Iterator<Item = Weight> { self.0.iter().copied().chain([Weight::WHOLE]) }
-
-    const fn is_empty(&self) -> bool { self.0.is_empty() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
@@ -62,9 +62,7 @@ impl<Time: PartialOrd> Bake<Time> {
 
 impl<Time> Bake<Time> {
     pub const fn time(&self) -> &Time { &self.time }
-
     pub fn within(&self) -> &Time { self.within.as_ref().unwrap_or(&self.time) }
-
     pub const fn limits(&self) -> &Limits { &self.limits }
 }
 
@@ -93,10 +91,6 @@ pub struct Strategy<Time = Duration> {
     #[schemars(description = "Watch every step, the last one included, before the release goes on.")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bake: Option<Bake<Time>>,
-}
-
-impl<Time> Default for Strategy<Time> {
-    fn default() -> Self { Self { steps: Steps::default(), surge: None, bake: None } }
 }
 
 impl<Time> Strategy<Time> {
@@ -134,4 +128,8 @@ impl<Time: Copy + Into<Duration>> Strategy<Time> {
         });
         undecidable.collect()
     }
+}
+
+impl<Time> Default for Strategy<Time> {
+    fn default() -> Self { Self { steps: Steps::default(), surge: None, bake: None } }
 }

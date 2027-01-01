@@ -32,58 +32,6 @@ pub(crate) struct Installing {
     pub(super) has_certificate: bool,
 }
 
-#[derive(Default)]
-pub(crate) struct OperationPart {
-    pub(super) container: String,
-    pub(super) outputs: Outputs<Infrastructure>,
-    pub(crate) server: Option<Installing>,
-    pub(crate) failures: Vec<DeploymentError>,
-}
-
-pub(crate) struct Operations {
-    pub(crate) plan: Plan,
-    pub(crate) parts: BTreeMap<Address, OperationPart>,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [PLANS]
-
-impl Operations {
-    pub(crate) fn of(self, is_included: impl Fn(&Address) -> bool) -> Result<Self, DockerError> {
-        let Self { plan, parts } = self;
-        let plan = plan.select(|container| owner(&parts, container).is_none_or(&is_included))?;
-        Ok(Self { plan, parts: parts.into_iter().filter(|(owner, _)| is_included(owner)).collect() })
-    }
-
-    pub(super) fn separated(self) -> Vec<Self> {
-        let Self { plan, mut parts } = self;
-        let started = plan.separate().into_iter().map(|plan| {
-            let changing = plan.containers().map(str::to_owned).collect::<BTreeSet<_>>();
-            Self { plan, parts: parts.extract_if(.., |_, part| changing.contains(&part.container)).collect() }
-        });
-        let started = started.collect::<Vec<_>>();
-        started.into_iter().chain(parts.into_iter().map(|idle| Self { plan: Plan { .. }, parts: BTreeMap::from([idle]) })).collect()
-    }
-}
-
-pub(crate) fn owner<'part>(parts: &'part BTreeMap<Address, OperationPart>, container: &str) -> Option<&'part Address> {
-    parts.iter().find(|(_, part)| part.container == container).map(|(owner, _)| owner)
-}
-
-// --- [EXECUTION]
-
-pub(crate) fn unmounted(step: &Step<'_, Infrastructure, DeploymentError>, dependencies: &Dependencies) -> BTreeSet<Address> {
-    let unavailable = step.incomplete();
-    dependencies.links().iter().filter(|link| link.to.kind() == Kind::Volume && unavailable.contains(&link.to)).map(|link| link.from.clone()).collect()
-}
-
-pub(crate) fn part(owner: &Address) -> Address { if owner.kind() == Kind::Instance { owner.child(Segment::Runtime) } else { owner.clone() } }
-
-pub(crate) fn settle(step: &Step<'_, Infrastructure, DeploymentError>, owner: &Address, result: Result<(), DeploymentError>) { step.settle_part(&part(owner), result.map(|()| Outputs::default())); }
-
-// --- [RECORDS]
-
 impl Installing {
     pub(crate) async fn record(self, docker: &ProjectClient, claim: &Claim, replicating: Option<&Claim>) -> Result<(), DeploymentError> {
         let Self { name, machine: on, postgres, has_certificate } = self;
@@ -119,6 +67,51 @@ impl Installing {
         OptionFuture::from(saving).await.transpose().map(drop)
     }
 }
+
+#[derive(Default)]
+pub(crate) struct OperationPart {
+    pub(super) container: String,
+    pub(super) outputs: Outputs<Infrastructure>,
+    pub(crate) server: Option<Installing>,
+    pub(crate) failures: Vec<DeploymentError>,
+}
+
+pub(crate) struct Operations {
+    pub(crate) plan: Plan,
+    pub(crate) parts: BTreeMap<Address, OperationPart>,
+}
+
+impl Operations {
+    pub(crate) fn of(self, is_included: impl Fn(&Address) -> bool) -> Result<Self, DockerError> {
+        let Self { plan, parts } = self;
+        let plan = plan.select(|container| owner(&parts, container).is_none_or(&is_included))?;
+        Ok(Self { plan, parts: parts.into_iter().filter(|(owner, _)| is_included(owner)).collect() })
+    }
+
+    pub(super) fn separated(self) -> Vec<Self> {
+        let Self { plan, mut parts } = self;
+        let started = plan.separate().into_iter().map(|plan| {
+            let changing = plan.containers().map(str::to_owned).collect::<BTreeSet<_>>();
+            Self { plan, parts: parts.extract_if(.., |_, part| changing.contains(&part.container)).collect() }
+        });
+        let started = started.collect::<Vec<_>>();
+        started.into_iter().chain(parts.into_iter().map(|idle| Self { plan: Plan { .. }, parts: BTreeMap::from([idle]) })).collect()
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn owner<'part>(parts: &'part BTreeMap<Address, OperationPart>, container: &str) -> Option<&'part Address> {
+    parts.iter().find(|(_, part)| part.container == container).map(|(owner, _)| owner)
+}
+
+pub(crate) fn unmounted(step: &Step<'_, Infrastructure, DeploymentError>, dependencies: &Dependencies) -> BTreeSet<Address> {
+    let unavailable = step.incomplete();
+    dependencies.links().iter().filter(|link| link.to.kind() == Kind::Volume && unavailable.contains(&link.to)).map(|link| link.from.clone()).collect()
+}
+
+pub(crate) fn part(owner: &Address) -> Address { if owner.kind() == Kind::Instance { owner.child(Segment::Runtime) } else { owner.clone() } }
+pub(crate) fn settle(step: &Step<'_, Infrastructure, DeploymentError>, owner: &Address, result: Result<(), DeploymentError>) { step.settle_part(&part(owner), result.map(|()| Outputs::default())); }
 
 pub(crate) async fn assigned<Slot: Ord + Clone>(
     connection: &Client,

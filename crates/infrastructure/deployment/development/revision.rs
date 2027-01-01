@@ -29,8 +29,6 @@ use crate::state::Snapshot;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [CAPTURES]
-
 #[derive(Debug, Clone, Default)]
 struct Names {
     reads: BTreeSet<PathBuf>,
@@ -70,10 +68,6 @@ pub(super) struct Capture {
     pub(super) named: BTreeMap<PathBuf, Option<Timestamp>>,
 }
 
-impl PartialEq for Capture {
-    fn eq(&self, other: &Self) -> bool { self.tree.tree() == other.tree.tree() && self.named == other.named }
-}
-
 impl Capture {
     pub(super) async fn read(host: &Host, revision: Option<&Revision>, earlier: Option<&Self>) -> Result<Self, DeploymentError> {
         let names = revision.map_or_default(|revision| revision.declared.names.clone());
@@ -86,7 +80,9 @@ impl Capture {
     fn moved(&self, earlier: &Self, names: &BTreeSet<PathBuf>) -> bool { names.iter().any(|name| self.named.get(name) != earlier.named.get(name)) }
 }
 
-// --- [DECLARATIONS]
+impl PartialEq for Capture {
+    fn eq(&self, other: &Self) -> bool { self.tree.tree() == other.tree.tree() && self.named == other.named }
+}
 
 pub(super) struct Declared {
     pub(super) definition: Arc<Definition>,
@@ -98,13 +94,6 @@ pub(super) struct Declared {
     shell: Secrets,
     names: Names,
     pub(super) lease: Option<Arc<Lease>>,
-}
-
-impl PartialEq for Declared {
-    fn eq(&self, other: &Self) -> bool {
-        let values = |declared: &Self| declared.secrets.names.iter().map(|(name, value)| (name.clone(), value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>();
-        self.definition.bytes() == other.definition.bytes() && values(self) == values(other)
-    }
 }
 
 impl Declared {
@@ -132,7 +121,6 @@ impl Declared {
     }
 
     pub(super) fn is_whole(&self) -> bool { self.selection.scope == Scope::Session(None) }
-
     pub(super) fn artifact(&self, process: &Address) -> Option<Artifact> { Artifact::of(self.definition.document(), &ProcessReference::try_from(process).ok()?) }
 
     pub(super) fn declares(&self, address: &Address) -> bool {
@@ -145,7 +133,12 @@ impl Declared {
     }
 }
 
-// --- [REVISIONS]
+impl PartialEq for Declared {
+    fn eq(&self, other: &Self) -> bool {
+        let values = |declared: &Self| declared.secrets.names.iter().map(|(name, value)| (name.clone(), value.expose_secret().to_owned())).collect::<BTreeMap<_, _>>();
+        self.definition.bytes() == other.definition.bytes() && values(self) == values(other)
+    }
+}
 
 pub(super) struct Revision {
     pub(super) capture: Capture,

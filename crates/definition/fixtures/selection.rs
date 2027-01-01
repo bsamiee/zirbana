@@ -8,19 +8,30 @@ use crate::{Container, FixtureError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [APPS]
+#[diagnostic::on_unimplemented(message = "`{Self}` cannot be leased", note = "lease `APP` of the generated `resources`, a resource that has a `Request`, or up to eight of these in a tuple")]
+pub trait Selection: Send + 'static {
+    type Connections;
+    type Containers;
+
+    fn subject(&self) -> Subject;
+    fn containers(self, lease: &Lease) -> Result<Self::Containers, FixtureError>;
+    fn connections(containers: Self::Containers) -> Self::Connections;
+}
 
 #[derive(Debug)]
 pub struct RunningApp(Lease);
 
 impl RunningApp {
     pub fn resource<T: Value>(&self, resource: Resource<T, Request>) -> Result<T, FixtureError> { self.0.resource(&resource).map(|container| container.connection) }
-
     pub fn process<T: Value>(&self, AppProcess { app, name, .. }: AppProcess<T>) -> Result<Container<T>, FixtureError> { self.0.container(Part::Process(name), &Resource::new(app, name)) }
 }
 
 #[derive(Debug)]
 pub struct OwnApp(RunningApp);
+
+impl OwnApp {
+    pub fn container<T: Value>(&self, resource: Resource<T, Request>) -> Result<Container<T>, FixtureError> { self.0.0.resource(&resource) }
+}
 
 impl Deref for OwnApp {
     type Target = RunningApp;
@@ -28,32 +39,14 @@ impl Deref for OwnApp {
     fn deref(&self) -> &RunningApp { &self.0 }
 }
 
-impl OwnApp {
-    pub fn container<T: Value>(&self, resource: Resource<T, Request>) -> Result<Container<T>, FixtureError> { self.0.0.resource(&resource) }
-}
-
-// --- [SELECTIONS]
-
-#[diagnostic::on_unimplemented(message = "`{Self}` cannot be leased", note = "lease `APP` of the generated `resources`, a resource that has a `Request`, or up to eight of these in a tuple")]
-pub trait Selection: Send + 'static {
-    type Connections;
-    type Containers;
-
-    fn subject(&self) -> Subject;
-
-    fn containers(self, lease: &Lease) -> Result<Self::Containers, FixtureError>;
-
-    fn connections(containers: Self::Containers) -> Self::Connections;
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Selection for App {
     type Connections = RunningApp;
     type Containers = OwnApp;
 
     fn subject(&self) -> Subject { Subject::App(self.name) }
-
     fn containers(self, lease: &Lease) -> Result<OwnApp, FixtureError> { Ok(OwnApp(RunningApp(lease.clone()))) }
-
     fn connections(OwnApp(app): OwnApp) -> RunningApp { app }
 }
 
@@ -62,9 +55,7 @@ impl<T: Value + 'static> Selection for Resource<T, Request> {
     type Containers = Container<T>;
 
     fn subject(&self) -> Subject { Subject::Resources(vec![self.request]) }
-
     fn containers(self, lease: &Lease) -> Result<Container<T>, FixtureError> { lease.resource(&self) }
-
     fn connections(container: Container<T>) -> T { container.connection }
 }
 

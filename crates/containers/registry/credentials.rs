@@ -1,8 +1,10 @@
 use core::{fmt, iter, num::NonZero, str::FromStr, time::Duration};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::env;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::{borrow::Cow, collections::BTreeMap};
-use std::{env, sync::Arc};
+use std::sync::Arc;
 
 use docker_credential::{CredentialRetrievalError, DockerCredential};
 use futures::{FutureExt, future::BoxFuture};
@@ -12,7 +14,9 @@ use tokio::{task, time::timeout};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [REGISTRIES]
+pub trait Credentials: fmt::Debug + Send + Sync {
+    fn find<'lookup>(&'lookup self, host: &'lookup Host) -> BoxFuture<'lookup, Result<Option<Credential>, CredentialError>>;
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Host {
@@ -23,6 +27,19 @@ pub struct Host {
 impl Host {
     pub const DOCKER_HUB: Self = Self { name: url::Host::Domain(Cow::Borrowed("docker.io")), port: None };
     pub const GITHUB: Self = Self { name: url::Host::Domain(Cow::Borrowed("ghcr.io")), port: None };
+
+    pub(crate) fn is_loopback(&self) -> bool {
+        match &self.name {
+            url::Host::Domain(name) => name == "localhost",
+            url::Host::Ipv4(address) => address.is_loopback(),
+            url::Host::Ipv6(address) => address.is_loopback(),
+        }
+    }
+
+    pub(crate) fn mirror(&self) -> Option<Self> {
+        const GOOGLE: Host = Host { name: url::Host::Domain(Cow::Borrowed("mirror.gcr.io")), port: None };
+        (*self == Self::DOCKER_HUB).then_some(GOOGLE)
+    }
 
     fn read(text: &str) -> Option<Self> {
         let lowercase = text.to_ascii_lowercase();
@@ -37,19 +54,6 @@ impl Host {
         let unbracketed = name.strip_prefix('[').and_then(|inner| inner.strip_suffix(']')).unwrap_or(name);
         let name = unbracketed.parse().map(url::Host::Ipv6).or_else(|_| name.parse().map(url::Host::Ipv4)).unwrap_or_else(|_| url::Host::Domain(name.to_owned().into()));
         Some(Self { name, port })
-    }
-
-    pub(crate) fn mirror(&self) -> Option<Self> {
-        const GOOGLE: Host = Host { name: url::Host::Domain(Cow::Borrowed("mirror.gcr.io")), port: None };
-        (*self == Self::DOCKER_HUB).then_some(GOOGLE)
-    }
-
-    pub(crate) fn is_loopback(&self) -> bool {
-        match &self.name {
-            url::Host::Domain(name) => name == "localhost",
-            url::Host::Ipv4(address) => address.is_loopback(),
-            url::Host::Ipv6(address) => address.is_loopback(),
-        }
     }
 }
 
@@ -84,12 +88,6 @@ impl fmt::Display for Host {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("`{0}` is no registry host")]
 pub struct InvalidHost(pub String);
-
-// --- [LOGINS]
-
-pub trait Credentials: fmt::Debug + Send + Sync {
-    fn find<'lookup>(&'lookup self, host: &'lookup Host) -> BoxFuture<'lookup, Result<Option<Credential>, CredentialError>>;
-}
 
 #[derive(derive_more::Debug, Clone)]
 pub enum Credential {
@@ -129,8 +127,6 @@ impl CredentialError {
         }
     }
 }
-
-// --- [DOCKER_CONFIG]
 
 #[derive(Debug, Clone, Default)]
 pub struct AuthConfig {

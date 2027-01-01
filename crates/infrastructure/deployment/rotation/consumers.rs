@@ -23,10 +23,6 @@ use crate::state::invocations::Invocation;
 use crate::state::replicas::Member;
 use crate::state::work::duties::ArchiveFolder;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const LOOK: Duration = Duration::from_secs(5);
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, derive_more::Display)]
@@ -61,11 +57,6 @@ impl OpenRotation {
         Ok(chain!(runs, backups.into_iter().flatten(), copies).collect())
     }
 
-    fn unmoved<'held>(&self, operator: &'held Operator<'_>, state: &'held Snapshot) -> impl Iterator<Item = (&'held Id<{ Kind::Machine }>, RotatingServer<'held>)> {
-        let is_unmoved = move |host: &&Id<{ Kind::Machine }>| operator.serves(host, state) && !self.progress.moved.contains(*host);
-        state.rotating_servers().flat_map(move |server| server.hosts(operator.environment).filter(is_unmoved).map(move |host| (host, server)))
-    }
-
     pub(super) fn supervised<'held>(&self, operator: &'held Operator<'_>, state: &'held Snapshot) -> impl Iterator<Item = &'held Id<{ Kind::Machine }>> {
         self.unmoved(operator, state).filter(move |(_, server)| !state.is_stopped() && server.is_administered()).map(|(host, _)| host)
     }
@@ -93,17 +84,16 @@ impl OpenRotation {
         claimed.run.bounded(keeping).await?;
         Self::revise(claimed.claim, |_, rotation| rotation.progress.moved.extend(moved)).await.map(drop)
     }
+
+    fn unmoved<'held>(&self, operator: &'held Operator<'_>, state: &'held Snapshot) -> impl Iterator<Item = (&'held Id<{ Kind::Machine }>, RotatingServer<'held>)> {
+        let is_unmoved = move |host: &&Id<{ Kind::Machine }>| operator.serves(host, state) && !self.progress.moved.contains(*host);
+        state.rotating_servers().flat_map(move |server| server.hosts(operator.environment).filter(is_unmoved).map(move |host| (host, server)))
+    }
 }
 
 impl Operator<'_> {
-    async fn is_archiving(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> Result<bool, DeploymentError> {
-        let manager = services_on(self.client(self.require(machine)?, state).await?.into()).await?;
-        let units = ArchiveFolder::VARIANTS.iter().map(|folder| UnitName::from(folder.duty()).id(&self.project, Scope::System));
-        let statuses = stream::iter(units).then(async |unit| manager.status(&unit).await);
-        Ok(statuses.try_any(async |status| status.is_some_and(|status| matches!(status.process, ProcessState::Running { .. }))).await?)
-    }
-
     pub(super) async fn await_pending(&self) -> Result<(), DeploymentError> {
+        const LOOK: Duration = Duration::from_secs(5);
         let mut told = BTreeSet::new();
         loop {
             let state = self.state().await?;
@@ -131,5 +121,12 @@ impl Operator<'_> {
             told = reasons;
             self.run.pause(LOOK).await?;
         }
+    }
+
+    async fn is_archiving(&self, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> Result<bool, DeploymentError> {
+        let manager = services_on(self.client(self.require(machine)?, state).await?.into()).await?;
+        let units = ArchiveFolder::VARIANTS.iter().map(|folder| UnitName::from(folder.duty()).id(&self.project, Scope::System));
+        let statuses = stream::iter(units).then(async |unit| manager.status(&unit).await);
+        Ok(statuses.try_any(async |status| status.is_some_and(|status| matches!(status.process, ProcessState::Running { .. }))).await?)
     }
 }

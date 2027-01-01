@@ -11,9 +11,11 @@ use zirbana_postgres::schema::{Declaration, read};
 
 use super::host::{hazards, renames, same};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 const NOTES: &str = "notes.md";
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn folder() -> impl Strategy<Value = BTreeMap<PathBuf, Vec<u8>>> {
     btree_map(select(vec!["a.sql", "B.SQL", "nested/a.sql", NOTES]).prop_map(PathBuf::from), select(vec!["", "a", "B.SQL"]).prop_map(Vec::from), 0..=3)

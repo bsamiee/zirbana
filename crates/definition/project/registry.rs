@@ -9,10 +9,6 @@ use crate::errors::InvalidValue;
 use crate::names::text;
 use crate::schema::record;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const HOST: &str = r"[a-z0-9][a-z0-9-]*(?:(?:\.[a-z0-9][a-z0-9-]*)+(?::[1-9][0-9]*)?|:[1-9][0-9]*)|localhost";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::AsRef, derive_more::Display, crate::Rewrite)]
@@ -31,8 +27,10 @@ impl FromStr for ImageRepository {
 }
 
 text! {
-    RegistryHost(withheld "a registry host as an image names it, such as `registry.internal:5000`: in lowercase, with a dot or a port, and with no scheme, path or credential", HOST)
-        where |host: &str| parse_image_reference(&format!("{host}/image")).is_ok_and(|(reference, _)| reference.registry() == host);
+    RegistryHost(
+        withheld "a registry host as an image names it, such as `registry.internal:5000`: in lowercase, with a dot or a port, and with no scheme, path or credential",
+        r"[a-z0-9][a-z0-9-]*(?:(?:\.[a-z0-9][a-z0-9-]*)+(?::[1-9][0-9]*)?|:[1-9][0-9]*)|localhost"
+    ) where |host: &str| parse_image_reference(&format!("{host}/image")).is_ok_and(|(reference, _)| reference.registry() == host);
     RootCertificate(
         withheld "the content of a PEM file with certificates, which starts with `-----BEGIN CERTIFICATE-----`",
         r"(?:\s*-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----)+\s*"

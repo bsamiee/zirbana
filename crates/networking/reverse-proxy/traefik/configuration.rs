@@ -113,8 +113,6 @@ impl Route {
         (matchers.iter().flatten().join(" && "), 2 * ((specificity << 20) + prefix.len()) + usize::from(!methods.is_empty()))
     }
 
-    // --- [SERVICES]
-
     fn services(&self, name: &str, routes: &Routes) -> Vec<(String, Value)> {
         let led = self.revisions.iter().filter(|(_, revision)| !revision.backends.is_empty());
         let common = led.clone().map(|(_, revision)| revision.backends.len()).product::<usize>();
@@ -170,12 +168,9 @@ fn nanoseconds(duration: Duration) -> String { format!("{}ns", duration.as_nanos
 // --- [NAMES]
 
 pub(super) fn owner(name: &str) -> &str { name.split_once('/').map_or(name, |(route, _)| route) }
-
 pub(super) fn endpoint(server: &str) -> Option<Endpoint> { server.split_once("://").map_or(server, |(_, authority)| authority).parse().ok() }
 
 // --- [RULES]
-
-fn literal(value: &[u8]) -> String { format!("\"{}\"", value.escape_ascii()).replace(r"\'", "'") }
 
 pub(super) fn normalize_hostname(host: &str) -> String {
     match Host::parse(host) {
@@ -197,6 +192,8 @@ pub(super) fn normalize_path(path: &str) -> Vec<u8> {
     });
     first.bytes().chain(decoded).collect()
 }
+
+fn literal(value: &[u8]) -> String { format!("\"{}\"", value.escape_ascii()).replace(r"\'", "'") }
 
 fn path_rule(prefix: &[u8]) -> String {
     match prefix {

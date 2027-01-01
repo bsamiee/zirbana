@@ -23,13 +23,6 @@ pub struct Pool {
     pub connection_name: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
-pub struct Request<'input> {
-    pub user: &'input str,
-    pub database: &'input str,
-    pub size: NonZero<u32>,
-}
-
 impl Resource for Pool {
     type Request<'input> = Request<'input>;
     type Change<'input> = Request<'input>;
@@ -47,6 +40,13 @@ impl Resource for Pool {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Request<'input> {
+    pub user: &'input str,
+    pub database: &'input str,
+    pub size: NonZero<u32>,
+}
+
 // --- [POOLERS]
 
 #[derive(Debug)]
@@ -54,25 +54,6 @@ pub enum Pooler<'server> {
     Absent,
     Endpoint(&'server Endpoint),
     Logins(LoginPooler<'server>),
-}
-
-#[derive(Debug)]
-pub struct LoginPooler<'server> {
-    pools: Box<dyn Supplier<Pool> + 'server>,
-    server: &'server str,
-    route: Route<'server>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PooledDatabase {
-    pub endpoint: Endpoint,
-    pub database: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct Allotment<'input> {
-    pub users: Vec<&'input str>,
-    pub size: NonZero<u32>,
 }
 
 impl Pooler<'_> {
@@ -106,11 +87,16 @@ impl Pooler<'_> {
     }
 }
 
+#[derive(Debug)]
+pub struct LoginPooler<'server> {
+    pools: Box<dyn Supplier<Pool> + 'server>,
+    server: &'server str,
+    route: Route<'server>,
+}
+
 impl LoginPooler<'_> {
     fn owner(&self, user: &str) -> Uuid { Uuid::new_v5(&Uuid::new_v5(&Uuid::NAMESPACE_OID, self.server.as_bytes()), user.as_bytes()) }
-
     fn name(&self, user: &str) -> String { Owner::name("pool", self.owner(user)) }
-
     fn reference(&self, user: &str) -> ObjectReference { ObjectReference::new::<Pool>(Identity { id: self.name(user), immutable: user.to_owned() }, Some(self.owner(user))) }
 
     async fn present(&self) -> Result<BTreeMap<String, Pool>, ProviderError> { self.pools.list().map_ok(|pool| (pool.identity.id, pool.observed)).try_collect().await }
@@ -153,6 +139,18 @@ impl LoginPooler<'_> {
         let desired = allotments.iter().map(|allotment| connections(allotment.size)).sum::<u64>();
         allotments.iter().map(|allotment| NonZero::new(u32::try_from(connections(allotment.size) * free.min(desired) / desired).ok()?)).collect()
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PooledDatabase {
+    pub endpoint: Endpoint,
+    pub database: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Allotment<'input> {
+    pub users: Vec<&'input str>,
+    pub size: NonZero<u32>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

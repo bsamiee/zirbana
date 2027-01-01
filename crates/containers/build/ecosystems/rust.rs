@@ -22,11 +22,6 @@ const LOCKFILE: &str = "Cargo.lock";
 const SETTINGS: [&str; 2] = [".cargo/config.toml", ".cargo/config"];
 const PINS: [&str; 2] = ["rust-toolchain.toml", "rust-toolchain"];
 
-const FETCH: &str = r#"cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')""#;
-const SAVED: &str = "/saved";
-const STUBS: &str = "/tmp/stubs";
-const TARGET: &str = "/target";
-
 pub(super) static LANGUAGE: Language = Language {
     projects: &[MANIFEST],
     roles: LazyLock::new(|| patterns([(FileRole::Dependency, [MANIFEST, LOCKFILE].into_iter().chain(SETTINGS).chain(PINS).collect()), (FileRole::Source, vec!["*.rs"])])),
@@ -113,6 +108,11 @@ struct Workspace<'files> {
 }
 
 impl<'files> Workspace<'files> {
+    const FETCH: &str = r#"cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')""#;
+    const SAVED: &str = "/saved";
+    const STUBS: &str = "/tmp/stubs";
+    const TARGET: &str = "/target";
+
     fn read(project: Project<'files>) -> Result<Self, EcosystemError> {
         let (project, lock) = project.locked(&[&[(LOCKFILE, ())]])?;
         let lockfile = lock.read(str::parse::<Lockfile>)?;
@@ -160,8 +160,6 @@ impl<'files> Workspace<'files> {
         Ok(linked.keys().filter_map(|id| local.get(id).copied()).collect())
     }
 
-    // --- [STEPS]
-
     fn manifests(&self) -> Inputs {
         const PROGRAM: &[u8] = b"#![allow(dead_code, missing_docs, unused_crate_dependencies)]\nfn main() {}\n";
         let manifests = self.crates.keys().flat_map(|folder| self.project.above(folder, &[MANIFEST])).map(str::to_owned);
@@ -179,10 +177,10 @@ impl<'files> Workspace<'files> {
         let links_local = self.lockfile.packages.iter().filter(|package| package.source.is_some()).flat_map(|package| &package.dependencies).any(|used| used.source.is_none());
         let past_failures = (links_local || settings.len() < arguments(variables).count()).then_some("--keep-going");
         let install = shlex::try_join(install.chain(past_failures).chain(["--message-format", "json-render-diagnostics"]))?;
-        let units = format!("grep -vF path+file: | grep -Eo '[0-9a-f]{{16}}' | sort -u > units && rm -rf {STUBS}");
-        let save = format!(r"find . \( ! -type d -o -empty \) | grep -Ff units | tar -cf - -T - | tar -xf - -C {SAVED}");
-        let compile = Command::Shell(format!("{FETCH} && mkdir {SAVED} && {install} | {{ cd {TARGET} && {units} && {save}; }}"));
-        Ok(toolchain.run_with_caches(compile, &settings, [(TARGET.to_owned(), None)]))
+        let units = format!("grep -vF path+file: | grep -Eo '[0-9a-f]{{16}}' | sort -u > units && rm -rf {}", Self::STUBS);
+        let save = format!(r"find . \( ! -type d -o -empty \) | grep -Ff units | tar -cf - -T - | tar -xf - -C {}", Self::SAVED);
+        let compile = Command::Shell(format!("{} && mkdir {} && {install} | {{ cd {} && {units} && {save}; }}", Self::FETCH, Self::SAVED, Self::TARGET));
+        Ok(toolchain.run_with_caches(compile, &settings, [(Self::TARGET.to_owned(), None)]))
     }
 
     fn recipe(&self) -> Result<Recipe, EcosystemError> {
@@ -198,34 +196,34 @@ done | sort -u | tr '\n' '\0' | xargs -0r -I{} find {} -xdev -name '*.rs'"#;
         let (downloads, profile, affected, output): (&[_], _, _, _) = match purpose {
             Purpose::Release => (&["/cargo"], "release", ANY_CRATE, None),
             Purpose::Development(Reaction::Restart) => (&["/cargo"], "dev", SAME_CRATE, None),
-            Purpose::Development(Reaction::Reload) => (&[], "dev", SAME_CRATE, Some(("CARGO_TARGET_DIR", TARGET))),
+            Purpose::Development(Reaction::Reload) => (&[], "dev", SAME_CRATE, Some(("CARGO_TARGET_DIR", Self::TARGET))),
         };
         let toolchain = Toolchain::new(project, project.images(|| Ok([&IMAGES.rust, &IMAGES.debian]))?, None, downloads)?;
         let line_tables = (purpose != Purpose::Release && !self.declares_debug).then_some(("CARGO_PROFILE_DEV_DEBUG", "line-tables-only"));
-        let variables = [("CARGO_BUILD_BUILD_DIR", TARGET), ("CARGO_HOME", "/cargo"), ("CARGO_INSTALL_ROOT", "/usr/local/cargo")];
+        let variables = [("CARGO_BUILD_BUILD_DIR", Self::TARGET), ("CARGO_HOME", "/cargo"), ("CARGO_INSTALL_ROOT", "/usr/local/cargo")];
         let variables = Instruction::environment(variables.into_iter().chain(line_tables).chain(output));
         let pinned = (!pins.is_empty()).then(|| [dependencies_at(pins.clone()), toolchain.run("rustup toolchain install".to_owned())]);
 
         let binary = if let Ecosystem::Rust { binary, .. } = &project.application.ecosystem { binary.as_deref() } else { None };
         let install = |root: &'static str| {
-            let options = ["cargo", "install", "--locked", "--no-track", "--profile", profile, "--path", &folder, "--root", root, "--target-dir", TARGET];
+            let options = ["cargo", "install", "--locked", "--no-track", "--profile", profile, "--path", &folder, "--root", root, "--target-dir", Self::TARGET];
             options.into_iter().chain(binary.into_iter().flat_map(|name| ["--bin", name]))
         };
         let compile = |command: Command, origin: Option<Origin>| {
             let inputs = project.sources(&linked.values().flat_map(|member| &member.targets).chain(&folders).cloned().collect(), crates.keys().map(String::as_str))?;
-            Ok::<_, EcosystemError>(Step { inputs, instructions: toolchain.compile(command, [(TARGET.to_owned(), origin)], affected) })
+            Ok::<_, EcosystemError>(Step { inputs, instructions: toolchain.compile(command, [(Self::TARGET.to_owned(), origin)], affected) })
         };
         let (dependencies, build, files) = match (project.command(), purpose) {
             (_, Purpose::Development(Reaction::Reload)) => {
                 let beside = project.files.keys().filter(|file| Path::new(file).parent() == Some(Path::new(&project.root)));
-                (vec![toolchain.run(FETCH.to_owned())], Step { inputs: project.sources(&crates.keys().chain(beside).cloned().collect(), [])?, .. }, None)
+                (vec![toolchain.run(Self::FETCH.to_owned())], Step { inputs: project.sources(&crates.keys().chain(beside).cloned().collect(), [])?, .. }, None)
             }
             (Some(command), _) => (Vec::new(), compile(command, None)?, Some(vec![from_build(&folder, &folder)])),
             (None, _) => {
-                let build = compile(Command::Words(install("/out").map(str::to_owned).collect()), Some(Origin { stage: WORKSPACE, folder: SAVED }))?;
+                let build = compile(Command::Words(install("/out").map(str::to_owned).collect()), Some(Origin { stage: WORKSPACE, folder: Self::SAVED }))?;
                 let programs = from_build("/out/bin/", "/usr/local/bin/");
                 let read_at_runtime = (purpose != Purpose::Release).then(|| folders_from_build(&folders));
-                (self.third_party(&toolchain, install(STUBS))?, build, Some(iter::once(programs).chain(read_at_runtime).collect()))
+                (self.third_party(&toolchain, install(Self::STUBS))?, build, Some(iter::once(programs).chain(read_at_runtime).collect()))
             }
         };
         Ok(Recipe {
@@ -242,8 +240,6 @@ done | sort -u | tr '\n' '\0' | xargs -0r -I{} find {} -xdev -name '*.rs'"#;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn located(from: &str, dependency: &Dependency) -> Option<String> { join_within(from, dependency.detail()?.path.as_deref()?).ok() }
-
 fn runnable(path: &str, files: &BTreeMap<String, Vec<u8>>) -> Result<Option<(Application, Option<NEVec<String>>)>, EcosystemError> {
     let place = folder(path);
     let Manifest { package, bin, .. } = Folder { path: place, files }.manifest()?;
@@ -252,3 +248,5 @@ fn runnable(path: &str, files: &BTreeMap<String, Vec<u8>>) -> Result<Option<(App
     let binary = default_run.filter(|name| programs.contains(name)).or_else(|| programs.into_iter().exactly_one().ok());
     Ok(binary.map(|binary| (Application { project: name, ecosystem: Ecosystem::Rust { folder: PathBuf::from(place), binary: Some(binary) }, .. }, None)))
 }
+
+fn located(from: &str, dependency: &Dependency) -> Option<String> { join_within(from, dependency.detail()?.path.as_deref()?).ok() }

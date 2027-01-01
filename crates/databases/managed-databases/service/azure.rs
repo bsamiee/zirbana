@@ -114,7 +114,6 @@ impl FirewallRule {
     }
 
     fn name(self) -> String { format!("admit-{}-{}", self.start.to_bits(), self.end.to_bits()) }
-
     fn sources(self) -> impl Iterator<Item = Source> { Ipv4Subnets::new(self.start, self.end, 0).map(|subnet| Source::Network(subnet.into())) }
 }
 
@@ -155,6 +154,8 @@ struct Capability {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [SUPPLIERS]
 
 impl Kind<Subscription> for Server {
     type Native = Resource<FlexibleServer>;
@@ -205,8 +206,6 @@ impl Kind<Subscription> for Server {
         Ok(Observation { condition, ..envelope.observe(immutable, observed)? })
     }
 
-    // --- [ORDERS]
-
     fn check(_: &Subscription, request: &Request<'_>) -> Result<(), ProviderError> {
         let refuse = |reason| Err(PROVIDER.refuse(request.name, Refusal::Unsupported(reason)));
         let rules = request.sources.map(firewall_rules).transpose()?.unwrap_or_default();
@@ -251,8 +250,6 @@ impl Kind<Subscription> for Server {
         subscription.put::<Self>(&request, owner, body).await
     }
 
-    // --- [CHANGES]
-
     async fn apply(subscription: &Subscription, server: &Observation<Self>, change: &Self::Change<'_>, request: Uuid) -> Result<Operation, ProviderError> {
         let id = &server.identity.id;
         match change.lacking(Some(&server.observed)).first() {
@@ -271,8 +268,6 @@ impl Kind<Subscription> for Server {
 
 #[async_trait]
 impl DatabaseService for Subscription {
-    // --- [CONNECTIONS]
-
     async fn identity_login(&self, _: &Observation<Server>, _: &Endpoint, user: &str) -> Result<Login, ProviderError> {
         Ok(Login { user: user.to_owned(), password: self.client.token("https://ossrdbms-aad.database.windows.net/.default").await?.into() })
     }
@@ -281,17 +276,9 @@ impl DatabaseService for Subscription {
         self.patch(server, request, json!({ "properties": { "administratorLoginPassword": password.map(ExposeSecret::expose_secret) } })).await
     }
 
-    // --- [COPIES]
-
     fn copying(&self, server: &Observation<Server>, _: &Point) -> Result<Copying, ProviderError> {
         (server.observed.role == Role::Primary).ok_or_else(|| PROVIDER.refuse(&server.identity.id, Refusal::Unsupported("a replica has no backups. Copy its primary")))?;
         Ok(Copying { method: CopyMethod::Restore, billing: Billing { .. }, recoverable: Some(SignedDuration::from_hours(5 * 24)), .. })
-    }
-
-    async fn window(&self, server: &Observation<Server>) -> Result<RangeInclusive<Timestamp>, ProviderError> {
-        let native = <Server as Kind<Self>>::current(self, server).await?;
-        let earliest = native.properties.backup.and_then(|backup| backup.earliest_restore_date);
-        Ok(earliest.ok_or_else(|| ProviderError::incomplete(PROVIDER, &server.identity.id))?..=Timestamp::now())
     }
 
     async fn backups(&self, server: &str) -> Result<Vec<Backup>, ProviderError> {
@@ -302,6 +289,12 @@ impl DatabaseService for Subscription {
     async fn latest(&self, _: &Observation<Server>) -> Result<(Point, Timestamp), ProviderError> {
         let now = Timestamp::now();
         Ok((Point::Time(now), now - SignedDuration::from_mins(5)))
+    }
+
+    async fn window(&self, server: &Observation<Server>) -> Result<RangeInclusive<Timestamp>, ProviderError> {
+        let native = <Server as Kind<Self>>::current(self, server).await?;
+        let earliest = native.properties.backup.and_then(|backup| backup.earliest_restore_date);
+        Ok(earliest.ok_or_else(|| ProviderError::incomplete(PROVIDER, &server.identity.id))?..=Timestamp::now())
     }
 
     async fn parameters(&self, server: &Observation<Server>) -> Result<BTreeMap<String, String>, ProviderError> {
@@ -323,8 +316,6 @@ impl DatabaseService for Subscription {
         let operation = Mutations::new().then(is_awaited.then(|| self.act::<Server>(id, "restart", &[], request, None))).await?;
         self.finish(&operation, "restart the PostgreSQL server", deadline.left()).await
     }
-
-    // --- [OFFERS]
 
     async fn find_offer(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
         let (region, size) = (self.region()?, terms.size);

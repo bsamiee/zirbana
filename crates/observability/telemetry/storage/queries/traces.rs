@@ -29,6 +29,17 @@ pub struct TraceFilter {
     pub trace: Option<Uuid>,
 }
 
+impl TraceFilter {
+    pub(super) async fn page(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<Trace>, StoreError> {
+        let (mut snapshot, selection) = store.select(query, now, query.after).await?;
+        let stored = sqlx::query(include_str!("traces.sql")).bind(Json(&selection)).fetch(&mut *snapshot);
+        let read = stored.err_into::<StoreError>().and_then(|row| ready(records(&row))).try_collect::<Vec<_>>().await?;
+        let total = read.first().map_or_default(|(total, _)| *total);
+        let traces = read.into_iter().flat_map(|(_, records)| records).into_group_map().into_iter().filter_map(|(id, records)| Trace::new(id, records));
+        Ok(selection.page(traces.sorted_by_cached_key(|trace| Reverse((end(trace.start, trace.duration_ns), trace.id.clone()))).collect(), total))
+    }
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trace {
@@ -195,17 +206,6 @@ impl TraceEvent {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl TraceFilter {
-    pub(super) async fn page(query: &Query<Self>, store: &TelemetryStore, now: Timestamp) -> Result<Page<Trace>, StoreError> {
-        let (mut snapshot, selection) = store.select(query, now, query.after).await?;
-        let stored = sqlx::query(include_str!("traces.sql")).bind(Json(&selection)).fetch(&mut *snapshot);
-        let read = stored.err_into::<StoreError>().and_then(|row| ready(records(&row))).try_collect::<Vec<_>>().await?;
-        let total = read.first().map_or_default(|(total, _)| *total);
-        let traces = read.into_iter().flat_map(|(_, records)| records).into_group_map().into_iter().filter_map(|(id, records)| Trace::new(id, records));
-        Ok(selection.page(traces.sorted_by_cached_key(|trace| Reverse((end(trace.start, trace.duration_ns), trace.id.clone()))).collect(), total))
-    }
-}
-
 fn records(row: &SqliteRow) -> Result<(u64, Vec<(String, Either<TraceSpan, TraceEvent>)>), StoreError> {
     let (Json(positions), received) = (row.try_get("positions")?, row.try_get::<UnixNanos, _>("received")?.into());
     let batch = decode_stored_batch(row)?.with_records(&positions);
@@ -215,7 +215,5 @@ fn records(row: &SqliteRow) -> Result<(u64, Vec<(String, Either<TraceSpan, Trace
 }
 
 fn in_order(events: impl IntoIterator<Item = TraceEvent>) -> Vec<TraceEvent> { events.into_iter().sorted_by_key(|event| event.at).collect() }
-
 fn end(start: Timestamp, duration_ns: u64) -> Timestamp { start.saturating_add(Duration::from_nanos(duration_ns)).unwrap_or(Timestamp::MAX) }
-
 fn nanos_between(start: Timestamp, end: Timestamp) -> u64 { u64::try_from(end.duration_since(start).as_nanos()).unwrap_or_default() }

@@ -21,13 +21,8 @@ pub struct Host {
     pub is_virtual: bool = false,
 }
 
-impl From<Machine> for Host {
-    fn from(machine: Machine) -> Self { Self { machine, socket: Path::new(SYSTEM_SOCKET).into(), .. } }
-}
-
 impl Host {
     pub fn socket(path: &Path) -> Self { Self { machine: Machine::LOCAL, socket: path.into(), .. } }
-
     pub fn virtual_machine(path: &Path) -> Self { Self { is_virtual: true, ..Self::socket(path) } }
 
     pub fn local_socket(&self) -> Option<&Path> { self.machine.is_local().then_some(&self.socket) }
@@ -54,6 +49,10 @@ impl Host {
             settled => settled,
         }
     }
+}
+
+impl From<Machine> for Host {
+    fn from(machine: Machine) -> Self { Self { machine, socket: Path::new(SYSTEM_SOCKET).into(), .. } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

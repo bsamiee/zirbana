@@ -19,11 +19,10 @@ use crate::{docker::Container, installation::ADMINISTRATOR};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const ANSWERING: Duration = Duration::from_secs(15);
-
 pub(crate) const DRAIN: Duration = Duration::from_secs(30);
-
 pub(crate) const SILENCE: Duration = Duration::from_secs(10);
+pub(crate) const LOGIN_SETTINGS: &[(&str, &str)] = &[("lock_timeout", "0"), ("local_preload_libraries", ""), ("role", "none")];
+pub(crate) const LOCAL_COMMIT: &str = "SET LOCAL synchronous_commit = local";
 
 pub(crate) const SESSION_SETTINGS: &[(&str, &str)] = &[
     ("statement_timeout", "0"),
@@ -38,10 +37,6 @@ pub(crate) const SESSION_SETTINGS: &[(&str, &str)] = &[
     ("search_path", "public,pg_temp"),
     ("standard_conforming_strings", "on"),
 ];
-
-pub(crate) const LOGIN_SETTINGS: &[(&str, &str)] = &[("lock_timeout", "0"), ("local_preload_libraries", ""), ("role", "none")];
-
-pub(crate) const LOCAL_COMMIT: &str = "SET LOCAL synchronous_commit = local";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -158,15 +153,8 @@ pub(crate) fn unbracketed(host: &Host<String>) -> String {
     }
 }
 
-fn is_unanswered(failure: &sqlx::Error) -> bool {
-    match failure {
-        sqlx::Error::Io(source) => matches!(source.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe),
-        sqlx::Error::Database(answer) => answer.code().as_deref() == Some("57P03"),
-        _ => false,
-    }
-}
-
 pub(crate) async fn with_connection<T>(options: &PgConnectOptions, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
+    const ANSWERING: Duration = Duration::from_secs(15);
     let session = async {
         let connecting = async || bounded(options.connect()).boxed().await;
         let mut connection = match connecting().await {
@@ -198,6 +186,14 @@ pub(crate) async fn with_container_connection<T>(
     }
 }
 
+fn is_unanswered(failure: &sqlx::Error) -> bool {
+    match failure {
+        sqlx::Error::Io(source) => matches!(source.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe),
+        sqlx::Error::Database(answer) => answer.code().as_deref() == Some("57P03"),
+        _ => false,
+    }
+}
+
 // --- [WAITS]
 
 pub(crate) async fn bounded<T>(answering: impl Future<Output = Result<T, sqlx::Error>>) -> Result<T, sqlx::Error> {
@@ -222,6 +218,14 @@ pub(crate) async fn poll<T, E>(within: Duration, mut observe: impl AsyncFnMut() 
     polled.map_or(Ok(Err(pending)), |settled| settled.map(Ok))
 }
 
+pub(crate) fn liveness(names: [&'static str; 4], silence: Duration) -> impl Iterator<Item = (&'static str, String)> {
+    const PROBES: u64 = 3;
+    let [idle, interval] = [2, 2 * PROBES].map(|parts| silence.as_secs().div_ceil(parts).max(1).to_string());
+    iter::zip(names, [idle, interval, PROBES.to_string(), milliseconds(silence).to_string()])
+}
+
+pub(crate) const fn milliseconds(duration: Duration) -> u128 { duration.as_nanos().div_ceil(Duration::from_millis(1).as_nanos()) }
+
 // --- [TRANSACTIONS]
 
 pub(crate) async fn rolled_back<T, E: From<sqlx::Error>>(transaction: Transaction<'_, Postgres>, outcome: Result<T, E>) -> Result<T, E> {
@@ -232,25 +236,7 @@ pub(crate) async fn rolled_back<T, E: From<sqlx::Error>>(transaction: Transactio
 
 // --- [STATEMENTS]
 
-pub(crate) fn liveness(names: [&'static str; 4], silence: Duration) -> impl Iterator<Item = (&'static str, String)> {
-    const PROBES: u64 = 3;
-    let [idle, interval] = [2, 2 * PROBES].map(|parts| silence.as_secs().div_ceil(parts).max(1).to_string());
-    iter::zip(names, [idle, interval, PROBES.to_string(), milliseconds(silence).to_string()])
-}
-
-pub(crate) const fn milliseconds(duration: Duration) -> u128 { duration.as_nanos().div_ceil(Duration::from_millis(1).as_nanos()) }
-
 pub(crate) fn identifier(name: &str) -> String { format!("\"{}\"", name.replace('"', "\"\"")) }
-
-impl QualifiedName {
-    pub(crate) fn from_sql(path: &str) -> Option<Self> {
-        let unquoted = |part: &str| part.strip_prefix('"').and_then(|part| part.strip_suffix('"')).map_or_else(|| part.to_owned(), |quoted| quoted.replace("\"\"", "\""));
-        split_path(path).map(|[schema, name, _]| Self { schema: unquoted(schema), name: unquoted(name) })
-    }
-
-    pub(crate) fn sql(&self) -> String { format!("{}.{}", identifier(&self.schema), identifier(&self.name)) }
-}
-
 pub(crate) fn literal(text: &str) -> String { format!("'{}'", text.replace('\'', "''")) }
 
 pub(crate) async fn execute(connection: &mut PgConnection, statement: String) -> Result<(), sqlx::Error> { sqlx::raw_sql(AssertSqlSafe(statement)).execute(connection).await.map(drop) }
@@ -260,4 +246,13 @@ pub(crate) async fn execute_formatted(connection: &mut PgConnection, statement: 
         Some(written) => execute(connection, written).await,
         None => Ok(()),
     }
+}
+
+impl QualifiedName {
+    pub(crate) fn from_sql(path: &str) -> Option<Self> {
+        let unquoted = |part: &str| part.strip_prefix('"').and_then(|part| part.strip_suffix('"')).map_or_else(|| part.to_owned(), |quoted| quoted.replace("\"\"", "\""));
+        split_path(path).map(|[schema, name, _]| Self { schema: unquoted(schema), name: unquoted(name) })
+    }
+
+    pub(crate) fn sql(&self) -> String { format!("{}.{}", identifier(&self.schema), identifier(&self.name)) }
 }

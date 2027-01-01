@@ -36,7 +36,6 @@ pub struct Statement {
 
 impl Statement {
     pub fn names_everyone(&self) -> bool { self.not_principal.is_some() || self.principal.as_ref().is_some_and(|principal| is_everyone(principal, |_| true)) }
-
     pub fn covers_everyone(&self) -> bool { self.principal.as_ref().is_some_and(|principal| is_everyone(principal, |kind| kind == "AWS")) }
 }
 
@@ -50,12 +49,12 @@ pub struct Policy {
     pub others: Map<String, Value>,
 }
 
-impl From<Vec<Statement>> for Policy {
-    fn from(statement: Vec<Statement>) -> Self { Self { statement, others: Map::from_iter([("Version".to_owned(), "2012-10-17".into())]) } }
-}
-
 impl Policy {
     pub fn admits_everyone(&self) -> bool { self.statement.iter().any(|statement| statement.effect == Effect::Allow && statement.names_everyone()) }
+}
+
+impl From<Vec<Statement>> for Policy {
+    fn from(statement: Vec<Statement>) -> Self { Self { statement, others: Map::from_iter([("Version".to_owned(), "2012-10-17".into())]) } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

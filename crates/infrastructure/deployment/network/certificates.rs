@@ -39,10 +39,6 @@ pub(crate) mod renewals;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const AUTHORITY_LIFETIME: SignedDuration = SignedDuration::from_hours(10 * 365 * 24);
-
-const LIFETIME: SignedDuration = SignedDuration::from_hours(397 * 24);
-
 const CLOCK_SKEW: SignedDuration = SignedDuration::from_hours(1);
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -73,8 +69,32 @@ pub(crate) struct Enrollment<'run> {
     account: OnceCell<Account>,
 }
 
-impl<'run> Claimed<'run> {
-    pub(crate) const fn enrollment(self) -> Enrollment<'run> { Enrollment { claimed: self, account: OnceCell::const_new() } }
+impl Enrollment<'_> {
+    pub(crate) async fn issue(&self, entity: Option<EndEntity>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+        const LIFETIME: SignedDuration = SignedDuration::from_hours(397 * 24);
+        let (change, state, now) = (step.change, self.claimed.state(), Timestamp::now());
+        let (address, is_open) = (&change.address, step.request.receipt.is_some());
+        let CertificateRequest { issuer } = step.work::<CertificateRequest>()?;
+        let entity = entity.filter(|entity| entity.issuer == *issuer);
+        let is_current = !is_open && entity.as_ref().is_some_and(|entity| state.observe_certificate(address, entity, now) == ObservedState::Current);
+        if let Some(outputs) = step.record.outputs().filter(|_| is_current) {
+            return Ok(outputs.clone());
+        }
+        let nameless = || refused(address, "has no name yet, as no machine of it reported an address that others reach");
+        let names = entity.map(|entity| entity.names.ok_or_else(nameless)).transpose()?;
+        let certificate = match (issuer, &names) {
+            (Issuer::Environment, Some(names)) => {
+                step.admit().await?;
+                let trust = self.claimed.trust(&self.claimed.authority_scope()?, names, now).await?;
+                trust.issue(names, &(now - CLOCK_SKEW..=now + LIFETIME)).map_err(|error| unissued(address, error))?
+            }
+            (Issuer::Public { .. }, names) if names.is_some() || is_open => self.order(names.as_ref(), step).await?,
+            (Issuer::Environment | Issuer::Public { .. }, _) => return Err(refused(address, "belongs to nothing that answers with a certificate")),
+        };
+        let names = names.or_else(|| NEBTreeSet::try_from_set(certificate.names.clone())).ok_or_else(|| refused(address, "names nothing in its certificate"))?;
+        let issued = IssuedCertificate { names, fingerprint: certificate.fingerprint(), expires: *certificate.validity.end() };
+        Ok(Outputs::confidential::<CertificateRequest>(issued, KeyMaterial::Issued(certificate)))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -106,10 +126,6 @@ impl Connectivity<'_> {
 }
 
 impl Operator<'_> {
-    pub(super) fn issuances(&self) -> impl Iterator<Item = (&Hostname, Issuance<'_>)> {
-        self.view.routes().map(|routed| &routed.hostname).unique().filter_map(move |hostname| Some((hostname, self.issuance(hostname)?)))
-    }
-
     pub(crate) fn route_certificates(&self) -> BTreeMap<Address, EndEntity> {
         let issued = self.issuances().filter_map(|(hostname, issuance)| match issuance {
             Issuance::Http(_) => None,
@@ -137,6 +153,10 @@ impl Operator<'_> {
             Some((&routed.hostname, iter::chain(entrance, [proof]).collect()))
         });
         leading.collect()
+    }
+
+    pub(super) fn issuances(&self) -> impl Iterator<Item = (&Hostname, Issuance<'_>)> {
+        self.view.routes().map(|routed| &routed.hostname).unique().filter_map(move |hostname| Some((hostname, self.issuance(hostname)?)))
     }
 
     fn authority_scope(&self) -> Result<NEBTreeSet<Scope>, DeploymentError> {
@@ -241,35 +261,11 @@ impl Snapshot {
 
 // --- [ISSUANCE]
 
-impl Enrollment<'_> {
-    pub(crate) async fn issue(&self, entity: Option<EndEntity>, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
-        let (change, state, now) = (step.change, self.claimed.state(), Timestamp::now());
-        let (address, is_open) = (&change.address, step.request.receipt.is_some());
-        let CertificateRequest { issuer } = step.work::<CertificateRequest>()?;
-        let entity = entity.filter(|entity| entity.issuer == *issuer);
-        let is_current = !is_open && entity.as_ref().is_some_and(|entity| state.observe_certificate(address, entity, now) == ObservedState::Current);
-        if let Some(outputs) = step.record.outputs().filter(|_| is_current) {
-            return Ok(outputs.clone());
-        }
-        let nameless = || refused(address, "has no name yet, as no machine of it reported an address that others reach");
-        let names = entity.map(|entity| entity.names.ok_or_else(nameless)).transpose()?;
-        let certificate = match (issuer, &names) {
-            (Issuer::Environment, Some(names)) => {
-                step.admit().await?;
-                let trust = self.claimed.trust(&self.claimed.authority_scope()?, names, now).await?;
-                trust.issue(names, &(now - CLOCK_SKEW..=now + LIFETIME)).map_err(|error| unissued(address, error))?
-            }
-            (Issuer::Public { .. }, names) if names.is_some() || is_open => self.order(names.as_ref(), step).await?,
-            (Issuer::Environment | Issuer::Public { .. }, _) => return Err(refused(address, "belongs to nothing that answers with a certificate")),
-        };
-        let names = names.or_else(|| NEBTreeSet::try_from_set(certificate.names.clone())).ok_or_else(|| refused(address, "names nothing in its certificate"))?;
-        let issued = IssuedCertificate { names, fingerprint: certificate.fingerprint(), expires: *certificate.validity.end() };
-        Ok(Outputs::confidential::<CertificateRequest>(issued, KeyMaterial::Issued(certificate)))
-    }
-}
+impl<'run> Claimed<'run> {
+    pub(crate) const fn enrollment(self) -> Enrollment<'run> { Enrollment { claimed: self, account: OnceCell::const_new() } }
 
-impl Claimed<'_> {
     async fn trust(&self, scope: &NEBTreeSet<Scope>, names: &NEBTreeSet<SubjectName>, now: Timestamp) -> Result<Trust, DeploymentError> {
+        const AUTHORITY_LIFETIME: SignedDuration = SignedDuration::from_hours(10 * 365 * 24);
         let record = environment_address();
         let is_whole = self.claim.writes(&record);
         let stands = |trust: &Trust| trust.permits(names, now) && !(is_whole && trust.needs_next(scope, now));

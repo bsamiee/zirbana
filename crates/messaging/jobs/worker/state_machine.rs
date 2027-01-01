@@ -16,52 +16,6 @@ use crate::store::{DeliveryChange, Draining, LeaseRequest, LeaseStatus, Leased, 
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [LEASES]
-
-#[derive(Debug)]
-enum Leasing {
-    Idle,
-    Asked { request: Arc<LeaseRequest>, at: Instant },
-    Unanswered(Arc<LeaseRequest>),
-}
-
-impl Leasing {
-    fn submitted(&self) -> Option<&[Uuid]> {
-        match self {
-            Self::Idle => None,
-            Self::Asked { request, .. } | Self::Unanswered(request) => request.submitted(),
-        }
-    }
-}
-
-// --- [SCHEDULES]
-
-#[derive(Debug)]
-struct ScheduleCursor {
-    schedule: Schedule,
-    next: Option<Instant>,
-    due: Option<Timestamp> = None,
-    opened: Option<Timestamp> = None,
-}
-
-impl ScheduleCursor {
-    fn enqueue(&mut self, schedule: usize, now: Instant) -> Option<Command> {
-        self.next.take_if(|at| *at <= now)?;
-        Some(Command::EnqueueScheduled { schedule, name: self.schedule.name.clone(), due: self.due.take() })
-    }
-
-    fn advance(&mut self, ScheduleState { last, clock }: ScheduleState, now: Instant) {
-        let Schedule { cron, missed, .. } = &self.schedule;
-        let opened = *self.opened.get_or_insert(clock);
-        let next = cron.due(*missed, last, opened, clock).next().or_else(|| cron.following(clock));
-        let wait = next.map_or(SignedDuration::MAX, |slot| slot.duration_since(clock)).clamp(SignedDuration::ZERO, SignedDuration::from_mins(1));
-        self.due = next.filter(|&slot| slot <= clock + wait);
-        self.next = Some(now + wait.unsigned_abs());
-    }
-}
-
-// --- [WORKER]
-
 #[derive(Debug)]
 pub(super) struct WorkerState {
     config: Arc<WorkerConfig>,
@@ -110,6 +64,11 @@ impl WorkerState {
         (commands, self.next(now))
     }
 
+    pub(super) fn next_event(&mut self, now: Instant, available: Option<NonZero<u16>>) -> Option<Result<(Envelope, watch::Receiver<Option<Revocation>>), JobsError>> {
+        let start = |_| self.attempts.values_mut().filter(|attempt| attempt.is_ready(now)).find_map(|attempt| attempt.start(now, &self.config));
+        self.failure.take().map(Err).or_else(|| available.and_then(start).map(Ok))
+    }
+
     fn next(&mut self, now: Instant) -> ControlFlow<Result<(), JobsError>, Option<Instant>> {
         let submitted = self.leasing.submitted();
         match self.draining {
@@ -125,11 +84,6 @@ impl WorkerState {
         }
     }
 
-    pub(super) fn next_event(&mut self, now: Instant, available: Option<NonZero<u16>>) -> Option<Result<(Envelope, watch::Receiver<Option<Revocation>>), JobsError>> {
-        let start = |_| self.attempts.values_mut().filter(|attempt| attempt.is_ready(now)).find_map(|attempt| attempt.start(now, &self.config));
-        self.failure.take().map(Err).or_else(|| available.and_then(start).map(Ok))
-    }
-
     fn fail(&mut self, failure: JobsError) { self.failure = self.failure.take().or((!failure.is_transient()).then_some(failure)); }
 
     fn drain(&mut self, handling_until: Instant) {
@@ -138,13 +92,6 @@ impl WorkerState {
     }
 
     // --- [ATTEMPTS]
-
-    fn remove_ended(&mut self, now: Instant) {
-        let ended = self.attempts.extract_if(.., |_, attempt| attempt.is_over()).map(|(_, attempt)| attempt).collect::<Vec<_>>();
-        self.handled += ended.iter().map(|attempt| attempt.handled).sum::<Duration>();
-        self.settled += ended.iter().map(|attempt| u64::from(attempt.is_recorded())).sum::<u64>();
-        self.lease_by(ended.iter().filter_map(|attempt| attempt.next_lease(now)).min());
-    }
 
     pub(super) fn activity(&self) -> WorkerActivity {
         WorkerActivity {
@@ -156,6 +103,13 @@ impl WorkerState {
             is_leasing: self.leasing.submitted().is_some(),
             draining: self.draining,
         }
+    }
+
+    fn remove_ended(&mut self, now: Instant) {
+        let ended = self.attempts.extract_if(.., |_, attempt| attempt.is_over()).map(|(_, attempt)| attempt).collect::<Vec<_>>();
+        self.handled += ended.iter().map(|attempt| attempt.handled).sum::<Duration>();
+        self.settled += ended.iter().map(|attempt| u64::from(attempt.is_recorded())).sum::<u64>();
+        self.lease_by(ended.iter().filter_map(|attempt| attempt.next_lease(now)).min());
     }
 
     // --- [LEASES]
@@ -221,7 +175,7 @@ impl WorkerState {
         }
     }
 
-    // --- [CALENDAR]
+    // --- [SCHEDULES]
 
     fn scheduled(&mut self, schedule: usize, result: Result<ScheduleState, JobsError>, now: Instant, wall: Timestamp) {
         let Some(cursor) = self.cursors.get_mut(schedule) else { return };
@@ -239,5 +193,45 @@ impl WorkerState {
                 self.fail(failure);
             }
         }
+    }
+}
+
+#[derive(Debug)]
+enum Leasing {
+    Idle,
+    Asked { request: Arc<LeaseRequest>, at: Instant },
+    Unanswered(Arc<LeaseRequest>),
+}
+
+impl Leasing {
+    fn submitted(&self) -> Option<&[Uuid]> {
+        match self {
+            Self::Idle => None,
+            Self::Asked { request, .. } | Self::Unanswered(request) => request.submitted(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ScheduleCursor {
+    schedule: Schedule,
+    next: Option<Instant>,
+    due: Option<Timestamp> = None,
+    opened: Option<Timestamp> = None,
+}
+
+impl ScheduleCursor {
+    fn enqueue(&mut self, schedule: usize, now: Instant) -> Option<Command> {
+        self.next.take_if(|at| *at <= now)?;
+        Some(Command::EnqueueScheduled { schedule, name: self.schedule.name.clone(), due: self.due.take() })
+    }
+
+    fn advance(&mut self, ScheduleState { last, clock }: ScheduleState, now: Instant) {
+        let Schedule { cron, missed, .. } = &self.schedule;
+        let opened = *self.opened.get_or_insert(clock);
+        let next = cron.due(*missed, last, opened, clock).next().or_else(|| cron.following(clock));
+        let wait = next.map_or(SignedDuration::MAX, |slot| slot.duration_since(clock)).clamp(SignedDuration::ZERO, SignedDuration::from_mins(1));
+        self.due = next.filter(|&slot| slot <= clock + wait);
+        self.next = Some(now + wait.unsigned_abs());
     }
 }

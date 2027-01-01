@@ -35,11 +35,7 @@ impl Topology {
         Ok(Self { cluster, release, members: members.into_iter().collect() })
     }
 
-    pub fn without(mut self, node: &NodeName) -> Option<Self> {
-        self.members.remove(node);
-        let has_server = self.servers().next().is_some();
-        has_server.then_some(self)
-    }
+    pub fn revision(&self, node: &NodeName) -> Option<&str> { self.members.get(node).map(|member| member.configuration.revision.as_str()) }
 
     pub fn policy(&self, node: &NodeName) -> HostPolicy {
         let others = self.members.iter().filter(|(name, _)| *name != node).map(|(_, member)| (member.role, &member.node));
@@ -47,10 +43,13 @@ impl Topology {
         HostPolicy { admissions, forwarded: self.cluster.forwarded(), ..HostPolicy::default() }
     }
 
-    pub fn revision(&self, node: &NodeName) -> Option<&str> { self.members.get(node).map(|member| member.configuration.revision.as_str()) }
+    pub fn without(mut self, node: &NodeName) -> Option<Self> {
+        self.members.remove(node);
+        let has_server = self.servers().next().is_some();
+        has_server.then_some(self)
+    }
 
     pub(crate) fn role(&self, node: &NodeName) -> Option<Role> { self.members.get(node).map(|member| member.role) }
-
     pub(crate) fn servers(&self) -> impl Iterator<Item = &NodeName> { self.members.iter().filter(|(_, member)| member.role == Role::Server).map(|(name, _)| name) }
 }
 
@@ -82,57 +81,15 @@ impl Quorum {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Departure {
-    Temporary,
-    Final,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Absence {
     Unnoticed,
     Interrupting,
 }
 
-impl Observation {
-    pub fn absence(&self, node: &NodeName) -> Result<Absence, Reason> {
-        match (&self.control_plane, self.nodes.get(node).and_then(Status::host)) {
-            (Ok(_), _) => self.permit(node, Departure::Temporary),
-            (Err(_), Some(Host { role: Role::Agent, .. })) => Ok(Absence::Unnoticed),
-            (Err(failure), _) => {
-                let silent = self.nodes.iter().filter(|(_, status)| matches!(status.installation, Installation::Unknown));
-                Err(Reason::NoQuorum { away: silent.map(|(name, _)| name.clone()).collect(), failure: failure.clone() })
-            }
-        }
-    }
-
-    pub(crate) fn permit(&self, node: &NodeName, departure: Departure) -> Result<Absence, Reason> {
-        let Status { seat, registration, .. } = self.nodes.get(node).unwrap_or(const { &Status { .. } });
-        let others = self.nodes.iter().filter(|(name, status)| *name != node && matches!(status.seat, Some(Seat::Voter { .. }))).count();
-        let away = self.away().into_iter().filter(|name| name != node).collect::<BTreeSet<_>>();
-        let learner = self.nodes.iter().find(|(_, status)| matches!(status.seat, Some(Seat::Learner(_)))).map(|(name, _)| name);
-        let leaderless = self.leaderless();
-        let quorum = match departure {
-            Departure::Temporary => Quorum { voters: others + 1 },
-            Departure::Final => Quorum { voters: others },
-        };
-        match (seat, learner, departure) {
-            _ if registration.as_ref().is_some_and(Registration::is_ready) && !leaderless.is_empty() => Err(Reason::Leaderless(leaderless)),
-            (None | Some(Seat::OtherCluster), ..) => Ok(Absence::Unnoticed),
-            (Some(Seat::Learner(_) | Seat::Voter { is_ready: true, .. }), Some(learner), _) => Err(Reason::Joining(learner.clone())),
-            _ if others.saturating_sub(away.len()) >= quorum.needed() => Ok(Absence::Unnoticed),
-            _ if !away.is_empty() => Err(Reason::Margin { node: node.clone(), away, quorum }),
-            (.., Departure::Temporary) => Ok(Absence::Interrupting),
-            (.., Departure::Final) => Err(Reason::Needed(node.clone())),
-        }
-    }
-
-    pub(crate) fn away(&self) -> BTreeSet<NodeName> { self.nodes.iter().filter(|(_, status)| matches!(status.seat, Some(Seat::Voter { is_ready: false, .. }))).map(|(name, _)| name.clone()).collect() }
-
-    fn leaderless(&self) -> BTreeSet<String> {
-        let servers = self.nodes.values().filter_map(Status::host).filter(|host| host.role == Role::Server);
-        let started = servers.filter_map(|host| Some(host.started.as_ref()?.at.as_second())).max();
-        self.control_plane.iter().flatten().filter(|(_, renewed)| Some(renewed.as_second()) <= started).map(|(controller, _)| controller.clone()).collect()
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Departure {
+    Temporary,
+    Final,
 }
 
 // --- [ACTIONS]
@@ -230,8 +187,6 @@ pub enum Reason {
     Unadmitted(NodeName),
 }
 
-impl Error for Reason {}
-
 impl Reason {
     pub const fn is_transient(&self) -> bool {
         match self {
@@ -247,6 +202,52 @@ impl Reason {
             | Self::Unadmitted(_) => true,
             Self::Stateless | Self::Needed(_) | Self::Unfenced(_) | Self::UnknownToken(_) | Self::Release(_) | Self::Unreadable { .. } => false,
         }
+    }
+}
+
+impl Error for Reason {}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Observation {
+    pub fn absence(&self, node: &NodeName) -> Result<Absence, Reason> {
+        match (&self.control_plane, self.nodes.get(node).and_then(Status::host)) {
+            (Ok(_), _) => self.permit(node, Departure::Temporary),
+            (Err(_), Some(Host { role: Role::Agent, .. })) => Ok(Absence::Unnoticed),
+            (Err(failure), _) => {
+                let silent = self.nodes.iter().filter(|(_, status)| matches!(status.installation, Installation::Unknown));
+                Err(Reason::NoQuorum { away: silent.map(|(name, _)| name.clone()).collect(), failure: failure.clone() })
+            }
+        }
+    }
+
+    pub(crate) fn permit(&self, node: &NodeName, departure: Departure) -> Result<Absence, Reason> {
+        let Status { seat, registration, .. } = self.nodes.get(node).unwrap_or(const { &Status { .. } });
+        let others = self.nodes.iter().filter(|(name, status)| *name != node && matches!(status.seat, Some(Seat::Voter { .. }))).count();
+        let away = self.away().into_iter().filter(|name| name != node).collect::<BTreeSet<_>>();
+        let learner = self.nodes.iter().find(|(_, status)| matches!(status.seat, Some(Seat::Learner(_)))).map(|(name, _)| name);
+        let leaderless = self.leaderless();
+        let quorum = match departure {
+            Departure::Temporary => Quorum { voters: others + 1 },
+            Departure::Final => Quorum { voters: others },
+        };
+        match (seat, learner, departure) {
+            _ if registration.as_ref().is_some_and(Registration::is_ready) && !leaderless.is_empty() => Err(Reason::Leaderless(leaderless)),
+            (None | Some(Seat::OtherCluster), ..) => Ok(Absence::Unnoticed),
+            (Some(Seat::Learner(_) | Seat::Voter { is_ready: true, .. }), Some(learner), _) => Err(Reason::Joining(learner.clone())),
+            _ if others.saturating_sub(away.len()) >= quorum.needed() => Ok(Absence::Unnoticed),
+            _ if !away.is_empty() => Err(Reason::Margin { node: node.clone(), away, quorum }),
+            (.., Departure::Temporary) => Ok(Absence::Interrupting),
+            (.., Departure::Final) => Err(Reason::Needed(node.clone())),
+        }
+    }
+
+    pub(crate) fn away(&self) -> BTreeSet<NodeName> { self.nodes.iter().filter(|(_, status)| matches!(status.seat, Some(Seat::Voter { is_ready: false, .. }))).map(|(name, _)| name.clone()).collect() }
+
+    fn leaderless(&self) -> BTreeSet<String> {
+        let servers = self.nodes.values().filter_map(Status::host).filter(|host| host.role == Role::Server);
+        let started = servers.filter_map(|host| Some(host.started.as_ref()?.at.as_second())).max();
+        self.control_plane.iter().flatten().filter(|(_, renewed)| Some(renewed.as_second()) <= started).map(|(controller, _)| controller.clone()).collect()
     }
 }
 

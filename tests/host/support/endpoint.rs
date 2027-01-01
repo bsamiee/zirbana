@@ -10,13 +10,6 @@ use zirbana_docker_tests::{BUSYBOX, Catalog, pull};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn local_engine() -> io::Result<LocalEngine<'static>> {
-    static HOME: LazyLock<Option<PathBuf>> = LazyLock::new(|| env::var_os("HOME").map(PathBuf::from));
-    pull(&[Catalog::Engine.references()?, vec![BUSYBOX.to_owned()]].concat())?;
-    let home = HOME.as_deref().ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no home holds the Docker configuration"))?;
-    LocalEngine::find(EngineHome::User(home)).map_err(io::Error::other)
-}
-
 pub(crate) fn docker_host() -> io::Result<String> {
     let reached = local_engine()?.host();
     let socket = reached.local_socket().ok_or_else(|| io::Error::other(format!("{reached:?} has no local socket")))?;
@@ -24,3 +17,10 @@ pub(crate) fn docker_host() -> io::Result<String> {
 }
 
 pub(crate) async fn local_docker() -> io::Result<Docker> { local_engine()?.connect().await.map_err(io::Error::other) }
+
+fn local_engine() -> io::Result<LocalEngine<'static>> {
+    static HOME: LazyLock<Option<PathBuf>> = LazyLock::new(|| env::var_os("HOME").map(PathBuf::from));
+    pull(&[Catalog::Engine.references()?, vec![BUSYBOX.to_owned()]].concat())?;
+    let home = HOME.as_deref().ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no home holds the Docker configuration"))?;
+    LocalEngine::find(EngineHome::User(home)).map_err(io::Error::other)
+}

@@ -12,7 +12,7 @@ use zirbana_project_tests::decode;
 use crate::places::Places;
 use crate::samples::{documents, is_entry};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn pointer(path: &[Segment]) -> String {
     let steps = path.iter().map(|segment| match segment {

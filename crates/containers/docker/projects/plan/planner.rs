@@ -384,15 +384,6 @@ impl<'plan> Planner<'plan> {
 impl Step {
     fn new(resource: Resource, change: Change) -> Self { Self { resources: nev![resource], change, .. } }
 
-    fn subjects(&self) -> impl Iterator<Item = (&ContainerSpec, Option<&String>)> {
-        let kept = if let Change::Keep { id, spec, .. } = &self.change { Some((&**spec, Some(id))) } else { None };
-        self.members().iter().map(|member| (&member.spec, member.predecessor.as_ref())).chain(kept)
-    }
-
-    fn specs(&self) -> impl Iterator<Item = &ContainerSpec> { self.subjects().map(|(spec, _)| spec) }
-
-    fn membership(&self) -> Option<&Membership> { self.adjustments().iter().find_map(|adjustment| if let Adjustment::Networks(membership) = adjustment { Some(membership) } else { None }) }
-
     fn joined(steps: Vec<Self>) -> Option<Self> {
         let resources = NEVec::try_from_vec(steps.iter().flat_map(|step| &step.resources).cloned().collect())?;
         let needs = steps.iter().flat_map(|step| &step.needs).filter(|need| resources.iter().all(|own| own != *need)).cloned().collect();
@@ -404,6 +395,14 @@ impl Step {
         });
         Some(Self { resources, change: Change::Install(NEVec::try_from_vec(members.collect())?), settles, needs, .. })
     }
+
+    fn subjects(&self) -> impl Iterator<Item = (&ContainerSpec, Option<&String>)> {
+        let kept = if let Change::Keep { id, spec, .. } = &self.change { Some((&**spec, Some(id))) } else { None };
+        self.members().iter().map(|member| (&member.spec, member.predecessor.as_ref())).chain(kept)
+    }
+
+    fn specs(&self) -> impl Iterator<Item = &ContainerSpec> { self.subjects().map(|(spec, _)| spec) }
+    fn membership(&self) -> Option<&Membership> { self.adjustments().iter().find_map(|adjustment| if let Adjustment::Networks(membership) = adjustment { Some(membership) } else { None }) }
 }
 
 fn split<T: Default>(compared: Result<T, Difference>) -> (T, Option<Difference>) { compared.map_or_else(|difference| (T::default(), Some(difference)), |change| (change, None)) }

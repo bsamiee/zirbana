@@ -11,93 +11,7 @@ use zirbana_rollouts::copies::{Action, Member, Place, Split, Standing, State, Ve
 
 use crate::{BOTH, Program, Replica, capacity, fleet, member, members, percent, place, serving};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn both(part: u8) -> Result<Split, WeightError> { percent(part).map(Split::Both) }
-
-fn exclusive(desired: usize, ids: impl IntoIterator<Item = u32>) -> Place<u32> { Place { is_exclusive: true, ..place(desired, Some(0), vec![], serving(ids)) } }
-
-fn outdated(surge: usize, web: Place<u32>) -> Workload<&'static str, u32> {
-    let stable = web.members.stable.into_iter().map(|copy| Member { standing: if copy.id == 1 { Standing::Outdated } else { copy.standing }, ..copy }).collect();
-    fleet(2, surge, [("full", place(0, Some(0), vec![], vec![])), ("web", Place { members: Versions { stable, ..web.members }, ..web })])
-}
-
-pub(crate) fn declarations() -> impl Strategy<Value = Workload<&'static str, u32>> {
-    let room = prop_oneof![Just((0_usize, Some(0_usize))), (0..5_usize).prop_map(|desired| (desired, None)), (0..5_usize, (0..5_usize).prop_map(Some))];
-    (0..12_usize, 0..10_usize, btree_map(sample::select(vec!["a", "b", "c", "d"]), room, 1..5)).prop_map(|(desired, surge, places)| {
-        let places = places.into_iter().map(|(key, (desired, room))| (key, Place { is_exclusive: key > "b", ..place(desired, room, vec![], vec![]) }));
-        fleet(desired, surge, places)
-    })
-}
-
-fn splits() -> impl Strategy<Value = Split> { prop_oneof![1 => Just(Split::Stable), 1 => Just(Split::Both(Weight::WHOLE)), 4 => (1..=100_u8).prop_filter_map("a weight", |part| both(part).ok())] }
-
-// --- [TESTS] ---------------------------------------------------------------------------
-
-#[rstest]
-#[case::two_copies_less_of_a_cluster_that_has_one_name_for_all(
-    fleet(10, 2, [("cluster", place(10, Some(2), vec![member(State::Serving, 0); 2], vec![member(State::Serving, 1); 10]))]),
-    &[Action::Drain(&1), Action::Drain(&1)],
-    both(50)
-)]
-#[case::the_part_of_each_place_before_any_gets_more(
-    fleet(4, 0, [("a", place(1, None, vec![], vec![])), ("b", place(3, None, vec![], vec![]))]),
-    &["b", "b", "a", "b"].each_ref().map(|place| Action::Start { place, version: Version::Stable })
-)]
-#[case::superseded_copies_first_then_those_without_a_place_then_idle_ones_where_most_run(
-    fleet(2, 2, [
-        ("cordoned", place(0, Some(0), vec![], serving([1]))),
-        ("near", place(1, Some(3), vec![], serving([6]))),
-        ("web", place(1, Some(3), vec![], serving(2..6).into_iter().map(|copy| Member { standing: if copy.id == 5 { Standing::Superseded } else { copy.standing }, ..copy }).collect())),
-    ]),
-    &[Action::Drain(&5), Action::Drain(&1), Action::Drain(&3), Action::Drain(&4)]
-)]
-#[case::every_new_copy_in_a_return_though_no_visitor_reaches_the_former_ones(
-    fleet(2, 0, [("web", place(2, Some(2), serving([1, 2]), members(State::Ready, [3, 4])))]),
-    &[Action::Drain(&1), Action::Drain(&2)]
-)]
-#[case::one_new_copy_in_a_return_from_more_than_fit(fleet(4, 0, [("web", place(3, Some(0), serving([1, 3, 4, 6]), vec![]))]), &[Action::Drain(&1)])]
-#[case::the_copy_whose_place_the_next_version_takes_and_not_the_one_elsewhere(
-    fleet(1, 1, [("data", exclusive(0, [1])), ("web", exclusive(1, [2]))]),
-    &[Action::Drain(&2)],
-    Ok(Split::Both(Weight::WHOLE))
-)]
-#[case::no_copy_of_a_step_where_one_place_has_either_version(fleet(1, 1, [("web", Place { room: Some(1), ..exclusive(1, [1]) })]), &[], both(50))]
-#[case::the_next_version_where_a_process_moves_to(
-    fleet(2, 2, [("data", exclusive(0, [1])), ("web", exclusive(2, []))]),
-    &[Action::Start { place: &"web", version: Version::Candidate }],
-    both(50)
-)]
-#[case::the_former_copies_of_a_step_but_the_last_one_though_none_has_a_place(
-    fleet(1, 2, [("cordoned", place(0, Some(0), vec![], serving([1, 4]))), ("web", Place { is_exclusive: true, ..place(2, Some(0), serving([3]), vec![]) })]),
-    &[Action::Drain(&1)],
-    both(50)
-)]
-#[case::the_copy_that_still_drains_and_no_new_one_elsewhere(
-    fleet(1, 1, [("a", place(1, Some(1), vec![], vec![])), ("web", place(1, Some(1), vec![], members(State::Draining, [1])))]),
-    &[Action::Resume(&1)]
-)]
-#[case::a_successor_beside_an_outdated_copy(outdated(1, place(2, Some(1), vec![], serving([1, 2]))), &[Action::Start { place: &"web", version: Version::Stable }])]
-#[case::no_successor_without_a_surge(outdated(0, place(2, None, vec![], serving([1, 2]))), &[])]
-#[case::no_successor_without_room(outdated(2, place(2, Some(0), vec![], serving([1, 2]))), &[])]
-#[case::no_successor_where_copies_exclude_each_other(outdated(2, Place { room: Some(1), ..exclusive(2, [1, 2]) }), &[])]
-fn a_round_asks_for(
-    #[case] program: Workload<&'static str, u32>,
-    #[case] expected: &[Action<'_, &'static str, u32>],
-    #[case(default(Ok(Split::Stable)))] split: Result<Split, WeightError>,
-) -> Result<(), WeightError> {
-    assert_eq!(program.actions(split?), expected);
-    Ok(())
-}
-
-#[rstest]
-fn a_weight_is_a_part_of_the_whole(#[values(0.0, 1.0e-9, 1.1, f64::NAN)] fraction: f64) {
-    assert_matches!(Weight::try_from(fraction), Err(_));
-}
-
-// --- [LAWS]
-
-fn millionths(weight: Weight) -> usize { NonZero::<u32>::from(weight).get() as usize }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn loses_nothing(before: &Program, split: Split) -> Result<(), TestCaseError> {
     let (asked, after) = before.round(split);
@@ -171,6 +85,91 @@ fn reaches(split: Split, followed: &[Program]) -> Result<(), TestCaseError> {
         prop_assert!(!last.replicas.iter().any(|copy| copy.member.standing == Standing::Superseded && copy.serves()), "a superseded copy stays in {last:?}");
     }
     Ok(())
+}
+
+fn millionths(weight: Weight) -> usize { NonZero::<u32>::from(weight).get() as usize }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+pub(crate) fn declarations() -> impl Strategy<Value = Workload<&'static str, u32>> {
+    let room = prop_oneof![Just((0_usize, Some(0_usize))), (0..5_usize).prop_map(|desired| (desired, None)), (0..5_usize, (0..5_usize).prop_map(Some))];
+    (0..12_usize, 0..10_usize, btree_map(sample::select(vec!["a", "b", "c", "d"]), room, 1..5)).prop_map(|(desired, surge, places)| {
+        let places = places.into_iter().map(|(key, (desired, room))| (key, Place { is_exclusive: key > "b", ..place(desired, room, vec![], vec![]) }));
+        fleet(desired, surge, places)
+    })
+}
+
+fn splits() -> impl Strategy<Value = Split> { prop_oneof![1 => Just(Split::Stable), 1 => Just(Split::Both(Weight::WHOLE)), 4 => (1..=100_u8).prop_filter_map("a weight", |part| both(part).ok())] }
+
+fn both(part: u8) -> Result<Split, WeightError> { percent(part).map(Split::Both) }
+fn exclusive(desired: usize, ids: impl IntoIterator<Item = u32>) -> Place<u32> { Place { is_exclusive: true, ..place(desired, Some(0), vec![], serving(ids)) } }
+
+fn outdated(surge: usize, web: Place<u32>) -> Workload<&'static str, u32> {
+    let stable = web.members.stable.into_iter().map(|copy| Member { standing: if copy.id == 1 { Standing::Outdated } else { copy.standing }, ..copy }).collect();
+    fleet(2, surge, [("full", place(0, Some(0), vec![], vec![])), ("web", Place { members: Versions { stable, ..web.members }, ..web })])
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::two_copies_less_of_a_cluster_that_has_one_name_for_all(
+    fleet(10, 2, [("cluster", place(10, Some(2), vec![member(State::Serving, 0); 2], vec![member(State::Serving, 1); 10]))]),
+    &[Action::Drain(&1), Action::Drain(&1)],
+    both(50)
+)]
+#[case::the_part_of_each_place_before_any_gets_more(
+    fleet(4, 0, [("a", place(1, None, vec![], vec![])), ("b", place(3, None, vec![], vec![]))]),
+    &["b", "b", "a", "b"].each_ref().map(|place| Action::Start { place, version: Version::Stable })
+)]
+#[case::superseded_copies_first_then_those_without_a_place_then_idle_ones_where_most_run(
+    fleet(2, 2, [
+        ("cordoned", place(0, Some(0), vec![], serving([1]))),
+        ("near", place(1, Some(3), vec![], serving([6]))),
+        ("web", place(1, Some(3), vec![], serving(2..6).into_iter().map(|copy| Member { standing: if copy.id == 5 { Standing::Superseded } else { copy.standing }, ..copy }).collect())),
+    ]),
+    &[Action::Drain(&5), Action::Drain(&1), Action::Drain(&3), Action::Drain(&4)]
+)]
+#[case::every_new_copy_in_a_return_though_no_visitor_reaches_the_former_ones(
+    fleet(2, 0, [("web", place(2, Some(2), serving([1, 2]), members(State::Ready, [3, 4])))]),
+    &[Action::Drain(&1), Action::Drain(&2)]
+)]
+#[case::one_new_copy_in_a_return_from_more_than_fit(fleet(4, 0, [("web", place(3, Some(0), serving([1, 3, 4, 6]), vec![]))]), &[Action::Drain(&1)])]
+#[case::the_copy_whose_place_the_next_version_takes_and_not_the_one_elsewhere(
+    fleet(1, 1, [("data", exclusive(0, [1])), ("web", exclusive(1, [2]))]),
+    &[Action::Drain(&2)],
+    Ok(Split::Both(Weight::WHOLE))
+)]
+#[case::no_copy_of_a_step_where_one_place_has_either_version(fleet(1, 1, [("web", Place { room: Some(1), ..exclusive(1, [1]) })]), &[], both(50))]
+#[case::the_next_version_where_a_process_moves_to(
+    fleet(2, 2, [("data", exclusive(0, [1])), ("web", exclusive(2, []))]),
+    &[Action::Start { place: &"web", version: Version::Candidate }],
+    both(50)
+)]
+#[case::the_former_copies_of_a_step_but_the_last_one_though_none_has_a_place(
+    fleet(1, 2, [("cordoned", place(0, Some(0), vec![], serving([1, 4]))), ("web", Place { is_exclusive: true, ..place(2, Some(0), serving([3]), vec![]) })]),
+    &[Action::Drain(&1)],
+    both(50)
+)]
+#[case::the_copy_that_still_drains_and_no_new_one_elsewhere(
+    fleet(1, 1, [("a", place(1, Some(1), vec![], vec![])), ("web", place(1, Some(1), vec![], members(State::Draining, [1])))]),
+    &[Action::Resume(&1)]
+)]
+#[case::a_successor_beside_an_outdated_copy(outdated(1, place(2, Some(1), vec![], serving([1, 2]))), &[Action::Start { place: &"web", version: Version::Stable }])]
+#[case::no_successor_without_a_surge(outdated(0, place(2, None, vec![], serving([1, 2]))), &[])]
+#[case::no_successor_without_room(outdated(2, place(2, Some(0), vec![], serving([1, 2]))), &[])]
+#[case::no_successor_where_copies_exclude_each_other(outdated(2, Place { room: Some(1), ..exclusive(2, [1, 2]) }), &[])]
+fn a_round_asks_for(
+    #[case] program: Workload<&'static str, u32>,
+    #[case] expected: &[Action<'_, &'static str, u32>],
+    #[case(default(Ok(Split::Stable)))] split: Result<Split, WeightError>,
+) -> Result<(), WeightError> {
+    assert_eq!(program.actions(split?), expected);
+    Ok(())
+}
+
+#[rstest]
+fn a_weight_is_a_part_of_the_whole(#[values(0.0, 1.0e-9, 1.1, f64::NAN)] fraction: f64) {
+    assert_matches!(Weight::try_from(fraction), Err(_));
 }
 
 #[property_test(config = ProptestConfig::with_cases(1_024))]

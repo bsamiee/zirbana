@@ -51,13 +51,6 @@ impl Operator<'_> {
         Ok(Some(requested))
     }
 
-    // --- [ORDERS]
-
-    pub(super) async fn order_server(&self, machine: &Machine, state: &Snapshot, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Box<Successor>, DeploymentError> {
-        let object = Box::pin(self.supply_server(machine, step, state)).await?;
-        Ok(Box::new(Successor { order: machine.into(), object }))
-    }
-
     pub(crate) async fn settle_successor(&self, state: &Snapshot, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let address = &step.change.address;
         let machine = self.environment.machines.iter().find(|machine| operation(machine) == *address).ok_or_else(|| DeploymentError::refused(address, "has no recorded declaration"))?;
@@ -65,6 +58,11 @@ impl Operator<'_> {
         let next = format!("holds server {}, and `zirbana machine replace {} {}` goes on with it", successor.object.identity.id, self.name(), machine.id);
         step.submit(MachineStage::Connecting(successor)).await?;
         Err(DeploymentError::refused(address, next))
+    }
+
+    pub(super) async fn order_server(&self, machine: &Machine, state: &Snapshot, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Box<Successor>, DeploymentError> {
+        let object = Box::pin(self.supply_server(machine, step, state)).await?;
+        Ok(Box::new(Successor { order: machine.into(), object }))
     }
 }
 

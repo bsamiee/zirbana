@@ -129,6 +129,8 @@ pub struct Observation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn service(name: &str) -> UnitName { UnitName::new(name, UnitType::Service) }
+
 // --- [REQUIREMENTS]
 
 pub async fn obstacles<'desired>(machine: &Machine, owners: impl IntoIterator<Item = (Uuid, Option<&'desired Exports>)>) -> Result<Vec<Obstacle>, ServerError> {
@@ -292,11 +294,13 @@ async fn locate(root: &Machine, directories: &[&Path]) -> Result<Vec<Disk>, Serv
     struct Mounts {
         filesystems: Vec<Mounted>,
     }
+
     #[derive(Deserialize)]
     struct Mounted {
         uuid: Option<String>,
         target: PathBuf,
     }
+
     const FIND: &str = r#"
         for directory do
             stat -- "$directory" >/dev/null && target=$(readlink -f -- "$directory") || exit
@@ -313,8 +317,6 @@ async fn locate(root: &Machine, directories: &[&Path]) -> Result<Vec<Disk>, Serv
     });
     disks.collect()
 }
-
-fn service(name: &str) -> UnitName { UnitName::new(name, UnitType::Service) }
 
 // --- [OBSERVATION]
 

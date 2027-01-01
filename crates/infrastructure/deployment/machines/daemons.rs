@@ -47,8 +47,6 @@ pub(crate) struct Programs {
     pub(crate) failures: BTreeMap<Address, DeploymentError>,
 }
 
-// --- [NAMES]
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display, derive_more::From)]
 pub(crate) enum UnitName {
     #[from]
@@ -81,9 +79,7 @@ impl UnitName {
     }
 
     pub(crate) fn service_name(&self, project: &Project) -> String { format!("{}{self}", service_prefix(project)) }
-
     pub(crate) fn id(&self, project: &Project, scope: Scope) -> ServiceId { ServiceId::new(self.service_name(project), scope) }
-
     pub(crate) fn place(&self, project: &Project) -> (ServiceId, PathBuf) { (self.id(project, Scope::System), settings_path(project, self)) }
 
     pub(crate) fn lasting(&self, duty: &impl host::duty::Duty, project: &Project, version: &str) -> Result<Service, DeploymentError> {
@@ -99,8 +95,6 @@ impl UnitName {
 
     pub(crate) async fn dismiss(&self, machine: Machine, project: &Project) -> Result<(), DeploymentError> { Ok(services_on(machine).await?.uninstall(&self.service_name(project)).await?) }
 }
-
-// --- [SERVICES]
 
 pub(crate) struct ProjectServices<'run> {
     pub(crate) manager: ServiceManager,
@@ -182,6 +176,28 @@ impl<'run> ProjectServices<'run> {
         Ok(outputs)
     }
 
+    fn refused(&self, failures: NEVec<ServiceError>) -> DeploymentError {
+        let translate = |failure: &ServiceError| match failure {
+            ServiceError::Unsupported { service, field, manager, value } => {
+                let field: &[&str] = match field {
+                    Field::WorkingDirectory => &["cwd"],
+                    Field::User => &["user"],
+                    Field::Environment => &["env"],
+                    Field::Files => &["files"],
+                    Field::After => &["after"],
+                    Field::OpenFiles => &["limits", "files"],
+                    _ => return None,
+                };
+                Some(Site::from(&self.daemon_id(service)?).keys(field).refuse(format!("{manager} cannot honor `{value}`")))
+            }
+            ServiceError::ForeignFile { service, path } | ServiceError::ContestedFile { path, services: [service, _] } =>
+                Some(Site::from(&self.daemon_id(&service.name)?).keys(&["files", path.to_str()?]).refuse(failure.to_string())),
+            _ => None,
+        };
+        let refusals = failures.iter().map(translate).collect::<Option<Vec<_>>>().and_then(NEVec::try_from_vec);
+        refusals.map_or_else(|| failures.into(), |refusals| DeploymentError::from(refusals).within(Some(self.context.environment.id.name())))
+    }
+
     // --- [RECORDS]
 
     pub(crate) fn daemon<On>(&self, service: &Service, daemon: &Daemon<Scope, On>, previous: Option<&UnitSecrets>) -> Result<Outputs<Infrastructure>, DeploymentError> {
@@ -204,48 +220,16 @@ impl<'run> ProjectServices<'run> {
         let unit = Unit { settings: fields, enabled: service.start == Activation::Automatic, process: Activity::expected(service) };
         Ok(Outputs::confidential::<K>(unit, UnitSecrets { variables, registration }))
     }
-
-    // --- [REFUSALS]
-
-    fn refused(&self, failures: NEVec<ServiceError>) -> DeploymentError {
-        let translate = |failure: &ServiceError| match failure {
-            ServiceError::Unsupported { service, field, manager, value } => {
-                let field: &[&str] = match field {
-                    Field::WorkingDirectory => &["cwd"],
-                    Field::User => &["user"],
-                    Field::Environment => &["env"],
-                    Field::Files => &["files"],
-                    Field::After => &["after"],
-                    Field::OpenFiles => &["limits", "files"],
-                    _ => return None,
-                };
-                Some(Site::from(&self.daemon_id(service)?).keys(field).refuse(format!("{manager} cannot honor `{value}`")))
-            }
-            ServiceError::ForeignFile { service, path } | ServiceError::ContestedFile { path, services: [service, _] } =>
-                Some(Site::from(&self.daemon_id(&service.name)?).keys(&["files", path.to_str()?]).refuse(failure.to_string())),
-            _ => None,
-        };
-        let refusals = failures.iter().map(translate).collect::<Option<Vec<_>>>().and_then(NEVec::try_from_vec);
-        refusals.map_or_else(|| failures.into(), |refusals| DeploymentError::from(refusals).within(Some(self.context.environment.id.name())))
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [UNITS]
-
-pub(crate) async fn services_on(machine: Machine) -> Result<ServiceManager, DeploymentError> {
-    let home = machine.home().await?;
-    Ok(manager(machine, &home))
-}
-
 // --- [NAMES]
 
-pub(crate) fn settings_path(project: &Project, unit: impl Display) -> PathBuf { EngineHome::System.path(Location::Store).join(project.to_string()).join(format!("{unit}.json")) }
-
-pub(crate) fn service_name(word: &str) -> String { format!("{RESOURCE_PREFIX}{word}") }
-
 pub fn service_prefix(project: &Project) -> String { format!("{RESOURCE_PREFIX}{project}.") }
+
+pub(crate) fn settings_path(project: &Project, unit: impl Display) -> PathBuf { EngineHome::System.path(Location::Store).join(project.to_string()).join(format!("{unit}.json")) }
+pub(crate) fn service_name(word: &str) -> String { format!("{RESOURCE_PREFIX}{word}") }
 
 pub(crate) fn trust(home: EngineHome<'_>, project: &Project) -> String {
     match home {
@@ -254,12 +238,19 @@ pub(crate) fn trust(home: EngineHome<'_>, project: &Project) -> String {
     }
 }
 
+// --- [MANAGERS]
+
 pub fn manager(machine: Machine, home: &Path) -> ServiceManager {
     let folders = |engine_home: EngineHome<'_>| {
         let [working, state, programs, logs] = [Location::Data, Location::Daemons, Location::Programs, Location::Logs].map(|folder| engine_home.path(folder));
         Folders { working, state, programs, logs }
     };
     ServiceManager::new(machine, home.to_owned(), folders(EngineHome::User(home)), folders(EngineHome::System))
+}
+
+pub(crate) async fn services_on(machine: Machine) -> Result<ServiceManager, DeploymentError> {
+    let home = machine.home().await?;
+    Ok(manager(machine, &home))
 }
 
 impl EngineHome<'_> {
@@ -271,32 +262,7 @@ impl EngineHome<'_> {
     }
 }
 
-// --- [SELECTION]
-
-fn related(daemons: &[Daemon<Scope, Id<{ Kind::Machine }>>], machine: &Id<{ Kind::Machine }>, includes: impl Fn(&Address) -> bool) -> Vec<Daemon<Scope>> {
-    let mut here = daemons.iter().filter(|daemon| daemon.on == *machine).map(|daemon| (Address::from(&daemon.id), daemon)).collect::<BTreeMap<_, _>>();
-    let running = here.keys().cloned().collect::<BTreeSet<_>>();
-    let mut pending = running.iter().filter(|address| includes(address)).cloned().collect::<BTreeSet<_>>();
-    core::iter::from_fn(|| {
-        let daemon = here.remove(&pending.pop_first()?)?;
-        let after = &daemon.after & &running;
-        pending.extend(after.iter().filter(|earlier| here.contains_key(*earlier)).cloned());
-        Some(Daemon { on: (), after, ..daemon.clone() })
-    })
-    .collect()
-}
-
 // --- [CONVERSION]
-
-impl Activity {
-    pub(crate) const fn expected(service: &Service) -> Option<Self> {
-        match service.start {
-            Activation::Automatic => Some(Self::Running),
-            Activation::Stopped => Some(Self::Stopped),
-            Activation::OnRequest => None,
-        }
-    }
-}
 
 pub fn service(prefix: &str, daemon: &Daemon<Scope>, home: &Path, root: &Path) -> Service {
     let Daemon { id, command: CommandLine { program, arguments }, binary, scope, env, cwd, user, limits, after, logs, keep, schedule, .. } = daemon;
@@ -344,6 +310,25 @@ pub fn service(prefix: &str, daemon: &Daemon<Scope>, home: &Path, root: &Path) -
     }
 }
 
+pub async fn wait_ready(name: &str, Probed { probe, times }: &Probed<Ready>) -> Result<(), DeploymentError> {
+    let check = probe.check(None).map_err(|unknown| DeploymentError::refused(name, unknown))?;
+    let expected = Readiness::Check { check, within: times.within.into(), .. };
+    Ok(readiness::wait(&Machine::LOCAL, Scope::User, name, &expected).await?)
+}
+
+impl Activity {
+    pub(crate) const fn expected(service: &Service) -> Option<Self> {
+        match service.start {
+            Activation::Automatic => Some(Self::Running),
+            Activation::Stopped => Some(Self::Stopped),
+            Activation::OnRequest => None,
+        }
+    }
+}
+
+#[expect(clippy::expect_used, reason = "A definition whose daemon has a probe without a port of its own does not compile")]
+pub(super) fn own_check(probe: &Probe) -> Check { probe.check(None).expect("the port that a daemon's probe states") }
+
 fn with_inputs(service: Service, Inputs { variables, files, .. }: Inputs) -> Result<Service, DeploymentError> {
     let files = files.into_iter().map(|FileInput { path, owner, mode, change, content }| {
         let owner = owner.filter(|_| service.id.scope == Scope::System).map(|owner| AsRef::<str>::as_ref(&owner).parse::<Owner>()).transpose()?;
@@ -352,16 +337,19 @@ fn with_inputs(service: Service, Inputs { variables, files, .. }: Inputs) -> Res
     Ok(Service { environment: plain_variables(variables), files: files.collect::<Result<_, _>>()?, ..service })
 }
 
-#[expect(clippy::expect_used, reason = "A definition whose daemon has a probe without a port of its own does not compile")]
-pub(super) fn own_check(probe: &Probe) -> Check { probe.check(None).expect("the port that a daemon's probe states") }
-
-pub async fn wait_ready(name: &str, Probed { probe, times }: &Probed<Ready>) -> Result<(), DeploymentError> {
-    let check = probe.check(None).map_err(|unknown| DeploymentError::refused(name, unknown))?;
-    let expected = Readiness::Check { check, within: times.within.into(), .. };
-    Ok(readiness::wait(&Machine::LOCAL, Scope::User, name, &expected).await?)
-}
-
 // --- [PROGRAMS]
+
+pub fn resolve_programs(daemons: Vec<Daemon<Scope>>, found: &BTreeMap<Scope, BTreeMap<String, PathBuf>>) -> (Vec<Daemon<Scope>>, BTreeMap<Address, Refusal>) {
+    let resolved = daemons.into_iter().map(|daemon| match absolute(&daemon, found) {
+        Ok(program) => (Daemon { command: CommandLine { program, ..daemon.command }, ..daemon }, None),
+        Err(reason) => {
+            let refusal = (Address::from(&daemon.id), Site::from(&daemon.id).key("command").index(0).refuse(reason));
+            (daemon, Some(refusal))
+        }
+    });
+    let (daemons, refusals): (_, Vec<_>) = resolved.unzip();
+    (daemons, refusals.into_iter().flatten().collect())
+}
 
 pub(crate) async fn located(
     machine: &Machine,
@@ -381,16 +369,17 @@ pub(crate) async fn located(
     Ok((daemons, failures.collect()))
 }
 
-pub fn resolve_programs(daemons: Vec<Daemon<Scope>>, found: &BTreeMap<Scope, BTreeMap<String, PathBuf>>) -> (Vec<Daemon<Scope>>, BTreeMap<Address, Refusal>) {
-    let resolved = daemons.into_iter().map(|daemon| match absolute(&daemon, found) {
-        Ok(program) => (Daemon { command: CommandLine { program, ..daemon.command }, ..daemon }, None),
-        Err(reason) => {
-            let refusal = (Address::from(&daemon.id), Site::from(&daemon.id).key("command").index(0).refuse(reason));
-            (daemon, Some(refusal))
-        }
-    });
-    let (daemons, refusals): (_, Vec<_>) = resolved.unzip();
-    (daemons, refusals.into_iter().flatten().collect())
+fn related(daemons: &[Daemon<Scope, Id<{ Kind::Machine }>>], machine: &Id<{ Kind::Machine }>, includes: impl Fn(&Address) -> bool) -> Vec<Daemon<Scope>> {
+    let mut here = daemons.iter().filter(|daemon| daemon.on == *machine).map(|daemon| (Address::from(&daemon.id), daemon)).collect::<BTreeMap<_, _>>();
+    let running = here.keys().cloned().collect::<BTreeSet<_>>();
+    let mut pending = running.iter().filter(|address| includes(address)).cloned().collect::<BTreeSet<_>>();
+    core::iter::from_fn(|| {
+        let daemon = here.remove(&pending.pop_first()?)?;
+        let after = &daemon.after & &running;
+        pending.extend(after.iter().filter(|earlier| here.contains_key(*earlier)).cloned());
+        Some(Daemon { on: (), after, ..daemon.clone() })
+    })
+    .collect()
 }
 
 fn absolute(Daemon { command: CommandLine { program, .. }, binary, scope, .. }: &Daemon<Scope>, found: &BTreeMap<Scope, BTreeMap<String, PathBuf>>) -> Result<Program, String> {

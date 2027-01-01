@@ -18,8 +18,6 @@ use crate::scenarios::{EMPTY, EVERYONE, LIMIT, NOBODY, OWNER, REMOVAL, capacity,
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const REPORTS: &str = "old-sea-7/br-old-sea-7";
-
 async fn first(servers: &dyn Supplier<Server>) -> Outcome<ObjectReference> {
     let owner = Uuid::new_v4();
     let server = bought(servers, order("orders", EMPTY, &capacity("0.25-2", None, None)), owner).await?;
@@ -177,6 +175,7 @@ fn read_replicas_come_go_and_change_their_size_with_the_server() -> Outcome {
 
 #[test]
 fn a_password_neon_does_not_keep_is_drawn_again_for_a_server_of_ours_alone() -> Outcome {
+    const REPORTS: &str = "old-sea-7/br-old-sea-7";
     supplied(Provider::Neon, async |internet, service| {
         let servers: &dyn Supplier<Server> = &*service;
         let foreign = servers.read(Lookup::Id(REPORTS)).await?.ok_or("the stocked server is missing")?;

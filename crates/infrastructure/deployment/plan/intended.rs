@@ -103,10 +103,7 @@ impl Intended<'_> {
         Self { document: Cow::Owned(document), request: ReleaseRequest::default(), releases, staying: None, users: borrowers(&state.grants) }
     }
 
-    pub(crate) fn into_owned(self) -> Intended<'static> { Intended { document: Cow::Owned(self.document.into_owned()), ..self } }
-
     pub(crate) const fn is_recorded(&self) -> bool { self.staying.is_none() }
-
     pub(crate) fn release_of(&self, owner: &Address) -> Option<&Release> { self.releases.get(owner.root().try_as_app_ref()?) }
 
     pub(crate) fn undeclared(&self) -> impl Iterator<Item = (Address, Stays)> {
@@ -115,6 +112,8 @@ impl Intended<'_> {
             Some((owner.clone(), Stays::Lent { object: object.clone(), users: self.users.get(object)?.clone() }))
         })
     }
+
+    pub(crate) fn into_owned(self) -> Intended<'static> { Intended { document: Cow::Owned(self.document.into_owned()), ..self } }
 }
 
 #[derive(Default)]
@@ -155,14 +154,6 @@ impl<'run> Operator<'run> {
         })?;
         Ok(Intended { document: Cow::Owned(document), releases, staying: Some(staying), users, ..stated() })
     }
-}
-
-// --- [KEPT_PROGRAMS]
-
-fn references(value: impl Rewrite) -> BTreeSet<Address> {
-    let mut references = References::default();
-    drop(value.rewritten(&mut references));
-    references.0
 }
 
 fn keeping(operator: &Operator<'_>, declared: &BTreeSet<Address>, state: &Snapshot, owners: &BTreeMap<Address, BTreeSet<Address>>) -> Result<(Document, BTreeMap<Name, Release>), DeploymentError> {
@@ -254,4 +245,10 @@ fn beside(named: &Environment, prior: &Environment, needed: &BTreeSet<Address>, 
         place: rows(&named.place, &prior.place, |rule| rule.workload.declared().is_some_and(is_program)),
         ..named.clone()
     }
+}
+
+fn references(value: impl Rewrite) -> BTreeSet<Address> {
+    let mut references = References::default();
+    drop(value.rewritten(&mut references));
+    references.0
 }

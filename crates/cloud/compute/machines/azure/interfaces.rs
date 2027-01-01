@@ -51,8 +51,6 @@ impl Interfaces {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn configurations(card: &Resource<NetworkInterface>) -> impl Iterator<Item = &InterfaceAddress> { card.properties.ip_configurations.iter().map(|configuration| &configuration.properties) }
-
 pub(super) fn network(request: &Request<'_>, owner: Uuid) -> Result<Value, ProviderError> {
     let Launch { interface, subnet, ip_forwarding, .. } = request.launch::<Launch>(PROVIDER)?;
     match (interface, subnet) {
@@ -89,3 +87,5 @@ pub(super) async fn check_interface(subscription: &Subscription, Launch { interf
     let is_usable = is_joined && (!ip_forwarding || card.enable_ip_forwarding == Some(true));
     is_usable.ok_or_else(|| PROVIDER.refuse(id, "the network interface is in another subnet, or forwards no traffic"))
 }
+
+fn configurations(card: &Resource<NetworkInterface>) -> impl Iterator<Item = &InterfaceAddress> { card.properties.ip_configurations.iter().map(|configuration| &configuration.properties) }

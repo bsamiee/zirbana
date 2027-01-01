@@ -39,6 +39,8 @@ const ADMINISTRATOR: &str = "postgres";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [SUPPLIERS]
+
 #[async_trait]
 impl Supplier<Server> for Project {
     fn guarantees(&self) -> Guarantees { Guarantees { ownership: Ownership::Writable, idempotency: Idempotency::Name } }
@@ -58,8 +60,6 @@ impl Supplier<Server> for Project {
     }
 
     async fn find_by_id(&self, id: &str) -> Result<Option<Observation<Server>>, ProviderError> { present(read(self, id).await)?.map(observe).transpose() }
-
-    // --- [ORDERS]
 
     fn check(&self, request: &Request<'_>) -> Result<(), ProviderError> {
         match request.origin {
@@ -95,8 +95,6 @@ impl Supplier<Server> for Project {
         Ok(Submission::new(&name, operation?))
     }
 
-    // --- [CHANGES]
-
     async fn mark(&self, server: &Observation<Server>, owner: Uuid) -> Result<Operation, ProviderError> {
         let id = &server.identity.id;
         let body = DatabaseInstance::new().set_settings(Settings::new().set_user_labels(labels(id, owner, None)));
@@ -125,8 +123,6 @@ impl Supplier<Server> for Project {
 
 #[async_trait]
 impl DatabaseService for Project {
-    // --- [CONNECTIONS]
-
     async fn identity_login(&self, _: &Observation<Server>, _: &Endpoint, user: &str) -> Result<Login, ProviderError> {
         Ok(Login { user: user.strip_suffix(".gserviceaccount.com").unwrap_or(user).to_owned(), password: self.client.token().await?.into() })
     }
@@ -146,8 +142,6 @@ impl DatabaseService for Project {
         let login = User::new().set_password(password.map_or_default(ExposeSecret::expose_secret));
         SqlUsersUpdateRequest::new().set_instance(&server.identity.id).set_name(user).set_body(login).submit(self).await
     }
-
-    // --- [COPIES]
 
     fn copying(&self, server: &Observation<Server>, point: &Point) -> Result<Copying, ProviderError> {
         (server.observed.role == Role::Primary).ok_or_else(|| PROVIDER.refuse(&server.identity.id, Refusal::Unsupported("Cloud SQL clones no replica. Copy its primary")))?;
@@ -177,8 +171,6 @@ impl DatabaseService for Project {
         });
         copies.try_collect().await
     }
-
-    // --- [OFFERS]
 
     async fn find_offer(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
         let (size, region, client) = (terms.size, self.region()?, &self.client);
@@ -373,7 +365,5 @@ fn labels(name: &str, owner: Uuid, expires_at: Option<Timestamp>) -> impl Iterat
 }
 
 fn label(key: &str, name: &str) -> String { Owner::name(key, Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes())) }
-
 fn named_owner(name: &str) -> Option<Owner> { name.rsplit_once('-').and_then(|(_, id)| Uuid::try_parse(id).ok()).map(Owner::Request) }
-
 fn timestamp(at: google_cloud_wkt::Timestamp) -> Option<Timestamp> { Timestamp::new(at.seconds(), at.nanos()).ok() }

@@ -32,13 +32,9 @@ mod replies;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-// --- [SINKS]
-
 pub trait Sink: Send + Sync + 'static {
     fn accept(&self, batch: Batch, payload: Payload) -> impl Future<Output = Result<Acceptance, Refusal>> + Send;
 }
-
-// --- [RECEIVERS]
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Limits {
@@ -55,30 +51,13 @@ pub struct OtlpReceiver<S> {
     meters: Arc<Meters>,
 }
 
-impl<S> Clone for OtlpReceiver<S> {
-    fn clone(&self) -> Self { Self { sink: Arc::clone(&self.sink), limits: self.limits, slots: Arc::clone(&self.slots), meters: Arc::clone(&self.meters) } }
-}
-
-#[derive(Debug)]
-struct Meters {
-    accepted: Family<[(&'static str, &'static str); 1], Counter>,
-    rejected: Family<[(&'static str, &'static str); 1], Counter>,
-    refused: Family<[(&'static str, &'static str); 2], Counter>,
-    waiting: Family<[(&'static str, &'static str); 1], Histogram, fn() -> Histogram>,
-    duration: Family<[(&'static str, &'static str); 1], Histogram, fn() -> Histogram>,
-}
-
-impl Default for Meters {
-    fn default() -> Self {
-        let [waiting, duration] = [(); 2].map(|()| Family::<_, _, fn() -> _>::new_with_constructor(|| Histogram::new(exponential_buckets(0.001, 2.0, 16))));
-        Self { accepted: Family::default(), rejected: Family::default(), refused: Family::default(), waiting, duration }
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl<S: Sink> OtlpReceiver<S> {
     pub fn new(sink: S, limits: Limits) -> Self { Self { sink: Arc::new(sink), limits, slots: Arc::new(Semaphore::new(NonZero::<usize>::from(limits.requests).get())), meters: Arc::default() } }
+
+    pub fn metrics(&self) -> String {
+        let mut text = String::new();
+        prometheus_text::encode(&mut text, &self.registry()).map_or_default(|()| text)
+    }
 
     pub fn router(self) -> Router {
         let routes = Signal::VARIANTS.iter().flat_map(|&signal| [Protocol::Grpc, Protocol::HttpProtobuf].map(|protocol| (signal, protocol))).fold(Router::new(), |routes, (signal, protocol)| {
@@ -89,11 +68,6 @@ impl<S: Sink> OtlpReceiver<S> {
     }
 
     pub async fn finish(&self) { drop(self.slots.acquire_many(NonZero::<u32>::from(self.limits.requests).get()).await); }
-
-    pub fn metrics(&self) -> String {
-        let mut text = String::new();
-        prometheus_text::encode(&mut text, &self.registry()).map_or_default(|()| text)
-    }
 
     pub(crate) fn registry(&self) -> Registry {
         let Meters { accepted, rejected, refused, waiting, duration } = &*self.meters;
@@ -158,7 +132,27 @@ impl<S: Sink> OtlpReceiver<S> {
     }
 }
 
-// --- [SERVING]
+impl<S> Clone for OtlpReceiver<S> {
+    fn clone(&self) -> Self { Self { sink: Arc::clone(&self.sink), limits: self.limits, slots: Arc::clone(&self.slots), meters: Arc::clone(&self.meters) } }
+}
+
+#[derive(Debug)]
+struct Meters {
+    accepted: Family<[(&'static str, &'static str); 1], Counter>,
+    rejected: Family<[(&'static str, &'static str); 1], Counter>,
+    refused: Family<[(&'static str, &'static str); 2], Counter>,
+    waiting: Family<[(&'static str, &'static str); 1], Histogram, fn() -> Histogram>,
+    duration: Family<[(&'static str, &'static str); 1], Histogram, fn() -> Histogram>,
+}
+
+impl Default for Meters {
+    fn default() -> Self {
+        let [waiting, duration] = [(); 2].map(|()| Family::<_, _, fn() -> _>::new_with_constructor(|| Histogram::new(exponential_buckets(0.001, 2.0, 16))));
+        Self { accepted: Family::default(), rejected: Family::default(), refused: Family::default(), waiting, duration }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn serve(listener: TcpListener, router: Router, limits: Limits, shutdown: impl Future<Output = ()> + Send) -> io::Result<()> {
     let connections = stream::unfold(listener, async |mut listener: TcpListener| {

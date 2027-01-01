@@ -8,13 +8,6 @@ use crate::{errors::PostgresError, server::LOCAL_COMMIT, server::execute};
 
 pub(crate) const CHANGES: &str = include_str!("settings.sql");
 
-const LOAD_LIBRARIES: &str = r"DO $body$ DECLARE library text; BEGIN
-    FOR library IN SELECT DISTINCT regexp_replace(probin, '^\$libdir/([^/]+)$', '\1')
-        FROM pg_catalog.pg_proc JOIN pg_catalog.pg_depend ON classid = 'pg_catalog.pg_proc'::regclass AND objid = pg_proc.oid
-        WHERE refclassid = 'pg_catalog.pg_extension'::regclass AND deptype = 'e' AND probin IS NOT NULL AND current_setting('is_superuser')::bool
-    LOOP EXECUTE format('LOAD %L', library); END LOOP;
-END $body$";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -32,6 +25,12 @@ pub struct Settings<'spec> {
 
 impl Settings<'_> {
     pub(crate) async fn changes(self, connection: &mut PgConnection, database: &str) -> Result<Option<String>, PostgresError> {
+        const LOAD_LIBRARIES: &str = r"DO $body$ DECLARE library text; BEGIN
+    FOR library IN SELECT DISTINCT regexp_replace(probin, '^\$libdir/([^/]+)$', '\1')
+        FROM pg_catalog.pg_proc JOIN pg_catalog.pg_depend ON classid = 'pg_catalog.pg_proc'::regclass AND objid = pg_proc.oid
+        WHERE refclassid = 'pg_catalog.pg_extension'::regclass AND deptype = 'e' AND probin IS NOT NULL AND current_setting('is_superuser')::bool
+    LOOP EXECUTE format('LOAD %L', library); END LOOP;
+END $body$";
         match self.compare(connection, database).await? {
             Some(_) if self.declared.keys().any(|name| name.contains('.')) => {
                 sqlx::raw_sql(LOAD_LIBRARIES).execute(&mut *connection).await?;

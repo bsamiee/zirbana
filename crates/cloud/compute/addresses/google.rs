@@ -36,7 +36,6 @@ impl<'place> Card<'place> {
     }
 
     fn config(&self) -> Option<&AccessConfig> { if self.ip.is_ipv4() { self.native.access_configs.first() } else { self.native.ipv_6_access_configs.first() } }
-
     fn is_assigned(&self) -> bool { self.config().and_then(external) == Some(self.ip) }
 
     async fn exchange(&self, reserved: Option<model::Address>) -> Result<Operation, ProviderError> {

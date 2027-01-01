@@ -14,7 +14,6 @@ mod stream;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const PORT: NonZero<u16> = NonZero::new(6379).unwrap();
-
 pub const TLS_PORT: NonZero<u16> = NonZero::new(6380).unwrap();
 
 const RESERVED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');

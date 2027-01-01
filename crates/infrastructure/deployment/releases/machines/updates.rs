@@ -42,11 +42,7 @@ use crate::{DeploymentError, during};
 
 const LOOK: Duration = Duration::from_mins(1);
 
-const UPDATE: Duration = Duration::from_hours(1);
-
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [REPORT]
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -92,6 +88,7 @@ impl Window {
 
 impl Lifecycle<'_> {
     pub(super) async fn prepare(&self) -> Result<MachineStage, DeploymentError> {
+        const UPDATE: Duration = Duration::from_hours(1);
         let (packages, services) = (PACKAGES.into_iter().chain(DISTRIBUTED), ["containerd", "docker"]);
         let updates = Updates { packages: packages.map(str::to_owned).collect(), services: services.map(str::to_owned).into(), retries_kernel: self.run.waits };
         let host = self.connect(&self.state()).await?;
@@ -153,36 +150,22 @@ impl Lifecycle<'_> {
         }
     }
 
-    async fn conclude(&self, outcome: UpdateOutcome, running: BTreeSet<ServiceId>) -> Result<MachineStage, DeploymentError> {
-        self.record_update(self.machine, outcome).await?;
-        Ok(MachineStage::returning(running))
-    }
-
     pub(super) async fn connect(&self, state: &Snapshot) -> Result<zirbana_machine::Machine, DeploymentError> {
         let client = self.client(self.machine, state).await?;
         let host_key = self.enrolled(self.machine, state, &client).await?;
         (state.hosts.get(&self.machine.id) == Some(&host_key)).ok_or_else(|| DeploymentError::refused(self.name(), "its SSH host identity changed during maintenance"))?;
         Ok(client.into())
     }
+
+    async fn conclude(&self, outcome: UpdateOutcome, running: BTreeSet<ServiceId>) -> Result<MachineStage, DeploymentError> {
+        self.record_update(self.machine, outcome).await?;
+        Ok(MachineStage::returning(running))
+    }
 }
 
 // --- [ADMISSION]
 
 impl<'run> Operator<'run> {
-    fn updates<'state>(&self, state: &'state Snapshot, window: Window) -> impl Iterator<Item = (&'run Machine, Option<&'state HostUpdate>, Option<String>)> + use<'run, 'state> {
-        let last = |machine: &Machine| state.condition(machine.id.name()).updated.as_ref().filter(|update| state.hosts.get(&machine.id) == Some(&update.host_key));
-        let is_over = |update: &HostUpdate| update.at >= window.opens && matches!(update.outcome, UpdateOutcome::Completed | UpdateOutcome::Restarted | UpdateOutcome::RestartDue);
-        let due = self.environment.hosts().filter(|machine| !is_builder(state, machine)).map(|machine| (machine, last(machine))).filter(|(_, update)| !update.is_some_and(is_over));
-        due.sorted_by_key(|(machine, update)| (update.map(|update| update.at), &machine.id)).map(move |(machine, update)| {
-            let obstacle = match state.target(machine).availability {
-                _ if !is_recorded(state, machine) => Some("maintenance needs a recorded host with its current connection and capacity".to_owned()),
-                Availability::Active => None,
-                availability => Some(format!("it is {availability}")),
-            };
-            (machine, update, obstacle)
-        })
-    }
-
     pub(super) async fn next_update(&self, state: &Snapshot) -> Result<Option<&'run Machine>, DeploymentError> {
         let Some(window) = Window::current(self.environment).filter(|_| !state.is_stopped()) else { return Ok(None) };
         let is_repeated = |update: &HostUpdate| match update.outcome {
@@ -200,6 +183,20 @@ impl<'run> Operator<'run> {
             }
         });
         pin!(admitted).try_next().await
+    }
+
+    fn updates<'state>(&self, state: &'state Snapshot, window: Window) -> impl Iterator<Item = (&'run Machine, Option<&'state HostUpdate>, Option<String>)> + use<'run, 'state> {
+        let last = |machine: &Machine| state.condition(machine.id.name()).updated.as_ref().filter(|update| state.hosts.get(&machine.id) == Some(&update.host_key));
+        let is_over = |update: &HostUpdate| update.at >= window.opens && matches!(update.outcome, UpdateOutcome::Completed | UpdateOutcome::Restarted | UpdateOutcome::RestartDue);
+        let due = self.environment.hosts().filter(|machine| !is_builder(state, machine)).map(|machine| (machine, last(machine))).filter(|(_, update)| !update.is_some_and(is_over));
+        due.sorted_by_key(|(machine, update)| (update.map(|update| update.at), &machine.id)).map(move |(machine, update)| {
+            let obstacle = match state.target(machine).availability {
+                _ if !is_recorded(state, machine) => Some("maintenance needs a recorded host with its current connection and capacity".to_owned()),
+                Availability::Active => None,
+                availability => Some(format!("it is {availability}")),
+            };
+            (machine, update, obstacle)
+        })
     }
 
     async fn admit_update(&self, state: &Snapshot, machine: &Machine) -> Result<(), DeploymentError> {
@@ -298,11 +295,10 @@ impl Claimed<'_> {
 }
 
 const fn is_running(status: &ServiceStatus) -> bool { matches!((status.active, status.process), (Some(ActiveState::Active), ProcessState::Running { .. })) }
+fn is_builder(state: &Snapshot, machine: &Machine) -> bool { state.work_of::<MachineOperation>(&operation(machine)) == Some(&MachineOperation::Addition(MachineAddition::Build)) }
 
 fn is_recorded(state: &Snapshot, machine: &Machine) -> bool {
     let applied = state.declared.iter().flat_map(|applied| &applied.machines).find(|applied| applied.id == machine.id);
     let is_current = applied.is_some_and(|applied| (&applied.capacity, &applied.connection, &applied.origin) == (&machine.capacity, &machine.connection, &machine.origin));
     is_current && state.hosts.contains_key(&machine.id)
 }
-
-fn is_builder(state: &Snapshot, machine: &Machine) -> bool { state.work_of::<MachineOperation>(&operation(machine)) == Some(&MachineOperation::Addition(MachineAddition::Build)) }

@@ -25,9 +25,7 @@ use crate::ownership::{archive, archives};
 const RESTORE: Uuid = Uuid::from_u128(1);
 
 const CARTS: &str = "carts";
-
 const FILES: &str = "files";
-
 const MEDIA: &str = "media";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -52,9 +50,7 @@ fn carts_files_and_media(keep_until: Timestamp) -> Outcome<Restoration> {
 }
 
 fn restore_address() -> String { Address::from(Segment::Backup).child(Segment::Order(RESTORE)).to_string() }
-
 fn exchanging<const WRITTEN: usize>(writes: [Write; WRITTEN]) -> RestoreStage { RestoreStage::Exchanging { pause: Pause::default(), writes: writes.into_iter().enumerate().collect() } }
-
 fn exchanged() -> CompletedRestore { CompletedRestore { writes: (0..3).map(|entry| (entry, Write::Completed(None))).collect(), .. } }
 
 // --- [TESTS] ---------------------------------------------------------------------------

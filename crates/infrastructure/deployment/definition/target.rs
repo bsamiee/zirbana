@@ -29,6 +29,16 @@ pub enum Target {
     Named(Name),
 }
 
+impl Target {
+    pub(crate) fn selecting(&self, apps: &Apps) -> Result<Option<&Name>, DeploymentError> {
+        match self {
+            Self::Local if !apps.is_empty() => Err(DeploymentError::refused(LOCAL, "local plans cover the services of every app. Name an environment to select apps")),
+            Self::Local => Ok(None),
+            Self::Named(name) => Ok(Some(name)),
+        }
+    }
+}
+
 impl FromStr for Target {
     type Err = InvalidValue;
 
@@ -36,16 +46,6 @@ impl FromStr for Target {
         match text {
             LOCAL => Ok(Self::Local),
             name => Name::try_new(name).map(Self::Named),
-        }
-    }
-}
-
-impl Target {
-    pub(crate) fn selecting(&self, apps: &Apps) -> Result<Option<&Name>, DeploymentError> {
-        match self {
-            Self::Local if !apps.is_empty() => Err(DeploymentError::refused(LOCAL, "local plans cover the services of every app. Name an environment to select apps")),
-            Self::Local => Ok(None),
-            Self::Named(name) => Ok(Some(name)),
         }
     }
 }

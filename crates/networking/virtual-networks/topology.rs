@@ -40,11 +40,9 @@ pub struct NetworkSpec {
 }
 
 impl NetworkSpec {
-    fn ranges(&self) -> impl Iterator<Item = &IpNet> + Clone { self.prefixes.iter().chain(self.subnets.keys()) }
-
-    pub(crate) fn subnet_of(&self, machine: &str) -> Option<IpNet> { self.subnets.iter().filter(|(_, subnet)| subnet.machines.contains(machine)).map(|(prefix, _)| *prefix).exactly_one().ok() }
-
     pub fn takes_over(&self, former: &IpNet) -> bool { !self.subnets.contains_key(former) && self.subnets.keys().any(|prefix| overlap(prefix, former)) }
+    pub(crate) fn subnet_of(&self, machine: &str) -> Option<IpNet> { self.subnets.iter().filter(|(_, subnet)| subnet.machines.contains(machine)).map(|(prefix, _)| *prefix).exactly_one().ok() }
+    fn ranges(&self) -> impl Iterator<Item = &IpNet> + Clone { self.prefixes.iter().chain(self.subnets.keys()) }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,10 +232,6 @@ pub struct Topology<Account = Arc<dyn Networks>> {
     pub(crate) machines: BTreeMap<String, Machine>,
 }
 
-impl<Account> Default for Topology<Account> {
-    fn default() -> Self { Self { networks: BTreeMap::new(), machines: BTreeMap::new() } }
-}
-
 impl Topology {
     pub fn new(networks: impl IntoIterator<Item = (String, Arc<dyn Networks>, NetworkSpec)>, machines: BTreeMap<String, Machine>) -> Result<Self, ProviderError> {
         let networks = networks.into_iter().map(|(name, account, spec)| {
@@ -248,6 +242,8 @@ impl Topology {
         topology.networks.iter().try_for_each(|(name, network)| topology.check(name, network))?;
         Ok(topology)
     }
+
+    pub fn supplier(&self, network: &str) -> Option<&dyn Networks> { self.networks.get(network).map(|network| &*network.account) }
 
     fn check(&self, name: &str, network: &Declared<Arc<dyn Networks>>) -> Result<(), ProviderError> {
         let Declared { account, capabilities, spec, .. } = network;
@@ -263,8 +259,6 @@ impl Topology {
                 <dyn Supplier<NatGateway>>::review(account, &request)
             })
         })?;
-
-        // --- [RELATIONS]
 
         let invalid = |is_valid: bool, part: Part, reason: &'static str| (!is_valid).then_some((part, Refusal::Invalid(reason)));
         let is_unique = self.networks.values().filter(|other| other.spec.owner == spec.owner).count() == 1;
@@ -299,8 +293,6 @@ impl Topology {
         let refused = whole.into_iter().flatten().chain(subnets).chain(peers).next();
         refused.map_or(Ok(()), |(part, refusal)| Err(account.provider().refuse(format_args!("{part} of {name}"), refusal)))
     }
-
-    pub fn supplier(&self, network: &str) -> Option<&dyn Networks> { self.networks.get(network).map(|network| &*network.account) }
 }
 
 impl Topology<()> {
@@ -310,22 +302,7 @@ impl Topology<()> {
 }
 
 impl<Account> Topology<Account> {
-    pub(crate) fn resolved(networks: impl IntoIterator<Item = (String, Declared<Account>)>, machines: BTreeMap<String, Machine>) -> Self {
-        let networks = networks.into_iter().collect::<BTreeMap<_, _>>();
-        let relations = networks.iter().map(|(name, network)| {
-            let peers = networks.iter().filter(|(other, remote)| remote.spec.peers.contains(name) || network.spec.peers.contains(*other)).collect_vec();
-            let routes = network.spec.subnets.iter().map(|(prefix, subnet)| (*prefix, network.routed(*prefix, subnet, &peers))).collect();
-            (peers.iter().map(|(peer, _)| (*peer).clone()).collect(), routes)
-        });
-        let relations = relations.collect_vec();
-        let networks = networks.into_iter().zip(relations).map(|((name, network), (peers, routes))| (name, Declared { peers, routes, ..network }));
-        Self { networks: networks.collect(), machines }
-    }
-
-    // --- [DECLARATIONS]
-
     pub fn spec(&self, network: &str) -> Option<&NetworkSpec> { self.networks.get(network).map(|network| &network.spec) }
-
     pub fn capabilities(&self, network: &str) -> Option<NetworkCapabilities> { self.networks.get(network).map(|network| network.capabilities) }
 
     pub fn keys(&self) -> BTreeSet<ResourceKey> {
@@ -362,8 +339,6 @@ impl<Account> Topology<Account> {
         if interrupts { Interruption::Connections } else { Interruption::None }
     }
 
-    // --- [INGRESS]
-
     pub fn internet_access(&self, network: &str, observed: &Observed, operators: BTreeSet<IngressRule>) -> Option<InternetAccess> {
         let found = observed.get(&ResourceKey { part: Part::Firewall, network: network.to_owned() })?;
         let firewall = found.observed.try_as_firewall_ref()?;
@@ -376,6 +351,18 @@ impl<Account> Topology<Account> {
         Some(rules.iter().map(|rule| IngressRule { source: rule.source.trunc(), ..*rule }).chain(self.internal_ingress(network)).collect())
     }
 
+    pub(crate) fn resolved(networks: impl IntoIterator<Item = (String, Declared<Account>)>, machines: BTreeMap<String, Machine>) -> Self {
+        let networks = networks.into_iter().collect::<BTreeMap<_, _>>();
+        let relations = networks.iter().map(|(name, network)| {
+            let peers = networks.iter().filter(|(other, remote)| remote.spec.peers.contains(name) || network.spec.peers.contains(*other)).collect_vec();
+            let routes = network.spec.subnets.iter().map(|(prefix, subnet)| (*prefix, network.routed(*prefix, subnet, &peers))).collect();
+            (peers.iter().map(|(peer, _)| (*peer).clone()).collect(), routes)
+        });
+        let relations = relations.collect_vec();
+        let networks = networks.into_iter().zip(relations).map(|((name, network), (peers, routes))| (name, Declared { peers, routes, ..network }));
+        Self { networks: networks.collect(), machines }
+    }
+
     pub(crate) fn internal_ingress(&self, network: &str) -> impl Iterator<Item = IngressRule> + use<Account> {
         let ranges = self.networks.get(network).into_iter().flat_map(|network| {
             let is_missing = |reach: Reach| network.capabilities.admits < reach;
@@ -384,6 +371,10 @@ impl<Account> Topology<Account> {
         });
         IpNet::aggregate(&ranges.collect_vec()).into_iter().map(|source| IngressRule { protocol: Protocol::Any, source })
     }
+}
+
+impl<Account> Default for Topology<Account> {
+    fn default() -> Self { Self { networks: BTreeMap::new(), machines: BTreeMap::new() } }
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

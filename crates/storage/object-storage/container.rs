@@ -25,11 +25,8 @@ use crate::servers::{Engine, Server};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const ADMINISTRATOR: &str = "Administrator";
-
 const DATA: &str = "/data";
-
 const IDENTITIES: &str = "/etc/seaweedfs/identities.json";
-
 const ROOT_PASSWORD: &str = "/etc/root-password";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -217,6 +214,15 @@ async fn close(storage: ObjectStorage, forward: impl Send) -> Result<(), Contain
 }
 
 impl Engine {
+    pub fn healthcheck(self, port: NonZero<u16>) -> NEVec<String> {
+        let path = match self {
+            Self::Seaweedfs => "healthz",
+            Self::Rustfs => "health/ready",
+        };
+        let address = format!("http://{}:{port}/{path}", Ipv4Addr::LOCALHOST);
+        ["curl", "--fail", "--silent", "--show-error", address.as_str()].map(str::to_owned).into_nonempty_vec()
+    }
+
     const fn key_variable(self) -> &'static str {
         match self {
             Self::Seaweedfs => "WEED_S3_SSE_KEY",
@@ -234,14 +240,5 @@ impl Engine {
             }
             Self::Rustfs => vec![file(ROOT_PASSWORD, 10_001, password)],
         }
-    }
-
-    pub fn healthcheck(self, port: NonZero<u16>) -> NEVec<String> {
-        let path = match self {
-            Self::Seaweedfs => "healthz",
-            Self::Rustfs => "health/ready",
-        };
-        let address = format!("http://{}:{port}/{path}", Ipv4Addr::LOCALHOST);
-        ["curl", "--fail", "--silent", "--show-error", address.as_str()].map(str::to_owned).into_nonempty_vec()
     }
 }

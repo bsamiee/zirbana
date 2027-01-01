@@ -27,6 +27,28 @@ struct Policy {
     rules: Vec<PolicyRule>,
 }
 
+impl Policy {
+    fn owner(&self) -> Option<Uuid> { Owner::inscribed(self.description.as_deref()?)?.request() }
+
+    fn read(self, peers: &[PeerDetails]) -> Rule {
+        let open = self.rules.iter().filter(|rule| self.enabled && rule.enabled && rule.action == Action::Accept);
+        let openings = open.flat_map(|rule| {
+            let [from, to] = [(&rule.sources, &rule.source), (&rule.destinations, &rule.destination)].map(|(groups, target)| {
+                let is_grouped = |peer: &PeerDetails| peer.groups.iter().flatten().any(|group| groups.iter().any(|selected| selected.id == group.id));
+                peers.iter().filter(|peer| *target == Some(Target::peer(&peer.id)) || is_grouped(peer)).map(|peer| peer.id.clone()).collect::<BTreeSet<_>>()
+            });
+            let ports = iter::chain(rule.ports.iter().cloned(), rule.port_ranges.iter().map(ToString::to_string)).collect::<Vec<_>>();
+            let protocols = match rule.protocol.as_str() {
+                "netbird-ssh" => Some(vec![Protocol::Tcp(22.into())]),
+                name => Protocol::read(name, ports.iter().map(String::as_str)),
+            };
+            let back = rule.bidirectional.then(|| [to.clone(), from.clone()]);
+            iter::chain([[from, to]], back).map(move |ends| (ends, protocols.clone().unwrap_or_else(|| vec![Protocol::Any])))
+        });
+        Rule { owner: self.owner(), openings: openings.collect(), id: self.id, name: self.name }
+    }
+}
+
 #[serde_with::apply(Vec => #[serde_as(as = "DefaultOnNull")] #[serde(default)])]
 #[serde_with::serde_as]
 #[derive(Deserialize)]
@@ -57,28 +79,6 @@ struct PortRange {
 enum Action {
     Accept,
     Drop,
-}
-
-impl Policy {
-    fn owner(&self) -> Option<Uuid> { Owner::inscribed(self.description.as_deref()?)?.request() }
-
-    fn read(self, peers: &[PeerDetails]) -> Rule {
-        let open = self.rules.iter().filter(|rule| self.enabled && rule.enabled && rule.action == Action::Accept);
-        let openings = open.flat_map(|rule| {
-            let [from, to] = [(&rule.sources, &rule.source), (&rule.destinations, &rule.destination)].map(|(groups, target)| {
-                let is_grouped = |peer: &PeerDetails| peer.groups.iter().flatten().any(|group| groups.iter().any(|selected| selected.id == group.id));
-                peers.iter().filter(|peer| *target == Some(Target::peer(&peer.id)) || is_grouped(peer)).map(|peer| peer.id.clone()).collect::<BTreeSet<_>>()
-            });
-            let ports = iter::chain(rule.ports.iter().cloned(), rule.port_ranges.iter().map(ToString::to_string)).collect::<Vec<_>>();
-            let protocols = match rule.protocol.as_str() {
-                "netbird-ssh" => Some(vec![Protocol::Tcp(22.into())]),
-                name => Protocol::read(name, ports.iter().map(String::as_str)),
-            };
-            let back = rule.bidirectional.then(|| [to.clone(), from.clone()]);
-            iter::chain([[from, to]], back).map(move |ends| (ends, protocols.clone().unwrap_or_else(|| vec![Protocol::Any])))
-        });
-        Rule { owner: self.owner(), openings: openings.collect(), id: self.id, name: self.name }
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

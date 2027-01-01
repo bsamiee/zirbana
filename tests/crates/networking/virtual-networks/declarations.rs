@@ -17,6 +17,16 @@ use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Observed, SubnetS
 
 use super::fixtures::{azure, digitalocean, google, spec, topology, with_subnet};
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn refused(declared: Result<Topology, ProviderError>) -> Outcome<(String, Discriminant<Refusal>)> {
+    match declared {
+        Err(ProviderError::Refused { resource, refusal, .. }) => Ok((resource, discriminant(&refusal))),
+        Err(other) => Err(other.into()),
+        Ok(topology) => Err(format!("a topology of {:?} was accepted", topology.keys()).into()),
+    }
+}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn aws() -> Outcome<Arc<dyn Networks>> {
@@ -25,20 +35,11 @@ fn aws() -> Outcome<Arc<dyn Networks>> {
 }
 
 fn shop(subnet: SubnetSpec) -> Outcome<NetworkSpec> { with_subnet(&spec("10.20.0.0/16", &[])?, "10.20.1.0/24", subnet) }
-
 fn routed(destination: &str, subnet: SubnetSpec) -> Outcome<NetworkSpec> { shop(SubnetSpec { routes: BTreeMap::from([(destination.parse()?, Some("router".to_owned()))]), ..subnet }) }
 
 fn behind(uplink: &str) -> Outcome<NetworkSpec> {
     let nat = NatSpec { uplink: Some(uplink.parse()?), ..NatSpec::default() };
     Ok(NetworkSpec { ingress: Some(BTreeSet::new()), ..shop(SubnetSpec { nat: Some(nat), ..SubnetSpec::default() })? })
-}
-
-fn refused(declared: Result<Topology, ProviderError>) -> Outcome<(String, Discriminant<Refusal>)> {
-    match declared {
-        Err(ProviderError::Refused { resource, refusal, .. }) => Ok((resource, discriminant(&refusal))),
-        Err(other) => Err(other.into()),
-        Ok(topology) => Err(format!("a topology of {:?} was accepted", topology.keys()).into()),
-    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

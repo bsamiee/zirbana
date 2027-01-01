@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Histogram, signals::unix_nanos};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const POPULATION: [&str; 2] = ["_count", "_sum"];
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -25,25 +29,27 @@ pub enum Instrument {
     UpDownDelta,
 }
 
-const SUMS: [(Instrument, AggregationTemporality, bool); 4] = [
-    (Instrument::Counter, AggregationTemporality::Cumulative, true),
-    (Instrument::UpDownCounter, AggregationTemporality::Cumulative, false),
-    (Instrument::Delta, AggregationTemporality::Delta, true),
-    (Instrument::UpDownDelta, AggregationTemporality::Delta, false),
-];
-
 impl Instrument {
-    fn sum(is_monotonic: bool, temporality: AggregationTemporality) -> Self {
-        SUMS.into_iter().find(|(_, period, rises)| (*period, *rises) == (temporality, is_monotonic)).map_or(Self::Gauge, |(instrument, ..)| instrument)
-    }
-
-    fn temporality(self) -> Option<(AggregationTemporality, bool)> { SUMS.into_iter().find(|(instrument, ..)| *instrument == self).map(|(_, temporality, is_monotonic)| (temporality, is_monotonic)) }
+    const SUMS: [(Self, AggregationTemporality, bool); 4] = [
+        (Self::Counter, AggregationTemporality::Cumulative, true),
+        (Self::UpDownCounter, AggregationTemporality::Cumulative, false),
+        (Self::Delta, AggregationTemporality::Delta, true),
+        (Self::UpDownDelta, AggregationTemporality::Delta, false),
+    ];
 
     pub(crate) fn data(self, data_points: Vec<NumberDataPoint>) -> Data {
         match self.temporality() {
             Some((temporality, is_monotonic)) => Data::Sum(Sum { data_points, aggregation_temporality: temporality.into(), is_monotonic }),
             None => Data::Gauge(Gauge { data_points }),
         }
+    }
+
+    fn sum(is_monotonic: bool, temporality: AggregationTemporality) -> Self {
+        Self::SUMS.into_iter().find(|(_, period, rises)| (*period, *rises) == (temporality, is_monotonic)).map_or(Self::Gauge, |(instrument, ..)| instrument)
+    }
+
+    fn temporality(self) -> Option<(AggregationTemporality, bool)> {
+        Self::SUMS.into_iter().find(|(instrument, ..)| *instrument == self).map(|(_, temporality, is_monotonic)| (temporality, is_monotonic))
     }
 }
 
@@ -107,51 +113,7 @@ pub struct Point<'metric> {
     measurement: Measurement<'metric>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Measurement<'metric> {
-    Number(Option<Value>),
-    Explicit(&'metric HistogramDataPoint),
-    Exponential(&'metric ExponentialHistogramDataPoint),
-    Summary(&'metric SummaryDataPoint),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Reading<'metric, V = f64> {
-    pub point: Point<'metric>,
-    pub name: Cow<'metric, str>,
-    pub unit: &'metric str,
-    pub instrument: Instrument,
-    pub quantile: Option<f64>,
-    pub value: Option<V>,
-}
-
-const POPULATION: [&str; 2] = ["_count", "_sum"];
-
 impl<'metric> Point<'metric> {
-    fn nth(metric: &'metric Metric, index: usize) -> Option<Self> {
-        macro_rules! read {
-            ($data:ident, $instrument:expr, $point:ident => $exemplars:expr, $measurement:expr) => {
-                $data.data_points.get(index).map(|$point| Self {
-                    time_unix_nano: $point.time_unix_nano,
-                    start_time_unix_nano: $point.start_time_unix_nano,
-                    attributes: &$point.attributes,
-                    exemplars: $exemplars,
-                    metric,
-                    instrument: $instrument,
-                    is_recorded: $point.flags & DataPointFlags::NoRecordedValueMask as u32 == 0,
-                    measurement: $measurement,
-                })
-            };
-        }
-        match metric.data.as_ref()? {
-            Data::Gauge(data) => read!(data, Instrument::Gauge, point => &point.exemplars, Measurement::Number(point.value)),
-            Data::Sum(data) => read!(data, Instrument::sum(data.is_monotonic, data.aggregation_temporality()), point => &point.exemplars, Measurement::Number(point.value)),
-            Data::Histogram(data) => read!(data, Instrument::sum(true, data.aggregation_temporality()), point => &point.exemplars, Measurement::Explicit(point)),
-            Data::ExponentialHistogram(data) => read!(data, Instrument::sum(true, data.aggregation_temporality()), point => &point.exemplars, Measurement::Exponential(point)),
-            Data::Summary(data) => read!(data, Instrument::Counter, point => &[], Measurement::Summary(point)),
-        }
-    }
-
     #[expect(clippy::cast_precision_loss, reason = "A reading compares and averages as a double")]
     pub fn readings(self) -> impl Iterator<Item = Reading<'metric>> {
         let (metric, unit, [counted, summed]) = (self.metric.name.as_str(), self.metric.unit.as_str(), POPULATION);
@@ -183,6 +145,48 @@ impl<'metric> Point<'metric> {
         let value = histogram.filter(|_| self.is_recorded);
         Some(Reading { point: self, name: self.metric.name.as_str().into(), unit: &self.metric.unit, instrument: self.instrument, quantile: None, value })
     }
+
+    fn nth(metric: &'metric Metric, index: usize) -> Option<Self> {
+        macro_rules! read {
+            ($data:ident, $instrument:expr, $point:ident => $exemplars:expr, $measurement:expr) => {
+                $data.data_points.get(index).map(|$point| Self {
+                    time_unix_nano: $point.time_unix_nano,
+                    start_time_unix_nano: $point.start_time_unix_nano,
+                    attributes: &$point.attributes,
+                    exemplars: $exemplars,
+                    metric,
+                    instrument: $instrument,
+                    is_recorded: $point.flags & DataPointFlags::NoRecordedValueMask as u32 == 0,
+                    measurement: $measurement,
+                })
+            };
+        }
+        match metric.data.as_ref()? {
+            Data::Gauge(data) => read!(data, Instrument::Gauge, point => &point.exemplars, Measurement::Number(point.value)),
+            Data::Sum(data) => read!(data, Instrument::sum(data.is_monotonic, data.aggregation_temporality()), point => &point.exemplars, Measurement::Number(point.value)),
+            Data::Histogram(data) => read!(data, Instrument::sum(true, data.aggregation_temporality()), point => &point.exemplars, Measurement::Explicit(point)),
+            Data::ExponentialHistogram(data) => read!(data, Instrument::sum(true, data.aggregation_temporality()), point => &point.exemplars, Measurement::Exponential(point)),
+            Data::Summary(data) => read!(data, Instrument::Counter, point => &[], Measurement::Summary(point)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading<'metric, V = f64> {
+    pub point: Point<'metric>,
+    pub name: Cow<'metric, str>,
+    pub unit: &'metric str,
+    pub instrument: Instrument,
+    pub quantile: Option<f64>,
+    pub value: Option<V>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Measurement<'metric> {
+    Number(Option<Value>),
+    Explicit(&'metric HistogramDataPoint),
+    Exponential(&'metric ExponentialHistogramDataPoint),
+    Summary(&'metric SummaryDataPoint),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -200,8 +204,6 @@ macro_rules! metric_data_points {
     };
 }
 
-pub(crate) use metric_data_points;
-
 #[expect(clippy::cast_precision_loss, reason = "OTLP numeric points hold a signed integer or a double")]
 pub fn number(value: u64) -> Value { i64::try_from(value).map_or(Value::AsDouble(value as f64), Value::AsInt) }
 
@@ -215,5 +217,8 @@ pub fn metrics(points: impl IntoIterator<Item = (Series, NumberDataPoint)>) -> V
 }
 
 pub fn points(metric: &Metric) -> impl Iterator<Item = Point<'_>> { (0..).map_while(move |index| Point::nth(metric, index)) }
-
 pub fn families(reading: &str) -> impl Iterator<Item = &str> { iter::once(reading).chain(POPULATION.iter().filter_map(|suffix| reading.strip_suffix(suffix))) }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub(crate) use metric_data_points;

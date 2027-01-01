@@ -51,6 +51,15 @@ impl RequestError {
 
     pub const fn retry_at(&self) -> Option<Timestamp> { if let Self::Refused { retry_at, .. } = self { *retry_at } else { None } }
 
+    pub(super) fn refused(status: StatusCode, problem: instant_acme::Problem, retry_at: Option<Timestamp>) -> Self {
+        let named = |part: &instant_acme::Subproblem| {
+            let name = part.identifier.as_ref()?.authorized(false).to_string().parse().ok()?;
+            Some((name, Problem::new(part.r#type.as_deref(), part.detail.clone())))
+        };
+        let names = problem.subproblems.iter().filter_map(named).collect();
+        Self::Refused { status, problem: problem.into(), names, retry_at }
+    }
+
     pub(super) const fn rejects_nonce(&self) -> bool { matches!(self, Self::Refused { problem: Problem { kind: Some(ProblemKind::BadNonce), .. }, .. }) }
 
     pub(super) const fn rejects_replacement(&self) -> bool {
@@ -60,15 +69,6 @@ impl RequestError {
                 | Self::Protocol(instant_acme::Error::Other(_))
                 | Self::Unsupported(_)
         )
-    }
-
-    pub(super) fn refused(status: StatusCode, problem: instant_acme::Problem, retry_at: Option<Timestamp>) -> Self {
-        let named = |part: &instant_acme::Subproblem| {
-            let name = part.identifier.as_ref()?.authorized(false).to_string().parse().ok()?;
-            Some((name, Problem::new(part.r#type.as_deref(), part.detail.clone())))
-        };
-        let names = problem.subproblems.iter().filter_map(named).collect();
-        Self::Refused { status, problem: problem.into(), names, retry_at }
     }
 }
 

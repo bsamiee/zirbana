@@ -85,16 +85,14 @@ impl<'run> AppRelease<'run> {
         Self { declared, address, owner, places, parts, is_awaited, runnable: OnceCell::new() }
     }
 
-    fn version(&self) -> Result<(&'run App, &'run Contents), DeploymentError> { self.declared.ok_or_else(|| refused(&self.address, "belongs to an app that is no longer declared")) }
+    pub(super) fn image(&self, on: &Name) -> Option<&Digest> { self.runnable.get()?.get(&ComputeTarget::Machine(on.clone().into())).map(|image| &image.reference.digest) }
 
-    // --- [IMAGES]
+    fn version(&self) -> Result<(&'run App, &'run Contents), DeploymentError> { self.declared.ok_or_else(|| refused(&self.address, "belongs to an app that is no longer declared")) }
 
     fn running(&self) -> Running {
         let images = || self.runnable.get().into_iter().flatten();
         Running { images: images().map(|(on, image)| (on.clone(), image.reference.digest.clone())).collect(), inputs: images().find_map(|(_, image)| image.inputs.clone()), .. }
     }
-
-    pub(super) fn image(&self, on: &Name) -> Option<&Digest> { self.runnable.get()?.get(&ComputeTarget::Machine(on.clone().into())).map(|image| &image.reference.digest) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -107,11 +105,6 @@ impl<'run> Deploying<'run> {
     }
 
     // --- [ARTIFACTS]
-
-    fn engines(&self) -> Engines<'_> {
-        let engine = |machine: &Name| self.hosts.get(machine)?.runtime.get().map(|runtime| (&runtime.docker.docker, &runtime.daemon.platform));
-        Engines::new(&self.claimed.environment.machines, engine, |machine| self.inventory.platform(machine))
-    }
 
     pub(super) async fn acquire(&self, name: &Name) -> Result<(), DeploymentError> {
         let release = self.app(name)?;
@@ -140,6 +133,11 @@ impl<'run> Deploying<'run> {
             self.claimed.record_images(&release.address, contents.identity, &images).await?;
         }
         Ok(())
+    }
+
+    fn engines(&self) -> Engines<'_> {
+        let engine = |machine: &Name| self.hosts.get(machine)?.runtime.get().map(|runtime| (&runtime.docker.docker, &runtime.daemon.platform));
+        Engines::new(&self.claimed.environment.machines, engine, |machine| self.inventory.platform(machine))
     }
 
     async fn cluster_images(&self, release: &AppRelease<'run>, (app, declared): (&'run App, Option<&PinnedImage>)) -> Result<Vec<(ComputeTarget, Runnable)>, DeploymentError> {
@@ -181,54 +179,7 @@ impl<'run> Deploying<'run> {
         Box::pin(builds.image(app, &engines, &self.engines())).await
     }
 
-    pub(super) fn waiting_releases(&self) -> BTreeMap<Address, WaitingVersion> {
-        let waiting = self.apps.values().filter(|release| self.review.decides_versions() && self.missing.contains_key(&release.owner) && release.runnable.get().is_some());
-        let waiting = waiting.filter_map(|release| {
-            let (owner, (_, contents)) = (&release.owner, release.declared?);
-            let stage = RolloutStage { parts: BTreeMap::new(), placed: BTreeMap::new(), former: BTreeMap::new(), ..self.stage(release) };
-            let (work, receipt) = (Work::from(contents.clone()), Receipt::from(stage));
-            let known = self.state.waiting.get(owner).map(|former| &former.request).filter(|former| former.work == work && former.receipt.as_ref() == Some(&receipt));
-            let request = known.cloned().unwrap_or_else(|| {
-                let basis = self.state.record(&release.address).and_then(Record::basis);
-                Request { release: Some(self.release.revision.id), basis, receipt: Some(receipt), ..Request::new(Action::Update, work) }
-            });
-            let placed = self.runs(release).map(|run| (run.address(), run.on.occupied()));
-            Some((owner.clone(), WaitingVersion { request, placed: placed.collect(), imports: self.grants.imported(owner), refused: None }))
-        });
-        waiting.collect()
-    }
-
-    pub(super) fn settle_waiting(&self, state: &mut Snapshot, execution: &Execution<Infrastructure, DeploymentError>, next: BTreeMap<Address, WaitingVersion>) {
-        let (claim, decides, mut refused, waiting) = (self.claimed.claim, self.review.decides_versions(), refused_starts(execution), take(&mut state.waiting));
-        let identity = |contents: &Contents| contents.identity;
-        let left = waiting.into_iter().filter_map(|(app, version)| {
-            let (awaited, is_missing) = (version.request.work_of().map(identity), self.missing.contains_key(&app));
-            let attempted = app.root().try_as_app_ref().filter(|_| !is_missing).and_then(|name| self.apps.get(name)?.declared).map(|(_, contents)| identity(contents));
-            let is_ended = || !(is_missing || self.refusals.of(&app).is_some() || execution.unfinished.keys().any(|address| app.contains(address)));
-            let is_released = state.work_of(&app.child(Segment::Release)).map(identity) == awaited;
-            let is_over = is_released || decides && attempted.map_or_else(is_ended, |attempted| Some(attempted) != awaited);
-            let former = version.refused.filter(|_| !decides || attempted.is_none());
-            let refused = refused.remove(&app).filter(|_| attempted == awaited).or(former);
-            (!(is_over && covers(&self.release.covered, &app) && claim.writes(&app))).then(|| (app, WaitingVersion { refused, ..version }))
-        });
-        state.waiting = left.chain(next.into_iter().filter(|(app, _)| claim.writes(app))).collect();
-    }
-
     // --- [PROCESSES]
-
-    async fn version(&self, release: &AppRelease<'run>, runtime: &dyn Runtime, on: &ComputeTarget, process: &ProcessReference) -> Result<Version, DeploymentError> {
-        let ((_, contents), state, images) = (release.version()?, self.claimed.state(), release.running().images);
-        let version = ReleaseVersion { release: self.release.revision.id, contents, images: &images };
-        let Supply { version, paths, .. } = Platform::supply(self, &state, runtime, on, process, &version).await?;
-        self.record_paths(&process.into(), &on.into(), &paths).await?;
-        Ok(version)
-    }
-
-    async fn register(&self, release: &AppRelease<'run>, Run { process, on, .. }: &Run) -> Result<Registration, DeploymentError> {
-        let on = on.machines().next().ok_or_else(|| refused(&process.into(), "has no machine to run on"))?;
-        let runtime = Platform::docker_runtime(self, on, self.claimed.claim)?;
-        runtime.deferred(&self.version(release, &runtime, &on.clone().into(), process).await?)
-    }
 
     pub(super) async fn run_task(&self, reference: &ProcessReference, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
         let address = &step.change.address;
@@ -256,6 +207,20 @@ impl<'run> Deploying<'run> {
         Box::pin(claim.run_task(app, runtime, purpose, version, step)).await
     }
 
+    async fn version(&self, release: &AppRelease<'run>, runtime: &dyn Runtime, on: &ComputeTarget, process: &ProcessReference) -> Result<Version, DeploymentError> {
+        let ((_, contents), state, images) = (release.version()?, self.claimed.state(), release.running().images);
+        let version = ReleaseVersion { release: self.release.revision.id, contents, images: &images };
+        let Supply { version, paths, .. } = Platform::supply(self, &state, runtime, on, process, &version).await?;
+        self.record_paths(&process.into(), &on.into(), &paths).await?;
+        Ok(version)
+    }
+
+    async fn register(&self, release: &AppRelease<'run>, Run { process, on, .. }: &Run) -> Result<Registration, DeploymentError> {
+        let on = on.machines().next().ok_or_else(|| refused(&process.into(), "has no machine to run on"))?;
+        let runtime = Platform::docker_runtime(self, on, self.claimed.claim)?;
+        runtime.deferred(&self.version(release, &runtime, &on.clone().into(), process).await?)
+    }
+
     // --- [TRAFFIC]
 
     pub(super) async fn open_gateway(&self, name: &Name) -> Result<(), DeploymentError> {
@@ -278,6 +243,16 @@ impl<'run> Deploying<'run> {
         }
     }
 
+    pub(super) async fn leave_gateway(&self, name: &Name, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
+        let (host, state) = (self.host(name)?, self.claimed.claim.current().await?);
+        if self.leaving().contains(name) {
+            return Entrances::new(&self.claimed).retire(&host.ready()?.docker, &host.machine.id, step).await;
+        }
+        let former = dns::former(self.placement.routes.iter(), &state);
+        dns::await_expiry(step, &state, |hostname| former.contains(hostname)).await?;
+        step.bounded(boxed(|| self.leave_entries(host, &former))).await?.map(|()| Outputs::default())
+    }
+
     async fn enter(&self, host: &Host<'run>, account: Option<&SecretSlice<u8>>) -> Result<(), DeploymentError> {
         let (id, state) = (&host.machine.id, self.claimed.state());
         let server = self.claimed.server(host.machine, (&*state).into()).await?;
@@ -293,16 +268,6 @@ impl<'run> Deploying<'run> {
         let unled = DeploymentError::waited(OptionFuture::from(leading).await.unwrap_or(Ok(())))?;
         unled.into_iter().for_each(|reason| tracing::warn!(machine = %id, %reason, "visitors are not led to its entrance everywhere yet"));
         Ok(())
-    }
-
-    pub(super) async fn leave_gateway(&self, name: &Name, step: &mut Step<'_, Infrastructure, DeploymentError>) -> Result<Outputs<Infrastructure>, DeploymentError> {
-        let (host, state) = (self.host(name)?, self.claimed.claim.current().await?);
-        if self.leaving().contains(name) {
-            return Entrances::new(&self.claimed).retire(&host.ready()?.docker, &host.machine.id, step).await;
-        }
-        let former = dns::former(self.placement.routes.iter(), &state);
-        dns::await_expiry(step, &state, |hostname| former.contains(hostname)).await?;
-        step.bounded(boxed(|| self.leave_entries(host, &former))).await?.map(|()| Outputs::default())
     }
 
     async fn leave_entries(&self, host: &Host<'run>, former: &BTreeSet<&Hostname>) -> Result<(), DeploymentError> {
@@ -321,8 +286,6 @@ impl<'run> Deploying<'run> {
         });
         Box::pin(publishing).await
     }
-
-    // --- [ROUTES]
 
     async fn lead(
         &self,
@@ -440,6 +403,39 @@ impl<'run> Deploying<'run> {
             Box::pin(self.claimed.hand_over(self, &before, owner)).await;
         }
         Ok(outputs)
+    }
+
+    pub(super) fn waiting_releases(&self) -> BTreeMap<Address, WaitingVersion> {
+        let waiting = self.apps.values().filter(|release| self.review.decides_versions() && self.missing.contains_key(&release.owner) && release.runnable.get().is_some());
+        let waiting = waiting.filter_map(|release| {
+            let (owner, (_, contents)) = (&release.owner, release.declared?);
+            let stage = RolloutStage { parts: BTreeMap::new(), placed: BTreeMap::new(), former: BTreeMap::new(), ..self.stage(release) };
+            let (work, receipt) = (Work::from(contents.clone()), Receipt::from(stage));
+            let known = self.state.waiting.get(owner).map(|former| &former.request).filter(|former| former.work == work && former.receipt.as_ref() == Some(&receipt));
+            let request = known.cloned().unwrap_or_else(|| {
+                let basis = self.state.record(&release.address).and_then(Record::basis);
+                Request { release: Some(self.release.revision.id), basis, receipt: Some(receipt), ..Request::new(Action::Update, work) }
+            });
+            let placed = self.runs(release).map(|run| (run.address(), run.on.occupied()));
+            Some((owner.clone(), WaitingVersion { request, placed: placed.collect(), imports: self.grants.imported(owner), refused: None }))
+        });
+        waiting.collect()
+    }
+
+    pub(super) fn settle_waiting(&self, state: &mut Snapshot, execution: &Execution<Infrastructure, DeploymentError>, next: BTreeMap<Address, WaitingVersion>) {
+        let (claim, decides, mut refused, waiting) = (self.claimed.claim, self.review.decides_versions(), refused_starts(execution), take(&mut state.waiting));
+        let identity = |contents: &Contents| contents.identity;
+        let left = waiting.into_iter().filter_map(|(app, version)| {
+            let (awaited, is_missing) = (version.request.work_of().map(identity), self.missing.contains_key(&app));
+            let attempted = app.root().try_as_app_ref().filter(|_| !is_missing).and_then(|name| self.apps.get(name)?.declared).map(|(_, contents)| identity(contents));
+            let is_ended = || !(is_missing || self.refusals.of(&app).is_some() || execution.unfinished.keys().any(|address| app.contains(address)));
+            let is_released = state.work_of(&app.child(Segment::Release)).map(identity) == awaited;
+            let is_over = is_released || decides && attempted.map_or_else(is_ended, |attempted| Some(attempted) != awaited);
+            let former = version.refused.filter(|_| !decides || attempted.is_none());
+            let refused = refused.remove(&app).filter(|_| attempted == awaited).or(former);
+            (!(is_over && covers(&self.release.covered, &app) && claim.writes(&app))).then(|| (app, WaitingVersion { refused, ..version }))
+        });
+        state.waiting = left.chain(next.into_iter().filter(|(app, _)| claim.writes(app))).collect();
     }
 
     fn stage(&self, release: &AppRelease<'run>) -> RolloutStage {

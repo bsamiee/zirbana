@@ -71,13 +71,6 @@ impl Rate {
     fn over(self, period: Period) -> Decimal { self.amount.saturating_mul(period.seconds().into()) / Decimal::from(self.per.seconds()) }
 }
 
-fn unsigned<'wire, D: Deserializer<'wire>>(deserializer: D) -> Result<Decimal, D::Error> {
-    let amount = <Decimal as Deserialize>::deserialize(deserializer)?;
-    (amount >= Decimal::ZERO).then_some(amount).ok_or_else(|| D::Error::custom(format_args!("{amount} is below zero")))
-}
-
-// --- [COSTS]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[display("{} {currency} per hour, {} {currency} per month", hourly.round_dp(9).normalize(), monthly.round_dp(9).normalize())]
 #[schemars(description = "What something costs. A month has 730 hours, and costs less than they add up to where its supplier caps it.")]
@@ -91,18 +84,8 @@ pub struct Cost {
     pub monthly: Decimal,
 }
 
-impl From<Rate> for Cost {
-    fn from(rate: Rate) -> Self { Self::new(rate.currency, [Period::Hour, Period::Month].map(|period| rate.over(period))) }
-}
-
 impl Cost {
-    fn new(currency: Currency, amounts: [Decimal; 2]) -> Self {
-        let [hourly, monthly] = amounts.map(|amount| amount.round_sf(15).unwrap_or(amount));
-        Self { currency, hourly, monthly }
-    }
-
     pub fn capped(self, monthly: Decimal) -> Self { Self { monthly: self.monthly.min(monthly), ..self } }
-
     pub fn times(self, count: Decimal) -> Self { Self::new(self.currency, [self.hourly, self.monthly].map(|amount| amount.saturating_mul(count))) }
 
     pub fn over(self, period: Period) -> Decimal {
@@ -121,4 +104,20 @@ impl Cost {
         let (free, due): (Vec<_>, Vec<_>) = totals.partition(|total| total.hourly.is_zero() && total.monthly.is_zero());
         if due.is_empty() { free.into_iter().take(1).collect() } else { due }
     }
+
+    fn new(currency: Currency, amounts: [Decimal; 2]) -> Self {
+        let [hourly, monthly] = amounts.map(|amount| amount.round_sf(15).unwrap_or(amount));
+        Self { currency, hourly, monthly }
+    }
+}
+
+impl From<Rate> for Cost {
+    fn from(rate: Rate) -> Self { Self::new(rate.currency, [Period::Hour, Period::Month].map(|period| rate.over(period))) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn unsigned<'wire, D: Deserializer<'wire>>(deserializer: D) -> Result<Decimal, D::Error> {
+    let amount = <Decimal as Deserialize>::deserialize(deserializer)?;
+    (amount >= Decimal::ZERO).then_some(amount).ok_or_else(|| D::Error::custom(format_args!("{amount} is below zero")))
 }

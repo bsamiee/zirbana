@@ -17,10 +17,6 @@ use zirbana_accounts::{Condition, Discovery, Guarantees, Idempotency, Kind, Loca
 use super::{Capabilities, ConnectMode, Connection, Files, MountTarget, MountTargets, Redundancy, Request, Setting, SharedFilesystem, Snapshot, Tls};
 use crate::export::{Export, Locality, Network, Transport, Version};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const SHARE: &str = "share";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -30,6 +26,30 @@ pub struct FilestoreInstance(Instance);
 pub struct FilestoreSnapshot(model::Snapshot);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn instances(project: &Project) -> BoxStream<'_, Result<Instance, ProviderError>> {
+    const LISTING: &str = "list the Filestore instances";
+    let rows = async move {
+        let client = project.client.open(CloudFilestoreManager::builder()).await?;
+        let pages = client.list_instances().set_parent(format!("projects/{}/locations/-", project.id)).by_page();
+        let pages = stream::unfold(pages, async |mut pages| pages.next().await.map(|page| (page, pages)));
+        let rows = pages.map_err(ProviderError::sdk(PROVIDER, LISTING)).map_ok(|page| {
+            let unread = page.unreachable.into_iter().map(|location| Err(ProviderError::unread(location)(ProviderError::sdk(PROVIDER, LISTING)("the location gave no answer"))));
+            stream::iter(page.instances.into_iter().map(Ok).chain(unread))
+        });
+        Ok::<_, ProviderError>(rows.try_flatten())
+    };
+    rows.try_flatten_stream().boxed()
+}
+
+fn location_of(name: &str) -> Option<Location> {
+    let location = name.split('/').nth(3)?;
+    let zoned = location.rsplit_once('-').filter(|(_, zone)| zone.len() == 1);
+    Some(zoned.map_or_else(|| Location { region: Some(location.to_owned()), zone: None }, |(region, _)| Location { region: Some(region.to_owned()), zone: Some(location.to_owned()) }))
+}
+
+fn identity(name: &str, created: Option<google_cloud_wkt::Timestamp>) -> String { created.map_or_else(|| name.to_owned(), |at| format!("{name}@{}.{:09}", at.seconds(), at.nanos())) }
+fn timestamp(at: google_cloud_wkt::Timestamp) -> Option<Timestamp> { Timestamp::new(at.seconds(), at.nanos()).ok() }
 
 // --- [FILESYSTEMS]
 
@@ -107,6 +127,7 @@ impl Kind<Project> for SharedFilesystem {
     }
 
     async fn create(project: &Project, request: Self::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        const SHARE: &str = "share";
         let (parent, id) = (parent(project, request.redundancy)?, instance_id(owner));
         let network = request.connection.map(|Connection { network, mode, range }| {
             let mode = match mode {
@@ -145,8 +166,6 @@ impl Kind<Project> for SharedFilesystem {
     }
 }
 
-fn instance_id(owner: Uuid) -> String { Owner::name("filesystem", owner) }
-
 pub(crate) fn tier_of(filesystem: &SharedFilesystem) -> instance::Tier {
     let usual = match filesystem.redundancy {
         Some(Redundancy::Zonal) => instance::Tier::Zonal,
@@ -154,6 +173,8 @@ pub(crate) fn tier_of(filesystem: &SharedFilesystem) -> instance::Tier {
     };
     filesystem.tier.as_deref().map_or(usual, instance::Tier::from)
 }
+
+fn instance_id(owner: Uuid) -> String { Owner::name("filesystem", owner) }
 
 fn parent(project: &Project, redundancy: Redundancy) -> Result<String, ProviderError> {
     let location = match redundancy {
@@ -165,41 +186,15 @@ fn parent(project: &Project, redundancy: Redundancy) -> Result<String, ProviderE
 
 fn performance(iops: NonZero<u32>) -> instance::PerformanceConfig { instance::PerformanceConfig::new().set_fixed_iops(instance::FixedIOPS::new().set_max_iops(iops.get())) }
 
-fn instances(project: &Project) -> BoxStream<'_, Result<Instance, ProviderError>> {
-    const LISTING: &str = "list the Filestore instances";
-    let rows = async move {
-        let client = project.client.open(CloudFilestoreManager::builder()).await?;
-        let pages = client.list_instances().set_parent(format!("projects/{}/locations/-", project.id)).by_page();
-        let pages = stream::unfold(pages, async |mut pages| pages.next().await.map(|page| (page, pages)));
-        let rows = pages.map_err(ProviderError::sdk(PROVIDER, LISTING)).map_ok(|page| {
-            let unread = page.unreachable.into_iter().map(|location| Err(ProviderError::unread(location)(ProviderError::sdk(PROVIDER, LISTING)("the location gave no answer"))));
-            stream::iter(page.instances.into_iter().map(Ok).chain(unread))
-        });
-        Ok::<_, ProviderError>(rows.try_flatten())
-    };
-    rows.try_flatten_stream().boxed()
-}
-
 async fn update(project: &Project, native: Instance, fields: impl IntoIterator<Item = &'static str> + Send) -> Result<Operation, ProviderError> {
     UpdateInstanceRequest::new().set_update_mask(FieldMask::default().set_paths(fields)).set_instance(native).submit(project).await
 }
-
-fn location_of(name: &str) -> Option<Location> {
-    let location = name.split('/').nth(3)?;
-    let zoned = location.rsplit_once('-').filter(|(_, zone)| zone.len() == 1);
-    Some(zoned.map_or_else(|| Location { region: Some(location.to_owned()), zone: None }, |(region, _)| Location { region: Some(region.to_owned()), zone: Some(location.to_owned()) }))
-}
-
-fn identity(name: &str, created: Option<google_cloud_wkt::Timestamp>) -> String { created.map_or_else(|| name.to_owned(), |at| format!("{name}@{}.{:09}", at.seconds(), at.nanos())) }
-
-fn timestamp(at: google_cloud_wkt::Timestamp) -> Option<Timestamp> { Timestamp::new(at.seconds(), at.nanos()).ok() }
 
 // --- [MOUNT_TARGETS]
 
 #[async_trait]
 impl Supplier<MountTarget> for Project {
     fn guarantees(&self) -> Guarantees { Guarantees { .. } }
-
     fn list(&self) -> Discovery<'_, MountTarget> { stream::empty().boxed() }
 }
 

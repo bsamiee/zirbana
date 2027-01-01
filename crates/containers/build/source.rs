@@ -1,14 +1,3 @@
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod archive;
-mod baseline;
-mod ignore;
-mod reader;
-mod refusals;
-mod snapshot;
-mod status;
-mod worktree;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,6 +16,17 @@ use crate::source::ignore::Rules;
 use crate::source::refusals::refuse;
 use crate::source::snapshot::{Store, blocking, difference, populate};
 use crate::source::worktree::Worktree;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod archive;
+mod baseline;
+mod ignore;
+mod reader;
+mod refusals;
+mod snapshot;
+mod status;
+mod worktree;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -68,6 +68,11 @@ impl WorkingTree {
         reading.await
     }
 
+    // --- [CONTENT]
+
+    pub const fn tree(&self) -> ObjectId { self.source.tree }
+    pub fn paths(&self) -> impl Iterator<Item = &Path> { self.files.keys().chain(self.refusals.keys()).map(PathBuf::as_path) }
+
     pub fn changes(&self, earlier: &Self) -> BTreeMap<PathBuf, Edit> {
         let pairs = self.files.iter().merge_join_by(&earlier.files, |(path, _), (other, _)| path.cmp(other));
         let edits = pairs.filter_map(|pair| match pair {
@@ -77,16 +82,6 @@ impl WorkingTree {
         });
         edits.collect()
     }
-
-    // --- [CONTENT]
-
-    pub const fn tree(&self) -> ObjectId { self.source.tree }
-
-    pub fn paths(&self) -> impl Iterator<Item = &Path> { self.files.keys().chain(self.refusals.keys()).map(PathBuf::as_path) }
-
-    pub(crate) const fn baseline(&self) -> &Arc<Baseline> { &self.baseline }
-
-    pub(crate) fn refusal(&self, path: &Path) -> Option<Refusal> { self.refusals.get(path).copied() }
 
     pub async fn manifests(&self) -> Result<&Arc<BTreeMap<String, Vec<u8>>>, SourceError> {
         let reading = || {
@@ -108,6 +103,9 @@ impl WorkingTree {
     }
 
     pub async fn archive(&self) -> Result<ArchivedTree, SourceError> { ArchivedTree::new(&self.source, BTreeMap::clone(&self.refusals)).await }
+
+    pub(crate) const fn baseline(&self) -> &Arc<Baseline> { &self.baseline }
+    pub(crate) fn refusal(&self, path: &Path) -> Option<Refusal> { self.refusals.get(path).copied() }
 
     // --- [VIEWS]
 

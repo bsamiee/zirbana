@@ -19,12 +19,6 @@ pub(crate) enum Part {
     Document(&'static str),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct Record {
-    text: String,
-    input: Blob,
-}
-
 impl Part {
     const ALL: [Self; 7] =
         [Self::Partition(""), Self::Partition("runs"), Self::Partition("runs/1"), Self::Document("views/theme"), Self::Document("views/size"), Self::Document("runs/notice"), Self::Document("first")];
@@ -52,6 +46,12 @@ impl Part {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Record {
+    text: String,
+    input: Blob,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Tree {
     values: BTreeMap<Part, u8>,
@@ -66,7 +66,6 @@ impl Tree {
     }
 
     pub(crate) fn objects(&self) -> usize { self.values.keys().map(|part| if matches!(part, Part::Partition(_)) { 3 } else { 1 }).sum::<usize>() + 2 * self.inputs.len() }
-
     pub(crate) fn places(&self) -> usize { self.values.len() + self.inputs.len() }
 
     // --- [CHANGES]
@@ -116,7 +115,6 @@ impl Tree {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn text(value: u8) -> String { format!("{PLAINTEXT} {value}") }
-
 pub(crate) async fn claim(place: &Partition) -> Result<Claim<String, Record>, StateFailure> { place.claim(Scope::everything(), &holder("ann")).await }
 
 pub(crate) async fn record(claim: &Claim<String, Record>, value: u8) -> Result<(), StateFailure> {
@@ -127,7 +125,6 @@ pub(crate) async fn record(claim: &Claim<String, Record>, value: u8) -> Result<(
 }
 
 pub(crate) async fn transfer(from: &Partition, to: &Partition) -> Result<(), StateFailure> { from.transfer(to, &holder("ann"), &[]).await }
-
 pub(crate) async fn share(root: &Partition, readers: &Readers) -> Result<(), StateFailure> { root.share(readers, &holder("ann"), &[]).await }
 
 pub(crate) async fn plaintext_objects(memory: &Memory) -> Result<Vec<Path>, StateFailure> {

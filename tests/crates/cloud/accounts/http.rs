@@ -18,6 +18,19 @@ use zirbana_accounts_tests::Outcome;
 
 use crate::fixtures::{answer, serve, unreachable};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const CUT: &str = "HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\n{";
+const WHOLE: &str = "HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\n{\"id\":7}";
+
+const DONE: (&str, &str) = ("200 OK", "{}");
+const FOUND: (&str, &str) = ("200 OK", r#"{"id":7}"#);
+const SIGNED_OUT: (&str, &str) = ("401 Unauthorized", "{}");
+const ORGANIZATIONS: (&str, &str) = ("200 OK", r#"{"organizations":[{"id":"org-1","name":"Shop","plan":"launch"},{"id":"org-2","name":"Lab","plan":"free"}]}"#);
+
+const REFUSED: (&str, &str) =
+    ("400 Bad Request", r#"{"success":false,"errors":[{"code":1004,"message":"DNS Validation Error","error_chain":[{"code":9021,"message":"Invalid TTL"}]}],"messages":[],"result":null}"#);
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
@@ -41,22 +54,10 @@ impl TokenIssuer {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const CUT: &str = "HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\n{";
-const WHOLE: &str = "HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\n{\"id\":7}";
-
-const DONE: (&str, &str) = ("200 OK", "{}");
-const FOUND: (&str, &str) = ("200 OK", r#"{"id":7}"#);
-const SIGNED_OUT: (&str, &str) = ("401 Unauthorized", "{}");
-const REFUSED: (&str, &str) =
-    ("400 Bad Request", r#"{"success":false,"errors":[{"code":1004,"message":"DNS Validation Error","error_chain":[{"code":9021,"message":"Invalid TTL"}]}],"messages":[],"result":null}"#);
-const ORGANIZATIONS: (&str, &str) = ("200 OK", r#"{"organizations":[{"id":"org-1","name":"Shop","plan":"launch"},{"id":"org-2","name":"Lab","plan":"free"}]}"#);
-
 const fn turned_down(kind: ErrorKind) -> Result<Value, (ErrorKind, bool)> { Err((kind, true)) }
-
 const fn left_open(kind: ErrorKind) -> Result<Value, (ErrorKind, bool)> { Err((kind, false)) }
 
 async fn read(client: &Client) -> Result<Value, ProviderError> { client.get(["droplets", "7"], &[]).await }
-
 async fn change(client: &Client) -> Result<Value, ProviderError> { client.submit(Method::POST, ["droplets"], Some(&json!({ "name": "web-1" }))).await.map(|_| Value::Null) }
 
 async fn look_up_with_a_login_from(issuer: &Client) -> Result<Value, ProviderError> {

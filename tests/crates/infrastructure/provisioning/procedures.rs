@@ -23,7 +23,6 @@ use crate::site::{CREATE, HOUR, MINUTE, Machines, Outcome, Site, address};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const APPROVAL: &str = "an approval";
-
 const HEALTH: &str = "a healthy answer";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -149,7 +148,6 @@ impl Site {
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn awaiting(reason: &str) -> Outcome { Outcome::Pending(Pending::Awaiting(reason.to_owned())) }
-
 async fn serving() -> Result<Site, StateFailure> { Site::with(Guarantees { .. }, [[CREATE].into()]).await }
 
 // --- [TESTS] ---------------------------------------------------------------------------

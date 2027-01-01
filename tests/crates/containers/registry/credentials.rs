@@ -1,13 +1,11 @@
-use core::assert_matches;
+use core::{assert_matches, error::Error};
 
 use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_registry::credentials::CredentialError;
 use zirbana_registry::{AuthConfig, Credential, Credentials, Host};
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-type Outcome<T> = Result<T, Box<dyn core::error::Error>>;
+// --- [VALUES] --------------------------------------------------------------------------
 
 const ALADDIN: Option<(&str, &str)> = Some(("Aladdin", "open sesame"));
 
@@ -20,6 +18,10 @@ const WRITTEN: &str = r#"{
     },
     "credHelpers": { "docker.io": "fixture-absent" }
 }"#;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+type Outcome<T> = Result<T, Box<dyn Error>>;
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

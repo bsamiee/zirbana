@@ -58,10 +58,6 @@ pub(crate) struct Unreached {
     pub source: DeploymentError,
 }
 
-pub(crate) fn unreached(on: &ComputeTarget, source: DeploymentError) -> DeploymentError { DeploymentError::reported(source.class(), Unreached { on: on.clone(), source }) }
-
-// --- [TARGETS]
-
 struct Target<'run> {
     operator: &'run Operator<'run>,
     machine: &'run Machine,
@@ -208,15 +204,13 @@ impl<'run> Target<'run> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [CLIENTS]
+
 impl Context<'_> {
     pub(crate) fn declared_machine<'known>(&'known self, machine: &(impl Borrow<Name> + ?Sized), state: &'known Snapshot) -> Option<&'known Machine> {
         let environments = iter::once(self.environment).chain(state.declared.as_deref());
         environments.flat_map(|environment| &environment.machines).find(|declared| declared.id.name() == machine.borrow())
     }
-}
-
-impl Identities<'_> {
-    pub(crate) fn server(self, machine: &Machine) -> Result<Option<ObjectReference>, DeploymentError> { self.acquired(&(&machine.id).into(), &machine.origin, provider(&machine.capacity)) }
 }
 
 impl Operator<'_> {
@@ -227,19 +221,6 @@ impl Operator<'_> {
     }
 
     pub(crate) async fn docker(&self, machine: &Machine, state: &Snapshot) -> Result<ProjectClient, DeploymentError> { self.engine(&self.client(machine, state).await?) }
-
-    // --- [SUPPLIERS]
-
-    pub(crate) async fn server(&self, machine: &Machine, identities: Identities<'_>) -> Result<Option<Observation<machines::Machine>>, DeploymentError> {
-        let held = identities.server(machine)?;
-        let Some(id) = held.as_ref().map(|held| held.identity.id.as_str()).or(machine.origin.id()) else { return Ok(None) };
-        let account = self.accounts.compute(&machine.capacity, None).await?;
-        let machines = account.machines();
-        let server = find_supplied(machines, held.as_ref(), machine.origin.id()).await?;
-        Ok(Some(server.ok_or_else(|| machines.provider().refuse(id, Refusal::Absent))?))
-    }
-
-    // --- [CONNECTIONS]
 
     pub(crate) async fn open(&self, machine: &Machine, identities: Identities<'_>) -> Result<Client, DeploymentError> {
         let target = Target::new(self, machine, identities);
@@ -253,17 +234,44 @@ impl Operator<'_> {
     pub(super) async fn public_key(&self, machine: &Machine, state: &Snapshot) -> Result<String, DeploymentError> {
         Ok(Target::new(self, machine, state.into()).auth().await?.public_key().to_string())
     }
+}
 
-    // --- [HOST_KEYS]
+impl Snapshot {
+    pub(crate) fn enrolled_user(&self, machine: &Machine) -> Option<UserName> { ManagedKey::of(machine, self).map(|key| key.user.clone()).or_else(|| machine.reach().login().map(|login| login.user)) }
+}
 
-    fn known_hosts(&self) -> [PathBuf; 2] { [self.host.home.join(".ssh/known_hosts"), "/etc/ssh/ssh_known_hosts".into()] }
+pub(crate) fn unreached(on: &ComputeTarget, source: DeploymentError) -> DeploymentError { DeploymentError::reported(source.class(), Unreached { on: on.clone(), source }) }
 
+// --- [SUPPLIERS]
+
+impl Identities<'_> {
+    pub(crate) fn server(self, machine: &Machine) -> Result<Option<ObjectReference>, DeploymentError> { self.acquired(&(&machine.id).into(), &machine.origin, provider(&machine.capacity)) }
+}
+
+impl Operator<'_> {
+    pub(crate) async fn server(&self, machine: &Machine, identities: Identities<'_>) -> Result<Option<Observation<machines::Machine>>, DeploymentError> {
+        let held = identities.server(machine)?;
+        let Some(id) = held.as_ref().map(|held| held.identity.id.as_str()).or(machine.origin.id()) else { return Ok(None) };
+        let account = self.accounts.compute(&machine.capacity, None).await?;
+        let machines = account.machines();
+        let server = find_supplied(machines, held.as_ref(), machine.origin.id()).await?;
+        Ok(Some(server.ok_or_else(|| machines.provider().refuse(id, Refusal::Absent))?))
+    }
+}
+
+pub(super) fn scope(login: &ServerConnection) -> Option<AddressScope> { login.private.map(|is_private| if is_private { AddressScope::Private } else { AddressScope::Public }) }
+
+// --- [HOST_KEYS]
+
+impl Operator<'_> {
     pub(crate) async fn enrolled(&self, machine: &Machine, state: &Snapshot, connection: &Client) -> Result<String, DeploymentError> {
         let presented = connection.host_key().to_string();
         let Some(recorded) = state.hosts.get(machine.id.name()).filter(|recorded| machine.connection.host.is_none() && **recorded != presented) else { return Ok(presented) };
         let known = HostKeys::read(self.known_hosts(), connection.config().host.clone(), connection.config().port).await?;
         is_among(&known.revoked, &public_key(recorded)?).then_some(presented).ok_or_else(|| unsupported(machine, "SSH host identity changed after planning"))
     }
+
+    fn known_hosts(&self) -> [PathBuf; 2] { [self.host.home.join(".ssh/known_hosts"), "/etc/ssh/ssh_known_hosts".into()] }
 }
 
 impl Claimed<'_> {
@@ -275,11 +283,5 @@ impl Claimed<'_> {
         Ok(host_key)
     }
 }
-
-impl Snapshot {
-    pub(crate) fn enrolled_user(&self, machine: &Machine) -> Option<UserName> { ManagedKey::of(machine, self).map(|key| key.user.clone()).or_else(|| machine.reach().login().map(|login| login.user)) }
-}
-
-pub(super) fn scope(login: &ServerConnection) -> Option<AddressScope> { login.private.map(|is_private| if is_private { AddressScope::Private } else { AddressScope::Public }) }
 
 fn is_among(revoked: &[PublicKey], key: &PublicKey) -> bool { revoked.iter().any(|revoked| revoked.key_data() == key.key_data()) }

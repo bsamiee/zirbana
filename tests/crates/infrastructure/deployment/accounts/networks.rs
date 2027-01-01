@@ -34,28 +34,7 @@ use crate::{closed, server, unprivileged};
 
 const PEERING: &str = "network:apps/peering:data";
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-// --- [DEFINITIONS]
-
-fn office(ranges: &[&str]) -> Vpc { vpc("office", "10.30.0.0/16").provider(digitalocean::vpc("fra1")).subnets(ranges.iter().map(|range| subnet(*range))) }
-
-fn within(network: Vpc) -> Environment { environment("production").networks(network) }
-
-fn leaving_by(size: i32) -> Environment { within(vpc("office", "10.30.0.0/16").provider(digitalocean::vpc("fra1")).subnets(subnet("10.30.1.0/24").nat(nat().size(size)))) }
-
-fn guarding(member: &Machine) -> Environment {
-    let guarded = vpc("office", "10.30.0.0/16").provider(digitalocean::vpc("fra1")).operators("198.51.100.0/24").subnets(subnet("10.30.1.0/24").machines(member));
-    within(guarded).machines(member)
-}
-
-fn launched() -> Machine { machine("web", droplet().launch(digitalocean::Launch::new("debian-13-x64"))).connection(unprivileged()) }
-
-fn data() -> Vpc { vpc("data", "10.1.0.0/16").provider(aws::vpc("eu-west-1").credential("UNSET")) }
-
-fn apps(peers: Option<Vpc>) -> Vpc { vpc("apps", "10.0.0.0/16").provider(aws::vpc("eu-west-1").credential("UNSET")).peers(peers) }
-
-// --- [SUPPLIER]
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn subnets(objects: &Objects) -> BTreeMap<String, String> {
     let collections = objects.rows("vpcs").map(|(network, _)| format!("{network}/subnets")).collect_vec();
@@ -72,6 +51,23 @@ fn enter(shelf: &Shelf, range: &str, members: &[&str]) {
 }
 
 fn leave(shelf: &Shelf, range: &str, member: &str) -> Option<Value> { shelf.change(|objects| objects.remove(&format!("{}/members/{member}", subnets(objects).remove(range)?))) }
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+// --- [DEFINITIONS]
+
+fn office(ranges: &[&str]) -> Vpc { vpc("office", "10.30.0.0/16").provider(digitalocean::vpc("fra1")).subnets(ranges.iter().map(|range| subnet(*range))) }
+fn within(network: Vpc) -> Environment { environment("production").networks(network) }
+fn leaving_by(size: i32) -> Environment { within(vpc("office", "10.30.0.0/16").provider(digitalocean::vpc("fra1")).subnets(subnet("10.30.1.0/24").nat(nat().size(size)))) }
+
+fn guarding(member: &Machine) -> Environment {
+    let guarded = vpc("office", "10.30.0.0/16").provider(digitalocean::vpc("fra1")).operators("198.51.100.0/24").subnets(subnet("10.30.1.0/24").machines(member));
+    within(guarded).machines(member)
+}
+
+fn launched() -> Machine { machine("web", droplet().launch(digitalocean::Launch::new("debian-13-x64"))).connection(unprivileged()) }
+fn data() -> Vpc { vpc("data", "10.1.0.0/16").provider(aws::vpc("eu-west-1").credential("UNSET")) }
+fn apps(peers: Option<Vpc>) -> Vpc { vpc("apps", "10.0.0.0/16").provider(aws::vpc("eu-west-1").credential("UNSET")).peers(peers) }
 
 // --- [RECORDS]
 

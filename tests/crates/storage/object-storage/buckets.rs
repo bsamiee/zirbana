@@ -20,17 +20,45 @@ use crate::{B2, BUCKET, KEY, R2, STORE};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const SHOP: &str = "https://shop.example";
-const PARTNER: &str = "https://partner.example";
 const DAYS: NonZero<u16> = NonZero::new(30).unwrap();
+const PARTNER: &str = "https://partner.example";
 const R2_BUCKET: &str = "accounts/0a1b/r2/buckets/files";
+const SHOP: &str = "https://shop.example";
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn observed(buckets: &dyn Supplier<Bucket>) -> Result<Observation<Bucket>, ProviderError> {
+    buckets.read(Lookup::Id(BUCKET)).await?.ok_or_else(|| buckets.provider().refuse(BUCKET, Refusal::Absent))
+}
+
+async fn ends_as_declared(buckets: &dyn Supplier<Bucket>, spec: &BucketSpec) -> Result<Observation<Bucket>, ProviderError> {
+    buckets.apply(&observed(buckets).await?, spec, Uuid::nil()).await?;
+    let bucket = observed(buckets).await?;
+    let left = Bucket::compare(&bucket, spec, buckets.capabilities());
+    assert_eq!(left.status(), SyncStatus::Synced, "{:?} is left to change", left.differences);
+    let settings = bucket.observed.settings();
+    let days = spec.expiration_days.map(NonZero::get).map(u32::from).into_iter().collect::<BTreeSet<_>>();
+    assert_eq!((settings.public, &settings.expiration_days), (Some(spec.public), &Some(days)), "who reads the bucket, and when all of its objects expire");
+    let answered = settings.origins.unwrap_or_default();
+    assert!(spec.origins.iter().all(|origin| answered.contains(origin.as_str())), "{answered:?} lack a page of {spec:?}");
+    let longest = buckets.capabilities().longest_retention_days;
+    let retained = spec.expiration_days.map(NonZero::get).min(longest).or(longest).map(i32::from).filter(|_| spec.versions == Versions::Locked);
+    assert!(settings.object_lock.and_then(|lock| lock.days) >= retained, "{:?} holds for less than {retained:?} days", settings.object_lock);
+    Ok(bucket)
+}
+
+async fn refused(buckets: &dyn Supplier<Bucket>, spec: &BucketSpec) -> Result<Observation<Bucket>, ProviderError> {
+    let bucket = observed(buckets).await?;
+    let refusal = buckets.apply(&bucket, spec, Uuid::nil()).await.err().and_then(|error| error.refusal());
+    assert_matches!(refusal, Some(Refusal::State(_)), "{spec:?}");
+    Ok(bucket)
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 // --- [SETTINGS]
 
 fn element(name: &str, contents: &str) -> String { format!("<{name}>{contents}</{name}>") }
-
 fn versioning(status: &str) -> (String, String) { ("versioning".to_owned(), element("VersioningConfiguration", &element("Status", status))) }
 
 fn policy(sid: &str, decision: &str) -> (String, String) {
@@ -83,34 +111,7 @@ fn specs() -> impl Strategy<Value = BucketSpec> {
     })
 }
 
-// --- [BUCKETS]
-
-async fn observed(buckets: &dyn Supplier<Bucket>) -> Result<Observation<Bucket>, ProviderError> {
-    buckets.read(Lookup::Id(BUCKET)).await?.ok_or_else(|| buckets.provider().refuse(BUCKET, Refusal::Absent))
-}
-
-async fn ends_as_declared(buckets: &dyn Supplier<Bucket>, spec: &BucketSpec) -> Result<Observation<Bucket>, ProviderError> {
-    buckets.apply(&observed(buckets).await?, spec, Uuid::nil()).await?;
-    let bucket = observed(buckets).await?;
-    let left = Bucket::compare(&bucket, spec, buckets.capabilities());
-    assert_eq!(left.status(), SyncStatus::Synced, "{:?} is left to change", left.differences);
-    let settings = bucket.observed.settings();
-    let days = spec.expiration_days.map(NonZero::get).map(u32::from).into_iter().collect::<BTreeSet<_>>();
-    assert_eq!((settings.public, &settings.expiration_days), (Some(spec.public), &Some(days)), "who reads the bucket, and when all of its objects expire");
-    let answered = settings.origins.unwrap_or_default();
-    assert!(spec.origins.iter().all(|origin| answered.contains(origin.as_str())), "{answered:?} lack a page of {spec:?}");
-    let longest = buckets.capabilities().longest_retention_days;
-    let retained = spec.expiration_days.map(NonZero::get).min(longest).or(longest).map(i32::from).filter(|_| spec.versions == Versions::Locked);
-    assert!(settings.object_lock.and_then(|lock| lock.days) >= retained, "{:?} holds for less than {retained:?} days", settings.object_lock);
-    Ok(bucket)
-}
-
-async fn refused(buckets: &dyn Supplier<Bucket>, spec: &BucketSpec) -> Result<Observation<Bucket>, ProviderError> {
-    let bucket = observed(buckets).await?;
-    let refusal = buckets.apply(&bucket, spec, Uuid::nil()).await.err().and_then(|error| error.refusal());
-    assert_matches!(refusal, Some(Refusal::State(_)), "{spec:?}");
-    Ok(bucket)
-}
+// --- [R2]
 
 fn at_r2(setting: &'static str, contents: Value) -> Arc<Shelf> {
     let shelf = Shelf::cloudflare(move |objects| {
@@ -121,12 +122,11 @@ fn at_r2(setting: &'static str, contents: Value) -> Arc<Shelf> {
 }
 
 fn r2(shelf: &Arc<Shelf>) -> Suppliers<2> { Suppliers([("cloudflare.com", Box::new(Arc::clone(shelf))), ("r2.cloudflarestorage.com", Box::new(Store::default()))]) }
-
 async fn r2_buckets() -> Result<cloudflare::Buckets, ProviderError> { cloudflare::Buckets::at(Account::connect("token")?, R2, KEY).await }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [DECLARED]
+// --- [CHANGES]
 
 #[property_test]
 fn a_bucket_ends_as_declared_beside_what_others_put_there(
@@ -220,7 +220,7 @@ fn a_b2_bucket_ends_as_declared_and_is_released_between_the_changes_of_others() 
     })
 }
 
-// --- [REFUSED]
+// --- [REFUSALS]
 
 #[rstest]
 #[case::another_public_statement([policy("Partners", r#""Effect":"Allow","Principal":{"AWS":["*"]}"#)], None, BucketSpec::default())]

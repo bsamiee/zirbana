@@ -27,8 +27,6 @@ use crate::support::{BUSYBOX, Invocation, Report, WITHIN};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [RELEASES]
-
 #[tokio::test]
 async fn a_release_changes_the_daemons_it_can_and_leaves_running_what_it_cannot() -> Outcome {
     const SERVE: &str = "load() { cat /etc/shop/tls.pem /etc/shop/tls.key >>/srv/loaded; }; trap load HUP; load; while :; do sleep 1 & wait; done";
@@ -80,8 +78,6 @@ async fn a_release_changes_the_daemons_it_can_and_leaves_running_what_it_cannot(
     Ok(())
 }
 
-// --- [LIVENESS]
-
 #[tokio::test]
 async fn programs_that_hang_run_again_without_an_apply_unless_somebody_stops_them() -> Outcome {
     const TURNS: &str = r#"rm -f "$0.stuck" "$0.asked"; until [ -e "$0.stuck" ]; do date +%s >"$0.turn"; sleep 1; done; trap 'touch "$0.asked"' TERM; while :; do sleep 1; done"#;
@@ -130,8 +126,6 @@ async fn programs_that_hang_run_again_without_an_apply_unless_somebody_stops_the
     Ok(())
 }
 
-// --- [HOSTS]
-
 #[tokio::test]
 async fn an_apply_without_a_record_takes_over_the_daemons_that_run_and_commands_find_them_by_name() -> Outcome {
     const OVERRIDE: &str = r#"mkdir "$1" && printf '[Service]\nNice=1\n' >"$1/site.conf" && systemctl daemon-reload"#;
@@ -166,8 +160,6 @@ async fn an_apply_without_a_record_takes_over_the_daemons_that_run_and_commands_
     assert_eq!(process("agent")?, restarted, "a unit somebody overrides is left to them");
     Ok(())
 }
-
-// --- [MAINTENANCE]
 
 #[tokio::test]
 async fn an_upgrade_that_a_power_loss_cut_off_is_reported_and_runs_again_and_maintenance_waits_after_its_reboot_for_what_it_broke() -> Outcome {

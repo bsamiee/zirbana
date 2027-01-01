@@ -1,6 +1,7 @@
+use core::future::{pending, ready};
 use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use core::{error::Error, future::pending, future::ready, num::NonZero, time::Duration};
+use core::{error::Error, num::NonZero, time::Duration};
 use std::io;
 use std::sync::{Arc, nonpoison::Mutex};
 
@@ -14,6 +15,45 @@ use tokio::time::timeout;
 use zirbana_ssh::{Client, ClientConfig, authentication::generate_key, host_keys::HostKeys};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct Server {
+    pub config: ClientConfig,
+    identity: watch::Sender<Arc<Config>>,
+    accepted: Arc<AtomicUsize>,
+    silence: Arc<Notify>,
+}
+
+impl Server {
+    pub async fn start(host_key: PrivateKey, execute: impl FnMut(&str) -> (u32, Vec<u8>) + Send + 'static) -> Result<Self, Box<dyn Error>> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let host = Host { login: generate_key(), execute: Arc::new(Mutex::new(execute)) };
+        let (port, trust) = (NonZero::try_from(listener.local_addr()?.port())?, HostKeys { accept_new: true, .. });
+        let config = ClientConfig { host: "127.0.0.1".into(), port, user: "fixture".into(), auth: host.login.clone().into(), trust, .. };
+        let ((identity, presented), accepted, silence) = (watch::channel(presenting(host_key, None)), Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+        let (count, silenced) = (Arc::clone(&accepted), Arc::clone(&silence));
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let (mut near, far) = duplex(1 << 16);
+                let (settings, handler, silenced) = (Arc::clone(&presented.borrow()), host.clone(), Arc::clone(&silenced));
+                tokio::spawn(async move { server::start_stream(settings, far, handler).await?.1.await });
+                tokio::spawn(async move {
+                    tokio::select! {
+                        ended = copy_bidirectional(&mut socket, &mut near) => ended,
+                        () = silenced.notified() => pending::<io::Result<_>>().await,
+                    }
+                });
+            }
+        });
+        Ok(Self { config, identity, accepted, silence })
+    }
+
+    pub fn accepted(&self) -> usize { self.accepted.load(Ordering::SeqCst) }
+
+    pub fn present(&self, host_key: PrivateKey, certificate: Option<Certificate>) { drop(self.identity.send_replace(presenting(host_key, certificate))); }
+    pub fn fall_silent(&self) { self.silence.notify_waiters(); }
+}
 
 #[derive(Clone)]
 struct Host {
@@ -55,44 +95,11 @@ impl Handler for Host {
     }
 }
 
-#[derive(Debug)]
-pub struct Server {
-    pub config: ClientConfig,
-    identity: watch::Sender<Arc<Config>>,
-    accepted: Arc<AtomicUsize>,
-    silence: Arc<Notify>,
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Server {
-    pub async fn start(host_key: PrivateKey, execute: impl FnMut(&str) -> (u32, Vec<u8>) + Send + 'static) -> Result<Self, Box<dyn Error>> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let host = Host { login: generate_key(), execute: Arc::new(Mutex::new(execute)) };
-        let (port, trust) = (NonZero::try_from(listener.local_addr()?.port())?, HostKeys { accept_new: true, .. });
-        let config = ClientConfig { host: "127.0.0.1".into(), port, user: "fixture".into(), auth: host.login.clone().into(), trust, .. };
-        let ((identity, presented), accepted, silence) = (watch::channel(presenting(host_key, None)), Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
-        let (count, silenced) = (Arc::clone(&accepted), Arc::clone(&silence));
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                count.fetch_add(1, Ordering::SeqCst);
-                let (mut near, far) = duplex(1 << 16);
-                let (settings, handler, silenced) = (Arc::clone(&presented.borrow()), host.clone(), Arc::clone(&silenced));
-                tokio::spawn(async move { server::start_stream(settings, far, handler).await?.1.await });
-                tokio::spawn(async move {
-                    tokio::select! {
-                        ended = copy_bidirectional(&mut socket, &mut near) => ended,
-                        () = silenced.notified() => pending::<io::Result<_>>().await,
-                    }
-                });
-            }
-        });
-        Ok(Self { config, identity, accepted, silence })
-    }
-
-    pub fn present(&self, host_key: PrivateKey, certificate: Option<Certificate>) { drop(self.identity.send_replace(presenting(host_key, certificate))); }
-
-    pub fn accepted(&self) -> usize { self.accepted.load(Ordering::SeqCst) }
-
-    pub fn fall_silent(&self) { self.silence.notify_waiters(); }
+pub async fn with_host<T>(execute: impl FnMut(&str) -> (u32, Vec<u8>) + Send + 'static, test: impl AsyncFnOnce(Client) -> Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
+    let server = Server::start(generate_key(), execute).await?;
+    timeout(Duration::from_secs(10), async { Box::pin(test(Box::pin(Client::open(server.config)).await?)).await }).await?
 }
 
 fn presenting(host_key: PrivateKey, certificate: Option<Certificate>) -> Arc<Config> {
@@ -100,11 +107,4 @@ fn presenting(host_key: PrivateKey, certificate: Option<Certificate>) -> Arc<Con
     settings.keys = vec![host_key];
     settings.certificates = certificate.into_iter().collect();
     Arc::new(settings)
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub async fn with_host<T>(execute: impl FnMut(&str) -> (u32, Vec<u8>) + Send + 'static, test: impl AsyncFnOnce(Client) -> Result<T, Box<dyn Error>>) -> Result<T, Box<dyn Error>> {
-    let server = Server::start(generate_key(), execute).await?;
-    timeout(Duration::from_secs(10), async { Box::pin(test(Box::pin(Client::open(server.config)).await?)).await }).await?
 }

@@ -29,7 +29,6 @@ pub struct Quota {
 
 impl Quota {
     pub const fn remaining(&self) -> u64 { self.limit.saturating_sub(self.used) }
-
     pub const fn is_exceeded(&self) -> bool { self.required > self.remaining() }
 
     pub fn headroom(&self) -> Option<u64> {
@@ -68,17 +67,17 @@ impl QuotaScope {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ServiceLimit {
+    pub value: Option<u64>,
+    pub used: Option<u64> = None,
+}
+
 #[derive(Debug, Clone)]
 pub struct ServiceLimits {
     pub scope: QuotaScope,
     pub limits: Arc<BTreeMap<String, ServiceLimit>>,
     pub observed: Timestamp,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ServiceLimit {
-    pub value: Option<u64>,
-    pub used: Option<u64> = None,
 }
 
 impl ServiceLimits {

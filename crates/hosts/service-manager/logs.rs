@@ -155,13 +155,6 @@ impl Journal {
 
 // --- [READING]
 
-const fn unit_fields(scope: Scope) -> [(&'static str, Option<&'static str>); 4] {
-    match scope {
-        Scope::User => [("_SYSTEMD_USER_UNIT", None), ("USER_UNIT", None), ("OBJECT_SYSTEMD_USER_UNIT", Some("_UID=0")), ("COREDUMP_USER_UNIT", Some("_UID=0"))],
-        Scope::System => [("_SYSTEMD_UNIT", None), ("UNIT", Some("_PID=1")), ("OBJECT_SYSTEMD_UNIT", Some("_UID=0")), ("COREDUMP_UNIT", Some("_UID=0"))],
-    }
-}
-
 impl ServiceManager {
     pub async fn logs(&self, query: &LogQuery) -> Result<BoxStream<'static, Result<LogItem, MachineError>>, ServiceError> {
         match self.manager {
@@ -213,6 +206,13 @@ impl ServiceManager {
             unit_fields(*scope).map(|(field, sender)| iter::once(format!("{field}={name}.service")).chain(owner.clone()).chain(sender.map(str::to_owned)).collect::<Vec<_>>())
         });
         Ok(Itertools::intersperse(groups, vec!["+".to_owned()]).flatten().collect())
+    }
+}
+
+const fn unit_fields(scope: Scope) -> [(&'static str, Option<&'static str>); 4] {
+    match scope {
+        Scope::User => [("_SYSTEMD_USER_UNIT", None), ("USER_UNIT", None), ("OBJECT_SYSTEMD_USER_UNIT", Some("_UID=0")), ("COREDUMP_USER_UNIT", Some("_UID=0"))],
+        Scope::System => [("_SYSTEMD_UNIT", None), ("UNIT", Some("_PID=1")), ("OBJECT_SYSTEMD_UNIT", Some("_UID=0")), ("COREDUMP_UNIT", Some("_UID=0"))],
     }
 }
 
@@ -276,7 +276,6 @@ impl Logs {
 }
 
 fn archive(log: &Path, generation: u32) -> PathBuf { log.with_added_extension(generation.to_string()) }
-
 fn remove_if_present(file: PathBuf) -> io::Result<()> { existing(fs_err::remove_file(file)).map(drop) }
 
 fn log_generations(folder: &Path) -> io::Result<BTreeMap<PathBuf, BTreeSet<u32>>> {

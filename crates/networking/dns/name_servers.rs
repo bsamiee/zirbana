@@ -103,18 +103,6 @@ pub enum Answer {
     Silent(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
-pub enum Absence {
-    #[display("that no such record exists")]
-    Record,
-    #[display("that no such name exists")]
-    Name,
-    #[display("as a wildcard does for any name")]
-    Wildcard,
-    #[display("that {_0} is delegated to other servers")]
-    Delegated(Name),
-}
-
 impl Answer {
     pub(crate) async fn ask(resolver: &TokioResolver, ip: IpAddr, apex: &Name, name: &Name, kind: RecordType) -> Self {
         let query = Query::query(name.clone(), kind);
@@ -159,9 +147,19 @@ impl Answer {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
+pub enum Absence {
+    #[display("that no such record exists")]
+    Record,
+    #[display("that no such name exists")]
+    Name,
+    #[display("as a wildcard does for any name")]
+    Wildcard,
+    #[display("that {_0} is delegated to other servers")]
+    Delegated(Name),
+}
 
-// --- [RESOLUTION]
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn resolver() -> Result<TokioResolver, DnsError> {
     TokioResolver::builder_tokio()
@@ -193,8 +191,6 @@ pub(crate) fn name_servers<'record>(records: impl IntoIterator<Item = &'record R
     records.into_iter().filter_map(server).collect()
 }
 
-// --- [EXCHANGES]
-
 pub(crate) async fn exchange(resolver: &TokioResolver, address: SocketAddr, query: Query, is_recursive: bool) -> Result<DnsResponse, NetError> {
     let (limit, runtime) = (resolver.options().timeout, TokioRuntimeProvider::default());
     let mut options = DnsRequestOptions::default();
@@ -207,8 +203,6 @@ pub(crate) async fn exchange(resolver: &TokioResolver, address: SocketAddr, quer
     let whole = async { TcpClientStream::exchange(address, None, limit, None, runtime.clone()).await?.send(request).first_answer().await };
     whole.await.or(Ok(reply))
 }
-
-// --- [PRESENTATION]
 
 fn format_values(values: &BTreeSet<RData>, ttl: Option<u32>) -> impl fmt::Display {
     fmt::from_fn(move |out| {
