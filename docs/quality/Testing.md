@@ -221,9 +221,9 @@ outage.end().await?;
 
 ## [04]-[SANDBOXES]
 
-On Ogden, Navgan routes linked commands to the checkout's sandbox when a stream is a terminal or the caller sets `NAVGAN_ROUTE`. Forge sets it for agents. Linked commands include `cargo`, `pnpm`, `uv`, `dotnet`, `docker`, `pytest`, `ty`, `tsc` and `oxlint`. Navgan returns changed files. Macs run these commands locally.
+Navgan routes linked commands to the checkout’s sandbox when a stream is a terminal or the caller sets `NAVGAN_ROUTE`. Forge sets it for agents. On Ogden the links include `cargo`, `pnpm`, `uv`, `dotnet`, `docker`, `pytest`, `ty`, `tsc` and `oxlint`. Macs keep their toolchain drivers local and link `docker`. Navgan returns changed files.
 
-[`navgan.toml`](../../navgan.toml) has the name of the project and the size of its machines, which hold for every checkout. Edit `devSandbox` in [`flake.nix`](../../flake.nix) to change what a sandbox prepares. Shell entry links that part at `.cache/navgan/profile.toml`, so enter the shell of a new worktree once with `flakenv exec --current -- true` before its first command goes to a sandbox.
+[`navgan.toml`](../../navgan.toml) names the project, Boat environment and machine size, even outside the shell. [`flake.nix`](../../flake.nix) declares the tools and preparation in `devSandbox`. Enter a new checkout once with `flakenv exec --current -- true` to link `.cache/navgan/profile.toml`.
 
 - Type each command as usual. `node`, `ruff` and `git` run on this machine, and so do calls that need sources alone, such as `cargo fmt`
 - Run the commands of a checkout in turn. A second one at the same time can take another sandbox and build from nothing there
@@ -233,5 +233,5 @@ On Ogden, Navgan routes linked commands to the checkout's sandbox when a stream 
 - In a plain `sh -c '<line>'`, only the programs above go there. The rest of the line changes this machine
 - After a change to `flake.nix` or `flake.lock`, use `flakenv exec --current -- <command>` to refresh the shell before running the command
 - Read the last line of a failed run. Above 30% CPU steal, repeat a case that failed on time before you look for a defect
-- Run `navgan release` when the work in a checkout is finished
+- T3 runs `navgan release` when the last thread in a worktree settles. Run it yourself before removing a worktree by hand
 - Run a command on this machine with `NAVGAN=1 flakenv exec -- <command>`
