@@ -55,7 +55,7 @@ jobs:
                         persist-credentials: false
                   - id: nix
                     name: Set up Nix
-                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@fd612f3b0f467391553b63a2c0aafef6a398fe2e # main
+                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@c01f02a637245381eaec02ef1f25b3a0979f0184 # main
                     timeout-minutes: *net
                   - &login
                     name: Log in to GHCR

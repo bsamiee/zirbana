@@ -7,19 +7,19 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
         - 'actions/upload-artifact@v7.0.2'
-        - 'bsamiee/parametric_forge@fd612f3b0f467391553b63a2c0aafef6a398fe2e'
+        - 'bsamiee/parametric_forge@c01f02a637245381eaec02ef1f25b3a0979f0184'
         - 'mic92/niks3-action@v1.13.0'
         - 'peter-evans/create-pull-request@v8.1.5'
     '.github/workflows/release.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
         - 'actions/upload-artifact@v7.0.2'
-        - 'bsamiee/parametric_forge@fd612f3b0f467391553b63a2c0aafef6a398fe2e'
+        - 'bsamiee/parametric_forge@c01f02a637245381eaec02ef1f25b3a0979f0184'
         - 'nuget/login@v1.2.0'
     '.github/workflows/update-pins.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/create-github-app-token@v3.5.0'
-        - 'bsamiee/parametric_forge@fd612f3b0f467391553b63a2c0aafef6a398fe2e'
+        - 'bsamiee/parametric_forge@c01f02a637245381eaec02ef1f25b3a0979f0184'
         - 'peter-evans/create-pull-request@v8.1.5'
 dependencies:
     'actions/checkout@v7.0.1':
@@ -42,9 +42,9 @@ dependencies:
         commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         owner_id: 44036562
         repo_id: 192625955
-    'bsamiee/parametric_forge@fd612f3b0f467391553b63a2c0aafef6a398fe2e':
+    'bsamiee/parametric_forge@c01f02a637245381eaec02ef1f25b3a0979f0184':
         ref: 'main'
-        commit: 'sha1-fd612f3b0f467391553b63a2c0aafef6a398fe2e'
+        commit: 'sha1-c01f02a637245381eaec02ef1f25b3a0979f0184'
         owner_id: 155845508
         repo_id: 1044457900
         uses:
