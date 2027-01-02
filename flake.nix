@@ -126,7 +126,12 @@
               "cargo test --workspace --all-features --no-run"
               "cargo clippy --workspace --all-targets --all-features"
             ];
-            definition = {
+            definition = rec {
+              project.name = "zirbana";
+              sandbox = {
+                environment = project.name;
+                machine = "xlarge";
+              };
               base.environment = "bp-builder";
               run = {
                 env.CARGO_INCREMENTAL = "0";

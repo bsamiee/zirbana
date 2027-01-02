@@ -223,7 +223,7 @@ outage.end().await?;
 
 Navgan routes linked commands to the checkout’s sandbox when a stream is a terminal or the caller sets `NAVGAN_ROUTE`. Forge sets it for agents. On Ogden the links include `cargo`, `pnpm`, `uv`, `dotnet`, `docker`, `pytest`, `ty`, `tsc` and `oxlint`. Macs keep their toolchain drivers local and link `docker`. Navgan returns changed files.
 
-[`navgan.toml`](../../navgan.toml) names the project, Boat environment and machine size, even outside the shell. [`flake.nix`](../../flake.nix) declares the tools and preparation in `devSandbox`. Enter a new checkout once with `flakenv exec --current -- true` to link `.cache/navgan/profile.toml`.
+[`flake.nix`](../../flake.nix) declares the project, Boat environment, machine size, tools and preparation in `devSandbox`. Enter a new checkout once with `flakenv exec --current -- true` to link `.cache/navgan/profile.toml`.
 
 - Type each command as usual. `node`, `ruff` and `git` run on this machine, and so do calls that need sources alone, such as `cargo fmt`
 - Run the commands of a checkout in turn. A second one at the same time can take another sandbox and build from nothing there
