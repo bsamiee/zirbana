@@ -20,6 +20,7 @@
 - Give each operation the state it requires. Consume a handle when the operation ends its lifetime
 - Keep an unknown wire value when a provider can add cases, as `Software::Other(String)` of `managed-databases` does
 - State a default once, as `field: T = value` (`default_field_values`). `#[record]` gives it to the decoder and the schema of a declaration too
+- Default a callback to `None` where generic or async code builds the struct. rustc gives other crates no MIR of a closure default
 - Declare what stands for an object with `#[record(managed)]`, which adds its `origin` and `options`
 
 ## [03]-[DISPATCH_AND_BORROWING]

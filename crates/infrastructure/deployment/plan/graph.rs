@@ -156,8 +156,8 @@ impl<'plan> Planning<'plan> {
             observations: &observations,
             protections: Protections::from(&self.view),
             refusals,
-            order: &|stated, declared| relations.ordered(stated, declared),
-            stays: &stays,
+            order: Some(&|stated, declared| relations.ordered(stated, declared)),
+            stays: Some(&stays),
         };
         let priced = |change: Change<Infrastructure>| Change { cost: change.cost.or_else(|| self.cost(&change.address, &change.work)), ..change };
         let graph = reconciliation.graph(declared, priced)?;

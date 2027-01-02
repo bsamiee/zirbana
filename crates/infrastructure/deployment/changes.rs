@@ -36,8 +36,8 @@ pub(crate) struct Reconciliation<'run> {
     pub observations: &'run BTreeMap<Address, ResourceObservation> = const { &BTreeMap::new() },
     pub protections: Protections,
     pub refusals: Refusals = Refusals(BTreeMap::new()),
-    pub order: &'run dyn Fn(&Desired<Infrastructure>, &BTreeMap<Address, Desired<Infrastructure>>) -> Desired<Infrastructure> = &|stated, _| stated.clone(),
-    pub stays: &'run dyn Fn(&Address) -> bool = &|_| false,
+    pub order: Option<&'run dyn Fn(&Desired<Infrastructure>, &BTreeMap<Address, Desired<Infrastructure>>) -> Desired<Infrastructure>> = None,
+    pub stays: Option<&'run dyn Fn(&Address) -> bool> = None,
 }
 
 impl Reconciliation<'_> {
@@ -60,7 +60,7 @@ impl Reconciliation<'_> {
             let (address, observation) = (&stated.address, observation(&stated.address));
             let moving = observation.and_then(|observation| observation.observed.as_ref()?.try_as_queue_ref());
             let participants = moving.into_iter().flat_map(QueueMove::participants).map(|database| self.state.services.address(&database.instance));
-            let ordered = (self.order)(stated, &desired).following(participants);
+            let ordered = self.order.map_or_else(|| stated.clone(), |order| order(stated, &desired)).following(participants);
             let ordered = if refused.contains_key(address) { Desired { recorded: false, management: Management::Performed(Action::Run, Reason::Requested), ..ordered } } else { ordered };
             let is_independent = |on: &Address| on != address && desired.contains_key(on) && !refused.get(address).is_some_and(|(region, _)| region.contains(on));
             let refusing = refused.iter().filter(|(_, (region, _))| region.contains(address)).map(|(&subject, _)| subject);
@@ -95,7 +95,7 @@ impl Reconciliation<'_> {
     }
 
     fn settled(&self, decided: &BTreeMap<&Address, Change<Infrastructure>>, change: Change<Infrastructure>) -> Change<Infrastructure> {
-        let (record, stays) = (self.state.record(&change.address), (self.stays)(&change.address));
+        let (record, stays) = (self.state.record(&change.address), self.stays.is_some_and(|stays| stays(&change.address)));
         let is_made = |request: &Request<Infrastructure>| request.outputs().is_some_and(|outputs| !supplies(&change) || outputs.values.object().is_some());
         let stands = record.and_then(|record| record.current.as_ref()).map(|request| is_made(request) && self.has_edges_of(request, &change));
         let renewal = self.renewal(decided, &change).filter(|_| !stays).map(|by| Reason::Required(by.address.to_string()));
